@@ -1,6 +1,7 @@
 // Font module tests: .smf encode/load round-trip, FileSystem loading, cmap and kerning lookups,
-// text measurement, analytic antialiased rasterization, SDF generation, atlas packing, malformed
-// input rejection, and zero-leak verification under TrackingAllocator.
+// pure data-only text shaping (GSUB single/ligature/multiple, GPOS kerning/mark-to-base/mark-to-mark),
+// optional raw OpenType table round-trip and HarfBuzz bridge, text measurement, analytic antialiased
+// rasterization, SDF generation, atlas packing, malformed input rejection, and zero-leak verification.
 
 #import "Core";
 Math  :: #import "Math";
@@ -281,6 +282,209 @@ testMalformedInputs :: () {
     assert(errGlyphs == .CorruptData);
 }
 
+testShapingAndRawOpenType :: () {
+    // Glyph layout (14 glyphs):
+    //   0: .notdef
+    //   1: 'a' (adv 600)
+    //   2: 'f' (adv 400)
+    //   3: 'i' (adv 300)
+    //   4: 'A' (adv 700)
+    //   5: 'V' (adv 700)
+    //   6: small-cap 'a' (adv 550)   <- smcp single sub from 'a'
+    //   7: 'fi' ligature (adv 650)   <- liga (f + i)
+    //   8: 'ffi' ligature (adv 950)  <- liga (f + f + i, tests longest-match priority)
+    //   9: U+0301 combining acute (adv 0)   <- mark-to-base on 'a'
+    //  10: U+0308 combining diaeresis (adv 0) <- mark-to-mark on U+0301
+    //  11: U+00E4 precomposed 'a-umlaut' (adv 600) <- ccmp multiple sub -> ('a', U+0308)
+    //  12: '-' (adv 500)
+    //  13: '>' (adv 500)
+    //  14: '->' arrow ligature (adv 1000) <- calt ligature ('-' + '>')
+    glyphs := Font.Glyph.[
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 600 },
+        .{ AdvanceWidth = 400 },
+        .{ AdvanceWidth = 300 },
+        .{ AdvanceWidth = 700 },
+        .{ AdvanceWidth = 700 },
+        .{ AdvanceWidth = 550 },
+        .{ AdvanceWidth = 650 },
+        .{ AdvanceWidth = 950 },
+        .{ AdvanceWidth = 0 },
+        .{ AdvanceWidth = 0 },
+        .{ AdvanceWidth = 600 },
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 1000 }
+    ];
+
+    cmap := Font.CmapRange.[
+        .{ StartCodepoint = 45,     Count = 1, StartGlyph = 12 }, // '-'
+        .{ StartCodepoint = 62,     Count = 1, StartGlyph = 13 }, // '>'
+        .{ StartCodepoint = 65,     Count = 1, StartGlyph = 4 },  // 'A'
+        .{ StartCodepoint = 86,     Count = 1, StartGlyph = 5 },  // 'V'
+        .{ StartCodepoint = 97,     Count = 1, StartGlyph = 1 },  // 'a'
+        .{ StartCodepoint = 102,    Count = 1, StartGlyph = 2 },  // 'f'
+        .{ StartCodepoint = 105,    Count = 1, StartGlyph = 3 },  // 'i'
+        .{ StartCodepoint = 0x00E4, Count = 1, StartGlyph = 11 }, // precomposed a-umlaut
+        .{ StartCodepoint = 0x0301, Count = 1, StartGlyph = 9 },  // combining acute
+        .{ StartCodepoint = 0x0308, Count = 1, StartGlyph = 10 }  // combining diaeresis
+    ];
+
+    kern := Font.KernPair.[
+        .{ Left = 4, Right = 5, Advance = -120 } // AV
+    ];
+
+    // Sorted by (FeatureTag, From): TAG_SMCP
+    singles := Font.SingleSub.[
+        .{ FeatureTag = Font.TAG_SMCP, From = 1, To = 6 }
+    ];
+
+    // Sorted by (FeatureTag, FirstComponent, descending ComponentCount):
+    // TAG_CALT (0x63616C74) < TAG_LIGA (0x6C696761)
+    ligComps := u16.[
+        13,    // '-' + '>'
+        2, 3,  // 'f' + 'f' + 'i' (3 components)
+        3      // 'f' + 'i' (2 components)
+    ];
+    ligs := Font.LigatureSub.[
+        .{ FeatureTag = Font.TAG_CALT, FirstComponent = 12, ComponentCount = 2, FirstExtra = 0, LigatureGlyph = 14 },
+        .{ FeatureTag = Font.TAG_LIGA, FirstComponent = 2,  ComponentCount = 3, FirstExtra = 1, LigatureGlyph = 8 },
+        .{ FeatureTag = Font.TAG_LIGA, FirstComponent = 2,  ComponentCount = 2, FirstExtra = 3, LigatureGlyph = 7 }
+    ];
+
+    // Multiple substitution: ccmp decomposes U+00E4 (11) -> 'a' (1) + U+0308 (10)
+    multReps := u16.[1, 10];
+    mults := Font.MultipleSub.[
+        .{ FeatureTag = Font.TAG_CCMP, From = 11, ReplacementCount = 2, FirstReplacement = 0 }
+    ];
+
+    // Mark-to-base anchors: class 0 above anchor on 'a' (300, 520) and 'A' (350, 720);
+    // marks 9 (acute) and 10 (diaeresis) have mark anchor (0, 500).
+    mbMarks := Font.AnchorEntry.[
+        .{ Glyph = 9,  Class = 0, X = 0, Y = 500 },
+        .{ Glyph = 10, Class = 0, X = 0, Y = 500 }
+    ];
+    mbBases := Font.AnchorEntry.[
+        .{ Glyph = 1, Class = 0, X = 300, Y = 520 },
+        .{ Glyph = 4, Class = 0, X = 350, Y = 720 }
+    ];
+
+    // Mark-to-mark anchors: class 0 stacks diaeresis (10) on top of acute (9).
+    // acute's mark2 anchor = (20, 680); diaeresis's mark1 anchor = (0, 500).
+    mmMarks := Font.AnchorEntry.[
+        .{ Glyph = 10, Class = 0, X = 0, Y = 500 }
+    ];
+    mmBases := Font.AnchorEntry.[
+        .{ Glyph = 9, Class = 0, X = 20, Y = 680 }
+    ];
+
+    // Raw OpenType table payloads (verified for lossless .smf round-trip).
+    rawGSUB := u8.[0, 1, 0, 0, 0, 10, 0, 12, 0, 14];
+    rawGPOS := u8.[0, 1, 0, 0, 0, 10, 0, 12, 0, 14, 1, 2];
+    rawGDEF := u8.[0, 1, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0];
+
+    src: Font.Font = .{
+        Family               = "ShapeTest",
+        Style                = "Regular",
+        Metrics              = .{ UnitsPerEm = 1000, Weight = 400, Ascent = 800, Descent = -200 },
+        Cmap                 = cmap,
+        Glyphs               = glyphs,
+        Kerning              = kern,
+        SingleSubs           = singles,
+        LigatureSubs         = ligs,
+        LigatureComponents   = ligComps,
+        MultipleSubs         = mults,
+        MultipleReplacements = multReps,
+        MarkBaseMarks        = mbMarks,
+        MarkBaseBases        = mbBases,
+        MarkMarkMarks        = mmMarks,
+        MarkMarkBases        = mmBases,
+        RawGSUB              = rawGSUB,
+        RawGPOS              = rawGPOS,
+        RawGDEF              = rawGDEF
+    };
+
+    bytes, encErr := Font.encode(*src);
+    assert(encErr == .None);
+    defer free(bytes.Data, bytes.Count);
+
+    font, loadErr := Font.load(bytes);
+    assert(loadErr == .None);
+    defer Font.freeFont(*font);
+
+    assert((font.Flags & .HasShaping) != 0);
+    assert((font.Flags & .HasRawOpenType) != 0);
+    assert(font.SingleSubs.Count == 1);
+    assert(font.LigatureSubs.Count == 3);
+    assert(font.MultipleSubs.Count == 1);
+    assert(font.MarkBaseMarks.Count == 2 && font.MarkBaseBases.Count == 2);
+    assert(font.MarkMarkMarks.Count == 1 && font.MarkMarkBases.Count == 1);
+    assert(font.RawGSUB.Count == rawGSUB.Count && font.RawGPOS.Count == rawGPOS.Count && font.RawGDEF.Count == rawGDEF.Count);
+    for i: 0..<rawGPOS.Count  assert(font.RawGPOS[i] == rawGPOS[i]);
+
+    // 1. Ligature substitution: "ffi fi" -> [8 (cluster 0), 7 (cluster 3)] (longest match first)
+    sLig := Font.shape(*font, "ffifi");
+    defer Font.freeShaped(sLig);
+    assert(sLig.Count == 2);
+    assert(sLig[0].GlyphID == 8 && sLig[0].Cluster == 0 && sLig[0].XAdvance == 950);
+    assert(sLig[1].GlyphID == 7 && sLig[1].Cluster == 3 && sLig[1].XAdvance == 650);
+
+    // Disabling liga keeps all 5 separate glyphs.
+    noLiga := Font.Feature.[.{ Tag = Font.TAG_LIGA, Enabled = false }];
+    sNoLig := Font.shape(*font, "ffifi", noLiga);
+    defer Font.freeShaped(sNoLig);
+    assert(sNoLig.Count == 5 && sNoLig[0].GlyphID == 2 && sNoLig[2].GlyphID == 3);
+
+    // 2. Programming ligature under calt: "->" -> [14]
+    sArrow := Font.shape(*font, "->");
+    defer Font.freeShaped(sArrow);
+    assert(sArrow.Count == 1 && sArrow[0].GlyphID == 14 && sArrow[0].XAdvance == 1000);
+
+    // 3. Single substitution under optional smcp: "a" -> [6] when enabled, [1] by default
+    sDefA := Font.shape(*font, "a");
+    defer Font.freeShaped(sDefA);
+    assert(sDefA.Count == 1 && sDefA[0].GlyphID == 1);
+
+    withSmcp := Font.Feature.[.{ Tag = Font.TAG_SMCP, Enabled = true }];
+    sSmcpA := Font.shape(*font, "a", withSmcp);
+    defer Font.freeShaped(sSmcpA);
+    assert(sSmcpA.Count == 1 && sSmcpA[0].GlyphID == 6 && sSmcpA[0].XAdvance == 550);
+
+    // 4. Multiple substitution (ccmp) + mark-to-base positioning:
+    //    U+00E4 (0xC3 0xA4) decomposes into 'a' (1) + U+0308 (10), both at cluster 0;
+    //    then mark-to-base positions U+0308: XOffset = (300 - 0) - 600 = -300, YOffset = 520 - 500 = 20.
+    sDecomp := Font.shape(*font, "\xC3\xA4");
+    defer Font.freeShaped(sDecomp);
+    assert(sDecomp.Count == 2);
+    assert(sDecomp[0].GlyphID == 1 && sDecomp[0].Cluster == 0 && sDecomp[0].XAdvance == 600);
+    assert(sDecomp[1].GlyphID == 10 && sDecomp[1].Cluster == 0 && sDecomp[1].XAdvance == 0);
+    assert(sDecomp[1].XOffset == -300 && sDecomp[1].YOffset == 20);
+
+    // 5. Mark-to-base + Mark-to-mark stacking: 'a' + U+0301 + U+0308
+    //    U+0301 on 'a': XOffset = (300 - 0) - 600 = -300, YOffset = 520 - 500 = 20
+    //    U+0308 on U+0301: XOffset = -300 + (20 - 0) - 0 = -280, YOffset = 20 + (680 - 500) - 0 = 200
+    sStack := Font.shape(*font, "a\xCC\x81\xCC\x88");
+    defer Font.freeShaped(sStack);
+    assert(sStack.Count == 3);
+    assert(sStack[1].GlyphID == 9  && sStack[1].XOffset == -300 && sStack[1].YOffset == 20);
+    assert(sStack[2].GlyphID == 10 && sStack[2].XOffset == -280 && sStack[2].YOffset == 200);
+
+    // 6. Base-to-base kerning skips intervening mark: 'A' + U+0301 + 'V'
+    //    A's advance = 700 - 120 = 580; acute attaches to A using A's kerned advance: (350 - 0) - 580 = -230, Y = 720 - 500 = 220
+    sKernMark := Font.shape(*font, "A\xCC\x81V");
+    defer Font.freeShaped(sKernMark);
+    assert(sKernMark.Count == 3);
+    assert(sKernMark[0].GlyphID == 4 && sKernMark[0].XAdvance == 580);
+    assert(sKernMark[1].GlyphID == 9 && sKernMark[1].XOffset == -230 && sKernMark[1].YOffset == 220);
+    assert(sKernMark[2].GlyphID == 5 && sKernMark[2].XAdvance == 700);
+
+    // Disabling kern restores unkerned advance.
+    noKern := Font.Feature.[.{ Tag = Font.TAG_KERN, Enabled = false }];
+    sNoKern := Font.shape(*font, "AV", noKern);
+    defer Font.freeShaped(sNoKern);
+    assert(sNoKern.Count == 2 && sNoKern[0].XAdvance == 700);
+}
+
 main :: () {
     track: TrackingAllocator;
     trackingInit(*track, HEAP);
@@ -289,6 +493,7 @@ main :: () {
         testRasterizationAndSDF();
         testAtlasPacker();
         testMalformedInputs();
+        testShapingAndRawOpenType();
     }
     assert(track.Total == 0 && track.Count == 0, "Font module leaked % bytes (% blocks)", track.Total, track.Count);
     print("font ok\n");

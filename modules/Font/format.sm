@@ -2,11 +2,16 @@
 
 #scope_file
 
+HEADER_SIZE_V1   :: 80;
 CMAP_RANGE_BYTES :: 12;
 GLYPH_BYTES      :: 28;
 CONTOUR_BYTES    :: 8;
 EDGE_BYTES       :: 28;
 KERN_PAIR_BYTES  :: 8;
+SINGLE_SUB_BYTES :: 8;
+LIG_SUB_BYTES    :: 16;
+MULT_SUB_BYTES   :: 12;
+ANCHOR_BYTES     :: 8;
 
 readU16LE :: (b: [] u8, off: s64) -> u16 #force_inline {
     return cast(u16) b[off] | (cast(u16) b[off + 1] << 8);
@@ -55,7 +60,7 @@ align4 :: (n: s64) -> s64 #force_inline {
 
 // Loads a .smf font from memory and validates all tables and indices.
 load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
-    if data.Count < HEADER_SIZE  return .{}, .InvalidHeader;
+    if data.Count < HEADER_SIZE_V1  return .{}, .InvalidHeader;
 
     if data[0] != FORMAT_MAGIC[0] || data[1] != FORMAT_MAGIC[1] ||
        data[2] != FORMAT_MAGIC[2] || data[3] != FORMAT_MAGIC[3] {
@@ -63,7 +68,13 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
     }
 
     version := readU32LE(data, 4);
-    if version != FORMAT_VERSION  return .{}, .UnsupportedVersion;
+    if version != 1 && version != FORMAT_VERSION  return .{}, .UnsupportedVersion;
+
+    headerBytes: s64 = HEADER_SIZE_V1;
+    if version == 2 {
+        if data.Count < HEADER_SIZE  return .{}, .InvalidHeader;
+        headerBytes = HEADER_SIZE;
+    }
 
     flags := cast(FontFlags) readU32LE(data, 8);
     metrics: Metrics;
@@ -95,19 +106,59 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
     edgeCount  := cast(s64) readU32LE(data, 72);
     kernCount  := cast(s64) readU32LE(data, 76);
 
+    singleSubCount:    s64 = 0;
+    ligSubCount:       s64 = 0;
+    ligCompCount:      s64 = 0;
+    multSubCount:      s64 = 0;
+    multRepCount:      s64 = 0;
+    markBaseMarkCount: s64 = 0;
+    markBaseBaseCount: s64 = 0;
+    markMarkMarkCount: s64 = 0;
+    markMarkBaseCount: s64 = 0;
+    rawGSUBSize:       s64 = 0;
+    rawGPOSSize:       s64 = 0;
+    rawGDEFSize:       s64 = 0;
+
+    if version >= 2 {
+        singleSubCount    = cast(s64) readU32LE(data, 80);
+        ligSubCount       = cast(s64) readU32LE(data, 84);
+        ligCompCount      = cast(s64) readU32LE(data, 88);
+        multSubCount      = cast(s64) readU32LE(data, 92);
+        multRepCount      = cast(s64) readU32LE(data, 96);
+        markBaseMarkCount = cast(s64) readU32LE(data, 100);
+        markBaseBaseCount = cast(s64) readU32LE(data, 104);
+        markMarkMarkCount = cast(s64) readU32LE(data, 108);
+        markMarkBaseCount = cast(s64) readU32LE(data, 112);
+        rawGSUBSize       = cast(s64) readU32LE(data, 116);
+        rawGPOSSize       = cast(s64) readU32LE(data, 120);
+        rawGDEFSize       = cast(s64) readU32LE(data, 124);
+    }
+
     if glyphCount <= 0  return .{}, .CorruptData;
     if familyOff + familyLen > stringSize || styleOff + styleLen > stringSize  return .{}, .CorruptData;
 
     stringSectionSize := align4(stringSize);
-    offStrings  := cast(s64) HEADER_SIZE;
-    offCmap     := offStrings + stringSectionSize;
-    offGlyphs   := offCmap + cmapCount * CMAP_RANGE_BYTES;
-    offContours := offGlyphs + glyphCount * GLYPH_BYTES;
-    offEdges    := offContours + contCount * CONTOUR_BYTES;
-    offKerning  := offEdges + edgeCount * EDGE_BYTES;
-    totalBytes  := offKerning + kernCount * KERN_PAIR_BYTES;
+    offStrings       := headerBytes;
+    offCmap          := offStrings + stringSectionSize;
+    offGlyphs        := offCmap + cmapCount * CMAP_RANGE_BYTES;
+    offContours      := offGlyphs + glyphCount * GLYPH_BYTES;
+    offEdges         := offContours + contCount * CONTOUR_BYTES;
+    offKerning       := offEdges + edgeCount * EDGE_BYTES;
+    offSingleSubs    := offKerning + kernCount * KERN_PAIR_BYTES;
+    offLigSubs       := offSingleSubs + singleSubCount * SINGLE_SUB_BYTES;
+    offLigComps      := offLigSubs + ligSubCount * LIG_SUB_BYTES;
+    offMultSubs      := offLigComps + align4(ligCompCount * 2);
+    offMultReps      := offMultSubs + multSubCount * MULT_SUB_BYTES;
+    offMarkBaseMarks := offMultReps + align4(multRepCount * 2);
+    offMarkBaseBases := offMarkBaseMarks + markBaseMarkCount * ANCHOR_BYTES;
+    offMarkMarkMarks := offMarkBaseBases + markBaseBaseCount * ANCHOR_BYTES;
+    offMarkMarkBases := offMarkMarkMarks + markMarkMarkCount * ANCHOR_BYTES;
+    offRawGSUB       := offMarkMarkBases + markMarkBaseCount * ANCHOR_BYTES;
+    offRawGPOS       := offRawGSUB + align4(rawGSUBSize);
+    offRawGDEF       := offRawGPOS + align4(rawGPOSSize);
+    totalBytes       := offRawGDEF + align4(rawGDEFSize);
 
-    if totalBytes < HEADER_SIZE || totalBytes > data.Count  return .{}, .CorruptData;
+    if totalBytes < headerBytes || totalBytes > data.Count  return .{}, .CorruptData;
 
     font: Font;
     font.Flags     = flags;
@@ -227,6 +278,152 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
         }
     }
 
+    // Single substitutions
+    if singleSubCount > 0 {
+        font.SingleSubs = newArray(singleSubCount, SingleSub, allocator);
+        if font.SingleSubs.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<singleSubCount {
+            o := offSingleSubs + i * SINGLE_SUB_BYTES;
+            tag  := readU32LE(data, o);
+            from := readU16LE(data, o + 4);
+            to   := readU16LE(data, o + 6);
+            if cast(s64) from >= glyphCount || cast(s64) to >= glyphCount {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
+            font.SingleSubs[i] = .{ FeatureTag = tag, From = from, To = to };
+        }
+    }
+
+    // Ligature substitutions
+    if ligSubCount > 0 {
+        font.LigatureSubs = newArray(ligSubCount, LigatureSub, allocator);
+        if font.LigatureSubs.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<ligSubCount {
+            o := offLigSubs + i * LIG_SUB_BYTES;
+            tag        := readU32LE(data, o);
+            firstComp  := readU16LE(data, o + 4);
+            compCount  := readU16LE(data, o + 6);
+            firstExtra := readU32LE(data, o + 8);
+            ligGlyph   := readU16LE(data, o + 12);
+            if compCount < 2 || cast(s64) firstComp >= glyphCount || cast(s64) ligGlyph >= glyphCount ||
+               cast(u64) firstExtra + cast(u64) (compCount - 1) > cast(u64) ligCompCount {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
+            font.LigatureSubs[i] = .{
+                FeatureTag     = tag,
+                FirstComponent = firstComp,
+                ComponentCount = compCount,
+                FirstExtra     = firstExtra,
+                LigatureGlyph  = ligGlyph
+            };
+        }
+    }
+
+    if ligCompCount > 0 {
+        font.LigatureComponents = newArray(ligCompCount, u16, allocator);
+        if font.LigatureComponents.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<ligCompCount {
+            g := readU16LE(data, offLigComps + i * 2);
+            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            font.LigatureComponents[i] = g;
+        }
+    }
+
+    // Multiple substitutions
+    if multSubCount > 0 {
+        font.MultipleSubs = newArray(multSubCount, MultipleSub, allocator);
+        if font.MultipleSubs.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<multSubCount {
+            o := offMultSubs + i * MULT_SUB_BYTES;
+            tag      := readU32LE(data, o);
+            from     := readU16LE(data, o + 4);
+            repCount := readU16LE(data, o + 6);
+            firstRep := readU32LE(data, o + 8);
+            if repCount == 0 || cast(s64) from >= glyphCount ||
+               cast(u64) firstRep + cast(u64) repCount > cast(u64) multRepCount {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
+            font.MultipleSubs[i] = .{
+                FeatureTag       = tag,
+                From             = from,
+                ReplacementCount = repCount,
+                FirstReplacement = firstRep
+            };
+        }
+    }
+
+    if multRepCount > 0 {
+        font.MultipleReplacements = newArray(multRepCount, u16, allocator);
+        if font.MultipleReplacements.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<multRepCount {
+            g := readU16LE(data, offMultReps + i * 2);
+            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            font.MultipleReplacements[i] = g;
+        }
+    }
+
+    // Mark-to-base and mark-to-mark anchors
+    if markBaseMarkCount > 0 {
+        font.MarkBaseMarks = newArray(markBaseMarkCount, AnchorEntry, allocator);
+        if font.MarkBaseMarks.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<markBaseMarkCount {
+            o := offMarkBaseMarks + i * ANCHOR_BYTES;
+            g := readU16LE(data, o);
+            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            font.MarkBaseMarks[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+        }
+    }
+    if markBaseBaseCount > 0 {
+        font.MarkBaseBases = newArray(markBaseBaseCount, AnchorEntry, allocator);
+        if font.MarkBaseBases.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<markBaseBaseCount {
+            o := offMarkBaseBases + i * ANCHOR_BYTES;
+            g := readU16LE(data, o);
+            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            font.MarkBaseBases[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+        }
+    }
+    if markMarkMarkCount > 0 {
+        font.MarkMarkMarks = newArray(markMarkMarkCount, AnchorEntry, allocator);
+        if font.MarkMarkMarks.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<markMarkMarkCount {
+            o := offMarkMarkMarks + i * ANCHOR_BYTES;
+            g := readU16LE(data, o);
+            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            font.MarkMarkMarks[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+        }
+    }
+    if markMarkBaseCount > 0 {
+        font.MarkMarkBases = newArray(markMarkBaseCount, AnchorEntry, allocator);
+        if font.MarkMarkBases.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        for i: 0..<markMarkBaseCount {
+            o := offMarkMarkBases + i * ANCHOR_BYTES;
+            g := readU16LE(data, o);
+            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            font.MarkMarkBases[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+        }
+    }
+
+    // Optional raw OpenType tables (GSUB, GPOS, GDEF)
+    if rawGSUBSize > 0 {
+        font.RawGSUB = newArray(rawGSUBSize, u8, allocator);
+        if font.RawGSUB.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.RawGSUB.Data, *data[offRawGSUB], rawGSUBSize);
+    }
+    if rawGPOSSize > 0 {
+        font.RawGPOS = newArray(rawGPOSSize, u8, allocator);
+        if font.RawGPOS.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.RawGPOS.Data, *data[offRawGPOS], rawGPOSSize);
+    }
+    if rawGDEFSize > 0 {
+        font.RawGDEF = newArray(rawGDEFSize, u8, allocator);
+        if font.RawGDEF.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.RawGDEF.Data, *data[offRawGDEF], rawGDEFSize);
+    }
+
     return font, .None;
 }
 
@@ -241,13 +438,25 @@ encode :: (font: *Font, allocator := context.Allocator) -> [] u8, Error {
     stringSize := familyLen + styleLen;
     stringSec  := align4(stringSize);
 
-    offStrings  := cast(s64) HEADER_SIZE;
-    offCmap     := offStrings + stringSec;
-    offGlyphs   := offCmap + font.Cmap.Count * CMAP_RANGE_BYTES;
-    offContours := offGlyphs + font.Glyphs.Count * GLYPH_BYTES;
-    offEdges    := offContours + font.Contours.Count * CONTOUR_BYTES;
-    offKerning  := offEdges + font.Edges.Count * EDGE_BYTES;
-    totalBytes  := offKerning + font.Kerning.Count * KERN_PAIR_BYTES;
+    offStrings       := cast(s64) HEADER_SIZE;
+    offCmap          := offStrings + stringSec;
+    offGlyphs        := offCmap + font.Cmap.Count * CMAP_RANGE_BYTES;
+    offContours      := offGlyphs + font.Glyphs.Count * GLYPH_BYTES;
+    offEdges         := offContours + font.Contours.Count * CONTOUR_BYTES;
+    offKerning       := offEdges + font.Edges.Count * EDGE_BYTES;
+    offSingleSubs    := offKerning + font.Kerning.Count * KERN_PAIR_BYTES;
+    offLigSubs       := offSingleSubs + font.SingleSubs.Count * SINGLE_SUB_BYTES;
+    offLigComps      := offLigSubs + font.LigatureSubs.Count * LIG_SUB_BYTES;
+    offMultSubs      := offLigComps + align4(font.LigatureComponents.Count * 2);
+    offMultReps      := offMultSubs + font.MultipleSubs.Count * MULT_SUB_BYTES;
+    offMarkBaseMarks := offMultReps + align4(font.MultipleReplacements.Count * 2);
+    offMarkBaseBases := offMarkBaseMarks + font.MarkBaseMarks.Count * ANCHOR_BYTES;
+    offMarkMarkMarks := offMarkBaseBases + font.MarkBaseBases.Count * ANCHOR_BYTES;
+    offMarkMarkBases := offMarkMarkMarks + font.MarkMarkMarks.Count * ANCHOR_BYTES;
+    offRawGSUB       := offMarkMarkBases + font.MarkMarkBases.Count * ANCHOR_BYTES;
+    offRawGPOS       := offRawGSUB + align4(font.RawGSUB.Count);
+    offRawGDEF       := offRawGPOS + align4(font.RawGPOS.Count);
+    totalBytes       := offRawGDEF + align4(font.RawGDEF.Count);
 
     out := newArray(totalBytes, u8, allocator);
     if out.Data == null  return .[], .OutOfMemory;
@@ -260,6 +469,13 @@ encode :: (font: *Font, allocator := context.Allocator) -> [] u8, Error {
     writeU32LE(out, 4, FORMAT_VERSION);
     flags := font.Flags;
     if font.Kerning.Count > 0  flags |= .HasKerning;
+    if font.SingleSubs.Count > 0 || font.LigatureSubs.Count > 0 || font.MultipleSubs.Count > 0 ||
+       font.MarkBaseMarks.Count > 0 || font.MarkMarkMarks.Count > 0 {
+        flags |= .HasShaping;
+    }
+    if font.RawGSUB.Count > 0 || font.RawGPOS.Count > 0 || font.RawGDEF.Count > 0 {
+        flags |= .HasRawOpenType;
+    }
     writeU32LE(out, 8, cast(u32) flags);
 
     m := font.Metrics;
@@ -287,6 +503,18 @@ encode :: (font: *Font, allocator := context.Allocator) -> [] u8, Error {
     writeU32LE(out, 68, cast(u32) font.Contours.Count);
     writeU32LE(out, 72, cast(u32) font.Edges.Count);
     writeU32LE(out, 76, cast(u32) font.Kerning.Count);
+    writeU32LE(out, 80, cast(u32) font.SingleSubs.Count);
+    writeU32LE(out, 84, cast(u32) font.LigatureSubs.Count);
+    writeU32LE(out, 88, cast(u32) font.LigatureComponents.Count);
+    writeU32LE(out, 92, cast(u32) font.MultipleSubs.Count);
+    writeU32LE(out, 96, cast(u32) font.MultipleReplacements.Count);
+    writeU32LE(out, 100, cast(u32) font.MarkBaseMarks.Count);
+    writeU32LE(out, 104, cast(u32) font.MarkBaseBases.Count);
+    writeU32LE(out, 108, cast(u32) font.MarkMarkMarks.Count);
+    writeU32LE(out, 112, cast(u32) font.MarkMarkBases.Count);
+    writeU32LE(out, 116, cast(u32) font.RawGSUB.Count);
+    writeU32LE(out, 120, cast(u32) font.RawGPOS.Count);
+    writeU32LE(out, 124, cast(u32) font.RawGDEF.Count);
 
     // Strings
     if familyLen > 0  copyMemory(*out[offStrings], font.Family.Data, familyLen);
@@ -346,6 +574,81 @@ encode :: (font: *Font, allocator := context.Allocator) -> [] u8, Error {
         writeU16LE(out, o + 2, p.Right);
         writeS16LE(out, o + 4, p.Advance);
     }
+
+    // Single substitutions
+    for i: 0..<font.SingleSubs.Count {
+        o := offSingleSubs + i * SINGLE_SUB_BYTES;
+        s := font.SingleSubs[i];
+        writeU32LE(out, o,     s.FeatureTag);
+        writeU16LE(out, o + 4, s.From);
+        writeU16LE(out, o + 6, s.To);
+    }
+
+    // Ligature substitutions
+    for i: 0..<font.LigatureSubs.Count {
+        o := offLigSubs + i * LIG_SUB_BYTES;
+        l := font.LigatureSubs[i];
+        writeU32LE(out, o,      l.FeatureTag);
+        writeU16LE(out, o + 4,  l.FirstComponent);
+        writeU16LE(out, o + 6,  l.ComponentCount);
+        writeU32LE(out, o + 8,  l.FirstExtra);
+        writeU16LE(out, o + 12, l.LigatureGlyph);
+    }
+    for i: 0..<font.LigatureComponents.Count {
+        writeU16LE(out, offLigComps + i * 2, font.LigatureComponents[i]);
+    }
+
+    // Multiple substitutions
+    for i: 0..<font.MultipleSubs.Count {
+        o := offMultSubs + i * MULT_SUB_BYTES;
+        ms := font.MultipleSubs[i];
+        writeU32LE(out, o,     ms.FeatureTag);
+        writeU16LE(out, o + 4, ms.From);
+        writeU16LE(out, o + 6, ms.ReplacementCount);
+        writeU32LE(out, o + 8, ms.FirstReplacement);
+    }
+    for i: 0..<font.MultipleReplacements.Count {
+        writeU16LE(out, offMultReps + i * 2, font.MultipleReplacements[i]);
+    }
+
+    // Mark-to-base and mark-to-mark anchors
+    for i: 0..<font.MarkBaseMarks.Count {
+        o := offMarkBaseMarks + i * ANCHOR_BYTES;
+        a := font.MarkBaseMarks[i];
+        writeU16LE(out, o,     a.Glyph);
+        writeU16LE(out, o + 2, a.Class);
+        writeS16LE(out, o + 4, a.X);
+        writeS16LE(out, o + 6, a.Y);
+    }
+    for i: 0..<font.MarkBaseBases.Count {
+        o := offMarkBaseBases + i * ANCHOR_BYTES;
+        a := font.MarkBaseBases[i];
+        writeU16LE(out, o,     a.Glyph);
+        writeU16LE(out, o + 2, a.Class);
+        writeS16LE(out, o + 4, a.X);
+        writeS16LE(out, o + 6, a.Y);
+    }
+    for i: 0..<font.MarkMarkMarks.Count {
+        o := offMarkMarkMarks + i * ANCHOR_BYTES;
+        a := font.MarkMarkMarks[i];
+        writeU16LE(out, o,     a.Glyph);
+        writeU16LE(out, o + 2, a.Class);
+        writeS16LE(out, o + 4, a.X);
+        writeS16LE(out, o + 6, a.Y);
+    }
+    for i: 0..<font.MarkMarkBases.Count {
+        o := offMarkMarkBases + i * ANCHOR_BYTES;
+        a := font.MarkMarkBases[i];
+        writeU16LE(out, o,     a.Glyph);
+        writeU16LE(out, o + 2, a.Class);
+        writeS16LE(out, o + 4, a.X);
+        writeS16LE(out, o + 6, a.Y);
+    }
+
+    // Optional raw OpenType tables
+    if font.RawGSUB.Count > 0  copyMemory(*out[offRawGSUB], font.RawGSUB.Data, font.RawGSUB.Count);
+    if font.RawGPOS.Count > 0  copyMemory(*out[offRawGPOS], font.RawGPOS.Data, font.RawGPOS.Count);
+    if font.RawGDEF.Count > 0  copyMemory(*out[offRawGDEF], font.RawGDEF.Data, font.RawGDEF.Count);
 
     return out, .None;
 }

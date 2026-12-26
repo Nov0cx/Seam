@@ -1,0 +1,377 @@
+// Font: shape.sm — pure data-only text shaper (zlib license, see LICENSE-ZLIB).
+//
+// Applies flattened GSUB (multiple, single, ligature) and GPOS (pair kerning,
+// mark-to-base, mark-to-mark) tables stored in .smf with zero external dependencies.
+
+#scope_file
+
+singleSubKey :: (tag: u32, gid: u16) -> u64 #force_inline {
+    return (cast(u64) tag << 16) | cast(u64) gid;
+}
+
+anchorKey :: (gid: u16, cls: u16) -> u32 #force_inline {
+    return (cast(u32) gid << 16) | cast(u32) cls;
+}
+
+findSingleSub :: (font: *Font, tag: u32, gid: u16) -> u16, bool {
+    if font.SingleSubs.Count == 0  return 0, false;
+    key := singleSubKey(tag, gid);
+    lo: s64 = 0;
+    hi := font.SingleSubs.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        s := font.SingleSubs[mid];
+        sk := singleSubKey(s.FeatureTag, s.From);
+        if key < sk {
+            hi = mid;
+        } else if key > sk {
+            lo = mid + 1;
+        } else {
+            return s.To, true;
+        }
+    }
+    return 0, false;
+}
+
+findMultipleSub :: (font: *Font, tag: u32, gid: u16) -> MultipleSub, bool {
+    if font.MultipleSubs.Count == 0  return .{}, false;
+    key := singleSubKey(tag, gid);
+    lo: s64 = 0;
+    hi := font.MultipleSubs.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        m := font.MultipleSubs[mid];
+        mk := singleSubKey(m.FeatureTag, m.From);
+        if key < mk {
+            hi = mid;
+        } else if key > mk {
+            lo = mid + 1;
+        } else {
+            return m, true;
+        }
+    }
+    return .{}, false;
+}
+
+findFirstLigatureSub :: (font: *Font, tag: u32, firstComp: u16) -> s64 {
+    if font.LigatureSubs.Count == 0  return -1;
+    key := singleSubKey(tag, firstComp);
+    lo: s64 = 0;
+    hi := font.LigatureSubs.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        l := font.LigatureSubs[mid];
+        lk := singleSubKey(l.FeatureTag, l.FirstComponent);
+        if lk < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < font.LigatureSubs.Count &&
+       font.LigatureSubs[lo].FeatureTag == tag &&
+       font.LigatureSubs[lo].FirstComponent == firstComp {
+        return lo;
+    }
+    return -1;
+}
+
+findFirstAnchorForGlyph :: (anchors: [] AnchorEntry, gid: u16) -> s64 {
+    if anchors.Count == 0  return -1;
+    lo: s64 = 0;
+    hi := anchors.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        if anchors[mid].Glyph < gid {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < anchors.Count && anchors[lo].Glyph == gid  return lo;
+    return -1;
+}
+
+findAnchor :: (anchors: [] AnchorEntry, gid: u16, cls: u16) -> AnchorEntry, bool {
+    if anchors.Count == 0  return .{}, false;
+    key := anchorKey(gid, cls);
+    lo: s64 = 0;
+    hi := anchors.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        a := anchors[mid];
+        ak := anchorKey(a.Glyph, a.Class);
+        if key < ak {
+            hi = mid;
+        } else if key > ak {
+            lo = mid + 1;
+        } else {
+            return a, true;
+        }
+    }
+    return .{}, false;
+}
+
+isMarkGlyph :: (font: *Font, gid: GlyphID) -> bool {
+    if gid > 0xFFFF  return false;
+    g := cast(u16) gid;
+    if findFirstAnchorForGlyph(font.MarkBaseMarks, g) >= 0  return true;
+    if findFirstAnchorForGlyph(font.MarkMarkMarks, g) >= 0  return true;
+    return false;
+}
+
+featureState :: (features: [] Feature, tag: u32, defaultEnabled: bool) -> bool {
+    enabled := defaultEnabled;
+    for f: features {
+        if f.Tag == tag  enabled = f.Enabled;
+    }
+    return enabled;
+}
+
+hasTag :: (tags: [] u32, tag: u32) -> bool {
+    for t: tags {
+        if t == tag  return true;
+    }
+    return false;
+}
+
+applyGSUBFeature :: (font: *Font, tag: u32, buf: *[..] ShapedGlyph) {
+    // 1. Multiple substitution (1 -> N)
+    if font.MultipleSubs.Count > 0 {
+        hasMatch := false;
+        for item: buf.* {
+            if item.GlyphID <= 0xFFFF {
+                _, ok := findMultipleSub(font, tag, cast(u16) item.GlyphID);
+                if ok { hasMatch = true; break; }
+            }
+        }
+        if hasMatch {
+            next: [..] ShapedGlyph;
+            next.Allocator = TEMP;
+            for item: buf.* {
+                if item.GlyphID <= 0xFFFF {
+                    m, ok := findMultipleSub(font, tag, cast(u16) item.GlyphID);
+                    if ok {
+                        start := cast(s64) m.FirstReplacement;
+                        count := cast(s64) m.ReplacementCount;
+                        for k: 0..<count {
+                            arrayAdd(*next, .{
+                                GlyphID = cast(GlyphID) font.MultipleReplacements[start + k],
+                                Cluster = item.Cluster
+                            });
+                        }
+                        continue;
+                    }
+                }
+                arrayAdd(*next, item);
+            }
+            buf.* = next;
+        }
+    }
+
+    // 2. Single substitution (1 -> 1)
+    if font.SingleSubs.Count > 0 {
+        for i: 0..<buf.*.Count {
+            gid := buf.*[i].GlyphID;
+            if gid <= 0xFFFF {
+                to, ok := findSingleSub(font, tag, cast(u16) gid);
+                if ok  buf.*[i].GlyphID = cast(GlyphID) to;
+            }
+        }
+    }
+
+    // 3. Ligature substitution (N -> 1, longest match first)
+    if font.LigatureSubs.Count > 0 && buf.*.Count >= 2 {
+        next: [..] ShapedGlyph;
+        next.Allocator = TEMP;
+        changed := false;
+        i: s64 = 0;
+        for i < buf.*.Count {
+            item := buf.*[i];
+            matched := false;
+            if item.GlyphID <= 0xFFFF {
+                firstIdx := findFirstLigatureSub(font, tag, cast(u16) item.GlyphID);
+                if firstIdx >= 0 {
+                    j := firstIdx;
+                    for j < font.LigatureSubs.Count {
+                        lig := font.LigatureSubs[j];
+                        if lig.FeatureTag != tag || lig.FirstComponent != cast(u16) item.GlyphID  break;
+                        compCount := cast(s64) lig.ComponentCount;
+                        if i + compCount <= buf.*.Count {
+                            allMatch := true;
+                            extraStart := cast(s64) lig.FirstExtra;
+                            for k: 1..<compCount {
+                                if buf.*[i + k].GlyphID != cast(GlyphID) font.LigatureComponents[extraStart + k - 1] {
+                                    allMatch = false;
+                                    break;
+                                }
+                            }
+                            if allMatch {
+                                arrayAdd(*next, .{
+                                    GlyphID = cast(GlyphID) lig.LigatureGlyph,
+                                    Cluster = item.Cluster
+                                });
+                                i += compCount;
+                                matched = true;
+                                changed = true;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            if !matched {
+                arrayAdd(*next, item);
+                i += 1;
+            }
+        }
+        if changed  buf.* = next;
+    }
+}
+
+#scope_export
+
+// Shapes a UTF-8 string using the font's flattened GSUB/GPOS tables.
+// Default-on features: ccmp, rlig, liga, clig, calt, kern, mark, mkmk.
+// Pass Feature entries to enable optional features (e.g. smcp, dlig) or disable defaults.
+// Free the returned slice with freeShaped(glyphs, allocator).
+shape :: (font: *Font, text: string, features: [] Feature = .[], allocator := context.Allocator) -> [] ShapedGlyph {
+    if font == null || text.Count == 0  return .[];
+
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    // 1. UTF-8 decode and cmap lookup
+    buf: [..] ShapedGlyph;
+    buf.Allocator = TEMP;
+    pos: s64 = 0;
+    for pos < text.Count {
+        cp, sz, _ := Str.decode(text[pos..<text.Count]);
+        if sz <= 0  break;
+        gid := glyphForCodepoint(font, cp);
+        arrayAdd(*buf, .{ GlyphID = gid, Cluster = cast(u32) pos });
+        pos += sz;
+    }
+    if buf.Count == 0  return .[];
+
+    // 2. Build ordered list of active GSUB feature tags
+    defaultGSUB := u32.[TAG_CCMP, TAG_RLIG, TAG_LIGA, TAG_CLIG, TAG_CALT];
+    activeGSUB: [..] u32;
+    activeGSUB.Allocator = TEMP;
+    for tag: defaultGSUB {
+        if featureState(features, tag, true)  arrayAdd(*activeGSUB, tag);
+    }
+    for f: features {
+        if f.Tag == TAG_KERN || f.Tag == TAG_MARK || f.Tag == TAG_MKMK  continue;
+        if f.Enabled && featureState(features, f.Tag, false) && !hasTag(activeGSUB, f.Tag) {
+            arrayAdd(*activeGSUB, f.Tag);
+        }
+    }
+
+    // 3. Apply GSUB passes
+    for tag: activeGSUB {
+        applyGSUBFeature(font, tag, *buf);
+    }
+
+    // 4. Populate nominal horizontal advances
+    for i: 0..<buf.Count {
+        g := getGlyph(font, buf[i].GlyphID);
+        buf[i].XAdvance = cast(s32) g.AdvanceWidth;
+        buf[i].YAdvance = 0;
+        buf[i].XOffset  = 0;
+        buf[i].YOffset  = 0;
+    }
+
+    // 5. GPOS pair kerning (skips intervening marks so base-to-base kerning still applies)
+    useKern := featureState(features, TAG_KERN, true);
+    if useKern && font.Kerning.Count > 0 {
+        prevBase: s64 = -1;
+        for i: 0..<buf.Count {
+            if isMarkGlyph(font, buf[i].GlyphID)  continue;
+            if prevBase >= 0 {
+                k := kerning(font, buf[prevBase].GlyphID, buf[i].GlyphID);
+                buf[prevBase].XAdvance += cast(s32) k;
+            }
+            prevBase = i;
+        }
+    }
+
+    // 6. GPOS mark-to-base and mark-to-mark anchor attachment
+    useMark := featureState(features, TAG_MARK, true);
+    useMkmk := featureState(features, TAG_MKMK, true);
+    if (useMark && font.MarkBaseMarks.Count > 0) || (useMkmk && font.MarkMarkMarks.Count > 0) {
+        lastBase: s64 = -1;
+        lastMark: s64 = -1;
+        for i: 0..<buf.Count {
+            gid := buf[i].GlyphID;
+            if !isMarkGlyph(font, gid) {
+                lastBase = i;
+                lastMark = -1;
+                continue;
+            }
+
+            attached := false;
+            mg := cast(u16) gid;
+
+            // Prefer mark-to-mark when attaching to a preceding mark.
+            if useMkmk && lastMark >= 0 && buf[lastMark].GlyphID <= 0xFFFF {
+                prevG := cast(u16) buf[lastMark].GlyphID;
+                idx := findFirstAnchorForGlyph(font.MarkMarkMarks, mg);
+                if idx >= 0 {
+                    j := idx;
+                    for j < font.MarkMarkMarks.Count && font.MarkMarkMarks[j].Glyph == mg {
+                        ma := font.MarkMarkMarks[j];
+                        ba, ok := findAnchor(font.MarkMarkBases, prevG, ma.Class);
+                        if ok {
+                            dx: s32 = 0;
+                            dy: s32 = 0;
+                            for k: lastMark..<i {
+                                dx += buf[k].XAdvance;
+                                dy += buf[k].YAdvance;
+                            }
+                            buf[i].XOffset = buf[lastMark].XOffset + (cast(s32) ba.X - cast(s32) ma.X) - dx;
+                            buf[i].YOffset = buf[lastMark].YOffset + (cast(s32) ba.Y - cast(s32) ma.Y) - dy;
+                            attached = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+
+            // Otherwise attach mark-to-base.
+            if !attached && useMark && lastBase >= 0 && buf[lastBase].GlyphID <= 0xFFFF {
+                baseG := cast(u16) buf[lastBase].GlyphID;
+                idx := findFirstAnchorForGlyph(font.MarkBaseMarks, mg);
+                if idx >= 0 {
+                    j := idx;
+                    for j < font.MarkBaseMarks.Count && font.MarkBaseMarks[j].Glyph == mg {
+                        ma := font.MarkBaseMarks[j];
+                        ba, ok := findAnchor(font.MarkBaseBases, baseG, ma.Class);
+                        if ok {
+                            dx: s32 = 0;
+                            dy: s32 = 0;
+                            for k: lastBase..<i {
+                                dx += buf[k].XAdvance;
+                                dy += buf[k].YAdvance;
+                            }
+                            buf[i].XOffset = buf[lastBase].XOffset + (cast(s32) ba.X - cast(s32) ma.X) - dx;
+                            buf[i].YOffset = buf[lastBase].YOffset + (cast(s32) ba.Y - cast(s32) ma.Y) - dy;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+
+            lastMark = i;
+        }
+    }
+
+    // 7. Copy to caller allocator
+    out := newArray(buf.Count, ShapedGlyph, allocator);
+    if out.Data == null  return .[];
+    copyMemory(out.Data, buf.Data, buf.Count * sizeOf(ShapedGlyph));
+    return out;
+}

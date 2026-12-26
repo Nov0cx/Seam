@@ -23,10 +23,12 @@ FileSystem :: #interface "FileSystem";
 
 #load "format.sm";
 #load "raster.sm";
+#load "shape.sm";
+#load "harfbuzz.sm";
 
 FORMAT_MAGIC   :: [4] u8.[83, 77, 70, 0]; // "SMF\0"
-FORMAT_VERSION :: cast(u32) 1;
-HEADER_SIZE    :: 80;
+FORMAT_VERSION :: cast(u32) 2;
+HEADER_SIZE    :: 136;
 
 Error :: enum u8 {
     None;
@@ -42,6 +44,8 @@ FontFlags :: enum_flags u32 {
     Bold;
     Monospace;
     HasKerning;
+    HasShaping;
+    HasRawOpenType;
 }
 
 GlyphID :: u32;
@@ -122,18 +126,102 @@ KernPair :: struct {
     Advance: s16;
 }
 
+// OpenType 4-byte feature/table tag (big-endian FourCC).
+makeTag :: (s: string) -> u32 {
+    if s.Count < 4  return 0;
+    return (cast(u32) s[0] << 24)
+         | (cast(u32) s[1] << 16)
+         | (cast(u32) s[2] << 8)
+         | cast(u32) s[3];
+}
+
+TAG_LIGA :: (cast(u32) 108 << 24) | (cast(u32) 105 << 16) | (cast(u32) 103 << 8) | 97;  // "liga"
+TAG_CLIG :: (cast(u32) 99 << 24)  | (cast(u32) 108 << 16) | (cast(u32) 105 << 8) | 103; // "clig"
+TAG_RLIG :: (cast(u32) 114 << 24) | (cast(u32) 108 << 16) | (cast(u32) 105 << 8) | 103; // "rlig"
+TAG_DLIG :: (cast(u32) 100 << 24) | (cast(u32) 108 << 16) | (cast(u32) 105 << 8) | 103; // "dlig"
+TAG_CALT :: (cast(u32) 99 << 24)  | (cast(u32) 97 << 16)  | (cast(u32) 108 << 8) | 116; // "calt"
+TAG_CCMP :: (cast(u32) 99 << 24)  | (cast(u32) 99 << 16)  | (cast(u32) 109 << 8) | 112; // "ccmp"
+TAG_SMCP :: (cast(u32) 115 << 24) | (cast(u32) 109 << 16) | (cast(u32) 99 << 8)  | 112; // "smcp"
+TAG_C2SC :: (cast(u32) 99 << 24)  | (cast(u32) 50 << 16)  | (cast(u32) 115 << 8) | 99;  // "c2sc"
+TAG_ZERO :: (cast(u32) 122 << 24) | (cast(u32) 101 << 16) | (cast(u32) 114 << 8) | 111; // "zero"
+TAG_TNUM :: (cast(u32) 116 << 24) | (cast(u32) 110 << 16) | (cast(u32) 117 << 8) | 109; // "tnum"
+TAG_ONUM :: (cast(u32) 111 << 24) | (cast(u32) 110 << 16) | (cast(u32) 117 << 8) | 109; // "onum"
+TAG_KERN :: (cast(u32) 107 << 24) | (cast(u32) 101 << 16) | (cast(u32) 114 << 8) | 110; // "kern"
+TAG_MARK :: (cast(u32) 109 << 24) | (cast(u32) 97 << 16)  | (cast(u32) 114 << 8) | 107; // "mark"
+TAG_MKMK :: (cast(u32) 109 << 24) | (cast(u32) 107 << 16) | (cast(u32) 109 << 8) | 107; // "mkmk"
+
+// Flattened GSUB single substitution (sorted by FeatureTag, From).
+SingleSub :: struct {
+    FeatureTag: u32;
+    From:       u16;
+    To:         u16;
+}
+
+// Flattened GSUB ligature substitution (sorted by FeatureTag, FirstComponent, descending ComponentCount).
+// The remaining (ComponentCount - 1) input glyphs live in Font.LigatureComponents starting at FirstExtra.
+LigatureSub :: struct {
+    FeatureTag:     u32;
+    FirstComponent: u16;
+    ComponentCount: u16;
+    FirstExtra:     u32;
+    LigatureGlyph:  u16;
+}
+
+// Flattened GSUB multiple substitution (sorted by FeatureTag, From).
+// ReplacementCount output glyphs live in Font.MultipleReplacements starting at FirstReplacement.
+MultipleSub :: struct {
+    FeatureTag:       u32;
+    From:             u16;
+    ReplacementCount: u16;
+    FirstReplacement: u32;
+}
+
+// Flattened GPOS anchor point for mark-to-base or mark-to-mark positioning (sorted by Glyph, Class).
+AnchorEntry :: struct {
+    Glyph: u16;
+    Class: u16;
+    X:     s16;
+    Y:     s16;
+}
+
+Feature :: struct {
+    Tag:     u32;
+    Enabled: bool = true;
+}
+
+ShapedGlyph :: struct {
+    GlyphID:  GlyphID;
+    Cluster:  u32;
+    XAdvance: s32;
+    YAdvance: s32;
+    XOffset:  s32;
+    YOffset:  s32;
+}
+
 Font :: struct {
-    Family:     string;
-    Style:      string;
-    Flags:      FontFlags;
-    Metrics:    Metrics;
-    Cmap:       [] CmapRange;
-    Glyphs:     [] Glyph;
-    Contours:   [] Contour;
-    Edges:      [] Edge;
-    Kerning:    [] KernPair;
-    StringPool: [] u8;
-    Allocator:  Allocator;
+    Family:               string;
+    Style:                string;
+    Flags:                FontFlags;
+    Metrics:              Metrics;
+    Cmap:                 [] CmapRange;
+    Glyphs:               [] Glyph;
+    Contours:             [] Contour;
+    Edges:                [] Edge;
+    Kerning:              [] KernPair;
+    SingleSubs:           [] SingleSub;
+    LigatureSubs:         [] LigatureSub;
+    LigatureComponents:   [] u16;
+    MultipleSubs:         [] MultipleSub;
+    MultipleReplacements: [] u16;
+    MarkBaseMarks:        [] AnchorEntry;
+    MarkBaseBases:        [] AnchorEntry;
+    MarkMarkMarks:        [] AnchorEntry;
+    MarkMarkBases:        [] AnchorEntry;
+    RawGSUB:              [] u8;
+    RawGPOS:              [] u8;
+    RawGDEF:              [] u8;
+    StringPool:           [] u8;
+    Allocator:            Allocator;
 }
 
 // Pixel bounding box of a glyph in Y-down coordinates relative to the baseline (Y = 0).
@@ -158,13 +246,29 @@ Bitmap :: struct {
 freeFont :: (font: *Font) {
     if font == null  return;
     a := font.Allocator;
-    if font.StringPool.Data != null  free(font.StringPool.Data, font.StringPool.Count, a);
-    if font.Cmap.Data != null        free(font.Cmap.Data, font.Cmap.Count * sizeOf(CmapRange), a);
-    if font.Glyphs.Data != null      free(font.Glyphs.Data, font.Glyphs.Count * sizeOf(Glyph), a);
-    if font.Contours.Data != null    free(font.Contours.Data, font.Contours.Count * sizeOf(Contour), a);
-    if font.Edges.Data != null       free(font.Edges.Data, font.Edges.Count * sizeOf(Edge), a);
-    if font.Kerning.Data != null     free(font.Kerning.Data, font.Kerning.Count * sizeOf(KernPair), a);
+    if font.StringPool.Data != null           free(font.StringPool.Data, font.StringPool.Count, a);
+    if font.Cmap.Data != null                 free(font.Cmap.Data, font.Cmap.Count * sizeOf(CmapRange), a);
+    if font.Glyphs.Data != null               free(font.Glyphs.Data, font.Glyphs.Count * sizeOf(Glyph), a);
+    if font.Contours.Data != null             free(font.Contours.Data, font.Contours.Count * sizeOf(Contour), a);
+    if font.Edges.Data != null                free(font.Edges.Data, font.Edges.Count * sizeOf(Edge), a);
+    if font.Kerning.Data != null              free(font.Kerning.Data, font.Kerning.Count * sizeOf(KernPair), a);
+    if font.SingleSubs.Data != null           free(font.SingleSubs.Data, font.SingleSubs.Count * sizeOf(SingleSub), a);
+    if font.LigatureSubs.Data != null         free(font.LigatureSubs.Data, font.LigatureSubs.Count * sizeOf(LigatureSub), a);
+    if font.LigatureComponents.Data != null   free(font.LigatureComponents.Data, font.LigatureComponents.Count * sizeOf(u16), a);
+    if font.MultipleSubs.Data != null         free(font.MultipleSubs.Data, font.MultipleSubs.Count * sizeOf(MultipleSub), a);
+    if font.MultipleReplacements.Data != null free(font.MultipleReplacements.Data, font.MultipleReplacements.Count * sizeOf(u16), a);
+    if font.MarkBaseMarks.Data != null        free(font.MarkBaseMarks.Data, font.MarkBaseMarks.Count * sizeOf(AnchorEntry), a);
+    if font.MarkBaseBases.Data != null        free(font.MarkBaseBases.Data, font.MarkBaseBases.Count * sizeOf(AnchorEntry), a);
+    if font.MarkMarkMarks.Data != null        free(font.MarkMarkMarks.Data, font.MarkMarkMarks.Count * sizeOf(AnchorEntry), a);
+    if font.MarkMarkBases.Data != null        free(font.MarkMarkBases.Data, font.MarkMarkBases.Count * sizeOf(AnchorEntry), a);
+    if font.RawGSUB.Data != null              free(font.RawGSUB.Data, font.RawGSUB.Count, a);
+    if font.RawGPOS.Data != null              free(font.RawGPOS.Data, font.RawGPOS.Count, a);
+    if font.RawGDEF.Data != null              free(font.RawGDEF.Data, font.RawGDEF.Count, a);
     font.* = .{};
+}
+
+freeShaped :: (glyphs: [] ShapedGlyph, allocator := context.Allocator) {
+    if glyphs.Data != null  free(glyphs.Data, glyphs.Count * sizeOf(ShapedGlyph), allocator);
 }
 
 freeBitmap :: (bmp: *Bitmap) {

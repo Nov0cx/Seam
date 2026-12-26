@@ -1,0 +1,426 @@
+// Font: harfbuzz.sm — optional runtime HarfBuzz bridge for complex scripts (zlib license, see LICENSE-ZLIB).
+//
+// Loads libharfbuzz dynamically at runtime (zero link-time C dependencies). Feeds the raw
+// GSUB, GPOS and GDEF slices embedded in .smf via hb_face_create_for_tables and supplies
+// cmap/advance/extents callbacks via hb_font_funcs_t. The returned [] ShapedGlyph renders
+// directly with rasterizeGlyph / rasterizeGlyphSDF.
+
+#scope_file
+
+HB_TAG_GSUB :: (cast(u32) 71 << 24) | (cast(u32) 83 << 16) | (cast(u32) 85 << 8) | 66; // "GSUB"
+HB_TAG_GPOS :: (cast(u32) 71 << 24) | (cast(u32) 80 << 16) | (cast(u32) 79 << 8) | 83; // "GPOS"
+HB_TAG_GDEF :: (cast(u32) 71 << 24) | (cast(u32) 68 << 16) | (cast(u32) 69 << 8) | 70; // "GDEF"
+
+HB_MEMORY_MODE_READONLY: s32 : 1;
+HB_FEATURE_GLOBAL_START: u32 : 0;
+HB_FEATURE_GLOBAL_END:   u32 : 0xFFFF_FFFF;
+
+HBGlyphExtents :: struct {
+    XBearing: s32;
+    YBearing: s32;
+    Width:    s32;
+    Height:   s32;
+}
+
+HBFontExtents :: struct {
+    Ascender:  s32;
+    Descender: s32;
+    LineGap:   s32;
+    Reserved:  [9] s32;
+}
+
+HBGlyphInfo :: struct {
+    Codepoint: u32;
+    Mask:      u32;
+    Cluster:   u32;
+    Var1:      u32;
+    Var2:      u32;
+}
+
+HBGlyphPosition :: struct {
+    XAdvance: s32;
+    YAdvance: s32;
+    XOffset:  s32;
+    YOffset:  s32;
+    Var:      u32;
+}
+
+HBFeature :: struct {
+    Tag:   u32;
+    Value: u32;
+    Start: u32;
+    End:   u32;
+}
+
+PFN_hb_reference_table_func :: #type (face: *void, tag: u32, userData: *void) -> *void #c_call;
+PFN_hb_nominal_glyph_func   :: #type (hbFont: *void, fontData: *void, unicode: u32, glyph: *u32, userData: *void) -> s32 #c_call;
+PFN_hb_glyph_advance_func   :: #type (hbFont: *void, fontData: *void, glyph: u32, userData: *void) -> s32 #c_call;
+PFN_hb_glyph_extents_func   :: #type (hbFont: *void, fontData: *void, glyph: u32, extents: *HBGlyphExtents, userData: *void) -> s32 #c_call;
+PFN_hb_font_extents_func    :: #type (hbFont: *void, fontData: *void, extents: *HBFontExtents, userData: *void) -> s32 #c_call;
+
+PFN_hb_blob_create                     :: #type (data: *u8, length: u32, mode: s32, userData: *void, destroy: *void) -> *void #c_call;
+PFN_hb_face_create_for_tables          :: #type (referenceTableFunc: PFN_hb_reference_table_func, userData: *void, destroy: *void) -> *void #c_call;
+PFN_hb_face_set_upem                   :: #type (face: *void, upem: u32) #c_call;
+PFN_hb_face_set_glyph_count            :: #type (face: *void, glyphCount: u32) #c_call;
+PFN_hb_face_destroy                    :: #type (face: *void) #c_call;
+PFN_hb_font_create                     :: #type (face: *void) -> *void #c_call;
+PFN_hb_font_set_scale                  :: #type (hbFont: *void, xScale: s32, yScale: s32) #c_call;
+PFN_hb_font_set_funcs                  :: #type (hbFont: *void, klass: *void, fontData: *void, destroy: *void) #c_call;
+PFN_hb_font_destroy                    :: #type (hbFont: *void) #c_call;
+PFN_hb_font_funcs_create               :: #type () -> *void #c_call;
+PFN_hb_font_funcs_destroy              :: #type (ffuncs: *void) #c_call;
+PFN_hb_font_funcs_set_nominal_glyph    :: #type (ffuncs: *void, func: PFN_hb_nominal_glyph_func, userData: *void, destroy: *void) #c_call;
+PFN_hb_font_funcs_set_glyph_h_advance  :: #type (ffuncs: *void, func: PFN_hb_glyph_advance_func, userData: *void, destroy: *void) #c_call;
+PFN_hb_font_funcs_set_glyph_extents    :: #type (ffuncs: *void, func: PFN_hb_glyph_extents_func, userData: *void, destroy: *void) #c_call;
+PFN_hb_font_funcs_set_font_h_extents   :: #type (ffuncs: *void, func: PFN_hb_font_extents_func, userData: *void, destroy: *void) #c_call;
+PFN_hb_buffer_create                   :: #type () -> *void #c_call;
+PFN_hb_buffer_destroy                  :: #type (buf: *void) #c_call;
+PFN_hb_buffer_add_utf8                 :: #type (buf: *void, text: *u8, textLength: s32, itemOffset: u32, itemLength: s32) #c_call;
+PFN_hb_buffer_guess_segment_properties :: #type (buf: *void) #c_call;
+PFN_hb_buffer_set_direction            :: #type (buf: *void, direction: s32) #c_call;
+PFN_hb_buffer_set_script               :: #type (buf: *void, script: u32) #c_call;
+PFN_hb_buffer_get_glyph_infos          :: #type (buf: *void, length: *u32) -> *HBGlyphInfo #c_call;
+PFN_hb_buffer_get_glyph_positions      :: #type (buf: *void, length: *u32) -> *HBGlyphPosition #c_call;
+PFN_hb_shape                           :: #type (hbFont: *void, buf: *void, features: *HBFeature, numFeatures: u32) #c_call;
+
+hbLibHandle: *void;
+p_hb_blob_create:                     PFN_hb_blob_create;
+p_hb_face_create_for_tables:          PFN_hb_face_create_for_tables;
+p_hb_face_set_upem:                   PFN_hb_face_set_upem;
+p_hb_face_set_glyph_count:            PFN_hb_face_set_glyph_count;
+p_hb_face_destroy:                    PFN_hb_face_destroy;
+p_hb_font_create:                     PFN_hb_font_create;
+p_hb_font_set_scale:                  PFN_hb_font_set_scale;
+p_hb_font_set_funcs:                  PFN_hb_font_set_funcs;
+p_hb_font_destroy:                    PFN_hb_font_destroy;
+p_hb_font_funcs_create:               PFN_hb_font_funcs_create;
+p_hb_font_funcs_destroy:              PFN_hb_font_funcs_destroy;
+p_hb_font_funcs_set_nominal_glyph:    PFN_hb_font_funcs_set_nominal_glyph;
+p_hb_font_funcs_set_glyph_h_advance:  PFN_hb_font_funcs_set_glyph_h_advance;
+p_hb_font_funcs_set_glyph_extents:    PFN_hb_font_funcs_set_glyph_extents;
+p_hb_font_funcs_set_font_h_extents:   PFN_hb_font_funcs_set_font_h_extents;
+p_hb_buffer_create:                   PFN_hb_buffer_create;
+p_hb_buffer_destroy:                  PFN_hb_buffer_destroy;
+p_hb_buffer_add_utf8:                 PFN_hb_buffer_add_utf8;
+p_hb_buffer_guess_segment_properties: PFN_hb_buffer_guess_segment_properties;
+p_hb_buffer_set_direction:            PFN_hb_buffer_set_direction;
+p_hb_buffer_set_script:               PFN_hb_buffer_set_script;
+p_hb_buffer_get_glyph_infos:          PFN_hb_buffer_get_glyph_infos;
+p_hb_buffer_get_glyph_positions:      PFN_hb_buffer_get_glyph_positions;
+p_hb_shape:                           PFN_hb_shape;
+
+#if OS == .Windows {
+    HB_KERNEL32 :: #system_library "kernel32";
+    hbWinLoadLibraryA   :: (name: *u8) -> *void #foreign HB_KERNEL32 "LoadLibraryA";
+    hbWinFreeLibrary    :: (module: *void) -> s32 #foreign HB_KERNEL32 "FreeLibrary";
+    hbWinGetProcAddress :: (module: *void, name: *u8) -> *void #foreign HB_KERNEL32 "GetProcAddress";
+} else #if OS == .Linux || OS == .MacOS {
+    HB_LIBC :: #system_library "c";
+    HB_RTLD_NOW:   s32 : 2;
+    HB_RTLD_LOCAL: s32 : 0;
+    hbPosixDlopen  :: (filename: *u8, flags: s32) -> *void #foreign HB_LIBC "dlopen";
+    hbPosixDlsym   :: (handle: *void, symbol: *u8) -> *void #foreign HB_LIBC "dlsym";
+    hbPosixDlclose :: (handle: *void) -> s32 #foreign HB_LIBC "dlclose";
+}
+
+hbSym :: (handle: *void, name: *u8) -> *void {
+    #if OS == .Windows {
+        return hbWinGetProcAddress(handle, name);
+    } else #if OS == .Linux || OS == .MacOS {
+        return hbPosixDlsym(handle, name);
+    } else {
+        return null;
+    }
+}
+
+hbReferenceTable :: (face: *void, tag: u32, userData: *void) -> *void #c_call {
+    if userData == null  return null;
+    font := cast(*Font) userData;
+    slice: [] u8;
+    if tag == HB_TAG_GSUB       slice = font.RawGSUB;
+    else if tag == HB_TAG_GPOS  slice = font.RawGPOS;
+    else if tag == HB_TAG_GDEF  slice = font.RawGDEF;
+    else                        return null;
+    if slice.Count <= 0 || slice.Data == null  return null;
+    return p_hb_blob_create(slice.Data, cast(u32) slice.Count, HB_MEMORY_MODE_READONLY, null, null);
+}
+
+hbNominalGlyph :: (hbFont: *void, fontData: *void, unicode: u32, glyph: *u32, userData: *void) -> s32 #c_call {
+    if fontData == null || glyph == null  return 0;
+    font := cast(*Font) fontData;
+    lo: s64 = 0;
+    hi := font.Cmap.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        r := font.Cmap[mid];
+        if unicode < r.StartCodepoint {
+            hi = mid;
+        } else if unicode - r.StartCodepoint >= r.Count {
+            lo = mid + 1;
+        } else {
+            glyph.* = r.StartGlyph + (unicode - r.StartCodepoint);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+hbGlyphHAdvance :: (hbFont: *void, fontData: *void, glyph: u32, userData: *void) -> s32 #c_call {
+    if fontData == null  return 0;
+    font := cast(*Font) fontData;
+    idx := cast(s64) glyph;
+    if idx < 0 || idx >= font.Glyphs.Count  return 0;
+    return cast(s32) font.Glyphs[idx].AdvanceWidth;
+}
+
+hbGetGlyphExtents :: (hbFont: *void, fontData: *void, glyph: u32, extents: *HBGlyphExtents, userData: *void) -> s32 #c_call {
+    if fontData == null || extents == null  return 0;
+    font := cast(*Font) fontData;
+    idx := cast(s64) glyph;
+    if idx < 0 || idx >= font.Glyphs.Count  return 0;
+    g := font.Glyphs[idx];
+    extents.XBearing = cast(s32) g.XMin;
+    extents.YBearing = cast(s32) g.YMax;
+    extents.Width    = cast(s32) g.XMax - cast(s32) g.XMin;
+    extents.Height   = cast(s32) g.YMin - cast(s32) g.YMax;
+    return 1;
+}
+
+hbFontHExtents :: (hbFont: *void, fontData: *void, extents: *HBFontExtents, userData: *void) -> s32 #c_call {
+    if fontData == null || extents == null  return 0;
+    font := cast(*Font) fontData;
+    extents.Ascender  = cast(s32) font.Metrics.Ascent;
+    extents.Descender = cast(s32) font.Metrics.Descent;
+    extents.LineGap   = cast(s32) font.Metrics.LineGap;
+    return 1;
+}
+
+#scope_export
+
+Direction :: enum s32 {
+    Invalid = 0;
+    LTR     = 4;
+    RTL     = 5;
+    TTB     = 6;
+    BTT     = 7;
+}
+
+// Holds a HarfBuzz face, font and font_funcs backed by a Font's .smf tables.
+// The source *Font must outlive HBFont. Destroy with hbDestroyFont.
+HBFont :: struct {
+    Font:      *Font;
+    Face:      *void;
+    Handle:    *void;
+    FontFuncs: *void;
+}
+
+// Loads the system HarfBuzz shared library at runtime. Returns false if unavailable.
+hbLoadLibrary :: () -> bool {
+    if hbLibHandle != null  return true;
+
+    h: *void = null;
+    #if OS == .Windows {
+        h = hbWinLoadLibraryA("harfbuzz.dll\0".Data);
+        if h == null  h = hbWinLoadLibraryA("libharfbuzz-0.dll\0".Data);
+    } else #if OS == .Linux {
+        h = hbPosixDlopen("libharfbuzz.so.0\0".Data, HB_RTLD_NOW | HB_RTLD_LOCAL);
+        if h == null  h = hbPosixDlopen("libharfbuzz.so\0".Data, HB_RTLD_NOW | HB_RTLD_LOCAL);
+    } else #if OS == .MacOS {
+        h = hbPosixDlopen("libharfbuzz.0.dylib\0".Data, HB_RTLD_NOW | HB_RTLD_LOCAL);
+        if h == null  h = hbPosixDlopen("libharfbuzz.dylib\0".Data, HB_RTLD_NOW | HB_RTLD_LOCAL);
+    }
+    if h == null  return false;
+
+    s0  := hbSym(h, "hb_blob_create\0".Data);
+    s1  := hbSym(h, "hb_face_create_for_tables\0".Data);
+    s2  := hbSym(h, "hb_face_set_upem\0".Data);
+    s3  := hbSym(h, "hb_face_set_glyph_count\0".Data);
+    s4  := hbSym(h, "hb_face_destroy\0".Data);
+    s5  := hbSym(h, "hb_font_create\0".Data);
+    s6  := hbSym(h, "hb_font_set_scale\0".Data);
+    s7  := hbSym(h, "hb_font_set_funcs\0".Data);
+    s8  := hbSym(h, "hb_font_destroy\0".Data);
+    s9  := hbSym(h, "hb_font_funcs_create\0".Data);
+    s10 := hbSym(h, "hb_font_funcs_destroy\0".Data);
+    s11 := hbSym(h, "hb_font_funcs_set_nominal_glyph_func\0".Data);
+    s12 := hbSym(h, "hb_font_funcs_set_glyph_h_advance_func\0".Data);
+    s13 := hbSym(h, "hb_font_funcs_set_glyph_extents_func\0".Data);
+    s14 := hbSym(h, "hb_font_funcs_set_font_h_extents_func\0".Data);
+    s15 := hbSym(h, "hb_buffer_create\0".Data);
+    s16 := hbSym(h, "hb_buffer_destroy\0".Data);
+    s17 := hbSym(h, "hb_buffer_add_utf8\0".Data);
+    s18 := hbSym(h, "hb_buffer_guess_segment_properties\0".Data);
+    s19 := hbSym(h, "hb_buffer_set_direction\0".Data);
+    s20 := hbSym(h, "hb_buffer_set_script\0".Data);
+    s21 := hbSym(h, "hb_buffer_get_glyph_infos\0".Data);
+    s22 := hbSym(h, "hb_buffer_get_glyph_positions\0".Data);
+    s23 := hbSym(h, "hb_shape\0".Data);
+
+    if s0 == null || s1 == null || s2 == null || s3 == null || s4 == null ||
+       s5 == null || s6 == null || s7 == null || s8 == null || s9 == null ||
+       s10 == null || s11 == null || s12 == null || s13 == null || s14 == null ||
+       s15 == null || s16 == null || s17 == null || s18 == null || s19 == null ||
+       s20 == null || s21 == null || s22 == null || s23 == null {
+        #if OS == .Windows {
+            hbWinFreeLibrary(h);
+        } else #if OS == .Linux || OS == .MacOS {
+            hbPosixDlclose(h);
+        }
+        return false;
+    }
+
+    p_hb_blob_create                     = (cast(*PFN_hb_blob_create) *s0).*;
+    p_hb_face_create_for_tables          = (cast(*PFN_hb_face_create_for_tables) *s1).*;
+    p_hb_face_set_upem                   = (cast(*PFN_hb_face_set_upem) *s2).*;
+    p_hb_face_set_glyph_count            = (cast(*PFN_hb_face_set_glyph_count) *s3).*;
+    p_hb_face_destroy                    = (cast(*PFN_hb_face_destroy) *s4).*;
+    p_hb_font_create                     = (cast(*PFN_hb_font_create) *s5).*;
+    p_hb_font_set_scale                  = (cast(*PFN_hb_font_set_scale) *s6).*;
+    p_hb_font_set_funcs                  = (cast(*PFN_hb_font_set_funcs) *s7).*;
+    p_hb_font_destroy                    = (cast(*PFN_hb_font_destroy) *s8).*;
+    p_hb_font_funcs_create               = (cast(*PFN_hb_font_funcs_create) *s9).*;
+    p_hb_font_funcs_destroy              = (cast(*PFN_hb_font_funcs_destroy) *s10).*;
+    p_hb_font_funcs_set_nominal_glyph    = (cast(*PFN_hb_font_funcs_set_nominal_glyph) *s11).*;
+    p_hb_font_funcs_set_glyph_h_advance  = (cast(*PFN_hb_font_funcs_set_glyph_h_advance) *s12).*;
+    p_hb_font_funcs_set_glyph_extents    = (cast(*PFN_hb_font_funcs_set_glyph_extents) *s13).*;
+    p_hb_font_funcs_set_font_h_extents   = (cast(*PFN_hb_font_funcs_set_font_h_extents) *s14).*;
+    p_hb_buffer_create                   = (cast(*PFN_hb_buffer_create) *s15).*;
+    p_hb_buffer_destroy                  = (cast(*PFN_hb_buffer_destroy) *s16).*;
+    p_hb_buffer_add_utf8                 = (cast(*PFN_hb_buffer_add_utf8) *s17).*;
+    p_hb_buffer_guess_segment_properties = (cast(*PFN_hb_buffer_guess_segment_properties) *s18).*;
+    p_hb_buffer_set_direction            = (cast(*PFN_hb_buffer_set_direction) *s19).*;
+    p_hb_buffer_set_script               = (cast(*PFN_hb_buffer_set_script) *s20).*;
+    p_hb_buffer_get_glyph_infos          = (cast(*PFN_hb_buffer_get_glyph_infos) *s21).*;
+    p_hb_buffer_get_glyph_positions      = (cast(*PFN_hb_buffer_get_glyph_positions) *s22).*;
+    p_hb_shape                           = (cast(*PFN_hb_shape) *s23).*;
+
+    hbLibHandle = h;
+    return true;
+}
+
+hbUnloadLibrary :: () {
+    if hbLibHandle == null  return;
+    #if OS == .Windows {
+        hbWinFreeLibrary(hbLibHandle);
+    } else #if OS == .Linux || OS == .MacOS {
+        hbPosixDlclose(hbLibHandle);
+    }
+    hbLibHandle = null;
+}
+
+hbIsLibraryLoaded :: () -> bool {
+    return hbLibHandle != null;
+}
+
+// Creates a HarfBuzz face and font backed by a .smf Font's raw GSUB/GPOS/GDEF slices and metrics.
+hbCreateFont :: (font: *Font) -> HBFont, bool {
+    if font == null || hbLibHandle == null  return .{}, false;
+
+    face := p_hb_face_create_for_tables(hbReferenceTable, cast(*void) font, null);
+    if face == null  return .{}, false;
+    p_hb_face_set_upem(face, cast(u32) font.Metrics.UnitsPerEm);
+    p_hb_face_set_glyph_count(face, cast(u32) font.Glyphs.Count);
+
+    hbFont := p_hb_font_create(face);
+    if hbFont == null {
+        p_hb_face_destroy(face);
+        return .{}, false;
+    }
+    upem := cast(s32) font.Metrics.UnitsPerEm;
+    p_hb_font_set_scale(hbFont, upem, upem);
+
+    ffuncs := p_hb_font_funcs_create();
+    if ffuncs == null {
+        p_hb_font_destroy(hbFont);
+        p_hb_face_destroy(face);
+        return .{}, false;
+    }
+    p_hb_font_funcs_set_nominal_glyph(ffuncs, hbNominalGlyph, null, null);
+    p_hb_font_funcs_set_glyph_h_advance(ffuncs, hbGlyphHAdvance, null, null);
+    p_hb_font_funcs_set_glyph_extents(ffuncs, hbGetGlyphExtents, null, null);
+    p_hb_font_funcs_set_font_h_extents(ffuncs, hbFontHExtents, null, null);
+    p_hb_font_set_funcs(hbFont, ffuncs, cast(*void) font, null);
+
+    return .{
+        Font      = font,
+        Face      = face,
+        Handle    = hbFont,
+        FontFuncs = ffuncs
+    }, true;
+}
+
+hbDestroyFont :: (hbFont: *HBFont) {
+    if hbFont == null  return;
+    if hbLibHandle != null {
+        if hbFont.Handle != null     p_hb_font_destroy(hbFont.Handle);
+        if hbFont.FontFuncs != null  p_hb_font_funcs_destroy(hbFont.FontFuncs);
+        if hbFont.Face != null       p_hb_face_destroy(hbFont.Face);
+    }
+    hbFont.* = .{};
+}
+
+// Shapes UTF-8 text with HarfBuzz using the .smf raw GSUB/GPOS/GDEF tables.
+// Returns [] ShapedGlyph in font units, compatible with rasterizeGlyph / rasterizeGlyphSDF.
+hbShape :: (
+    hbFont: *HBFont,
+    text: string,
+    features: [] Feature = .[],
+    direction: Direction = .Invalid,
+    scriptTag: u32 = 0,
+    allocator := context.Allocator
+) -> [] ShapedGlyph {
+    if hbFont == null || hbFont.Handle == null || hbLibHandle == null || text.Count == 0  return .[];
+
+    buf := p_hb_buffer_create();
+    if buf == null  return .[];
+    defer p_hb_buffer_destroy(buf);
+
+    p_hb_buffer_add_utf8(buf, text.Data, cast(s32) text.Count, 0, cast(s32) text.Count);
+    if direction != .Invalid  p_hb_buffer_set_direction(buf, cast(s32) direction);
+    if scriptTag != 0         p_hb_buffer_set_script(buf, scriptTag);
+    p_hb_buffer_guess_segment_properties(buf);
+
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    hbFeats: *HBFeature = null;
+    numFeats: u32 = 0;
+    if features.Count > 0 {
+        arr := newArray(features.Count, HBFeature, TEMP);
+        for i: 0..<features.Count {
+            arr[i] = .{
+                Tag   = features[i].Tag,
+                Value = ifx features[i].Enabled then cast(u32) 1 else cast(u32) 0,
+                Start = HB_FEATURE_GLOBAL_START,
+                End   = HB_FEATURE_GLOBAL_END
+            };
+        }
+        hbFeats  = arr.Data;
+        numFeats = cast(u32) arr.Count;
+    }
+
+    p_hb_shape(hbFont.Handle, buf, hbFeats, numFeats);
+
+    infoCount: u32 = 0;
+    posCount:  u32 = 0;
+    infos := p_hb_buffer_get_glyph_infos(buf, *infoCount);
+    positions := p_hb_buffer_get_glyph_positions(buf, *posCount);
+    count := cast(s64) (ifx infoCount < posCount then infoCount else posCount);
+    if count <= 0 || infos == null || positions == null  return .[];
+
+    out := newArray(count, ShapedGlyph, allocator);
+    if out.Data == null  return .[];
+    for i: 0..<count {
+        info := (infos + i).*;
+        pos  := (positions + i).*;
+        out[i] = .{
+            GlyphID  = info.Codepoint,
+            Cluster  = info.Cluster,
+            XAdvance = pos.XAdvance,
+            YAdvance = pos.YAdvance,
+            XOffset  = pos.XOffset,
+            YOffset  = pos.YOffset
+        };
+    }
+    return out;
+}

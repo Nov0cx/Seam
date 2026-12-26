@@ -29,6 +29,10 @@ TAG_POST :: (cast(u32) 112 << 24) | (cast(u32) 111 << 16) | (cast(u32) 115 << 8)
 TAG_NAME :: (cast(u32) 110 << 24) | (cast(u32) 97 << 16)  | (cast(u32) 109 << 8) | 101; // "name"
 TAG_KERN :: (cast(u32) 107 << 24) | (cast(u32) 101 << 16) | (cast(u32) 114 << 8) | 110; // "kern"
 TAG_GPOS :: (cast(u32) 71 << 24)  | (cast(u32) 80 << 16)  | (cast(u32) 79 << 8)  | 83;  // "GPOS"
+TAG_GSUB :: (cast(u32) 71 << 24)  | (cast(u32) 83 << 16)  | (cast(u32) 85 << 8)  | 66;  // "GSUB"
+TAG_GDEF :: (cast(u32) 71 << 24)  | (cast(u32) 68 << 16)  | (cast(u32) 69 << 8)  | 70;  // "GDEF"
+TAG_MARK :: (cast(u32) 109 << 24) | (cast(u32) 97 << 16)  | (cast(u32) 114 << 8) | 107; // "mark"
+TAG_MKMK :: (cast(u32) 109 << 24) | (cast(u32) 107 << 16) | (cast(u32) 109 << 8) | 107; // "mkmk"
 TAG_TTCF :: (cast(u32) 116 << 24) | (cast(u32) 116 << 16) | (cast(u32) 99 << 8)  | 102; // "ttcf"
 TAG_OTTO :: (cast(u32) 79 << 24)  | (cast(u32) 84 << 16)  | (cast(u32) 84 << 8)  | 79;  // "OTTO"
 TAG_TRUE :: (cast(u32) 116 << 24) | (cast(u32) 114 << 16) | (cast(u32) 117 << 8) | 101; // "true"
@@ -946,6 +950,497 @@ parseGPOSKerning :: (gpos: [] u8, numGlyphs: u32, out: *[..] Font.KernPair) {
     }
 }
 
+RawLigEntry :: struct {
+    FeatureTag:     u32;
+    FirstComponent: u16;
+    ComponentCount: u16;
+    FirstExtra:     u32;
+    LigatureGlyph:  u16;
+}
+
+RawMultEntry :: struct {
+    FeatureTag:       u32;
+    From:             u16;
+    ReplacementCount: u16;
+    FirstReplacement: u32;
+}
+
+singleSubSortKey :: (s: Font.SingleSub) -> u64 #force_inline {
+    return (cast(u64) s.FeatureTag << 16) | cast(u64) s.From;
+}
+
+sortSingleSubs :: (arr: [] Font.SingleSub) {
+    if arr.Count <= 1  return;
+    stack: [64] s64;
+    sp: s64 = 0;
+    stack[sp] = 0; sp += 1;
+    stack[sp] = arr.Count - 1; sp += 1;
+
+    for sp > 0 {
+        sp -= 1; hi := stack[sp];
+        sp -= 1; lo := stack[sp];
+        for lo < hi {
+            pivot := singleSubSortKey(arr[lo + (hi - lo) / 2]);
+            i := lo;
+            j := hi;
+            for i <= j {
+                for singleSubSortKey(arr[i]) < pivot  i += 1;
+                for singleSubSortKey(arr[j]) > pivot  j -= 1;
+                if i <= j {
+                    tmp := arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+                    i += 1; j -= 1;
+                }
+            }
+            if j - lo < hi - i {
+                if i < hi { stack[sp] = i; sp += 1; stack[sp] = hi; sp += 1; }
+                hi = j;
+            } else {
+                if lo < j { stack[sp] = lo; sp += 1; stack[sp] = j; sp += 1; }
+                lo = i;
+            }
+        }
+    }
+}
+
+ligSubLess :: (a: RawLigEntry, b: RawLigEntry) -> bool #force_inline {
+    if a.FeatureTag != b.FeatureTag          return a.FeatureTag < b.FeatureTag;
+    if a.FirstComponent != b.FirstComponent  return a.FirstComponent < b.FirstComponent;
+    return a.ComponentCount > b.ComponentCount; // longest match first
+}
+
+sortLigSubs :: (arr: [] RawLigEntry) {
+    if arr.Count <= 1  return;
+    stack: [64] s64;
+    sp: s64 = 0;
+    stack[sp] = 0; sp += 1;
+    stack[sp] = arr.Count - 1; sp += 1;
+
+    for sp > 0 {
+        sp -= 1; hi := stack[sp];
+        sp -= 1; lo := stack[sp];
+        for lo < hi {
+            pivot := arr[lo + (hi - lo) / 2];
+            i := lo;
+            j := hi;
+            for i <= j {
+                for ligSubLess(arr[i], pivot)  i += 1;
+                for ligSubLess(pivot, arr[j])  j -= 1;
+                if i <= j {
+                    tmp := arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+                    i += 1; j -= 1;
+                }
+            }
+            if j - lo < hi - i {
+                if i < hi { stack[sp] = i; sp += 1; stack[sp] = hi; sp += 1; }
+                hi = j;
+            } else {
+                if lo < j { stack[sp] = lo; sp += 1; stack[sp] = j; sp += 1; }
+                lo = i;
+            }
+        }
+    }
+}
+
+multSubSortKey :: (m: RawMultEntry) -> u64 #force_inline {
+    return (cast(u64) m.FeatureTag << 16) | cast(u64) m.From;
+}
+
+sortMultSubs :: (arr: [] RawMultEntry) {
+    if arr.Count <= 1  return;
+    stack: [64] s64;
+    sp: s64 = 0;
+    stack[sp] = 0; sp += 1;
+    stack[sp] = arr.Count - 1; sp += 1;
+
+    for sp > 0 {
+        sp -= 1; hi := stack[sp];
+        sp -= 1; lo := stack[sp];
+        for lo < hi {
+            pivot := multSubSortKey(arr[lo + (hi - lo) / 2]);
+            i := lo;
+            j := hi;
+            for i <= j {
+                for multSubSortKey(arr[i]) < pivot  i += 1;
+                for multSubSortKey(arr[j]) > pivot  j -= 1;
+                if i <= j {
+                    tmp := arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+                    i += 1; j -= 1;
+                }
+            }
+            if j - lo < hi - i {
+                if i < hi { stack[sp] = i; sp += 1; stack[sp] = hi; sp += 1; }
+                hi = j;
+            } else {
+                if lo < j { stack[sp] = lo; sp += 1; stack[sp] = j; sp += 1; }
+                lo = i;
+            }
+        }
+    }
+}
+
+anchorSortKey :: (a: Font.AnchorEntry) -> u32 #force_inline {
+    return (cast(u32) a.Glyph << 16) | cast(u32) a.Class;
+}
+
+sortAnchors :: (arr: [] Font.AnchorEntry) {
+    if arr.Count <= 1  return;
+    stack: [64] s64;
+    sp: s64 = 0;
+    stack[sp] = 0; sp += 1;
+    stack[sp] = arr.Count - 1; sp += 1;
+
+    for sp > 0 {
+        sp -= 1; hi := stack[sp];
+        sp -= 1; lo := stack[sp];
+        for lo < hi {
+            pivot := anchorSortKey(arr[lo + (hi - lo) / 2]);
+            i := lo;
+            j := hi;
+            for i <= j {
+                for anchorSortKey(arr[i]) < pivot  i += 1;
+                for anchorSortKey(arr[j]) > pivot  j -= 1;
+                if i <= j {
+                    tmp := arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+                    i += 1; j -= 1;
+                }
+            }
+            if j - lo < hi - i {
+                if i < hi { stack[sp] = i; sp += 1; stack[sp] = hi; sp += 1; }
+                hi = j;
+            } else {
+                if lo < j { stack[sp] = lo; sp += 1; stack[sp] = j; sp += 1; }
+                lo = i;
+            }
+        }
+    }
+}
+
+parseGSUBSingle :: (gsub: [] u8, subOff: s64, numGlyphs: u32, tags: [] u32, out: *[..] Font.SingleSub) {
+    if subOff < 0 || subOff + 6 > gsub.Count  return;
+    fmt := beU16(gsub, subOff);
+    covOff := subOff + cast(s64) beU16(gsub, subOff + 2);
+    covGlyphs: [..] u16;
+    covGlyphs.Allocator = TEMP;
+    if !gposCoverageGlyphs(gsub, covOff, *covGlyphs)  return;
+
+    if fmt == 1 {
+        delta := cast(s32) beS16(gsub, subOff + 4);
+        for g: covGlyphs {
+            if cast(u32) g >= numGlyphs  continue;
+            to := cast(u32) ((cast(s32) g + delta) & 0xFFFF);
+            if to < numGlyphs {
+                for tag: tags  arrayAdd(out, .{ FeatureTag = tag, From = g, To = cast(u16) to });
+            }
+        }
+    } else if fmt == 2 {
+        count := cast(s64) beU16(gsub, subOff + 4);
+        if subOff + 6 + count * 2 > gsub.Count  return;
+        n := ifx count < covGlyphs.Count then count else covGlyphs.Count;
+        for i: 0..<n {
+            from := covGlyphs[i];
+            to   := beU16(gsub, subOff + 6 + i * 2);
+            if cast(u32) from < numGlyphs && cast(u32) to < numGlyphs {
+                for tag: tags  arrayAdd(out, .{ FeatureTag = tag, From = from, To = to });
+            }
+        }
+    }
+}
+
+parseGSUBMultiple :: (
+    gsub: [] u8, subOff: s64, numGlyphs: u32, tags: [] u32,
+    out: *[..] RawMultEntry, repsOut: *[..] u16
+) {
+    if subOff < 0 || subOff + 6 > gsub.Count  return;
+    fmt := beU16(gsub, subOff);
+    if fmt != 1  return;
+    covOff := subOff + cast(s64) beU16(gsub, subOff + 2);
+    seqCount := cast(s64) beU16(gsub, subOff + 4);
+    if subOff + 6 + seqCount * 2 > gsub.Count  return;
+
+    covGlyphs: [..] u16;
+    covGlyphs.Allocator = TEMP;
+    if !gposCoverageGlyphs(gsub, covOff, *covGlyphs)  return;
+    n := ifx seqCount < covGlyphs.Count then seqCount else covGlyphs.Count;
+
+    for i: 0..<n {
+        from := covGlyphs[i];
+        if cast(u32) from >= numGlyphs  continue;
+        seqOff := subOff + cast(s64) beU16(gsub, subOff + 6 + i * 2);
+        if seqOff + 2 > gsub.Count  continue;
+        gCount := cast(s64) beU16(gsub, seqOff);
+        if gCount <= 0 || seqOff + 2 + gCount * 2 > gsub.Count  continue;
+
+        valid := true;
+        for k: 0..<gCount {
+            rg := beU16(gsub, seqOff + 2 + k * 2);
+            if cast(u32) rg >= numGlyphs { valid = false; break; }
+        }
+        if !valid  continue;
+
+        firstRep := cast(u32) repsOut.*.Count;
+        for k: 0..<gCount  arrayAdd(repsOut, beU16(gsub, seqOff + 2 + k * 2));
+        for tag: tags {
+            arrayAdd(out, .{
+                FeatureTag       = tag,
+                From             = from,
+                ReplacementCount = cast(u16) gCount,
+                FirstReplacement = firstRep
+            });
+        }
+    }
+}
+
+parseGSUBLigature :: (
+    gsub: [] u8, subOff: s64, numGlyphs: u32, tags: [] u32,
+    out: *[..] RawLigEntry, compsOut: *[..] u16
+) {
+    if subOff < 0 || subOff + 6 > gsub.Count  return;
+    fmt := beU16(gsub, subOff);
+    if fmt != 1  return;
+    covOff := subOff + cast(s64) beU16(gsub, subOff + 2);
+    ligSetCount := cast(s64) beU16(gsub, subOff + 4);
+    if subOff + 6 + ligSetCount * 2 > gsub.Count  return;
+
+    covGlyphs: [..] u16;
+    covGlyphs.Allocator = TEMP;
+    if !gposCoverageGlyphs(gsub, covOff, *covGlyphs)  return;
+    n := ifx ligSetCount < covGlyphs.Count then ligSetCount else covGlyphs.Count;
+
+    for i: 0..<n {
+        firstComp := covGlyphs[i];
+        if cast(u32) firstComp >= numGlyphs  continue;
+        lsOff := subOff + cast(s64) beU16(gsub, subOff + 6 + i * 2);
+        if lsOff + 2 > gsub.Count  continue;
+        ligCount := cast(s64) beU16(gsub, lsOff);
+        if lsOff + 2 + ligCount * 2 > gsub.Count  continue;
+
+        for j: 0..<ligCount {
+            lOff := lsOff + cast(s64) beU16(gsub, lsOff + 2 + j * 2);
+            if lOff + 4 > gsub.Count  continue;
+            ligGlyph  := beU16(gsub, lOff);
+            compCount := cast(s64) beU16(gsub, lOff + 2);
+            if compCount < 2 || cast(u32) ligGlyph >= numGlyphs  continue;
+            extraCount := compCount - 1;
+            if lOff + 4 + extraCount * 2 > gsub.Count  continue;
+
+            valid := true;
+            for k: 0..<extraCount {
+                cg := beU16(gsub, lOff + 4 + k * 2);
+                if cast(u32) cg >= numGlyphs { valid = false; break; }
+            }
+            if !valid  continue;
+
+            firstExtra := cast(u32) compsOut.*.Count;
+            for k: 0..<extraCount  arrayAdd(compsOut, beU16(gsub, lOff + 4 + k * 2));
+            for tag: tags {
+                arrayAdd(out, .{
+                    FeatureTag     = tag,
+                    FirstComponent = firstComp,
+                    ComponentCount = cast(u16) compCount,
+                    FirstExtra     = firstExtra,
+                    LigatureGlyph  = ligGlyph
+                });
+            }
+        }
+    }
+}
+
+parseGSUB :: (
+    gsub: [] u8, numGlyphs: u32,
+    singlesOut: *[..] Font.SingleSub,
+    ligsOut: *[..] RawLigEntry, ligCompsOut: *[..] u16,
+    multsOut: *[..] RawMultEntry, multRepsOut: *[..] u16
+) {
+    if gsub.Count < 10  return;
+    featListOff   := cast(s64) beU16(gsub, 6);
+    lookupListOff := cast(s64) beU16(gsub, 8);
+    if featListOff + 2 > gsub.Count || lookupListOff + 2 > gsub.Count  return;
+
+    lookupCount := cast(s64) beU16(gsub, lookupListOff);
+    if lookupListOff + 2 + lookupCount * 2 > gsub.Count  return;
+
+    lookupTags: [..][..] u32;
+    lookupTags.Allocator = TEMP;
+    for 0..<lookupCount {
+        list: [..] u32;
+        list.Allocator = TEMP;
+        arrayAdd(*lookupTags, list);
+    }
+
+    featCount := cast(s64) beU16(gsub, featListOff);
+    if featListOff + 2 + featCount * 6 > gsub.Count  return;
+
+    for i: 0..<featCount {
+        rec := featListOff + 2 + i * 6;
+        tag := beU32(gsub, rec);
+        fOff := featListOff + cast(s64) beU16(gsub, rec + 4);
+        if fOff + 4 > gsub.Count  continue;
+        liCount := cast(s64) beU16(gsub, fOff + 2);
+        if fOff + 4 + liCount * 2 > gsub.Count  continue;
+        for j: 0..<liCount {
+            idx := cast(s64) beU16(gsub, fOff + 4 + j * 2);
+            if idx < 0 || idx >= lookupCount  continue;
+            exists := false;
+            for t: lookupTags[idx]  if t == tag { exists = true; break; }
+            if !exists  arrayAdd(*lookupTags[idx], tag);
+        }
+    }
+
+    for li: 0..<lookupCount {
+        tags := lookupTags[li];
+        if tags.Count == 0  continue;
+        lOff := lookupListOff + cast(s64) beU16(gsub, lookupListOff + 2 + li * 2);
+        if lOff + 6 > gsub.Count  continue;
+        lType := beU16(gsub, lOff);
+        subCount := cast(s64) beU16(gsub, lOff + 4);
+        if lOff + 6 + subCount * 2 > gsub.Count  continue;
+
+        for s: 0..<subCount {
+            subOff := lOff + cast(s64) beU16(gsub, lOff + 6 + s * 2);
+            effType := lType;
+            effOff  := subOff;
+            if lType == 7 {
+                // Extension Substitution
+                if subOff + 8 > gsub.Count  continue;
+                effType = beU16(gsub, subOff + 2);
+                effOff  = subOff + cast(s64) beU32(gsub, subOff + 4);
+            }
+            if effType == 1 {
+                parseGSUBSingle(gsub, effOff, numGlyphs, tags, singlesOut);
+            } else if effType == 2 {
+                parseGSUBMultiple(gsub, effOff, numGlyphs, tags, multsOut, multRepsOut);
+            } else if effType == 4 {
+                parseGSUBLigature(gsub, effOff, numGlyphs, tags, ligsOut, ligCompsOut);
+            }
+        }
+    }
+}
+
+readGPOSAnchor :: (gpos: [] u8, off: s64) -> s16, s16, bool {
+    if off < 0 || off + 6 > gpos.Count  return 0, 0, false;
+    return beS16(gpos, off + 2), beS16(gpos, off + 4), true;
+}
+
+parseGPOSMarkAttach :: (
+    gpos: [] u8, subOff: s64, numGlyphs: u32,
+    classBase: *u32,
+    marksOut: *[..] Font.AnchorEntry, basesOut: *[..] Font.AnchorEntry
+) {
+    if subOff < 0 || subOff + 12 > gpos.Count  return;
+    fmt := beU16(gpos, subOff);
+    if fmt != 1  return;
+    markCovOff := subOff + cast(s64) beU16(gpos, subOff + 2);
+    baseCovOff := subOff + cast(s64) beU16(gpos, subOff + 4);
+    classCount := cast(u32) beU16(gpos, subOff + 6);
+    markArrOff := subOff + cast(s64) beU16(gpos, subOff + 8);
+    baseArrOff := subOff + cast(s64) beU16(gpos, subOff + 10);
+    if classCount == 0 || classBase.* + classCount > 0xFFFF  return;
+
+    markGlyphs: [..] u16;
+    markGlyphs.Allocator = TEMP;
+    if !gposCoverageGlyphs(gpos, markCovOff, *markGlyphs)  return;
+
+    baseGlyphs: [..] u16;
+    baseGlyphs.Allocator = TEMP;
+    if !gposCoverageGlyphs(gpos, baseCovOff, *baseGlyphs)  return;
+
+    if markArrOff + 2 > gpos.Count || baseArrOff + 2 > gpos.Count  return;
+    markCount := cast(s64) beU16(gpos, markArrOff);
+    baseCount := cast(s64) beU16(gpos, baseArrOff);
+    if markArrOff + 2 + markCount * 4 > gpos.Count  return;
+    if baseArrOff + 2 + baseCount * cast(s64) classCount * 2 > gpos.Count  return;
+
+    cBase := classBase.*;
+    nMarks := ifx markCount < markGlyphs.Count then markCount else markGlyphs.Count;
+    for i: 0..<nMarks {
+        g := markGlyphs[i];
+        if cast(u32) g >= numGlyphs  continue;
+        rec := markArrOff + 2 + i * 4;
+        cls := cast(u32) beU16(gpos, rec);
+        aOff := cast(s64) beU16(gpos, rec + 2);
+        if cls >= classCount || aOff == 0  continue;
+        ax, ay, ok := readGPOSAnchor(gpos, markArrOff + aOff);
+        if ok  arrayAdd(marksOut, .{ Glyph = g, Class = cast(u16) (cBase + cls), X = ax, Y = ay });
+    }
+
+    nBases := ifx baseCount < baseGlyphs.Count then baseCount else baseGlyphs.Count;
+    for i: 0..<nBases {
+        g := baseGlyphs[i];
+        if cast(u32) g >= numGlyphs  continue;
+        rowOff := baseArrOff + 2 + i * cast(s64) classCount * 2;
+        for c: 0..<cast(s64) classCount {
+            aOff := cast(s64) beU16(gpos, rowOff + c * 2);
+            if aOff == 0  continue;
+            ax, ay, ok := readGPOSAnchor(gpos, baseArrOff + aOff);
+            if ok  arrayAdd(basesOut, .{ Glyph = g, Class = cast(u16) (cBase + cast(u32) c), X = ax, Y = ay });
+        }
+    }
+
+    classBase.* += classCount;
+}
+
+parseGPOSMarks :: (
+    gpos: [] u8, numGlyphs: u32,
+    markBaseMarks: *[..] Font.AnchorEntry, markBaseBases: *[..] Font.AnchorEntry,
+    markMarkMarks: *[..] Font.AnchorEntry, markMarkBases: *[..] Font.AnchorEntry
+) {
+    if gpos.Count < 10  return;
+    featListOff   := cast(s64) beU16(gpos, 6);
+    lookupListOff := cast(s64) beU16(gpos, 8);
+    if featListOff + 2 > gpos.Count || lookupListOff + 2 > gpos.Count  return;
+
+    lookupCount := cast(s64) beU16(gpos, lookupListOff);
+    if lookupListOff + 2 + lookupCount * 2 > gpos.Count  return;
+
+    isMarkLookup := newArray(lookupCount, bool, TEMP);
+    isMkmkLookup := newArray(lookupCount, bool, TEMP);
+    featCount := cast(s64) beU16(gpos, featListOff);
+    if featListOff + 2 + featCount * 6 > gpos.Count  return;
+
+    for i: 0..<featCount {
+        rec := featListOff + 2 + i * 6;
+        tag := beU32(gpos, rec);
+        if tag != TAG_MARK && tag != TAG_MKMK  continue;
+        fOff := featListOff + cast(s64) beU16(gpos, rec + 4);
+        if fOff + 4 > gpos.Count  continue;
+        liCount := cast(s64) beU16(gpos, fOff + 2);
+        if fOff + 4 + liCount * 2 > gpos.Count  continue;
+        for j: 0..<liCount {
+            idx := cast(s64) beU16(gpos, fOff + 4 + j * 2);
+            if idx < 0 || idx >= lookupCount  continue;
+            if tag == TAG_MARK  isMarkLookup[idx] = true;
+            if tag == TAG_MKMK  isMkmkLookup[idx] = true;
+        }
+    }
+
+    markClassBase: u32 = 0;
+    mkmkClassBase: u32 = 0;
+    for li: 0..<lookupCount {
+        if !isMarkLookup[li] && !isMkmkLookup[li]  continue;
+        lOff := lookupListOff + cast(s64) beU16(gpos, lookupListOff + 2 + li * 2);
+        if lOff + 6 > gpos.Count  continue;
+        lType := beU16(gpos, lOff);
+        subCount := cast(s64) beU16(gpos, lOff + 4);
+        if lOff + 6 + subCount * 2 > gpos.Count  continue;
+
+        for s: 0..<subCount {
+            subOff := lOff + cast(s64) beU16(gpos, lOff + 6 + s * 2);
+            effType := lType;
+            effOff  := subOff;
+            if lType == 9 {
+                if subOff + 8 > gpos.Count  continue;
+                effType = beU16(gpos, subOff + 2);
+                effOff  = subOff + cast(s64) beU32(gpos, subOff + 4);
+            }
+            if effType == 4 && isMarkLookup[li] {
+                parseGPOSMarkAttach(gpos, effOff, numGlyphs, *markClassBase, markBaseMarks, markBaseBases);
+            } else if effType == 6 && isMkmkLookup[li] {
+                parseGPOSMarkAttach(gpos, effOff, numGlyphs, *mkmkClassBase, markMarkMarks, markMarkBases);
+            }
+        }
+    }
+}
+
 codepointInRanges :: (cp: u32, ranges: [] CodepointRange) -> bool {
     if ranges.Count == 0  return true;
     for r: ranges {
@@ -962,9 +1457,11 @@ CodepointRange :: struct {
 }
 
 ConvertOptions :: struct {
-    FaceIndex:      s32 = 0;
-    IncludeKerning: bool = true;
-    Ranges:         [] CodepointRange;
+    FaceIndex:          s32 = 0;
+    IncludeKerning:     bool = true;
+    IncludeShaping:     bool = true;
+    IncludeRawOpenType: bool = false;
+    Ranges:             [] CodepointRange;
 }
 
 ConvertError :: enum u8 {
@@ -1229,12 +1726,15 @@ convertTTF :: (data: [] u8, options := ConvertOptions.{}, allocator := context.A
     }
 
     // Parse kerning (kern + GPOS)
+    gposTbl := findTable(data, sfntOffset, TAG_GPOS);
+    gsubTbl := findTable(data, sfntOffset, TAG_GSUB);
+    gdefTbl := findTable(data, sfntOffset, TAG_GDEF);
+
     rawKern: [..] Font.KernPair;
     rawKern.Allocator = TEMP;
     if options.IncludeKerning {
         kernTbl := findTable(data, sfntOffset, TAG_KERN);
         if kernTbl.Found  parseKernTable(kernTbl.Data, numGlyphs, *rawKern);
-        gposTbl := findTable(data, sfntOffset, TAG_GPOS);
         if gposTbl.Found  parseGPOSKerning(gposTbl.Data, numGlyphs, *rawKern);
     }
 
@@ -1258,6 +1758,193 @@ convertTTF :: (data: [] u8, options := ConvertOptions.{}, allocator := context.A
     }
 
     if finalKern.Count > 0  flags |= .HasKerning;
+
+    // Parse and flatten GSUB (single, ligature, multiple) and GPOS (mark-to-base, mark-to-mark)
+    finalSingles:       [..] Font.SingleSub;
+    finalSingles.Allocator = TEMP;
+    finalLigs:          [..] Font.LigatureSub;
+    finalLigs.Allocator = TEMP;
+    finalLigComps:      [..] u16;
+    finalLigComps.Allocator = TEMP;
+    finalMults:         [..] Font.MultipleSub;
+    finalMults.Allocator = TEMP;
+    finalMultReps:      [..] u16;
+    finalMultReps.Allocator = TEMP;
+    finalMarkBaseMarks: [..] Font.AnchorEntry;
+    finalMarkBaseMarks.Allocator = TEMP;
+    finalMarkBaseBases: [..] Font.AnchorEntry;
+    finalMarkBaseBases.Allocator = TEMP;
+    finalMarkMarkMarks: [..] Font.AnchorEntry;
+    finalMarkMarkMarks.Allocator = TEMP;
+    finalMarkMarkBases: [..] Font.AnchorEntry;
+    finalMarkMarkBases.Allocator = TEMP;
+
+    if options.IncludeShaping {
+        if gsubTbl.Found {
+            rawSingles:  [..] Font.SingleSub; rawSingles.Allocator = TEMP;
+            rawLigs:     [..] RawLigEntry;    rawLigs.Allocator = TEMP;
+            rawLigComps: [..] u16;            rawLigComps.Allocator = TEMP;
+            rawMults:    [..] RawMultEntry;   rawMults.Allocator = TEMP;
+            rawMultReps: [..] u16;            rawMultReps.Allocator = TEMP;
+            parseGSUB(gsubTbl.Data, numGlyphs, *rawSingles, *rawLigs, *rawLigComps, *rawMults, *rawMultReps);
+
+            // Remap, sort, deduplicate SingleSubs
+            remSingles: [..] Font.SingleSub; remSingles.Allocator = TEMP;
+            for s: rawSingles {
+                nf := oldToNew[cast(s64) s.From];
+                nt := oldToNew[cast(s64) s.To];
+                if nf >= 0 && nt >= 0 && nf <= 0xFFFF && nt <= 0xFFFF {
+                    arrayAdd(*remSingles, .{ FeatureTag = s.FeatureTag, From = cast(u16) nf, To = cast(u16) nt });
+                }
+            }
+            sortSingleSubs(remSingles);
+            for i: 0..<remSingles.Count {
+                if i > 0 && singleSubSortKey(remSingles[i]) == singleSubSortKey(remSingles[i - 1])  continue;
+                arrayAdd(*finalSingles, remSingles[i]);
+            }
+
+            // Remap, sort, deduplicate LigatureSubs
+            remLigs: [..] RawLigEntry; remLigs.Allocator = TEMP;
+            remLigComps: [..] u16; remLigComps.Allocator = TEMP;
+            for l: rawLigs {
+                nf := oldToNew[cast(s64) l.FirstComponent];
+                nl := oldToNew[cast(s64) l.LigatureGlyph];
+                if nf < 0 || nl < 0 || nf > 0xFFFF || nl > 0xFFFF  continue;
+                extraCount := cast(s64) l.ComponentCount - 1;
+                allOk := true;
+                for k: 0..<extraCount {
+                    nc := oldToNew[cast(s64) rawLigComps[cast(s64) l.FirstExtra + k]];
+                    if nc < 0 || nc > 0xFFFF { allOk = false; break; }
+                }
+                if !allOk  continue;
+                firstExtra := cast(u32) remLigComps.Count;
+                for k: 0..<extraCount {
+                    nc := oldToNew[cast(s64) rawLigComps[cast(s64) l.FirstExtra + k]];
+                    arrayAdd(*remLigComps, cast(u16) nc);
+                }
+                arrayAdd(*remLigs, .{
+                    FeatureTag     = l.FeatureTag,
+                    FirstComponent = cast(u16) nf,
+                    ComponentCount = l.ComponentCount,
+                    FirstExtra     = firstExtra,
+                    LigatureGlyph  = cast(u16) nl
+                });
+            }
+            sortLigSubs(remLigs);
+            for i: 0..<remLigs.Count {
+                l := remLigs[i];
+                dup := false;
+                if i > 0 {
+                    // Check preceding entries with same (FeatureTag, FirstComponent, ComponentCount)
+                    k := i - 1;
+                    for k >= 0 {
+                        p := remLigs[k];
+                        if p.FeatureTag != l.FeatureTag || p.FirstComponent != l.FirstComponent || p.ComponentCount != l.ComponentCount  break;
+                        same := true;
+                        for c: 0..<cast(s64) l.ComponentCount - 1 {
+                            if remLigComps[cast(s64) p.FirstExtra + c] != remLigComps[cast(s64) l.FirstExtra + c] {
+                                same = false;
+                                break;
+                            }
+                        }
+                        if same { dup = true; break; }
+                        k -= 1;
+                    }
+                }
+                if dup  continue;
+                fe := cast(u32) finalLigComps.Count;
+                for c: 0..<cast(s64) l.ComponentCount - 1 {
+                    arrayAdd(*finalLigComps, remLigComps[cast(s64) l.FirstExtra + c]);
+                }
+                arrayAdd(*finalLigs, .{
+                    FeatureTag     = l.FeatureTag,
+                    FirstComponent = l.FirstComponent,
+                    ComponentCount = l.ComponentCount,
+                    FirstExtra     = fe,
+                    LigatureGlyph  = l.LigatureGlyph
+                });
+            }
+
+            // Remap, sort, deduplicate MultipleSubs
+            remMults: [..] RawMultEntry; remMults.Allocator = TEMP;
+            remMultReps: [..] u16; remMultReps.Allocator = TEMP;
+            for ms: rawMults {
+                nf := oldToNew[cast(s64) ms.From];
+                if nf < 0 || nf > 0xFFFF  continue;
+                rCount := cast(s64) ms.ReplacementCount;
+                allOk := true;
+                for k: 0..<rCount {
+                    nr := oldToNew[cast(s64) rawMultReps[cast(s64) ms.FirstReplacement + k]];
+                    if nr < 0 || nr > 0xFFFF { allOk = false; break; }
+                }
+                if !allOk  continue;
+                fr := cast(u32) remMultReps.Count;
+                for k: 0..<rCount {
+                    nr := oldToNew[cast(s64) rawMultReps[cast(s64) ms.FirstReplacement + k]];
+                    arrayAdd(*remMultReps, cast(u16) nr);
+                }
+                arrayAdd(*remMults, .{
+                    FeatureTag       = ms.FeatureTag,
+                    From             = cast(u16) nf,
+                    ReplacementCount = ms.ReplacementCount,
+                    FirstReplacement = fr
+                });
+            }
+            sortMultSubs(remMults);
+            for i: 0..<remMults.Count {
+                if i > 0 && multSubSortKey(remMults[i]) == multSubSortKey(remMults[i - 1])  continue;
+                ms := remMults[i];
+                fr := cast(u32) finalMultReps.Count;
+                for k: 0..<cast(s64) ms.ReplacementCount {
+                    arrayAdd(*finalMultReps, remMultReps[cast(s64) ms.FirstReplacement + k]);
+                }
+                arrayAdd(*finalMults, .{
+                    FeatureTag       = ms.FeatureTag,
+                    From             = ms.From,
+                    ReplacementCount = ms.ReplacementCount,
+                    FirstReplacement = fr
+                });
+            }
+        }
+
+        if gposTbl.Found {
+            rawMBM: [..] Font.AnchorEntry; rawMBM.Allocator = TEMP;
+            rawMBB: [..] Font.AnchorEntry; rawMBB.Allocator = TEMP;
+            rawMMM: [..] Font.AnchorEntry; rawMMM.Allocator = TEMP;
+            rawMMB: [..] Font.AnchorEntry; rawMMB.Allocator = TEMP;
+            parseGPOSMarks(gposTbl.Data, numGlyphs, *rawMBM, *rawMBB, *rawMMM, *rawMMB);
+
+            remapAnchors :: (src: [] Font.AnchorEntry, oldToNew: [] s32, dst: *[..] Font.AnchorEntry) {
+                rem: [..] Font.AnchorEntry;
+                rem.Allocator = TEMP;
+                for a: src {
+                    ng := oldToNew[cast(s64) a.Glyph];
+                    if ng >= 0 && ng <= 0xFFFF {
+                        arrayAdd(*rem, .{ Glyph = cast(u16) ng, Class = a.Class, X = a.X, Y = a.Y });
+                    }
+                }
+                sortAnchors(rem);
+                for i: 0..<rem.Count {
+                    if i > 0 && anchorSortKey(rem[i]) == anchorSortKey(rem[i - 1])  continue;
+                    arrayAdd(dst, rem[i]);
+                }
+            }
+            remapAnchors(rawMBM, oldToNew, *finalMarkBaseMarks);
+            remapAnchors(rawMBB, oldToNew, *finalMarkBaseBases);
+            remapAnchors(rawMMM, oldToNew, *finalMarkMarkMarks);
+            remapAnchors(rawMMB, oldToNew, *finalMarkMarkBases);
+        }
+
+        if finalSingles.Count > 0 || finalLigs.Count > 0 || finalMults.Count > 0 ||
+           finalMarkBaseMarks.Count > 0 || finalMarkMarkMarks.Count > 0 {
+            flags |= .HasShaping;
+        }
+    }
+
+    embedRawOT := options.IncludeRawOpenType && options.Ranges.Count == 0;
+    if embedRawOT && (gsubTbl.Found || gposTbl.Found || gdefTbl.Found) {
+        flags |= .HasRawOpenType;
+    }
 
     // Assemble final Font using the caller's allocator.
     font: Font.Font;
@@ -1319,6 +2006,78 @@ convertTTF :: (data: [] u8, options := ConvertOptions.{}, allocator := context.A
         font.Kerning = newArray(finalKern.Count, Font.KernPair, allocator);
         if font.Kerning.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
         copyMemory(font.Kerning.Data, finalKern.Data, finalKern.Count * sizeOf(Font.KernPair));
+    }
+
+    if finalSingles.Count > 0 {
+        font.SingleSubs = newArray(finalSingles.Count, Font.SingleSub, allocator);
+        if font.SingleSubs.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.SingleSubs.Data, finalSingles.Data, finalSingles.Count * sizeOf(Font.SingleSub));
+    }
+
+    if finalLigs.Count > 0 {
+        font.LigatureSubs = newArray(finalLigs.Count, Font.LigatureSub, allocator);
+        if font.LigatureSubs.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.LigatureSubs.Data, finalLigs.Data, finalLigs.Count * sizeOf(Font.LigatureSub));
+    }
+
+    if finalLigComps.Count > 0 {
+        font.LigatureComponents = newArray(finalLigComps.Count, u16, allocator);
+        if font.LigatureComponents.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.LigatureComponents.Data, finalLigComps.Data, finalLigComps.Count * sizeOf(u16));
+    }
+
+    if finalMults.Count > 0 {
+        font.MultipleSubs = newArray(finalMults.Count, Font.MultipleSub, allocator);
+        if font.MultipleSubs.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.MultipleSubs.Data, finalMults.Data, finalMults.Count * sizeOf(Font.MultipleSub));
+    }
+
+    if finalMultReps.Count > 0 {
+        font.MultipleReplacements = newArray(finalMultReps.Count, u16, allocator);
+        if font.MultipleReplacements.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.MultipleReplacements.Data, finalMultReps.Data, finalMultReps.Count * sizeOf(u16));
+    }
+
+    if finalMarkBaseMarks.Count > 0 {
+        font.MarkBaseMarks = newArray(finalMarkBaseMarks.Count, Font.AnchorEntry, allocator);
+        if font.MarkBaseMarks.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.MarkBaseMarks.Data, finalMarkBaseMarks.Data, finalMarkBaseMarks.Count * sizeOf(Font.AnchorEntry));
+    }
+
+    if finalMarkBaseBases.Count > 0 {
+        font.MarkBaseBases = newArray(finalMarkBaseBases.Count, Font.AnchorEntry, allocator);
+        if font.MarkBaseBases.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.MarkBaseBases.Data, finalMarkBaseBases.Data, finalMarkBaseBases.Count * sizeOf(Font.AnchorEntry));
+    }
+
+    if finalMarkMarkMarks.Count > 0 {
+        font.MarkMarkMarks = newArray(finalMarkMarkMarks.Count, Font.AnchorEntry, allocator);
+        if font.MarkMarkMarks.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.MarkMarkMarks.Data, finalMarkMarkMarks.Data, finalMarkMarkMarks.Count * sizeOf(Font.AnchorEntry));
+    }
+
+    if finalMarkMarkBases.Count > 0 {
+        font.MarkMarkBases = newArray(finalMarkMarkBases.Count, Font.AnchorEntry, allocator);
+        if font.MarkMarkBases.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+        copyMemory(font.MarkMarkBases.Data, finalMarkMarkBases.Data, finalMarkMarkBases.Count * sizeOf(Font.AnchorEntry));
+    }
+
+    if embedRawOT {
+        if gsubTbl.Found && gsubTbl.Data.Count > 0 {
+            font.RawGSUB = newArray(gsubTbl.Data.Count, u8, allocator);
+            if font.RawGSUB.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+            copyMemory(font.RawGSUB.Data, gsubTbl.Data.Data, gsubTbl.Data.Count);
+        }
+        if gposTbl.Found && gposTbl.Data.Count > 0 {
+            font.RawGPOS = newArray(gposTbl.Data.Count, u8, allocator);
+            if font.RawGPOS.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+            copyMemory(font.RawGPOS.Data, gposTbl.Data.Data, gposTbl.Data.Count);
+        }
+        if gdefTbl.Found && gdefTbl.Data.Count > 0 {
+            font.RawGDEF = newArray(gdefTbl.Data.Count, u8, allocator);
+            if font.RawGDEF.Data == null { Font.freeFont(*font); return .{}, .OutOfMemory; }
+            copyMemory(font.RawGDEF.Data, gdefTbl.Data.Data, gdefTbl.Data.Count);
+        }
     }
 
     return font, .None;
