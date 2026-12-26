@@ -1158,6 +1158,7 @@ dot :: (a: *f32, b: *f32, count: s64) -> f32 {
 | Compile-time gating | `#if ARCH == .X86_64` and `#if (CPU_FEATURES & .AVX2) != 0` select target code from the build flags (`-cpu`, `-features`) |
 | Per-procedure features | `#target_features("avx2", "fma")` enables those target features for code generation and intrinsics inside that procedure while keeping the baseline Seam ABI of the build for runtime dispatch |
 | Feature check | Calling an intrinsic whose required feature is neither in `CPU_FEATURES` nor in the enclosing `#target_features` is a compile error |
+| Results | An intrinsic of `SimdX86` gives the result of its instruction. `slliEpi32` and `srliEpi32` with a count above 31 give 0, `sraiEpi32` gives the sign bit in all bits. `minPs`, `maxPs` and their `Pd` and 256-bit forms give the second operand when an operand is NaN or the operands are equal |
 | Disabled features | `-features -avx` switches off AVX and the features that need it (AVX2, FMA), also when `-cpu` has them. The list is read from left to right. SSE2 cannot be switched off |
 | `#run` | Calling a target-specific intrinsic in `#run` code is an error when it runs |
 
@@ -1798,6 +1799,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | SoA | Library built with `#insert` and reflection, not a built-in language feature |
 | Shaders in Seam | Standard module using `TypedCode` and reflection to emit SPIR-V, HLSL/DXIL, MSL and GLSL for `#run` and `Gfx` (stage F) |
 | SIMD | Portable `#simd [N] T` vector types (`N` power of 2, `<= 64` bytes, `alignOf == sizeOf`), unsigned lane masks (`~0`/`0`), uppercase `.XYZW`/`.RGBA` power-of-2 swizzles (writable when no lane repeats), untyped constant broadcast only, portable `Simd` module, `SimdX86` intrinsics with `ARCH`/`CPU_FEATURES`, `#target_features(...)` and runtime `cpuHasFeature` in stage F; Seam IR, VM, LLVM and Seam backend (decided 2026-12-22) |
+| SIMD float and `SimdX86` results | `Simd.min` / `max` ignore a NaN operand and give the second of two equal operands, reductions have a fixed order, `SimdX86` intrinsics give the result of their instruction (2026-12-26) |
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static binding at the import (`#dynamic` binding and `#creates` / `#destroys` / `#borrows` removed 2026-12-16) |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
