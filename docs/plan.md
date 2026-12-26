@@ -375,8 +375,9 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] Macros: `or_return`, `or_break` and `` `return `` in a `Code` block leave the code that they are written in; `` `defer `` runs at each exit and only when the macro reached it; `#insert(break = ...)` also replaces `or_break`; a deferred statement keeps the bounds checks of its `defer`
 - [x] Vectors in constant aggregates and in `#run` results; one relocation for a pointer slot that two types reach
 - [x] Relative pointers keep their target when a value moves; an offset out of range traps in debug builds and `#run`
-- [ ] `errdefer` in a macro body: the checker looks at the results of the calling procedure, not of the macro
-- [ ] Replacements of `#insert` reach the blocks that the body gives to other macros; `seam expand` prints the replacement of `or_break`
+- [x] `errdefer` in a macro body: the checker looks at the last result of the macro
+- [x] `seam expand` prints the replacement of `or_break`
+- [ ] Replacements of `#insert` reach the blocks that the body gives to other macros
 - [ ] `#run` results with relative pointers that are not null
 
 ### Bugs and gaps found by the examples

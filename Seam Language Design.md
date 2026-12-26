@@ -1536,7 +1536,7 @@ case .InterfaceInstance;
 | --- | --- |
 | `seam build -trace-run` | For each `#run`: its location, why it ran (constant, `#assert`, global initializer, `#insert`, `#modify`, build metaprogram), its inputs and its untracked `#foreign` calls |
 | `seam build -profile-run` | Time and peak memory of each compile-time block |
-| `seam expand <file>` | Prints the program after `#insert`, macros, generated interfaces and `#forward` |
+| `seam expand <file>` | Prints the program after `#insert`, macros, generated interfaces and `#forward`. An `or_break` that a `break = code` of an `#insert` replaces has the code in a comment |
 | `seam explain-call <file> <name>` | For each call of `name`: the candidates, the inferred polymorph parameters, the result and message of each `#modify`, why a candidate was rejected and why the winner was selected |
 
 ```
@@ -1583,7 +1583,7 @@ readOrReturn :: (path: string) #expand {
 | Results | A macro with results is an expression. `return x` leaves the macro with the value `x` |
 | `` `return `` | Returns from the caller, with the result types of the caller. When the caller is a macro, it leaves that macro. The deferred statements of the macro and of the caller run |
 | `` `defer `` | Runs when the caller's scope ends, not when the macro ends. It must be a statement of the macro body, not inside a block or a branch. It runs only when the macro reached it: not after a `return` of the macro before it, and not when the macro call is in an operand that did not run, as in `c && m()`, `ifx c then m() else x` or `f() or_else m()` |
-| `errdefer` | Without backtick it belongs to the macro: the last result of the macro decides (`false`, or a value that is not zero). For a return that also leaves the caller, as `` `return `` or a `return` in a `Code` block, the results of that return decide |
+| `errdefer` | Without backtick it belongs to the macro: the last result of the macro decides (`false`, or a value that is not zero). For a return that also leaves the caller, as `` `return `` or a `return` in a `Code` block, the results of that return decide. The last result of the macro must be a `bool` or an error type; for a macro without results this applies to the code that has the call |
 | Nesting | A macro can call macros. More than 64 nested expansions is an error at the call, with the chain of calls |
 | Restrictions | An `#expand` procedure is not a procedure value. It cannot have `#c_call`, `#foreign`, `#export` or `#compile_time` |
 | Errors | An error in an expansion points at the macro code, with a note at the call |
