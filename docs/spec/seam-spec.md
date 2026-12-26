@@ -556,7 +556,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 - `seam run <file>`: compile with LLVM and execute.
 - `seam build <file> [-o <path>] [-release] [-O0] [-build-mode exe|dll|lib] [-module-path <dir>] [-library-path <dir>] [-clang <path>] [-keep-ll] [-sanitize thread] [-jobs <N>] [-no-cache] [-trace-run] [-profile-run] [-timings] [-Werror] [-no-warnings] [- arg...]`: build a program or run a build metaprogram. `-sanitize thread` is available only on Linux.
 - `seam test-suite`: run `tests/run`, `tests/build`, and `tests/error`.
-- `seam clean-cache`: remove the cache of object files and `#run` results.
+- `seam clean-cache`: remove the cache of object files, linker commands and `#run` results.
 - `seam fuzz`: differential fuzzer comparing the interpreter with debug and release builds of the LLVM backend.
 
 ## 18. Formal Language Definition
