@@ -313,6 +313,11 @@ lowerAssign :: (l: *Lowerer, a: *Ast.Assign) {
         for r, i: a.Rhs {
             if !isBlank(a.Lhs[i]) && !isIndexWrite(l, a.Lhs[i]) && Types.underlying(typeOf(l, a.Lhs[i])).Kind == .RelativePtr {
                 values[i] = lowerPtrForRel(l, r, typeOf(l, a.Lhs[i]));
+            } else if a.Lhs.Count == 1 && isIndexWrite(l, a.Lhs[i]) && finalType(l, r).Size > IR.MAX_BY_VALUE_SIZE && isPlaceOf(l, r, finalType(l, r)) {
+                // 'operator []=' can take the value by reference: its address is computed once.
+                addr := lowerAddr(l, r);
+                HM.set(l.PrecomputedAddr, r, addr);
+                values[i] = load(l, finalType(l, r), addr);
             } else {
                 values[i] = lowerExpr(l, r);
             }
@@ -329,6 +334,7 @@ lowerAssign :: (l: *Lowerer, a: *Ast.Assign) {
             HM.set(l.Precomputed, a.Rhs[i], values[i]);
             lowerCall(l, call, null);
             HM.remove(l.Precomputed, a.Rhs[i]);
+            HM.remove(l.PrecomputedAddr, a.Rhs[i]);
             continue;
         }
         if isBlank(target)  continue;
@@ -416,8 +422,10 @@ lowerAssignOperator :: (l: *Lowerer, a: *Ast.Assign, op: Check.AssignOp) {
             to, hasConv := HM.get(l.Checked.Converts, target);
             if hasConv  x = convertValue(l, x, t, to);
             HM.set(l.Precomputed, target, x);
+            HM.set(l.PrecomputedAddr, target, place.Addr);
             result := lowerCall(l, op.Call, typeOf(l, *op.Call.Base));
             HM.remove(l.Precomputed, target);
+            HM.remove(l.PrecomputedAddr, target);
             storePlace(l, place, t, result);
         case .IndexUpdate;
             idx      := cast(*Ast.Index) target;

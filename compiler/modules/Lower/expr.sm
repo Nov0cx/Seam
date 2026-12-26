@@ -626,6 +626,13 @@ hasAddress :: (l: *Lowerer, n: *Ast.Node) -> bool {
     return false;
 }
 
+// True when lowerAddr gives the address of a value of type t for the argument n. A precomputed value
+// without an address is not evaluated again.
+isPlaceOf :: (l: *Lowerer, n: *Ast.Node, t: *Types.Type) -> bool {
+    if HM.contains(l.Precomputed, n) && !HM.contains(l.PrecomputedAddr, n)  return false;
+    return hasAddress(l, n) && Types.underlying(typeOf(l, n)) == Types.underlying(t);
+}
+
 // The field index of .Data, .Count, .Allocated and .Allocator in a string, slice or dynamic array.
 stringField :: (v: *Ast.Selector) -> s64 {
     name := (cast(*Ast.Ident) v.Field).Name;
@@ -661,23 +668,15 @@ lowerUnary :: (l: *Lowerer, v: *Ast.Unary, t: *Types.Type) -> IR.Value {
 }
 
 // A binary user operator. The operands are evaluated from left to right, also for a swapped '#symmetric' call.
-lowerBinaryOperator :: (l: *Lowerer, v: *Ast.Binary, oc: Check.OperatorCall, t: *Types.Type) -> IR.Value {
-    if oc.Swapped {
-        HM.set(l.Precomputed, v.Left, lowerExpr(l, v.Left));
-        HM.set(l.Precomputed, v.Right, lowerExpr(l, v.Right));
-    }
-    result := lowerCall(l, oc.Call, ifx oc.Negate then Types.tBool else t);
-    if oc.Swapped {
-        HM.remove(l.Precomputed, v.Left);
-        HM.remove(l.Precomputed, v.Right);
-    }
+lowerBinaryOperator :: (l: *Lowerer, oc: Check.OperatorCall, t: *Types.Type) -> IR.Value {
+    result := lowerCall(l, oc.Call, ifx oc.Negate then Types.tBool else t, swapped = oc.Swapped);
     if oc.Negate  return emit(l, .{ Op = .Not, Type = Types.tBool }, result);
     return result;
 }
 
 lowerBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
     oc, isOp := HM.get(l.Checked.OperatorCalls, *v.Base);
-    if isOp  return lowerBinaryOperator(l, v, oc, t);
+    if isOp  return lowerBinaryOperator(l, oc, t);
     if v.Op == .AmpAmp || v.Op == .PipePipe {
         // The right side runs only when the left side does not decide the result.
         result := IR.valSlot(tempSlot(l, Types.tBool));
