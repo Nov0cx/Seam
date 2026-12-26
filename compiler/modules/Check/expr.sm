@@ -315,14 +315,7 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
                 return invalidOp();
             }
             if e.Type == null || e.Type.Kind == .Invalid  return invalidOp();
-            if e.ProcLit != null && hasProcDirective(e.ProcLit.Type, "compile_time") {
-                inCT := c.AllowCompileTimeAlias || (c.ProcInfo != null && (c.ProcInfo.CompileTime || c.ProcInfo.IsRun || c.ProcInfo.IsModify));
-                if !inCT && c.Speculative == 0 {
-                    checkError(c, span, "'%' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it", e.Name);
-                    if e.File != null  Diag.note(c.Diags, e.File, e.Span, "'%' is declared here", e.Name);
-                    return invalidOp();
-                }
-            }
+            if !checkCompileTimeUse(c, e, span)  return invalidOp();
             mName := "";
             if e.ProcLit != null && hasProcDirective(e.ProcLit.Type, "expand")  mName = e.Name;
             pi: *ProcInfo;
@@ -353,12 +346,30 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
         case .PolyStruct;
             return .{ Mode = .PolyStruct, Type = Types.tVoid, PolyStruct = e.PolyStruct };
         case .PolyProc;
+            if !checkCompileTimeUse(c, e, span)  return invalidOp();
             return .{ Mode = .PolyProc, Type = Types.tVoid, PolyProc = e.PolyProc };
         case .Interface;
             return .{ Mode = .Interface, Type = Types.tVoid, Iface = e.Iface };
         case;
             return invalidOp();
     }
+}
+
+// False after an error: the procedure or template e is #compile_time and the use is not in compile-time code.
+checkCompileTimeUse :: (c: *Checker, e: *Entity, span: Source.Span) -> bool {
+    pt := memberProcType(e);
+    if pt == null || !hasProcDirective(pt, "compile_time")  return true;
+    if c.Speculative > 0  return true;
+    if c.ProcInfo != null && (c.ProcInfo.CompileTime || c.ProcInfo.IsRun || c.ProcInfo.IsModify)  return true;
+    if c.AllowCompileTimeAlias {
+        c.CompileTimeUse     = e;
+        c.CompileTimeUseSpan = span;
+        return true;
+    }
+    name := displayName(e.Name);
+    checkError(c, span, "'%' is a #compile_time procedure. Only #run code and other #compile_time procedures can use it", name);
+    if e.File != null  Diag.note(c.Diags, e.File, e.Span, "'%' is declared here", name);
+    return false;
 }
 
 checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
