@@ -1788,18 +1788,75 @@ inPolyInstance :: (c: *Checker) -> bool {
     return c.InPolySig || c.PolyStructDepth > 0 || (c.ProcInfo != null && c.ProcInfo.PolyDepth > 0);
 }
 
-// Code outside the impl uses an opaque interface type only through pointers.
-checkOpaqueUse :: (c: *Checker, t: *Types.Type, span: Source.Span) -> bool {
-    if t == null || t.OpaqueOwner == null || t.OpaqueOwner == cast(*void) c.Module || inPolyInstance(c) {
-        return true;
+// The opaque type in a value of type t: t, its element type or its base type. Null when there is none.
+opaqueByValue :: (t: *Types.Type) -> *Types.Type {
+    cur := t;
+    for cur != null {
+        if cur.OpaqueOwner != null  return cur;
+        if cur.Kind != .Array && cur.Kind != .Slice && cur.Kind != .DynamicArray && cur.Kind != .Distinct  return null;
+        cur = cur.Elem;
     }
-    checkError(c, span, "% is an opaque type of an interface: code outside its impl can only use a pointer to it", typeName(t));
+    return null;
+}
+
+// Collects the opaque types that a type argument gives by value. A pointer to an opaque type gives none.
+collectOpaque :: (c: *Checker, t: *Types.Type, list: *[..] *Types.Type) {
+    if t == null  return;
+    if t.OpaqueOwner != null  arrayAdd(list, t);
+    if t.Kind == .Struct || t.Kind == .Union {
+        origin, found := HM.get(c.PolyStructOrigins, t);
+        if !found  return;
+        for arg: origin.Args  if arg.IsType  collectOpaque(c, arg.Type, list);
+        return;
+    }
+    isPointer := t.Kind == .Pointer || t.Kind == .RelativePtr;
+    if !isPointer && t.Kind != .Array && t.Kind != .Slice && t.Kind != .DynamicArray && t.Kind != .Distinct  return;
+    if isPointer && t.Elem != null && Types.underlying(t.Elem).OpaqueOwner != null  return;
+    collectOpaque(c, t.Elem, list);
+}
+
+// The impl uses its opaque type by value. Code of a polymorphic instance does so only with a type that is
+// in its type arguments: checkOpaqueArgs tests them where the instance is made.
+canUseOpaque :: (c: *Checker, t: *Types.Type) -> bool {
+    if t.OpaqueOwner == cast(*void) c.Module  return true;
+    s := c.Scope;
+    for s != null && s.Module == null {
+        slot: s64 = 0;
+        for true {
+            _, ep, ok := HM.nextEntry(s.Entities, *slot);
+            if !ok  break;
+            if !ep.*.IsPolyArg  continue;
+            list: [..] *Types.Type;
+            list.Allocator = TEMP;
+            collectOpaque(c, ep.*.Type, *list);
+            for list  if it == t  return true;
+        }
+        s = s.Parent;
+    }
     return false;
 }
 
+// Code outside the impl uses an opaque interface type only through pointers.
+checkOpaqueUse :: (c: *Checker, t: *Types.Type, span: Source.Span) -> bool {
+    o := opaqueByValue(t);
+    if o == null || canUseOpaque(c, o)  return true;
+    reportOpaqueUse(c, o, span);
+    return false;
+}
+
+reportOpaqueUse :: (c: *Checker, t: *Types.Type, span: Source.Span) {
+    checkError(c, span, "% is an opaque type of an interface: code outside its impl can only use a pointer to it", typeName(t));
+}
+
 checkOpaqueArgs :: (c: *Checker, args: [] PolyArg, span: Source.Span) -> bool {
-    for arg: args {
-        if arg.IsType && !checkOpaqueUse(c, arg.Type, span)  return false;
+    list: [..] *Types.Type;
+    list.Allocator = TEMP;
+    for arg: args  if arg.IsType  collectOpaque(c, arg.Type, *list);
+    for t: list {
+        if !canUseOpaque(c, t) {
+            reportOpaqueUse(c, t, span);
+            return false;
+        }
     }
     return true;
 }

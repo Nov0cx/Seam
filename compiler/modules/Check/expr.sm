@@ -10,6 +10,7 @@ checkExpr :: (c: *Checker, n: *Ast.Node, expected: *Types.Type) -> Operand {
 
     x := checkExprInner(c, n, expected);
     if c.Yielded  return invalidOp();
+    if (x.Mode == .Value || x.Mode == .Var || x.Mode == .Const) && !checkOpaqueUse(c, x.Type, n.Span)  return invalidOp();
 
     if x.Mode != .Invalid && x.Type != null {
         setNodeType(c, n, x.Type);
@@ -654,6 +655,7 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
     // Pointer arithmetic: p + n, p - n (also on relative pointers, yielding *T).
     if (bin.Op == .Plus || bin.Op == .Minus) && Types.isInteger(r.Type) {
         lu := Types.underlying(l.Type);
+        if (lu.Kind == .Pointer || lu.Kind == .RelativePtr) && !checkOpaqueUse(c, lu.Elem, bin.Left.Span)  return invalidOp();
         if lu.Kind == .Pointer && !Types.isTypeValue(l.Type) {
             if r.Mode == .Const && Types.isUntyped(r.Type) {
                 convert(c, *r, Types.tS64, bin.Right);
@@ -888,6 +890,10 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
         checkError(c, fieldIdent.Span, "% has no field '%'", typeName(rec), fieldName);
         return invalidOp();
     }
+    for step: steps[0..<steps.Count - 1] {
+        sub, _, _ := unwrapUsingStruct(step.Type);
+        if !checkOpaqueUse(c, sub, sel.Span)  return invalidOp();
+    }
     HM.set(c.Out.SelectorPaths, sel, steps);
     last := steps[steps.Count - 1];
     resMode := ifx deref || x.Mode == .Var then Mode.Var else Mode.Value;
@@ -929,7 +935,6 @@ checkDeref :: (c: *Checker, d: *Ast.Deref) -> Operand {
         checkError(c, d.Span, "cannot dereference %", typeName(x.Type));
         return invalidOp();
     }
-    if !checkOpaqueUse(c, u.Elem, d.Span)  return invalidOp();
     return .{ Mode = .Var, Type = u.Elem };
 }
 
@@ -1001,6 +1006,7 @@ checkSliceExpr :: (c: *Checker, idx: *Ast.Index, base: Operand, rng: *Ast.Binary
         checkError(c, idx.Expr.Span, "cannot slice *void");
         return invalidOp();
     }
+    if u.Kind == .Pointer && !checkOpaqueUse(c, u.Elem, idx.Span)  return invalidOp();
 
     lo := checkExpr(c, rng.Left, Types.tS64);
     hi := checkExpr(c, rng.Right, Types.tS64);
@@ -1466,6 +1472,7 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             checkError(c, call.Args[0].Span, "'offsetOf' expects a struct or union type, found %", typeName(t));
             return invalidOp();
         }
+        if !checkOpaqueUse(c, u, call.Args[0].Span)  return invalidOp();
         if !ensureTypeComplete(c, u, call.Args[0].Span)  return invalidOp();
         if call.Args[1].Kind != .Ident {
             checkError(c, call.Args[1].Span, "'offsetOf' expects a field name");
