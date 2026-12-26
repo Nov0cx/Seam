@@ -770,6 +770,12 @@ isStructDecl :: (e: *Entity) -> bool {
     return st.HasBody && st.PolyParams.Count == 0;
 }
 
+isPolyStructDecl :: (e: *Entity) -> bool {
+    if e.Decl == null || e.Index >= e.Decl.Values.Count  return false;
+    val := e.Decl.Values[e.Index];
+    return val.Kind == .StructType && (cast(*Ast.StructType) val).PolyParams.Count > 0;
+}
+
 resolveMemberOpaque :: (c: *Checker, e: *Entity, v: *Ast.StructType) {
     e.Kind = .Type;
     if !hasStructDirective(v, "opaque") {
@@ -815,7 +821,10 @@ resolveMemberPolyOpaque :: (c: *Checker, e: *Entity, v: *Ast.StructType) {
         return;
     }
     implName := e.Module.ImplMod.ImplSchema.Name;
-    if ie.Kind != .PolyStruct || ie.PolyStruct == null || !ie.PolyStruct.Node.HasBody {
+    ok = ie.Kind == .PolyStruct && ie.PolyStruct != null && ie.PolyStruct.Node.HasBody;
+    // An alias would make the type opaque for the code that uses it by its own name.
+    if ok && !isPolyStructDecl(ie)  ok = ie.PolyStruct.Opaque && e.Module.ImplMod.ForwardTarget != null;
+    if !ok {
         errorIn(c, ie.File, ie.Span, "'%' in the impl '%' must be a polymorphic struct or union: the interface '%' declares a polymorphic opaque type", e.Name, implName, e.Module.Iface.Name);
         noteIn(c, e.File, e.Span, "'%' is declared here", e.Name);
         e.Type = Types.tInvalid;
@@ -846,7 +855,12 @@ resolveMemberPolyOpaque :: (c: *Checker, e: *Entity, v: *Ast.StructType) {
         e.Type = Types.tInvalid;
         return;
     }
-    tmpl.Opaque  = true;
+    if !tmpl.Opaque {
+        // The impl can make instances before a generated member of the interface is declared.
+        if leaveDraft(c)  return;
+        tmpl.Opaque = true;
+        for inst: tmpl.Instances  inst.Type.OpaqueOwner = cast(*void) tmpl.Module;
+    }
     e.Kind       = .PolyStruct;
     e.PolyStruct = tmpl;
     e.Type       = Types.tVoid;
