@@ -615,11 +615,13 @@ hasAddress :: (l: *Lowerer, n: *Ast.Node) -> bool {
             return true;
         case .Index;
             oc, isOp := HM.get(l.Checked.OperatorCalls, n);
-            return !isOp || oc.Deref;
+            if isOp  return oc.Deref;
+            return !Types.isSimd(typeOf(l, (cast(*Ast.Index) n).Expr));
         case .Selector;
             v := cast(*Ast.Selector) n;
             e, isMod := moduleSelector(l, v);
             if isMod  return e.Kind == .Var;
+            if HM.contains(l.Checked.SimdSwizzles, v)  return false;
             baseKind := Types.underlying(typeOf(l, v.Expr)).Kind;
             return baseKind != .Array && baseKind != .String; // a.Data, s.Data and s.Count are values
     }
@@ -1029,28 +1031,60 @@ Place :: struct {
     SimdType:   *Types.Type;
     SimdIndex:  IR.Value;
     SimdSwiz:   Check.SimdSwizzle;
+    SimdBase:   *Place; // the swizzle that gives the vector, null for the vector at Addr
+}
+
+// The place of the vector n of a lane or a swizzle.
+lowerVectorPlace :: (l: *Lowerer, n: *Ast.Node) -> Place {
+    x := n;
+    for x.Kind == .Paren  x = (cast(*Ast.Paren) x).Expr;
+    if x.Kind == .Selector && HM.contains(l.Checked.SimdSwizzles, cast(*Ast.Selector) x) {
+        base := new(Place, TEMP);
+        base.* = lowerPlace(l, x);
+        return .{ Addr = base.Addr, SimdBase = base };
+    }
+    return .{ Addr = lowerAddr(l, x) };
+}
+
+loadVector :: (l: *Lowerer, p: Place) -> IR.Value {
+    if p.SimdBase != null  return loadPlace(l, p.SimdBase.*, p.SimdType);
+    return load(l, p.SimdType, p.Addr);
+}
+
+storeVector :: (l: *Lowerer, p: Place, v: IR.Value) {
+    if p.SimdBase != null {
+        storePlace(l, p.SimdBase.*, p.SimdType, v);
+        return;
+    }
+    store(l, p.SimdType, p.Addr, v);
 }
 
 lowerPlace :: (l: *Lowerer, n: *Ast.Node) -> Place {
+    if n.Kind == .Paren  return lowerPlace(l, (cast(*Ast.Paren) n).Expr);
     if n.Kind == .Index {
         idx := cast(*Ast.Index) n;
         baseT := Types.underlying(typeOf(l, idx.Expr));
         if baseT.Kind == .Simd {
-            baseAddr := lowerAddr(l, idx.Expr);
+            place := lowerVectorPlace(l, idx.Expr);
             iVal := toS64(l, lowerExpr(l, idx.Index), finalType(l, idx.Index));
             if !l.NoBoundsCheck {
                 emit(l, .{ Op = .BoundsCheck, Type = Types.tS64 }, iVal, intConst(baseT.Len));
             }
-            return .{ Addr = baseAddr, IsSimdLane = true, SimdType = baseT, SimdIndex = iVal };
+            place.IsSimdLane = true;
+            place.SimdType   = baseT;
+            place.SimdIndex  = iVal;
+            return place;
         }
     }
     if n.Kind == .Selector {
         sel := cast(*Ast.Selector) n;
         swiz, isSwiz := HM.get(l.Checked.SimdSwizzles, sel);
         if isSwiz {
-            baseT := Types.underlying(typeOf(l, sel.Expr));
-            baseAddr := lowerAddr(l, sel.Expr);
-            return .{ Addr = baseAddr, IsSimdSwiz = true, SimdType = baseT, SimdSwiz = swiz };
+            place := lowerVectorPlace(l, sel.Expr);
+            place.IsSimdSwiz = true;
+            place.SimdType   = Types.underlying(typeOf(l, sel.Expr));
+            place.SimdSwiz   = swiz;
+            return place;
         }
     }
     step, _ := Check.bitfieldStep(l.Checked, n);
@@ -1059,11 +1093,11 @@ lowerPlace :: (l: *Lowerer, n: *Ast.Node) -> Place {
 
 loadPlace :: (l: *Lowerer, p: Place, t: *Types.Type) -> IR.Value {
     if p.IsSimdLane {
-        cur := load(l, p.SimdType, p.Addr);
+        cur := loadVector(l, p);
         return emit(l, .{ Op = .VecExtract, Type = t }, cur, p.SimdIndex);
     }
     if p.IsSimdSwiz {
-        cur := load(l, p.SimdType, p.Addr);
+        cur := loadVector(l, p);
         if p.SimdSwiz.Count == 1 {
             return emit(l, .{ Op = .VecExtract, Type = t }, cur, intConst(cast(s64) p.SimdSwiz.Lanes[0]));
         }
@@ -1078,13 +1112,13 @@ loadPlace :: (l: *Lowerer, p: Place, t: *Types.Type) -> IR.Value {
 
 storePlace :: (l: *Lowerer, p: Place, t: *Types.Type, v: IR.Value) {
     if p.IsSimdLane {
-        cur := load(l, p.SimdType, p.Addr);
+        cur := loadVector(l, p);
         updated := emit(l, .{ Op = .VecInsert, Type = p.SimdType }, cur, p.SimdIndex, v);
-        store(l, p.SimdType, p.Addr, updated);
+        storeVector(l, p, updated);
         return;
     }
     if p.IsSimdSwiz {
-        cur := load(l, p.SimdType, p.Addr);
+        cur := loadVector(l, p);
         if p.SimdSwiz.Count == 1 {
             cur = emit(l, .{ Op = .VecInsert, Type = p.SimdType }, cur, intConst(cast(s64) p.SimdSwiz.Lanes[0]), v);
         } else {
@@ -1093,7 +1127,7 @@ storePlace :: (l: *Lowerer, p: Place, t: *Types.Type, v: IR.Value) {
                 cur = emit(l, .{ Op = .VecInsert, Type = p.SimdType }, cur, intConst(cast(s64) p.SimdSwiz.Lanes[i]), laneVal);
             }
         }
-        store(l, p.SimdType, p.Addr, cur);
+        storeVector(l, p, cur);
         return;
     }
     if p.Bits.BitSize > 0 {
