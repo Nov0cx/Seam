@@ -257,14 +257,19 @@ lowerRunCode :: (l: *Lowerer, run: *Check.RunInfo, alloc: Allocator) -> RunModul
         w.File = run.File;
         w.Span = run.Node.Span;
         span := run.Node.Span;
+        last: IR.BlockId = 0;
         if IR.resultByRef(run.Info.Type, 0) {
             args := [] IR.Value.[ IR.valProc(bodyRef), IR.valReg(IR.contextParam(w)), IR.valReg(IR.param(0)) ];
             IR.emit(w, 0, .{ Op = .Call, Type = Types.tVoid, Args = args, Span = span });
         } else {
-            res := IR.emit(w, 0, .{ Op = .Call, Type = run.Result, Args = .[ IR.valProc(bodyRef), IR.valReg(IR.contextParam(w)) ], Span = span });
-            IR.emit(w, 0, .{ Op = .Store, Type = run.Result, Args = .[ IR.valReg(IR.param(0)), IR.valReg(res) ], Span = span });
+            res := IR.emit(w, 0, .{ Op = .Call, Type = Types.registerType(run.Result), Args = .[ IR.valProc(bodyRef), IR.valReg(IR.contextParam(w)) ], Span = span });
+            l.P     = w;
+            l.Block = 0;
+            l.Span  = span;
+            store(l, run.Result, IR.valReg(IR.param(0)), IR.valReg(res));
+            last = l.Block;
         }
-        IR.emit(w, 0, .{ Op = .Ret, Span = span });
+        IR.emit(w, last, .{ Op = .Ret, Span = span });
         ref = wr;
     }
     lowerWorklist(l);
@@ -447,6 +452,12 @@ Lowerer :: struct {
     // Values and addresses computed before an operator call that uses the nodes again.
     Precomputed:     *HM.Map(*Ast.Node, IR.Value);
     PrecomputedAddr: *HM.Map(*Ast.Node, IR.Value);
+    // The address that a register with relative pointers in an aggregate was loaded from, and the
+    // address for each element of a tuple.
+    Homes:           *HM.Map(IR.Reg, IR.Value);
+    TupleHomes:      *HM.Map(IR.Reg, [] IR.Value);
+    // Addresses and address integers that only compute the target of a relative pointer.
+    TargetRegs:      *HM.Map(IR.Reg, bool);
     // The names of procedures in use.
     UsedNames:       *HM.Map(string, s64);
     // lowerRun: lower only what is reachable; Missing is the first procedure whose body is not checked.
@@ -500,6 +511,9 @@ initProcState :: (l: *Lowerer) {
     l.InlineCache     = HM.create(*Ast.Call, *HM.Map(IR.ScopeId, InlineCacheEntry), 8, TEMP);
     l.Precomputed     = HM.create(*Ast.Node, IR.Value, 8, TEMP);
     l.PrecomputedAddr = HM.create(*Ast.Node, IR.Value, 8, TEMP);
+    l.Homes           = HM.create(IR.Reg, IR.Value, 8, TEMP);
+    l.TupleHomes      = HM.create(IR.Reg, [] IR.Value, 8, TEMP);
+    l.TargetRegs      = HM.create(IR.Reg, bool, 8, TEMP);
     defers: [..] DeferEntry;
     loops: [..] Loop;
     stack: [..] *Ast.ProcLit;
@@ -966,6 +980,9 @@ lowerProc :: (l: *Lowerer, p: *IR.Proc, info: *Check.ProcInfo) {
     HM.clear(l.Scopes);
     HM.clear(l.PushCtxSlots);
     HM.clear(l.InlineCache);
+    HM.clear(l.Homes);
+    HM.clear(l.TupleHomes);
+    HM.clear(l.TargetRegs);
     l.Defers.Count       = 0;
     l.Loops.Count        = 0;
     l.InlineStack.Count  = 0;
@@ -996,6 +1013,7 @@ lowerProc :: (l: *Lowerer, p: *IR.Proc, info: *Check.ProcInfo) {
         l.Span = .{ Lo = body.Span.Hi - 1, Hi = body.Span.Hi };
         emit(l, .{ Op = ifx info.Type.Results.Count == 0 then IR.Op.Ret else IR.Op.Unreachable });
     }
+    if byRef.Count > 0  copyRelativeParams(l, info, *byRef);
     removed := newArray(p.Slots.Count, bool, TEMP);
     if byRef.Count > 0  bindByRefParams(l, byRef, removed);
     if l.InPlace.Count > 0  mergeInPlaceDecls(l, removed);
@@ -1111,6 +1129,40 @@ removeSlots :: (p: *IR.Proc, removed: [] bool) {
     }
 }
 
+// Copies the by-reference parameters with relative pointers into their slots, in new code before the
+// entry block, and removes them from params. One that the procedure only reads stays: a copy on the
+// stack can be too far from the targets for the offset type.
+copyRelativeParams :: (l: *Lowerer, info: *Check.ProcInfo, params: *[..] ByRefParam) {
+    p := l.P;
+    copies: [..] ByRefParam;
+    copies.Allocator = TEMP;
+    n: s64 = 0;
+    for bp: params.*[0..<params.*.Count] {
+        e := info.Params[bp.Index];
+        if Types.hasRelativePtr(e.Type) && (e.Changed || !slotIsLocal(l, p, bp.Slot, allowWrites = false)) {
+            checkNotInTailCall(p, bp.Slot);
+            arrayAdd(*copies, bp);
+        } else {
+            params.*[n] = bp;
+            n += 1;
+        }
+    }
+    params.*.Count = n;
+    if copies.Count == 0  return;
+    body  := addBlock(l);
+    empty := p.Blocks[cast(s64) body].Instrs;
+    p.Blocks[cast(s64) body].Instrs = p.Blocks[0].Instrs;
+    p.Blocks[0].Instrs = empty;
+    l.Block = 0;
+    l.Scope = 0;
+    l.Span  = p.Span;
+    for bp: copies {
+        t := p.Slots[cast(s64) bp.Slot].Type;
+        store(l, t, IR.valSlot(bp.Slot), load(l, t, IR.valReg(IR.param(bp.Index))));
+    }
+    br(l, body);
+}
+
 // A by-reference parameter that the procedure only reads uses the address from the caller in place of
 // its slot. When the procedure writes to the parameter or takes its address, the entry block copies
 // the value into the slot.
@@ -1137,15 +1189,7 @@ bindByRefParams :: (l: *Lowerer, params: [] ByRefParam, removed: [] bool) {
             }
             continue;
         }
-        // The checker allows a #tail call to pass only a parameter that the procedure does not change.
-        for block: p.Blocks {
-            for instr: block.Instrs {
-                if !instr.Tail  continue;
-                for arg: instr.Args {
-                    assert(!isSlot(arg, bp.Slot), "a #tail call passes a by-reference parameter that is copied");
-                }
-            }
-        }
+        checkNotInTailCall(p, bp.Slot);
         t := p.Slots[cast(s64) bp.Slot].Type;
         arrayAdd(*p.RegTypes, t);
         r := cast(IR.Reg) (p.RegTypes.Count - 1);
@@ -1167,8 +1211,21 @@ bindByRefParams :: (l: *Lowerer, params: [] ByRefParam, removed: [] bool) {
     entry.Instrs = instrs;
 }
 
+// The checker allows a #tail call to pass only a parameter that the procedure does not change.
+checkNotInTailCall :: (p: *IR.Proc, s: IR.Slot) {
+    for block: p.Blocks {
+        for instr: block.Instrs {
+            if !instr.Tail  continue;
+            for arg: instr.Args {
+                assert(!isSlot(arg, s), "a #tail call passes a by-reference parameter that is copied");
+            }
+        }
+    }
+}
+
 // True when the address of the slot s does not leave the instructions that use it: p loads from s and
 // from field and element addresses of s, and passes these addresses only as by-reference arguments.
+// The computation of the target of a relative pointer in s is a load.
 // With allowWrites, p can also store to them and pass them as by-reference result destinations.
 slotIsLocal :: (l: *Lowerer, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bool {
     derived := newArray(p.RegTypes.Count, bool, TEMP);
@@ -1178,7 +1235,8 @@ slotIsLocal :: (l: *Lowerer, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bool
         changed = false;
         for block: p.Blocks {
             for instr: block.Instrs {
-                if (instr.Op == .FieldAddr || instr.Op == .IndexAddr) && !derived[cast(s64) instr.Dst] && isAddrOf(derived, s, instr.Args[0]) {
+                isPart := instr.Op == .FieldAddr || instr.Op == .IndexAddr || (instr.Op == .PtrCast && HM.contains(l.TargetRegs, instr.Dst));
+                if isPart && !derived[cast(s64) instr.Dst] && isAddrOf(derived, s, instr.Args[0]) {
                     derived[cast(s64) instr.Dst] = true;
                     changed = true;
                 }
@@ -1191,6 +1249,8 @@ slotIsLocal :: (l: *Lowerer, p: *IR.Proc, s: IR.Slot, allowWrites: bool) -> bool
                 if !isAddrOf(derived, s, arg)  continue;
                 if instr.Op == .Load || instr.Op == .FieldAddr || instr.Op == .IndexAddr {
                     if k == 0  continue;
+                } else if instr.Op == .PtrCast || instr.Op == .PtrToInt {
+                    if HM.contains(l.TargetRegs, instr.Dst)  continue;
                 } else if instr.Op == .Store {
                     if allowWrites && k == 0  continue;
                 } else if instr.Op == .Call {
@@ -1225,17 +1285,31 @@ emit :: (l: *Lowerer, instr: IR.Instr, args: ..IR.Value) -> IR.Value {
     i.Args  = args;
     i.Span  = l.Span;
     i.Scope = l.Scope;
+    relative := usesRelativePtrs(l);
+    if relative && i.Type != null && i.Op != .FieldAddr && i.Op != .IndexAddr  i.Type = valueType(l, i.Type);
     r := IR.emit(l.P, l.Block, i);
     if r == IR.NO_REG  return IR.valNone();
+    if relative && i.Op == .MakeTuple  setTupleHomes(l, r, args);
     return IR.valReg(r);
 }
 
 load :: (l: *Lowerer, t: *Types.Type, addr: IR.Value) -> IR.Value {
-    return emit(l, .{ Op = .Load, Type = t }, addr);
+    if !usesRelativePtrs(l)  return emit(l, .{ Op = .Load, Type = t }, addr);
+    if Types.underlying(t).Kind == .RelativePtr  return loadRelPtr(l, addr, t);
+    v := emit(l, .{ Op = .Load, Type = t }, addr);
+    if Types.isRelativeAggregate(t)  HM.set(l.Homes, v.RegVal, addr);
+    return v;
 }
 
 store :: (l: *Lowerer, t: *Types.Type, addr: IR.Value, v: IR.Value) {
+    if usesRelativePtrs(l) && Types.underlying(t).Kind == .RelativePtr {
+        storeRelPtr(l, addr, v, t);
+        return;
+    }
     emit(l, .{ Op = .Store, Type = t }, addr, v);
+    if v.Kind != .Reg || HM.count(l.Homes) == 0  return;
+    home, ok := HM.get(l.Homes, v.RegVal);
+    if ok  moveRelPtrs(l, t, addr, home);
 }
 
 fieldAddr :: (l: *Lowerer, t: *Types.Type, index: s64, base: IR.Value) -> IR.Value {
@@ -1247,7 +1321,46 @@ indexAddr :: (l: *Lowerer, elem: *Types.Type, base: IR.Value, index: IR.Value) -
 }
 
 extract :: (l: *Lowerer, t: *Types.Type, index: s64, v: IR.Value) -> IR.Value {
-    return emit(l, .{ Op = .Extract, Type = t, Index = index }, v);
+    x := emit(l, .{ Op = .Extract, Type = t, Index = index }, v);
+    if v.Kind == .Reg && HM.count(l.TupleHomes) > 0 {
+        homes, ok := HM.get(l.TupleHomes, v.RegVal);
+        if ok && homes[index].Kind != .None  HM.set(l.Homes, x.RegVal, homes[index]);
+    }
+    return x;
+}
+
+// Records the homes of the elements of the tuple r.
+setTupleHomes :: (l: *Lowerer, r: IR.Reg, elems: [] IR.Value) {
+    if HM.count(l.Homes) == 0  return;
+    homes: [] IR.Value;
+    for v, i: elems {
+        if v.Kind != .Reg  continue;
+        home, ok := HM.get(l.Homes, v.RegVal);
+        if !ok  continue;
+        if homes.Count == 0  homes = newArray(elems.Count, IR.Value, TEMP);
+        homes[i] = home;
+    }
+    if homes.Count > 0  HM.set(l.TupleHomes, r, homes);
+}
+
+// True when the program has a relative pointer type.
+usesRelativePtrs :: (l: *Lowerer) -> bool #force_inline {
+    return HM.count(l.Checked.Table.RelPtrs) > 0;
+}
+
+// The register type of t, also for the elements of a tuple.
+valueType :: (l: *Lowerer, t: *Types.Type) -> *Types.Type {
+    if t.Kind != .Tuple  return Types.registerType(t);
+    changed := false;
+    for r: t.Results {
+        if Types.registerType(r) != r  changed = true;
+    }
+    if !changed  return t;
+    elems := newArray(t.Results.Count, *Types.Type, TEMP);
+    for r, i: t.Results  elems[i] = Types.registerType(r);
+    lockShared(l);
+    defer unlockShared(l);
+    return Types.tuple(*l.Checked.Table, elems);
 }
 
 br :: (l: *Lowerer, b: IR.BlockId) {
@@ -1356,7 +1469,9 @@ branchTo :: (l: *Lowerer, b: IR.BlockId) {
 slotFor :: (l: *Lowerer, e: *Check.Entity) -> IR.Slot {
     existing, ok := HM.get(l.Slots, e);
     if ok  return existing;
-    s := IR.addSlot(l.P, e.Type, e.Name);
+    // The program cannot see the offset in a relative pointer when it does not use the address of the
+    // variable, so the slot holds the absolute pointer: it reaches every target.
+    s := IR.addSlot(l.P, ifx e.AddressUsed then e.Type else Types.registerType(e.Type), e.Name);
     if e.Name.Count > 0 && e.Name != "_" {
         info := *l.P.Slots[cast(s64) s];
         info.IsVar = true;
@@ -1367,8 +1482,19 @@ slotFor :: (l: *Lowerer, e: *Check.Entity) -> IR.Slot {
     return s;
 }
 
+// A slot for a value of type t. For a relative pointer it holds the absolute pointer.
 tempSlot :: (l: *Lowerer, t: *Types.Type) -> IR.Slot {
+    return memorySlot(l, Types.registerType(t));
+}
+
+// A slot with the bytes of a value of type t, for code that gets its address.
+memorySlot :: (l: *Lowerer, t: *Types.Type) -> IR.Slot {
     return IR.addSlot(l.P, t, "");
+}
+
+// True when addr is the slot of a relative pointer that holds the absolute pointer.
+holdsPointer :: (l: *Lowerer, addr: IR.Value) -> bool {
+    return addr.Kind == .Slot && Types.underlying(l.P.Slots[cast(s64) addr.SlotVal].Type).Kind == .Pointer;
 }
 
 // The span of the next instructions. Inserted code keeps the span of its #insert.

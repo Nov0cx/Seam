@@ -1,0 +1,234 @@
+// A relative pointer keeps its target when its value moves: elements, parameters, results, struct
+// copies and dynamic arrays. A pointer into the object that moves points into the copy.
+
+#import "Core";
+
+Item :: struct { Value: s64; }
+Link :: struct { To: ~Item; }
+Blob :: struct { Inner: ~s16 Item; Outer: ~Item; A: Item; B: Item; Rest: [4] s64; }
+Table :: struct { Count: s64; Items: [12] ~Item; Nested: [2] struct { To: ~Item; Key: s32; }; }
+Choice :: union { To: ~Item; Key: s64; }
+Handle :: #type,distinct ~Item;
+
+value :: (p: ~Item) -> s64 { return p.Value; }
+pointTo :: (p: *Item) -> ~Item { return p; }
+withCount :: (p: *Item, n: s64) -> ~Item, s64 { return p, n; }
+linkValue :: (l: Link) -> s64 { return l.To.Value; }
+linkTo :: (p: *Item) -> Link { return .{ To = p }; }
+linkVariable :: (p: *Item) -> Link { l: Link; l.To = p; return l; }
+variadic :: (links: ..Link) -> s64 { return links[0].To.Value * 100 + links[1].To.Value; }
+isNull :: (p: ~Item = null) -> bool { return p == null; }
+same :: (x: $T) -> T { return x; }
+inlined :: (p: ~Item, b: Blob) -> ~Item, Blob #force_inline { return p, b; }
+expanded :: (p: ~Item, b: Blob) -> s64 #expand { q := p; c := b; return q.Value + c.Inner.Value; }
+
+makeBlob :: (outer: *Item, a: s64) -> Blob {
+    b: Blob;
+    b.Inner   = *b.A;
+    b.Outer   = outer;
+    b.A.Value = a;
+    return b;
+}
+
+twoResults :: (outer: *Item) -> Blob, Link { return makeBlob(outer, 3), .{ To = outer }; }
+
+// The procedure changes its copy, not the value of the caller.
+changeInner :: (b: Blob) -> s64 {
+    b.Inner.Value = 99;
+    return b.A.Value;
+}
+
+readOuter :: (b: Blob) -> s64 { return b.Outer.Value; }
+passOn :: (b: Blob) -> s64 { return readOuter(b) + b.Inner.Value; }
+
+tryPoint :: (p: *Item, ok: bool) -> ~Item, bool { return p, ok; }
+propagate :: (p: *Item, ok: bool) -> ~Item, bool {
+    q := tryPoint(p, ok) or_return;
+    return q, true;
+}
+
+countDown :: (p: ~Item, n: s64) -> s64 {
+    if n == 0  return p.Value;
+    return #tail countDown(p, n - 1);
+}
+tailLink :: (l: *Link, unused: s64) -> s64 { _ = unused; return #tail linkCount(l.*, 1); }
+linkCount :: (l: Link, n: s64) -> s64 { return l.To.Value + n; }
+
+swapPointers :: (a: *~Item, b: *~Item) { a.*, b.* = b.*, a.*; }
+
+showBlob :: (name: string, b: Blob) {
+    print("%: % % % %\n", name, b.Inner.Value, b.Outer.Value, b.Inner == *b.A, b.A.Value);
+}
+
+scalars :: () {
+    x: Item = .{ 7 };
+    y: Item = .{ 8 };
+    items := [3] ~Item.[ *x, *y, null ];
+    for p: items    if p != null  print("% ", p.Value);
+    for < p: items  if p != null  print("% ", p.Value);
+    for * p: items  if p.* != null  print("% ", p.*.Value);
+    print("\n");
+
+    p: ~Item = *x;
+    q := pointTo(*y);
+    print("% % % %\n", value(p), value(*y), value(items[1]), q.Value);
+    r, n := withCount(*x, 4);
+    print("% %\n", r.Value, n);
+    r, n = withCount(*y, 5);
+    print("% %\n", r.Value, n);
+    a, aOK := propagate(*x, true);
+    b, bOK := propagate(*x, false);
+    print("% % % %\n", a.Value, aOK, b == null, bOK);
+    c := tryPoint(*y, false) or_else p;
+    d := ifx n == 5 then q else p;
+    k := 2;
+    e := ifx k == { case 1; p; case; pointTo(*y); };
+    print("% % %\n", c.Value, d.Value, e.Value);
+    print("% % % %\n", isNull(), isNull(p), value(same(p)), countDown(p, 3));
+
+    // The address of a relative pointer.
+    offset := cast(s64) p;
+    print("%\n", offset == cast(s64) *x - cast(s64) *p);
+    swapPointers(*p, *q);
+    print("% %\n", p.Value, q.Value);
+    f := value;
+    h := cast(Handle) *x;
+    g := h;
+    any: Any = p;
+    print("% % %\n", f(p), (cast(*Item) g).Value, (cast(*~Item) any.ValuePointer).*.Value);
+    moved := move(p);
+    print("% %\n", moved.Value, p == null);
+}
+
+aggregates :: () {
+    x: Item = .{ 7 };
+    y: Item = .{ 8 };
+    l := Link.{ To = *x };
+    l2 := l;
+    l3 := linkTo(*y);
+    l4 := linkVariable(*y);
+    print("% % % %\n", l2.To.Value, l3.To.Value, l4.To.Value, linkValue(linkTo(*x)));
+    print("% % % %\n", linkValue(l), linkValue(.{ To = *y }), variadic(l, l3), tailLink(*l, 0));
+    l, l3 = l3, l;
+    print("% %\n", l.To.Value, l3.To.Value);
+
+    b := makeBlob(*x, 1);
+    showBlob("result", b);
+    c := b;
+    c.A.Value = 2;
+    showBlob("copy", c);
+    showBlob("original", b);
+    print("% % %\n", changeInner(b), b.A.Value, passOn(b));
+    d, e := twoResults(*y);
+    showBlob("results", d);
+    print("%\n", e.To.Value);
+    d, e = twoResults(*x);
+    showBlob("results", d);
+    p, i := inlined(*y, b);
+    showBlob("inlined", i);
+    print("% %\n", p.Value, expanded(*y, c));
+    print("%\n", same(b).A.Value);
+
+    // A pointer from one element to the next points into the copy of the array.
+    pair := [2] Blob.[ b, c ];
+    pair[0].Outer = *pair[1].A;
+    copy := pair;
+    pair[1].A.Value = 50;
+    one := pair[0];
+    print("% % %\n", copy[0].Outer.Value, pair[0].Outer.Value, one.Outer.Value);
+    showBlob("element", copy[1]);
+
+    t: Table;
+    for * item, index: t.Items  item.* = ifx index % 2 == 0 then *x else *y;
+    t.Nested[1].To = *y;
+    u := t;
+    t = .{};
+    sum := 0;
+    for item: u.Items  sum += item.Value;
+    print("% % %\n", sum, u.Nested[0].To == null, u.Nested[1].To.Value);
+
+    choice: Choice;
+    choice.To = *x;
+    print("%\n", choice.To.Value);
+}
+
+dynamicArrays :: () {
+    items := newArray(40, Item);
+    pointers: [..] ~Item;
+    links: [..] Link;
+    blobs: [..] Blob;
+    for * item, i: items {
+        item.Value = i;
+        arrayAdd(*pointers, item);
+        arrayAdd(*links, .{ To = item });
+        arrayAdd(*blobs, makeBlob(null, i));
+    }
+    arrayReserve(*pointers, 1000);
+    arrayAdd(*pointers, pointers[3]);
+    arrayAdd(*blobs, blobs[3]);
+    sum := 0;
+    for p: pointers  sum += p.Value;
+    print("%\n", sum);
+    sum = 0;
+    for * l: links  sum += linkValue(l.*);
+    print("%\n", sum);
+    sum = 0;
+    for b: blobs  sum += b.Inner.Value;
+    print("% %\n", sum, blobs[40].Inner == *blobs[40].A);
+    last := arrayPop(*pointers);
+    blob := arrayPop(*blobs);
+    print("% %\n", last.Value, blob.Inner == *blob.A);
+    arrayFree(*pointers);
+    arrayFree(*links);
+    arrayFree(*blobs);
+    free(items.Data, items.Count * sizeOf(Item));
+}
+
+NULL_RESULT :: #run pointTo(null);
+
+check :: () {
+    scalars();
+    aggregates();
+    dynamicArrays();
+    print("%\n", NULL_RESULT == null);
+}
+
+#run check();
+
+main :: () { check(); }
+
+/* expected
+7 8 8 7 7 8 
+7 8 8 8
+7 4
+8 5
+7 true true false
+7 8 8
+true false 7 7
+true
+8 7
+8 7 8
+8 true
+7 8 8 7
+7 8 708 8
+8 7
+result: 1 7 true 1
+copy: 2 7 true 2
+original: 1 7 true 1
+99 1 8
+results: 3 8 true 3
+8
+results: 3 7 true 3
+inlined: 1 7 true 1
+8 10
+1
+2 50 50
+element: 2 7 true 2
+90 true 8
+7
+783
+780
+783 true
+3 true
+true
+*/

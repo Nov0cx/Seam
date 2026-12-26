@@ -507,7 +507,7 @@ makeProc :: (m: *Module, name: string, type: *Types.Type) -> *Proc, ProcRef {
     p.ShuffleMasks.Allocator = m.Alloc;
 
     for t: type.Params {
-        arrayAdd(*p.RegTypes, t);
+        arrayAdd(*p.RegTypes, Types.registerType(t));
     }
     if hasContextParam(m, type) {
         arrayAdd(*p.RegTypes, m.ContextPtr);
@@ -623,10 +623,16 @@ MAX_BY_VALUE_SIZE :: 16;
 MAX_RESULT_INT_PARTS :: 2;
 MAX_RESULT_SSE_PARTS :: 2;
 
+// True when a parameter or result of type t is in memory: a large value, or an aggregate with relative
+// pointers, which are offsets from their own addresses.
+isByRefType :: (t: *Types.Type) -> bool {
+    return t.Size > MAX_BY_VALUE_SIZE || Types.isRelativeAggregate(t);
+}
+
 // True when parameter i of procedures of type t is passed by reference.
 paramByRef :: (t: *Types.Type, i: s64) -> bool {
     pt := Types.underlying(t);
-    return !pt.CCall && pt.Params[i].Size > MAX_BY_VALUE_SIZE;
+    return !pt.CCall && isByRefType(pt.Params[i]);
 }
 
 // True when result i of procedures of type t is returned by reference.
@@ -636,9 +642,9 @@ resultByRef :: (t: *Types.Type, i: s64) -> bool {
     freeInt: s64 = MAX_RESULT_INT_PARTS;
     freeSse: s64 = MAX_RESULT_SSE_PARTS;
     for r, k: pt.Results {
-        byRef := r.Size > MAX_BY_VALUE_SIZE;
+        byRef := isByRefType(r);
         if !byRef {
-            nInt, nSse := Types.partCounts(Types.partsOf(r));
+            nInt, nSse := Types.partCounts(Types.partsOf(Types.registerType(r)));
             if nInt <= freeInt && nSse <= freeSse {
                 freeInt -= nInt;
                 freeSse -= nSse;
@@ -697,11 +703,11 @@ computeAbiSignature :: (t: *Types.Type, allocator := context.Allocator) -> AbiSi
         if paramByRef(t, i) {
             arrayAdd(*sig.Params, AbiValue.{ .Ptr, 64 });
         } else {
-            appendAbiValues(*sig.Params, p);
+            appendAbiValues(*sig.Params, Types.registerType(p));
         }
     }
     for r, i: pt.Results {
-        if !resultByRef(t, i)  appendAbiValues(*sig.Results, r);
+        if !resultByRef(t, i)  appendAbiValues(*sig.Results, Types.registerType(r));
     }
     return sig;
 }
@@ -715,13 +721,14 @@ byRefResultCount :: (t: *Types.Type) -> s64 {
     return n;
 }
 
-// The results of procedures of type t that Ret and Call hold: the results not returned by reference.
+// The register types of the results of procedures of type t that Ret and Call hold: the results not
+// returned by reference.
 valueResults :: (t: *Types.Type, allocator := TEMP) -> [] *Types.Type {
     pt := Types.underlying(t);
     res: [..] *Types.Type;
     res.Allocator = allocator;
     for rt, i: pt.Results {
-        if !resultByRef(t, i)  arrayAdd(*res, rt);
+        if !resultByRef(t, i)  arrayAdd(*res, Types.registerType(rt));
     }
     return res;
 }
@@ -816,8 +823,6 @@ appendAbiValues :: (list: *[..] AbiValue, t: *Types.Type) {
         arrayAdd(list, AbiValue.{ .Int, u.Size * 8 });
     } else if u.Kind == .Enum {
         arrayAdd(list, AbiValue.{ .Int, u.Elem.Size * 8 });
-    } else if u.Kind == .RelativePtr {
-        arrayAdd(list, AbiValue.{ .Int, u.OffsetType.Size * 8 });
     } else if u.Kind == .Float {
         arrayAdd(list, AbiValue.{ .Float, u.Size * 8 });
     } else if u.Kind == .Pointer || u.Kind == .Proc {

@@ -91,10 +91,6 @@ lowerExpr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
     to, hasConv := HM.get(l.Checked.Converts, n);
     if hasConv {
         from := typeOf(l, n);
-        if Types.underlying(from).Kind == .RelativePtr && Types.underlying(to).Kind == .Pointer {
-            abs := resolveRelPtrNode(l, n, from);
-            return convertValue(l, abs, ptrTo(l, Types.underlying(from).Elem), to);
-        }
         if isArrayToSlice(from, to) && hasAddress(l, n) {
             return arraySlice(l, lowerAddr(l, n), Types.underlying(from).Len, to);
         }
@@ -104,36 +100,34 @@ lowerExpr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
     return lowerValue(l, n);
 }
 
-// An expression as an absolute pointer to store into a relative pointer of type rpType.
-lowerPtrForRel :: (l: *Lowerer, n: *Ast.Node, rpType: *Types.Type) -> IR.Value {
-    saved := l.Span;
-    l.Span = n.Span;
-    defer l.Span = saved;
-
-    value, isValue := HM.get(l.Checked.Values, n);
-    if isValue  return constValue(l, value, rpType);
-    if n.Kind == .Paren  return lowerPtrForRel(l, (cast(*Ast.Paren) n).Expr, rpType);
-    if n.Kind == .Ifx && (cast(*Ast.Ifx) n).IsStatic  return lowerPtrForRel(l, chosenExpr(l, cast(*Ast.Ifx) n), rpType);
-    from := typeOf(l, n);
-    if Types.underlying(from).Kind == .RelativePtr  return resolveRelPtrNode(l, n, from);
-    // A raw pointer expression, without the implicit *T -> ~T conversion.
-    return lowerValue(l, n);
+// The offset in the relative pointer at addr, as an integer of its offset type.
+loadOffset :: (l: *Lowerer, addr: IR.Value, rpType: *Types.Type) -> IR.Value {
+    offT := Types.underlying(rpType).OffsetType;
+    at   := emit(l, .{ Op = .PtrCast, Type = ptrTo(l, offT) }, addr);
+    HM.set(l.TargetRegs, at.RegVal, true);
+    return load(l, offT, at);
 }
 
-// The absolute *T pointer of a relative pointer node in memory.
-resolveRelPtrNode :: (l: *Lowerer, n: *Ast.Node, rpType: *Types.Type) -> IR.Value {
-    if isConst(l, n)  return intConst(0);
-    addr := lowerAddr(l, n);
-    return resolveRelPtrAddr(l, addr, rpType);
+// The address that an offset starts at, as an integer of type t.
+offsetBase :: (l: *Lowerer, addr: IR.Value, t: *Types.Type) -> IR.Value {
+    base := emit(l, .{ Op = .PtrToInt, Type = t }, addr);
+    HM.set(l.TargetRegs, base.RegVal, true);
+    return base;
+}
+
+storeOffset :: (l: *Lowerer, addr: IR.Value, offset: IR.Value, rpType: *Types.Type) {
+    offT := Types.underlying(rpType).OffsetType;
+    store(l, offT, emit(l, .{ Op = .PtrCast, Type = ptrTo(l, offT) }, addr), offset);
 }
 
 // The absolute *T pointer of the relative pointer at addr.
-resolveRelPtrAddr :: (l: *Lowerer, addr: IR.Value, rpType: *Types.Type) -> IR.Value {
+loadRelPtr :: (l: *Lowerer, addr: IR.Value, rpType: *Types.Type) -> IR.Value {
     rpu     := Types.underlying(rpType);
     offT    := rpu.OffsetType;
-    ptrT    := ptrTo(l, rpu.Elem);
-    rawOff  := load(l, rpType, addr);
-    isZero  := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = rpType }, rawOff, intConst(0));
+    ptrT    := rpu.PointerType;
+    if holdsPointer(l, addr)  return load(l, ptrT, addr);
+    rawOff  := loadOffset(l, addr, rpType);
+    isZero  := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = offT }, rawOff, intConst(0));
     resSlot := IR.valSlot(tempSlot(l, ptrT));
     nullB   := addBlock(l);
     validB  := addBlock(l);
@@ -143,7 +137,7 @@ resolveRelPtrAddr :: (l: *Lowerer, addr: IR.Value, rpType: *Types.Type) -> IR.Va
     store(l, ptrT, resSlot, intConst(0));
     br(l, doneB);
     l.Block = validB;
-    baseI := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, addr);
+    baseI := offsetBase(l, addr, Types.tS64);
     off64 := rawOff;
     if offT.Size < 8  off64 = emit(l, .{ Op = .Sext, Type = Types.tS64 }, rawOff);
     absI   := emit(l, .{ Op = .Add, Type = Types.tS64 }, baseI, off64);
@@ -158,9 +152,13 @@ resolveRelPtrAddr :: (l: *Lowerer, addr: IR.Value, rpType: *Types.Type) -> IR.Va
 storeRelPtr :: (l: *Lowerer, dstAddr: IR.Value, ptrVal: IR.Value, rpType: *Types.Type) {
     rpu  := Types.underlying(rpType);
     offT := rpu.OffsetType;
-    ptrT := ptrTo(l, rpu.Elem);
+    ptrT := rpu.PointerType;
+    if holdsPointer(l, dstAddr) {
+        store(l, ptrT, dstAddr, ptrVal);
+        return;
+    }
     if (ptrVal.Kind == .ConstInt && Types.s128IsZero(ptrVal.IntVal)) || ptrVal.Kind == .Zero {
-        store(l, rpType, dstAddr, intConst(0));
+        storeOffset(l, dstAddr, intConst(0), rpType);
         return;
     }
     isNull := emit(l, .{ Op = .Cmp, Cmp = .Eq, Type = ptrT }, ptrVal, intConst(0));
@@ -169,26 +167,98 @@ storeRelPtr :: (l: *Lowerer, dstAddr: IR.Value, ptrVal: IR.Value, rpType: *Types
     doneB  := addBlock(l);
     brIf(l, isNull, nullB, validB);
     l.Block = nullB;
-    store(l, rpType, dstAddr, intConst(0));
+    storeOffset(l, dstAddr, intConst(0), rpType);
     br(l, doneB);
     l.Block = validB;
     targetI := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, ptrVal);
     baseI   := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, dstAddr);
     diff    := emit(l, .{ Op = .Sub, Type = Types.tS64 }, targetI, baseI);
     stored  := diff;
-    if offT.Size < 8  stored = emit(l, .{ Op = .Trunc, Type = rpType }, diff);
-    store(l, rpType, dstAddr, stored);
+    if offT.Size < 8  stored = emit(l, .{ Op = .Trunc, Type = offT }, diff);
+    storeOffset(l, dstAddr, stored, rpType);
     br(l, doneB);
     l.Block = doneB;
 }
 
-// Lowers rhs into dstAddr. Compound literals and relative pointers are built in place.
-lowerStoreTo :: (l: *Lowerer, dstAddr: IR.Value, rhs: *Ast.Node, dstType: *Types.Type) {
-    if Types.underlying(dstType).Kind == .RelativePtr {
-        ptr := lowerPtrForRel(l, rhs, dstType);
-        storeRelPtr(l, dstAddr, ptr, dstType);
-        return;
+// A copy of an object with relative pointers. All addresses are integers of type u64.
+RelMove :: struct {
+    To:    IR.Value; // the address of the copy
+    Size:  IR.Value; // of the object
+    Delta: IR.Value; // the address of the original minus To
+}
+
+relMove :: (l: *Lowerer, to: IR.Value, from: IR.Value, size: IR.Value) -> RelMove {
+    m: RelMove;
+    m.To    = emit(l, .{ Op = .PtrToInt, Type = Types.tU64 }, to);
+    m.Size  = size;
+    fromI  := offsetBase(l, from, Types.tU64);
+    m.Delta = emit(l, .{ Op = .Sub, Type = Types.tU64 }, fromI, m.To);
+    return m;
+}
+
+// Corrects the relative pointers of the aggregate of type t at addr, whose bytes come from home.
+moveRelPtrs :: (l: *Lowerer, t: *Types.Type, addr: IR.Value, home: IR.Value) {
+    if addr.Kind == home.Kind && addr.Kind == .Slot && addr.SlotVal == home.SlotVal  return;
+    if addr.Kind == home.Kind && addr.Kind == .Reg && addr.RegVal == home.RegVal     return;
+    fixRelPtrs(l, t, addr, relMove(l, addr, home, IR.valS64(t.Size)));
+}
+
+// Corrects the relative pointers in the part of type t at addr of the copy m. A pointer into the
+// object points into the copy and keeps its offset. The others keep their target. The active member
+// of a union is not known, so the bytes of a union do not change.
+fixRelPtrs :: (l: *Lowerer, t: *Types.Type, addr: IR.Value, m: RelMove) {
+    tu := Types.underlying(t);
+    if tu.Kind == {
+        case .RelativePtr;
+            offT := tu.OffsetType;
+            raw  := loadOffset(l, addr, t);
+            setB  := addBlock(l);
+            moveB := addBlock(l);
+            doneB := addBlock(l);
+            brIf(l, emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = offT }, raw, intConst(0)), setB, doneB);
+            l.Block = setB;
+            off := raw;
+            if offT.Size < 8  off = emit(l, .{ Op = .Sext, Type = Types.tS64 }, raw);
+            at      := emit(l, .{ Op = .PtrToInt, Type = Types.tU64 }, addr);
+            target  := emit(l, .{ Op = .Add, Type = Types.tU64 }, at, off);
+            inside  := emit(l, .{ Op = .Sub, Type = Types.tU64 }, target, m.To);
+            outside := emit(l, .{ Op = .Cmp, Cmp = .GeU, Type = Types.tU64 }, inside, m.Size);
+            brIf(l, outside, moveB, doneB);
+            l.Block = moveB;
+            moved := emit(l, .{ Op = .Add, Type = Types.tU64 }, off, m.Delta);
+            if offT.Size < 8  moved = emit(l, .{ Op = .Trunc, Type = offT }, moved);
+            storeOffset(l, addr, moved, t);
+            br(l, doneB);
+            l.Block = doneB;
+        case .Struct;
+            for f, i: tu.Fields {
+                if Types.hasRelativePtr(f.Type)  fixRelPtrs(l, f.Type, fieldAddr(l, f.Type, i, addr), m);
+            }
+        case .Array;
+            fixRelElems(l, tu.Elem, addr, intConst(tu.Len), m);
     }
+}
+
+// fixRelPtrs for count elements at data.
+fixRelElems :: (l: *Lowerer, elem: *Types.Type, data: IR.Value, count: IR.Value, m: RelMove) {
+    idxSlot := IR.valSlot(tempSlot(l, Types.tS64));
+    store(l, Types.tS64, idxSlot, intConst(0));
+    condB := addBlock(l);
+    bodyB := addBlock(l);
+    exitB := addBlock(l);
+    br(l, condB);
+    l.Block = condB;
+    i := load(l, Types.tS64, idxSlot);
+    brIf(l, emit(l, .{ Op = .Cmp, Cmp = .LtS, Type = Types.tS64 }, i, count), bodyB, exitB);
+    l.Block = bodyB;
+    fixRelPtrs(l, elem, indexAddr(l, elem, data, i), m);
+    store(l, Types.tS64, idxSlot, emit(l, .{ Op = .Add, Type = Types.tS64 }, i, intConst(1)));
+    br(l, condB);
+    l.Block = exitB;
+}
+
+// Lowers rhs into dstAddr. Compound literals are built in place.
+lowerStoreTo :: (l: *Lowerer, dstAddr: IR.Value, rhs: *Ast.Node, dstType: *Types.Type) {
     if rhs.Kind == .CompoundLit && !HM.contains(l.Checked.Converts, rhs) {
         lowerCompoundInto(l, dstAddr, cast(*Ast.CompoundLit) rhs, dstType);
         return;
@@ -262,13 +332,8 @@ lowerValue :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
             run := Check.runDataOf(l.Checked, n);
             if run != null  return load(l, t, IR.valGlobal(runDataGlobal(l, run.Data)));
         case .Cast;
-            v    := cast(*Ast.Cast) n;
-            from := finalType(l, v.Expr);
-            if Types.underlying(from).Kind == .RelativePtr && Types.underlying(t).Kind == .Pointer {
-                abs := resolveRelPtrNode(l, v.Expr, from);
-                return convertValue(l, abs, ptrTo(l, Types.underlying(from).Elem), t);
-            }
-            return convertValue(l, lowerExpr(l, v.Expr), from, t);
+            v := cast(*Ast.Cast) n;
+            return lowerCast(l, v.Expr, t);
         case .Ifx;
             return lowerIfx(l, cast(*Ast.Ifx) n, t);
         case .CompoundLit;
@@ -294,6 +359,16 @@ lowerValue :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
     }
     assert(false, "lower: expression outside of the checked subset: % at %", n.Kind, n.Span.Lo);
     return IR.valNone();
+}
+
+// cast(T) n and xx n. A relative pointer in memory gives its offset to an integer type.
+lowerCast :: (l: *Lowerer, n: *Ast.Node, t: *Types.Type) -> IR.Value {
+    from := finalType(l, n);
+    fu   := Types.underlying(from);
+    if fu.Kind == .RelativePtr && Types.underlying(t).Kind == .Int && !isConst(l, n) {
+        return convertValue(l, loadOffset(l, lowerAddr(l, n), from), fu.OffsetType, t);
+    }
+    return convertValue(l, lowerExpr(l, n), from, t);
 }
 
 lowerIfx :: (l: *Lowerer, v: *Ast.Ifx, t: *Types.Type) -> IR.Value {
@@ -540,10 +615,7 @@ lowerAddr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
             run := Check.runDataOf(l.Checked, n);
             if run != null  return IR.valGlobal(runDataGlobal(l, run.Data));
         case .Deref;
-            v  := cast(*Ast.Deref) n;
-            et := typeOf(l, v.Expr);
-            if Types.underlying(et).Kind == .RelativePtr  return resolveRelPtrNode(l, v.Expr, et);
-            return lowerExpr(l, v.Expr);
+            return lowerExpr(l, (cast(*Ast.Deref) n).Expr);
         case .Selector;
             v := cast(*Ast.Selector) n;
             e, isMod := moduleSelector(l, v);
@@ -553,10 +625,8 @@ lowerAddr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
                 return fieldAddr(l, typeOf(l, n), stringField(v), addrOfOperand(l, v.Expr));
             }
             addr: IR.Value;
-            if base.Kind == .Pointer {
+            if base.Kind == .Pointer || base.Kind == .RelativePtr {
                 addr = lowerExpr(l, v.Expr);
-            } else if base.Kind == .RelativePtr {
-                addr = resolveRelPtrNode(l, v.Expr, typeOf(l, v.Expr));
             } else {
                 addr = addrOfOperand(l, v.Expr);
             }
@@ -662,14 +732,11 @@ lowerUnary :: (l: *Lowerer, v: *Ast.Unary, t: *Types.Type) -> IR.Value {
     if isOp  return lowerCall(l, oc.Call, t);
     if v.Op == {
         case .Star;
-            return lowerAddr(l, v.Expr);
+            addr := lowerAddr(l, v.Expr);
+            assert(Types.underlying(typeOf(l, v.Expr)).Kind != .RelativePtr || !holdsPointer(l, addr), "lower: the address of a relative pointer in an absolute slot");
+            return addr;
         case .Xx;
-            from := finalType(l, v.Expr);
-            if Types.underlying(from).Kind == .RelativePtr && Types.underlying(t).Kind == .Pointer {
-                abs := resolveRelPtrNode(l, v.Expr, from);
-                return convertValue(l, abs, ptrTo(l, Types.underlying(from).Elem), t);
-            }
-            return convertValue(l, lowerExpr(l, v.Expr), from, t);
+            return lowerCast(l, v.Expr, t);
         case .Minus;
             return emit(l, .{ Op = .Neg, Type = t }, lowerExpr(l, v.Expr));
         case .Bang, .Tilde;
@@ -713,24 +780,12 @@ lowerBinary :: (l: *Lowerer, v: *Ast.Binary, t: *Types.Type) -> IR.Value {
     }
     if v.Op == .EqEq || v.Op == .NotEq || v.Op == .Lt || v.Op == .LtEq || v.Op == .Gt || v.Op == .GtEq {
         if Types.isSimd(t)  return lowerSimdBinary(l, v, t);
-        ot  := finalType(l, v.Left);
-        otu := Types.underlying(ot);
-        if otu.Kind == .RelativePtr && !isConst(l, v.Left) && !isConst(l, v.Right) {
-            ptrT := ptrTo(l, otu.Elem);
-            lx   := resolveRelPtrNode(l, v.Left, ot);
-            ry   := resolveRelPtrNode(l, v.Right, finalType(l, v.Right));
-            return emit(l, .{ Op = .Cmp, Cmp = cmpKind(ptrT, v.Op), Type = ptrT }, lx, ry);
-        }
+        ot := Types.registerType(finalType(l, v.Left));
         if Types.isSimd(t)  return lowerSimdBinary(l, v, t);
 
     x := lowerExpr(l, v.Left);
         y := lowerExpr(l, v.Right);
         return emit(l, .{ Op = .Cmp, Cmp = cmpKind(ot, v.Op), Type = ot }, x, y);
-    }
-    if (v.Op == .Plus || v.Op == .Minus) && Types.underlying(typeOf(l, v.Left)).Kind == .RelativePtr {
-        lx := resolveRelPtrNode(l, v.Left, typeOf(l, v.Left));
-        y  := lowerExpr(l, v.Right);
-        return pointerAdd(l, lx, t, y, finalType(l, v.Right), v.Op == .Minus);
     }
 
     if Types.isSimd(t)  return lowerSimdBinary(l, v, t);
@@ -865,18 +920,12 @@ convertValue :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -
         store(l, Types.tS64, ca, count);
         return load(l, to, s);
     }
-    f := fu;
-    if fu.Kind == .Enum {
-        f = fu.Elem;
-    } else if fu.Kind == .RelativePtr {
-        f = fu.OffsetType;
-    }
-    t := tu;
-    if tu.Kind == .Enum {
-        t = tu.Elem;
-    } else if tu.Kind == .RelativePtr {
-        t = tu.OffsetType;
-    }
+    // The value of a relative pointer is the pointer to its target.
+    f := Types.registerType(fu);
+    t := Types.registerType(tu);
+    if f == t  return v;
+    if fu.Kind == .Enum  f = fu.Elem;
+    if tu.Kind == .Enum  t = tu.Elem;
     op: IR.Op;
     if f.Kind == .Int && t.Kind == .Bool {
         return emit(l, .{ Op = .Cmp, Cmp = .Ne, Type = from }, v, intConst(0));

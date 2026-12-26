@@ -142,6 +142,7 @@ Type :: struct {
     SymbolName:    string;             // stable mangled name for IR and LLVM (polymorphic instances)
     Elem:          *Type;              // Pointer, RelativePtr, Array, Slice, DynamicArray; backing type of Enum; base of Distinct
     OffsetType:    *Type;              // RelativePtr: signed integer offset type (default s32)
+    PointerType:   *Type;              // RelativePtr: *Elem, the type of the value in a register
     Len:           s64;                // Array
     Fields:        [] Field;           // Struct, Union
     Members:       [] EnumMember;      // Enum
@@ -374,6 +375,7 @@ pointerTo :: (t: *Table, elem: *Type) -> *Type {
 }
 
 relativePointerTo :: (t: *Table, elem: *Type, offsetType: *Type) -> *Type {
+    pointer := pointerTo(t, elem);
     lockTable(t);
     defer unlockTable(t);
     byOffset, hasElem := HM.get(t.RelPtrs, elem);
@@ -385,13 +387,14 @@ relativePointerTo :: (t: *Table, elem: *Type, offsetType: *Type) -> *Type {
         HM.set(t.RelPtrs, elem, byOffset);
     }
     p := newType(t, .{
-        Kind       = .RelativePtr,
-        Elem       = elem,
-        OffsetType = offsetType,
-        Size       = offsetType.Size,
-        Align      = offsetType.Align,
-        Signed     = offsetType.Signed,
-        Complete   = true,
+        Kind        = .RelativePtr,
+        Elem        = elem,
+        OffsetType  = offsetType,
+        PointerType = pointer,
+        Size        = offsetType.Size,
+        Align       = offsetType.Align,
+        Signed      = offsetType.Signed,
+        Complete    = true,
     });
     HM.set(byOffset, offsetType, p);
     return p;
@@ -664,6 +667,20 @@ isRecord :: (t: *Type) -> bool {
 isEnumFlags :: (t: *Type) -> bool {
     u := underlying(t);
     return u != null && u.Kind == .Enum && u.IsFlags;
+}
+
+// The type of a value of type t in a register: a relative pointer has a meaning only at its address in
+// memory, so a register holds the *T that it points to.
+registerType :: (t: *Type) -> *Type {
+    u := underlying(t);
+    return ifx u != null && u.Kind == .RelativePtr then u.PointerType else t;
+}
+
+// True when t is an aggregate that contains a relative pointer.
+isRelativeAggregate :: (t: *Type) -> bool {
+    u := underlying(t);
+    if u == null || (u.Kind != .Struct && u.Kind != .Union && u.Kind != .Array)  return false;
+    return hasRelativePtr(u);
 }
 
 // True when t is a relative pointer or an aggregate containing one.

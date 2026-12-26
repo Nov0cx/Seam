@@ -104,8 +104,8 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - Each instruction has a source location for line info.
 - Types are Seam types. Signed and unsigned operations are separate instructions where the result is different (`div`, `rem`, `shr`, compares, int to float).
 - `zero` is the zero value of every type, also of structs and arrays.
-- A parameter larger than 16 bytes of a procedure that is not `#c_call` is by reference: the caller passes the address of the value, and the parameter register is that address. The procedure only reads through it. When the body writes to the parameter or takes its address, the entry block copies the value into the slot of the parameter.
-- A result of a procedure that is not `#c_call` is by reference when it is larger than 16 bytes or its parts do not fit in the free result registers (see "Seam ABI"): the caller passes the address of the destination as a hidden parameter after the context, and the procedure writes the result through it. `ret` and the result of `call` hold only the other results. The destination is the variable of `x := f()`, a field of a compound literal, or the destination of the caller for `return f()`. Other uses get a temporary.
+- A parameter of a procedure that is not `#c_call` is by reference when it is larger than 16 bytes or is an aggregate that contains relative pointers: the caller passes the address of the value, and the parameter register is that address. The procedure only reads through it. When the body writes to the parameter or takes its address, the entry block copies the value into the slot of the parameter.
+- A result of a procedure that is not `#c_call` is by reference when it is larger than 16 bytes, is an aggregate that contains relative pointers, or its parts do not fit in the free result registers (see "Seam ABI"): the caller passes the address of the destination as a hidden parameter after the context, and the procedure writes the result through it. `ret` and the result of `call` hold only the other results. The destination is the variable of `x := f()`, a field of a compound literal, or the destination of the caller for `return f()`. Other uses get a temporary.
 - A declaration `x := f()` or `x := T.{...}` builds the value in the slot of `x` only when the procedure does not take the address of `x`: it only loads and stores `x` and its fields and elements, and passes their addresses only as by-reference arguments or result destinations. Else the value is built in a temporary and copied to `x`, because a pointer from an earlier loop iteration can read the slot while the value is built. A value that contains relative pointers is always built in the slot of `x`.
 - A procedure that is not `#c_call` has a hidden last parameter: a pointer to the current `Context`. A call to such a procedure passes the context pointer as its last argument. The module holds the default context as a global; the entry point copies it and passes the copy to `main`.
 
@@ -183,23 +183,23 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 | Rule | Detail |
 | --- | --- |
 | Class | A part that holds only `f32` and `f64` bytes (of any struct field, array element or union member) is SSE. Every other part is INTEGER. Padding bytes do not change the class |
-| Scalars | Integers, `bool`, enums and pointers are one INTEGER part. `f32` and `f64` are one SSE part. `string`, slices and `Any` are two INTEGER parts |
+| Scalars | Integers, `bool`, enums and pointers are one INTEGER part. A `~T` is passed as the pointer to its target. `f32` and `f64` are one SSE part. `string`, slices and `Any` are two INTEGER parts |
 | SIMD vectors | A `#simd [N] T` vector up to the widest vector register enabled by the baseline target (`XMM` for 128-bit, `YMM` for 256-bit with AVX, `ZMM` for 512-bit with AVX-512) is passed and returned in vector registers when the target calling convention supports it; wider vectors use the large-value rule (read-only pointer parameter, hidden destination pointer result). Procedures with `#target_features` keep the baseline ABI of the build so baseline callers can call them without an ABI mismatch |
 | Size 0 | A zero-size value has no parts and uses no register and no stack |
 | Upper bits | In a register or a stack slot, the bits above the size of the part are undefined. The callee does not read them |
-| Large values | A value larger than 16 bytes is not split. It is passed as a pointer (one INTEGER part) |
+| Large values | A value larger than 16 bytes, or an aggregate that contains relative pointers, is not split. It is passed as a pointer (one INTEGER part) |
 
 **Parameters.**
 
 - Parameters are assigned from left to right, one part at a time. A part goes into the next free register of its class. When no register of its class is free, the part goes on the stack. A value can have one part in a register and one part on the stack.
 - Each stack part uses one 8-byte slot. Stack slots are in parameter order, from the lowest address.
-- A parameter larger than 16 bytes is passed as a read-only pointer to the value of the caller. The callee copies the value only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee. The caller takes the address when it evaluates the argument, not when it makes the call: in `f(x, g())`, a change that `g` makes to `x` is visible to `f`. An inlined call (`#force_inline`) is the exception: the parameter is a copy of the argument, so a change through another pointer during the call is not visible.
+- A large value (see "Parts") is passed as a read-only pointer to the value of the caller. The callee copies the value only when it writes to the parameter or takes its address. A change to the value through another pointer during the call is visible to the callee. The caller takes the address when it evaluates the argument, not when it makes the call: in `f(x, g())`, a change that `g` makes to `x` is visible to `f`. An inlined call (`#force_inline`) is the exception: the parameter is a copy of the argument, so a change through another pointer during the call is not visible.
 - `..T` parameters are a slice: two INTEGER parts.
 
 **Results.**
 
 - A procedure can return two INTEGER parts (RAX, then RDX) and two SSE parts (XMM0, then XMM1). The parts of the results are assigned from left to right.
-- A result that is larger than 16 bytes, or whose parts do not fit in the free result registers, is written through a hidden pointer to its destination: the variable of `x := f()`, or the result destination of the caller for `return f()`. There is no temporary copy. When the destination can be read during the call, the caller passes a temporary: for an assignment to an existing variable, and for `x := f()` when the procedure takes the address of `x` (see "Seam IR").
+- A result that is a large value, or whose parts do not fit in the free result registers, is written through a hidden pointer to its destination: the variable of `x := f()`, or the result destination of the caller for `return f()`. There is no temporary copy. When the destination can be read during the call, the caller passes a temporary: for an assignment to an existing variable, and for `x := f()` when the procedure takes the address of `x` (see "Seam IR").
 - The hidden result pointers are the first parameters, in result order, before the declared parameters. The callee does not return the pointer in RAX.
 
 **Context.** The context pointer is not a parameter in the order above. It is in R13 on entry and R13 is callee-saved, so the caller does not reload it after a call (LLVM `swiftself`).
@@ -473,6 +473,8 @@ modules/Gfx/
 | `~T` / `~s16 T` | Jai-style relative pointer stored as a signed offset (`s32` by default) from its own address, for data files loaded with one read and no pointer fixups |
 | `[N] T` | Fixed array of `N` elements, stored inline |
 | `[] T` | Slice: `struct { Data: *T; Count: s64; }` |
+
+**Relative pointers.** A `~T` has a meaning only at its address in memory. When a program copies a `~T` value to another address (assignment, `for`, parameter, result, `arrayAdd`), the compiler encodes the offset again, so the copy has the same target. In a copy of a struct or an array, a relative pointer into the copied value points to the same place in the copy, and the others keep their target. The same is true for the elements of a `[..] T` that grows. The compiler does not know the active member of a union, so a copy of a union keeps its bytes, as `copyBytes` does. A target that is not in the range of the offset type from the address of the `~T` is an error of the program; a variable of type `~T` whose address the program does not use has no such limit. A `#c_call` procedure cannot have a parameter or result that is or contains a `~T`.
 
 **Constants.** A literal is an untyped constant: untyped int, float, bool or string. An untyped constant converts implicitly to every type that holds its value. The compiler checks the range: `x: u8 = 300;` is an error. An untyped float converts to an int type only when it has no fraction part. A constant expression of untyped operands stays untyped. When nothing gives a type, an untyped constant gets its default type: `int`, `float`, `bool` or `string`.
 
