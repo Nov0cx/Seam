@@ -367,6 +367,18 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] A module parameter of a type that is not supported (`BACKING := HEAP`) gives an error. A schema that waits for a declaration is read again, not kept
 - [x] `c.name` of a `#caller_scope` parameter finds the local declarations of a `Code` block (`wrap { y := 5; show(); }`, where `show` uses `c.y`)
 
+### Compiler bugs found by the analysis
+
+- [x] A global `a, b := f();` runs its initializer; the initializer of a global can call `#compile_time` procedures
+- [x] Constants: `f32` precision at each operation, errors for values that do not fit, an exact float in `#insert`, an untyped float without a fraction part converts to an int type
+- [x] By-reference arguments: operands of operators are evaluated one time, a swizzle is a value, the wrappers of `#export_instance` and `#plugin` follow the by-reference rules, `#tail` rejects pointers into its frame through spread arrays, slices and defaults
+- [x] Macros: `or_return`, `or_break` and `` `return `` in a `Code` block leave the code that they are written in; `` `defer `` runs at each exit and only when the macro reached it; `#insert(break = ...)` also replaces `or_break`; a deferred statement keeps the bounds checks of its `defer`
+- [x] Vectors in constant aggregates and in `#run` results; one relocation for a pointer slot that two types reach
+- [x] Relative pointers keep their target when a value moves; an offset out of range traps in debug builds and `#run`
+- [ ] `errdefer` in a macro body: the checker looks at the results of the calling procedure, not of the macro
+- [ ] Replacements of `#insert` reach the blocks that the body gives to other macros; `seam expand` prints the replacement of `or_break`
+- [ ] `#run` results with relative pointers that are not null
+
 ### Bugs and gaps found by the examples
 
 - [x] `#export_instance`: the header declares the exported constants with `SEAM_IMPORT` (`__declspec(dllimport)` on Windows, `SEAM_STATIC` for the static library), so a C program links them
