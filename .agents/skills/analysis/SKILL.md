@@ -88,14 +88,14 @@ Paths of shares 1 to 9 are below `compiler/modules/` unless they start with `com
     Same behavior on Windows and POSIX. Ignored OS errors, partial reads and writes, `EINTR`, long and Unicode paths, leaked handles, quotes of process arguments, pipe deadlocks. `Headless` agrees with `Window.smi`. `Compiler` agrees with `compiler/modules/Workspace`.
 12. **Text formats and bindings**: `JSON`, `XML`, `INI`, `CBindings`.
     Bad input, recursion depth, entity expansion, numbers, escapes and surrogates, round trips. C declarations that get a wrong size, calling convention or name.
-13. **Image and math**: `Image`, `Math`.
-    Image files are untrusted: overflow of width times height, chunk lengths, palette and Huffman indices, very large output. Math: conventions that do not agree (handedness, row and column order), zero length, NaN, projection matrices.
+13. **Image, font and math**: `Image`, `Font`, `Math`.
+    Image files are untrusted: overflow of width times height, chunk lengths, palette and Huffman indices, very large output. Font files are untrusted: table offsets, counts and glyph recursion, also in `tools/ttf2smf/`. Math: conventions that do not agree (handedness, row and column order), zero length, NaN, projection matrices.
 14. **Model**: `Model`.
     Model files are untrusted: indices, counts, offsets, strides, buffer views, cycles in the node graph, decompression size, external paths. Same axis, winding and skinning results for each format.
 15. **UI**: `UI`.
     ID collisions in loops, lifetime of retained state, input that two widgets use, focus and drag state after a widget disappears, text editing with UTF-8, allocations and full traversals per frame.
-16. **Vulkan, tools and CI**: `modules/Vulkan`, `tools/` without `tools/spec/`, `.github/`, `.thor/`, `.agents/`.
-    Read `modules/Vulkan/Vulkan.sm` and `tools/gen_vulkan/` in full. The other Vulkan files are generated: examine samples of each construct (bitfields, unions, function pointers, platform types), and report a fault at the generator. Bootstrap, release and CI steps: errors that do not stop the job, versions that are not pinned, cache keys. Commands in the skills, hooks and tasks that do not exist now.
+16. **Graphics bindings, tools and CI**: `modules/Vulkan`, `modules/OpenGL`, `modules/DirectX`, `tools/` without `tools/spec/`, `.github/`, `.thor/`, `.agents/`.
+    Read `Vulkan.sm`, `OpenGL.sm`, `DirectX.sm`, `com.sm`, `tools/gen_vulkan/`, `tools/gen_opengl/` and `tools/gen_directx/` in full. The other files of these modules are generated: examine samples of each construct (bitfields, unions, function pointers, platform types), and report a fault at the generator. Bootstrap, release and CI steps: errors that do not stop the job, versions that are not pinned, cache keys. Commands in the skills, hooks and tasks that do not exist now.
 17. **Tests**: `tests/`, `compiler/tests/`.
     Compiler errors, language features, standard modules and `#where` gates without a test. Tests that repeat another test, compare nothing or cannot fail. Golden files with wrong text. Suite markers that skip a program on all CI hosts. Use searches for coverage; reading each test in full is not necessary.
 18. **Specification and documentation**: `Seam Language Design.md`, `docs/plan.md`, `docs/benchmarks.md`, `tools/spec/`, `README.md`, `AGENTS.md`.
