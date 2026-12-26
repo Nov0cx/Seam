@@ -715,13 +715,19 @@ addrLoc :: (dst: IR.Reg) -> Loc {
 }
 
 // The address base + off. A slot or global base gives a frame address or a constant. An address
-// with one use in the same block is added to that use. Only FieldAddr traps on a null base.
+// with one use in the same block is added to that use. Only FieldAddr traps on a null base. The code
+// computes an address outside the slots of the frame, such as the one before an array.
 lowerOffsetAddr :: (l: *Lowerer, dst: IR.Reg, base: IR.Value, off: s64, op: Op) {
     bl: Loc;
     if base.Kind == .Reg  bl = l.Locs[cast(s64) base.RegVal];
-    if base.Kind == .Slot || bl.Kind == .FrameRef {
+    inFrame := base.Kind == .Slot || bl.Kind == .FrameRef;
+    slot: s64 = 0; // the offset in the slots
+    if inFrame {
         at := ifx base.Kind == .Slot then l.Slots[cast(s64) base.SlotVal] else bl.Offset;
-        lowerFrameRef(l, dst, at + cast(u32) off);
+        slot = cast(s64) (at & PAYLOAD) + off;
+    }
+    if inFrame && slot >= 0 && slot <= l.BodySize {
+        lowerFrameRef(l, dst, TAG_BODY | cast(u32) slot);
     } else if base.Kind == .Global {
         defineConst(l, dst, globalAddr(l, base.GlobalVal, off));
     } else if bl.Kind == .Addr && usedOnceHere(l, dst) && fitsS32(bl.Disp + off) {
