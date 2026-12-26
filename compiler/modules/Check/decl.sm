@@ -1033,7 +1033,8 @@ checkType :: (c: *Checker, n: *Ast.Node) -> *Types.Type {
             return Types.tInvalid;
         }
         if !ensureTypeComplete(c, elem, at.Elem.Span)  return Types.tInvalid;
-        return Types.arrayOf(*c.Base.Table, elem, Types.s128ToS64(lenOp.Value.IntVal));
+        if !checkIntRange(c, lenOp.Value.IntVal, Types.tS64, at.Len.Span)  return Types.tInvalid;
+        return checkedArrayOf(c, elem, Types.s128ToS64(lenOp.Value.IntVal), at.Span);
     }
     if n.Kind == .StructType {
         return checkStructType(c, cast(*Ast.StructType) n, "", false);
@@ -1139,6 +1140,7 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
     checkStructMembers(c, st.Members, *fields, *defaults, usedNames, st.IsUnion, cLayout);
     if c.Yielded  return Types.tInvalid;
 
+    checkLayoutSize(c, fields, st.IsUnion, st.Span);
     if st.IsUnion {
         Types.setUnionFields(t, fields);
     } else {
@@ -1721,6 +1723,37 @@ resolveCompilerProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, declared: *T
     e.Type    = procTy;
 }
 
+// The type [length] elem, or tInvalid after an error at span when it is larger than MAX_TYPE_SIZE.
+checkedArrayOf :: (c: *Checker, elem: *Types.Type, length: s64, span: Source.Span) -> *Types.Type {
+    if elem.Size > 0 && length > Types.MAX_TYPE_SIZE / elem.Size {
+        checkError(c, span, "the array type is larger than % bytes, the maximum size of a type", Types.MAX_TYPE_SIZE);
+        return Types.tInvalid;
+    }
+    return Types.arrayOf(*c.Base.Table, elem, length);
+}
+
+// Reports a struct or union that is larger than MAX_TYPE_SIZE, before the layout of fields.
+checkLayoutSize :: (c: *Checker, fields: [] Types.Field, isUnion: bool, span: Source.Span) {
+    end:   s64 = 0;
+    align: s64 = 1;
+    for *f: fields {
+        a := ifx f.Type.Align > 1 then f.Type.Align else 1;
+        if a > align  align = a;
+        size := f.Type.Size;
+        if isUnion {
+            if end > size  size = end;
+        } else {
+            size += Types.alignForward(end, a);
+        }
+        if Types.alignForward(size, align) > Types.MAX_TYPE_SIZE {
+            checkError(c, span, "the % is larger than % bytes, the maximum size of a type", ifx isUnion then "union" else "struct", Types.MAX_TYPE_SIZE);
+            f.Type = Types.tInvalid;
+            return;
+        }
+        end = size;
+    }
+}
+
 checkBitsDirective :: (c: *Checker, d: *Ast.Directive, t: *Types.Type, isUnion: bool, cLayout: bool) -> s64 {
     if isUnion {
         checkError(c, d.Span, "a union field cannot have '#bits'");
@@ -1750,13 +1783,12 @@ checkBitsDirective :: (c: *Checker, d: *Ast.Directive, t: *Types.Type, isUnion: 
         checkError(c, d.Operand.Span, "the bit count must be a constant integer");
         return 0;
     }
-    count := Types.s128ToS64(n.Value.IntVal);
     maxBits := t.Size * 8;
-    if count < 1 || count > maxBits {
-        checkError(c, d.Operand.Span, "the bit count must be in 1..% for %, found %", maxBits, typeName(t), count);
+    if !Types.s128InRange(n.Value.IntVal, Types.s128FromS64(1), Types.s128FromS64(maxBits)) {
+        checkError(c, d.Operand.Span, "the bit count must be in 1..% for %, found %", maxBits, typeName(t), intText(n.Value.IntVal));
         return 0;
     }
-    return count;
+    return Types.s128ToS64(n.Value.IntVal);
 }
 
 findLibraryFile :: (c: *Checker, name: string) -> string, bool {
