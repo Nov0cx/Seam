@@ -709,6 +709,8 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
 
     errors := c.Diags.ErrorCount;
     nodes: [] *Ast.Node;
+    exits    := currentExits(c);
+    hasExits := false;
 
     if x.Mode == .Const && Types.isCode(x.Type) {
         h := cast(CodeHandle) Types.s128ToS64(x.Value.IntVal);
@@ -719,10 +721,10 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
             q := c.Out.Codes[idx - 1];
             t := ifx cast(s64) q.Template != 0 then c.Out.Codes[cast(s64) q.Template - 1] else q;
             if t.HasExits {
-                exits := t.Exits;
+                exits    = t.Exits;
+                hasExits = true;
                 // Code from a #compile_time procedure cannot leave a loop of that procedure.
                 if t.Proc != c.ProcInfo  exits.Loop = null;
-                HM.set(c.InsertExits, *d.Base, exits);
                 HM.set(c.Out.InsertOrigins, d, exits.Return);
             }
         }
@@ -749,15 +751,25 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
 
     if c.Diags.ErrorCount != errors  return empty, false;
 
-    if !expr && replacements != null  rewriteInsertStmts(c, nodes, replacements, 0);
+    if replacements != null {
+        rewriteInsertStmts(c, nodes, replacements, 0);
+        code, hasBreak := HM.get(replacements, "break");
+        if hasBreak {
+            hasExits    = true;
+            exits.Break = new(BreakReplacement, c.ScratchAlloc);
+            exits.Break.* = .{ Code = code, File = c.File, Exits = currentExits(c) };
+        }
+    }
+    if hasExits  HM.set(c.InsertExits, *d.Base, exits);
     HM.set(c.Out.Inserts, d, nodes);
     return nodes, true;
 }
 
-// A copy of the replacement rep. It is code of the macro, also in the inserted code of a caller.
-cloneInsertReplacement :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile) -> *Ast.Node {
+// A copy of the replacement rep of an #insert with the targets exits. It is code of the macro, also in
+// the inserted code of a caller.
+cloneInsertReplacement :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile, exits: ExitTargets) -> *Ast.Node {
     st := cloneReplacementStmt(c, rep, file);
-    HM.set(c.InsertExits, st, ExitTargets.{ Return = c.ReturnExpansion, Loop = currentLoop(c) });
+    HM.set(c.InsertExits, st, exits);
     return st;
 }
 
@@ -800,14 +812,14 @@ rewriteInsertStmt :: (c: *Checker, n: *Ast.Node, replacements: *HM.Map(string, *
         if innerLoop == 0 {
             name := ifx v.BranchKind == .Break then "break" else "continue";
             rep, ok := HM.get(replacements, name);
-            if ok  return cloneInsertReplacement(c, rep, c.File);
+            if ok  return cloneInsertReplacement(c, rep, c.File, currentExits(c));
         }
     } else if n.Kind == .ExprStmt {
         v := cast(*Ast.ExprStmt) n;
         if v.Expr != null && v.Expr.Kind == .Ident {
             id := cast(*Ast.Ident) v.Expr;
             rep, ok := HM.get(replacements, id.Name);
-            if ok  return cloneInsertReplacement(c, rep, c.File);
+            if ok  return cloneInsertReplacement(c, rep, c.File, currentExits(c));
         }
     } else if n.Kind == .Block {
         v := cast(*Ast.Block) n;

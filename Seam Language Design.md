@@ -323,7 +323,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `ifx c then a else b` | `a` if `c` is true, else `b` |
 | `ifx a else b` | `a` if `a` is not zero, null or empty, else `b` |
 | `#type,distinct T` | A new type with the layout of `T`. No implicit conversion to or from `T` |
-| `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro |
+| `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro. `break = code` also replaces the exit of `or_break`: on a failure of the operand `code` runs, and when `code` does not leave the body, the value of the operand is used |
 | `f :: (...) #force_inline { }` | Every direct call to `f` is inlined, also in debug builds. `f` keeps procedure semantics: arguments are evaluated once and its names stay inside it, unlike an `#expand` macro. A recursive call or a call through a procedure pointer stays a normal call |
 | `#force_inline f(x)` | Inlines this one call, with the same rules. The procedure needs no directive |
 | `return #tail f(x);` | A guaranteed tail call: `f` uses the stack frame of the caller (see "Tail calls") |
@@ -1924,6 +1924,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | C symbols of the prelude | A `#foreign` declaration of the program can have another type than the one of a prelude module for the same C symbol; each caller uses the type of its own declaration, and the one of the program is the declaration in the object file. Two declarations of the program (with its imported modules) must still agree (decided 2026-12-26) |
 | `` `defer `` in a conditional operand | A `` `defer `` of a macro that is called in an operand of `&&`, `||`, `ifx` or `or_else` runs only when the operand ran (decided 2026-12-26) |
 | `errdefer` in a macro | The macro is the enclosing procedure: its last result decides, not the results of the caller (decided 2026-12-26) |
+| `#insert(break = code)` and `or_break` | The replacement of `break` also applies to `or_break` in the inserted code (decided 2026-12-26) |
 
 **Open**
 
