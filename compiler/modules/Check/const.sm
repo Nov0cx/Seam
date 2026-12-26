@@ -153,6 +153,21 @@ floatLiteralText :: (v: f64, t: *Types.Type = Types.tF64, allocator: Allocator =
     return aprint(allocator, "%.0", text);
 }
 
+// The value of the constant float v in the int type t. Reports a fraction part and a value that does not fit.
+floatToConstInt :: (c: *Checker, v: f64, t: *Types.Type, span: Source.Span) -> Types.S128, bool {
+    i, ok := Types.s128FromF64(v);
+    lo, hi := Types.intRange(Types.underlying(t));
+    if !ok || !Types.s128InRange(i, lo, hi) {
+        checkError(c, span, "the constant % does not fit in %", floatText(v), typeName(t));
+        return .{}, false;
+    }
+    if Types.s128ToF64(i) != v {
+        checkError(c, span, "the constant % has a fraction part and does not convert to %", floatText(v), typeName(t));
+        return .{}, false;
+    }
+    return i, true;
+}
+
 // Gives an untyped constant its default concrete type (s64, f32, bool, string).
 finalize :: (c: *Checker, x: *Operand, n: *Ast.Node) {
     if isBad(x.*) || !Types.isUntyped(x.Type)  return;
@@ -237,6 +252,15 @@ convert :: (c: *Checker, x: *Operand, target: *Types.Type, n: *Ast.Node) -> bool
                 if u.Kind == .Float {
                     if !roundConstFloat(c, x, target, n)  return false;
                     x.Type = target;
+                    setNodeType(c, n, target);
+                    return true;
+                }
+                if u.Kind == .Int && x.Mode == .Const && x.Value.Kind == .Float {
+                    v, ok := floatToConstInt(c, x.Value.FloatVal, target, n.Span);
+                    if !ok  return false;
+                    x.Value = Types.constInt(v);
+                    x.Type  = target;
+                    HM.set(c.Out.Values, n, x.Value);
                     setNodeType(c, n, target);
                     return true;
                 }
