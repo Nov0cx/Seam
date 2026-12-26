@@ -1,7 +1,8 @@
 // Shared types of an interface: one type per interface, unless the declaration depends on the instance (Apache 2.0 license, see LICENSE).
 
 // A top-level declaration of an interface file whose shared type is one per interface,
-// unless a name in Unknown depends on the instance.
+// unless a name in Unknown depends on the instance. A declaration with an '#insert' has its own name
+// in Unknown.
 SharedDecl :: struct {
     Span:    Source.Span;
     Unknown: [] string;
@@ -15,53 +16,25 @@ findIndependentDecls :: (c: *Checker, root: *Ast.File, params: [] ModuleParam, u
     for p: params  HM.set(dep, p.Name, true);
     HM.set(dep, IMPL_PARAM, true);
     undecided := false;
-
     for stmt: root.Stmts {
-        if stmt.Kind == .Decl {
-            s := cast(*Ast.Decl) stmt;
-            if !s.IsConstant || s.Names.Count != s.Values.Count {
-                for n: s.Names {
-                    if n.Kind == .Ident  HM.set(dep, (cast(*Ast.Ident) n).Name, true);
-                }
-                continue;
-            }
-            for n, i: s.Names {
-                if n.Kind != .Ident  continue;
-                id := cast(*Ast.Ident) n;
-                if HM.contains(decls, id.Name) {
-                    HM.set(dep, id.Name, true);
-                    continue;
-                }
-                HM.set(decls, id.Name, s.Values[i]);
-                HM.set(spans, id.Name, s.Span);
-                if !sharedValueKind(s.Values[i]) {
-                    HM.set(dep, id.Name, true);
-                }
-            }
-        } else if stmt.Kind == .If {
-            markDeclaredNames(stmt, dep);
-        } else if stmt.Kind == .Directive {
-            d := cast(*Ast.Directive) stmt;
-            if d.Name == "load" || d.Name == "insert"  undecided = true;
-        } else if stmt.Kind == .ExprStmt {
-            es := cast(*Ast.ExprStmt) stmt;
-            if es.Expr != null && es.Expr.Kind == .Directive {
-                d := cast(*Ast.Directive) es.Expr;
-                if d.Name == "load" || d.Name == "import" || d.Name == "insert"  undecided = true;
-            }
-        }
+        if scanInterfaceStmt(stmt, decls, spans, dep)  undecided = true;
     }
 
     // The names that each declaration refers to.
-    refs := HM.create(string, [] string, 16, TEMP);
+    refs        := HM.create(string, [] string, 16, TEMP);
+    inserted    := HM.create(string, bool, 4, TEMP);
+    anyInserted := false;
     slot: s64 = 0;
     for true {
         name, val, ok := HM.nextEntry(decls, *slot);
         if !ok  break;
-        names: [..] string;
-        names.Allocator = TEMP;
+        names := newNameList();
         collectNames(val.*, *names);
-        HM.set(refs, name, names);
+        HM.set(refs, name, names.Names);
+        if names.Inserts.Count > 0 {
+            HM.set(inserted, name, true);
+            anyInserted = true;
+        }
     }
 
     changed := true;
@@ -83,14 +56,16 @@ findIndependentDecls :: (c: *Checker, root: *Ast.File, params: [] ModuleParam, u
     }
 
     unknown := HM.create(string, *HM.Map(string, bool), 16, TEMP);
-    if undecided {
+    if undecided || anyInserted {
         rSlot: s64 = 0;
         for true {
             name, namesPtr, ok := HM.nextEntry(refs, *rSlot);
             if !ok  break;
             set := HM.create(string, bool, 8, TEMP);
+            // nameDepends reads the inserted code of name.
+            if HM.contains(inserted, name)  HM.set(set, name, true);
             for n: namesPtr.* {
-                if !HM.contains(dep, n) && !HM.contains(decls, n) && !HM.contains(universe.Entities, n) {
+                if undecided && !HM.contains(dep, n) && !HM.contains(decls, n) && !HM.contains(universe.Entities, n) {
                     HM.set(set, n, true);
                 }
             }
@@ -146,6 +121,42 @@ findIndependentDecls :: (c: *Checker, root: *Ast.File, params: [] ModuleParam, u
     return out;
 }
 
+// Adds the declarations of a top-level statement of an interface file. True when the statement can
+// declare names that are not in the file.
+scanInterfaceStmt :: (stmt: *Ast.Node, decls: *HM.Map(string, *Ast.Node), spans: *HM.Map(string, Source.Span), dep: *HM.Map(string, bool)) -> bool {
+    if stmt == null  return false;
+    d: *Ast.Directive;
+    if stmt.Kind == .Decl {
+        s := cast(*Ast.Decl) stmt;
+        if !s.IsConstant || s.Names.Count != s.Values.Count {
+            _ := markDeclaredNames(stmt, dep);
+            return false;
+        }
+        for n, i: s.Names {
+            if n.Kind != .Ident  continue;
+            id := cast(*Ast.Ident) n;
+            if HM.contains(decls, id.Name) {
+                HM.set(dep, id.Name, true);
+                continue;
+            }
+            HM.set(decls, id.Name, s.Values[i]);
+            HM.set(spans, id.Name, s.Span);
+            if !sharedValueKind(s.Values[i])  HM.set(dep, id.Name, true);
+        }
+        return false;
+    } else if stmt.Kind == .If {
+        return markDeclaredNames(stmt, dep);
+    } else if stmt.Kind == .Directive {
+        d = cast(*Ast.Directive) stmt;
+    } else if stmt.Kind == .ExprStmt {
+        es := cast(*Ast.ExprStmt) stmt;
+        if es.Expr != null && es.Expr.Kind == .Directive  d = cast(*Ast.Directive) es.Expr;
+    }
+    if d == null  return false;
+    if d.Name == "no_warnings"  return scanInterfaceStmt(d.Operand, decls, spans, dep);
+    return d.Name == "load" || d.Name == "import" || d.Name == "insert";
+}
+
 sharedValueKind :: (v: *Ast.Node) -> bool {
     if v == null  return false;
     if v.Kind == .StructType  return (cast(*Ast.StructType) v).HasBody;
@@ -163,29 +174,71 @@ sharedValueKind :: (v: *Ast.Node) -> bool {
     return false;
 }
 
-markDeclaredNames :: (n: *Ast.Node, dep: *HM.Map(string, bool)) {
-    if n == null  return;
+// Marks the names that n declares. True when n can declare names that are not in the file.
+markDeclaredNames :: (n: *Ast.Node, dep: *HM.Map(string, bool)) -> bool {
+    if n == null  return false;
+    d: *Ast.Directive;
     if n.Kind == .Decl {
-        d := cast(*Ast.Decl) n;
-        for name: d.Names {
+        decl := cast(*Ast.Decl) n;
+        for name: decl.Names {
             if name.Kind == .Ident  HM.set(dep, (cast(*Ast.Ident) name).Name, true);
         }
     } else if n.Kind == .If {
         ifn := cast(*Ast.If) n;
-        markDeclaredNames(ifn.Body, dep);
-        markDeclaredNames(ifn.ElseStmt, dep);
+        inBody := markDeclaredNames(ifn.Body, dep);
+        inElse := markDeclaredNames(ifn.ElseStmt, dep);
+        return inBody || inElse;
     } else if n.Kind == .Block {
         b := cast(*Ast.Block) n;
-        for stmt: b.Stmts  markDeclaredNames(stmt, dep);
+        undecided := false;
+        for stmt: b.Stmts {
+            if markDeclaredNames(stmt, dep)  undecided = true;
+        }
+        return undecided;
+    } else if n.Kind == .Directive {
+        d = cast(*Ast.Directive) n;
+    } else if n.Kind == .ExprStmt {
+        es := cast(*Ast.ExprStmt) n;
+        if es.Expr != null && es.Expr.Kind == .Directive  d = cast(*Ast.Directive) es.Expr;
     }
+    if d == null  return false;
+    if d.Name == "no_warnings"  return markDeclaredNames(d.Operand, dep);
+    return d.Name == "load" || d.Name == "import" || d.Name == "insert";
 }
 
-collectNames :: (n: *Ast.Node, out: *[..] string) {
+// The names that a declaration refers to, and its '#insert' directives: the inserted code can refer to
+// more names.
+NameList :: struct {
+    Names:   [..] string;
+    Inserts: [..] NamedInsert;
+    Nested:  s64; // in an '#if' or a procedure body
+    Poly:    s64; // in a polymorphic struct
+}
+
+NamedInsert :: struct {
+    Directive: *Ast.Directive;
+    Expr:      bool;
+    Nested:    bool;
+    Poly:      bool;
+}
+
+newNameList :: () -> NameList {
+    list: NameList;
+    list.Names.Allocator   = TEMP;
+    list.Inserts.Allocator = TEMP;
+    return list;
+}
+
+addInsert :: (out: *NameList, d: *Ast.Directive, expr: bool) {
+    arrayAdd(*out.Inserts, NamedInsert.{ Directive = d, Expr = expr, Nested = out.Nested > 0, Poly = out.Poly > 0 });
+}
+
+collectNames :: (n: *Ast.Node, out: *NameList) {
     if n == null  return;
     if n.Kind == {
         case .File, .Bad, .BasicLit, .ImplicitSelector, .Poly, .Branch, .TypeRef;
         case .Ident;
-            arrayAdd(out, (cast(*Ast.Ident) n).Name);
+            arrayAdd(*out.Names, (cast(*Ast.Ident) n).Name);
         case .Unary;
             collectNames((cast(*Ast.Unary) n).Expr, out);
         case .Binary;
@@ -236,6 +289,8 @@ collectNames :: (n: *Ast.Node, out: *[..] string) {
             for cc: v.Cases  collectNames(*cc.Base, out);
         case .ProcLit;
             v := cast(*Ast.ProcLit) n;
+            out.Nested += 1;
+            defer out.Nested -= 1;
             if v.Type != null  collectNames(*v.Type.Base, out);
             if v.Body != null  collectNames(*v.Body.Base, out);
         case .ProcType;
@@ -245,6 +300,9 @@ collectNames :: (n: *Ast.Node, out: *[..] string) {
             for d: v.Directives  collectNames(*d.Base, out);
         case .StructType;
             v := cast(*Ast.StructType) n;
+            isPoly := v.PolyParams.Count > 0;
+            if isPoly  out.Poly += 1;
+            defer if isPoly  out.Poly -= 1;
             for f: v.PolyParams  collectNames(*f.Base, out);
             for d: v.Directives  collectNames(*d.Base, out);
             collectListNames(v.Members, out);
@@ -266,6 +324,7 @@ collectNames :: (n: *Ast.Node, out: *[..] string) {
             collectNames((cast(*Ast.VariadicType) n).Elem, out);
         case .Directive;
             v := cast(*Ast.Directive) n;
+            if v.Name == "insert"  addInsert(out, v, expr = true);
             collectNames(v.Target, out);
             collectListNames(v.Args, out);
             for f: v.Params  collectNames(*f.Base, out);
@@ -275,7 +334,15 @@ collectNames :: (n: *Ast.Node, out: *[..] string) {
         case .Block;
             collectListNames((cast(*Ast.Block) n).Stmts, out);
         case .ExprStmt;
-            collectNames((cast(*Ast.ExprStmt) n).Expr, out);
+            expr := (cast(*Ast.ExprStmt) n).Expr;
+            if expr != null && expr.Kind == .Directive && (cast(*Ast.Directive) expr).Name == "insert" {
+                v := cast(*Ast.Directive) expr;
+                addInsert(out, v, expr = false);
+                collectListNames(v.Args, out);
+                collectNames(v.Operand, out);
+            } else {
+                collectNames(expr, out);
+            }
         case .Decl;
             v := cast(*Ast.Decl) n;
             collectNames(v.Type, out);
@@ -288,6 +355,8 @@ collectNames :: (n: *Ast.Node, out: *[..] string) {
             collectListNames(v.Rhs, out);
         case .If;
             v := cast(*Ast.If) n;
+            out.Nested += 1;
+            defer out.Nested -= 1;
             collectNames(v.Cond, out);
             collectNames(v.Body, out);
             collectNames(v.ElseStmt, out);
@@ -322,7 +391,7 @@ collectNames :: (n: *Ast.Node, out: *[..] string) {
     }
 }
 
-collectListNames :: (list: [] *Ast.Node, out: *[..] string) {
+collectListNames :: (list: [] *Ast.Node, out: *NameList) {
     for n: list  collectNames(n, out);
 }
 
@@ -334,6 +403,7 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
     if s.InstanceCount <= 1  return false;
     if e.InStaticIf  return false;
     if e.Index >= d.Values.Count  return false;
+    ensureIndependentDecls(c, s);
     val := d.Values[e.Index];
     if val.Kind == .StructType {
         if !(cast(*Ast.StructType) val).HasBody  return false;
@@ -346,9 +416,6 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
         return false;
     }
 
-    if s.Independent == null {
-        s.Independent = findIndependentDecls(c, s.Root, s.Params, c.Universe);
-    }
     sd, independent := HM.get(s.Independent, e.Name);
     if !independent || e.File != s.EntryFile || d.Span.Lo != sd.Span.Lo || d.Span.Hi != sd.Span.Hi {
         return false;
@@ -374,7 +441,7 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
     if !hasFirst {
         if s.FirstAnyInstance != null && e.Module != s.FirstAnyInstance && (s.FirstAnyInstance.CheckOnly == null || !s.FirstAnyInstance.CheckOnly.WhereFalse) {
             first0, found0 := HM.get(s.FirstAnyInstance.ExportScope.Entities, e.Name);
-            if found0 && first0 != e {
+            if found0 && first0 != e && first0.File == e.File && first0.Span.Lo == e.Span.Lo {
                 HM.set(s.SharedTypes, e.Name, first0);
                 first = first0;
                 hasFirst = true;
@@ -400,6 +467,30 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
     return true;
 }
 
+ensureIndependentDecls :: (c: *Checker, s: *InterfaceSchema) {
+    if s.Independent == null {
+        s.Independent = findIndependentDecls(c, s.Root, s.Params, c.Universe);
+    }
+}
+
+// The operand of a checked top-level '#insert' of the interface instance inst names something that
+// depends on the instance. The task can yield.
+operandDepends :: (c: *Checker, inst: *Module, scope: *Scope, operand: *Ast.Node) -> bool {
+    names := newNameList();
+    collectNames(operand, *names);
+    if names.Inserts.Count > 0  return true;
+    ensureIndependentDecls(c, inst.Iface);
+    visited := HM.create(*Entity, bool, 16, TEMP);
+    for n: names.Names {
+        // A name that is not found is a local of a '#run' block.
+        if n != IMPL_PARAM && lookup(c, scope, n).Entity == null  continue;
+        dep, ok := nameDepends(c, inst, scope, n, visited);
+        if !ok  return false;
+        if dep  return true;
+    }
+    return false;
+}
+
 unknownNamesDepend :: (c: *Checker, e: *Entity, names: [] string) -> bool, bool {
     visited := HM.create(*Entity, bool, 16, TEMP);
     for n: names {
@@ -412,9 +503,10 @@ unknownNamesDepend :: (c: *Checker, e: *Entity, names: [] string) -> bool, bool 
 
 // The name, looked up from scope in the interface instance inst, depends on the instance:
 // - a parameter, 'impl', a declaration in a top-level '#if' or a member of the interface;
-// - a declaration of a '#load' file of the interface that names such a name;
+// - a declaration of a top-level '#insert' whose operand names such a name;
+// - a declaration of a '#load' file of the interface that names such a name, or of a '#load' in an '#if';
 // - a name of another module that a bare '#import' brings, when the arguments of the import name
-//   such a name.
+//   such a name or the import is in an '#if'.
 // Other names (other modules, universe) do not. ok is false when the task yields.
 nameDepends :: (c: *Checker, inst: *Module, scope: *Scope, name: string, visited: *HM.Map(*Entity, bool)) -> bool, bool {
     s := inst.Iface;
@@ -437,15 +529,10 @@ nameDepends :: (c: *Checker, inst: *Module, scope: *Scope, name: string, visited
     if e.Module != inst {
         tr := importTrackerOf(scope, inst, e.Module);
         if tr == null || tr.Directive == null  return false, true;
-        names: [..] string;
-        names.Allocator = TEMP;
+        if tr.InStaticIf  return true, true;
+        names := newNameList();
         collectListNames(tr.Directive.Args, *names);
-        for n: names {
-            dep, ok := nameDepends(c, inst, tr.Scope, n, visited);
-            if !ok  return false, false;
-            if dep  return true, true;
-        }
-        return false, true;
+        return namesDepend(c, inst, tr.Scope, tr.File, names, visited);
     }
     d := e.Decl;
     if d == null || e.InStaticIf || e.Kind == .OverloadSet  return true, true;
@@ -457,15 +544,74 @@ nameDepends :: (c: *Checker, inst: *Module, scope: *Scope, name: string, visited
             if !ok  return false, false;
             if dep  return true, true;
         }
-        return false, true;
+        if !containsName(sd.Unknown, e.Name)  return false, true;
+        names := newNameList();
+        collectNames(d.Values[e.Index], *names);
+        return insertsDepend(c, inst, e.Scope, e.File, names, visited);
     }
     // A declaration of a #load file of the interface.
     if !d.IsConstant || e.Index >= d.Values.Count || !sharedValueKind(d.Values[e.Index])  return true, true;
-    names: [..] string;
-    names.Allocator = TEMP;
+    names := newNameList();
     collectNames(d.Values[e.Index], *names);
+    return namesDepend(c, inst, e.Scope, e.File, names, visited);
+}
+
+containsName :: (names: [] string, name: string) -> bool {
     for n: names {
-        dep, ok := nameDepends(c, inst, e.Scope, n, visited);
+        if n == name  return true;
+    }
+    return false;
+}
+
+namesDepend :: (c: *Checker, inst: *Module, scope: *Scope, file: *Source.SourceFile, names: NameList, visited: *HM.Map(*Entity, bool)) -> bool, bool {
+    for n: names.Names {
+        dep, ok := nameDepends(c, inst, scope, n, visited);
+        if !ok  return false, false;
+        if dep  return true, true;
+    }
+    dep, ok := insertsDepend(c, inst, scope, file, names, visited);
+    return dep, ok;
+}
+
+// The code of the '#insert' directives names something that depends on the instance. True also when
+// the code is not known here: an operand that names a polymorph, or a #run below an '#if' that can be
+// false.
+insertsDepend :: (c: *Checker, inst: *Module, scope: *Scope, file: *Source.SourceFile, names: NameList, visited: *HM.Map(*Entity, bool)) -> bool, bool {
+    if names.Inserts.Count == 0  return false, true;
+    if leaveDraft(c)  return false, false;
+
+    saved := c.Ctx;
+    defer c.Ctx = saved;
+    c.File        = file;
+    c.FileScope   = scope;
+    c.Scope       = scope;
+    c.Module      = inst;
+    c.ProcInfo    = null;
+    c.LoopDepth   = 0;
+    c.CurrentLoop = null;
+    c.DeferDepth  = 0;
+
+    for ins: names.Inserts {
+        operand := ins.Directive.Operand;
+        if operand == null || (ins.Nested && operand.Kind != .BasicLit)  return true, true;
+
+        // The check of the declaration reports the errors.
+        count  := c.Diags.List.Count;
+        errors := c.Diags.ErrorCount;
+        nodes, known := insertCode(c, ins.Directive, ins.Expr);
+        if c.Diags != c.OutDiags  Diag.truncate(c.Diags, count, errors);
+        if c.Yielded  return false, false;
+        if !known {
+            // Without a polymorph this is an error, which the first instance reports.
+            if ins.Nested || ins.Poly  return true, true;
+            continue;
+        }
+
+        inner := newNameList();
+        if ins.Nested  inner.Nested = 1;
+        if ins.Poly    inner.Poly   = 1;
+        collectListNames(nodes, *inner);
+        dep, ok := namesDepend(c, inst, scope, file, inner, visited);
         if !ok  return false, false;
         if dep  return true, true;
     }
