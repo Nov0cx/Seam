@@ -307,6 +307,7 @@ Loop :: struct {
     BreakTo:    IR.BlockId;
     ContinueTo: IR.BlockId;
     DeferCount: s64; // the deferred statements outside of the loop
+    FrameCount: s64; // the inline frames around the loop
 }
 
 // The call that callLocation gives for each call of an inlined body or a macro. Not set outside of
@@ -327,6 +328,16 @@ DeferEntry :: struct {
     Span:          Source.Span;
     Inserted:      s64;
     Frames:        [..] InlineFrame;
+    // A `defer statement that a return of its macro can skip: it runs when Reached is above Index.
+    IsGuarded:     bool;
+    Reached:       IR.Slot;
+    Index:         s64;
+}
+
+// The exit of a macro after Reached of its `defer statements.
+MacroExit :: struct {
+    Reached: s64;
+    Block:   IR.BlockId;
 }
 
 InlineFrame :: struct {
@@ -340,6 +351,7 @@ InlineFrame :: struct {
     IsMacro:      bool;
     Expansion:    *Check.Expansion;
     CallerDefers: [..] DeferEntry;
+    Exits:        [..] MacroExit; // the first one has ExitBlock
 }
 
 InlineCacheEntry :: struct {
@@ -1281,6 +1293,16 @@ frameDeferBase :: (l: *Lowerer, depth: s64) -> s64 {
     return ifx depth > 0 then l.InlineFrames[depth - 1].DeferBase else 0;
 }
 
+// The exit block of the macro at depth for the `defer statements that ran until now.
+macroExit :: (l: *Lowerer, depth: s64) -> IR.BlockId {
+    frame := *l.InlineFrames[depth - 1];
+    count := frame.CallerDefers.Count;
+    for x: frame.Exits  if x.Reached == count  return x.Block;
+    b := ifx frame.Exits.Count == 0 then frame.ExitBlock else addBlock(l);
+    arrayAdd(*frame.Exits, MacroExit.{ Reached = count, Block = b });
+    return b;
+}
+
 // Leaves the code that depth inline frames enclose, with values as its results.
 emitReturn :: (l: *Lowerer, values: [] IR.Value, depth: s64) {
     if depth > 0 {
@@ -1288,7 +1310,7 @@ emitReturn :: (l: *Lowerer, values: [] IR.Value, depth: s64) {
         for v, i: values {
             store(l, frame.Type.Results[i], IR.valSlot(frame.ResultSlots[i]), v);
         }
-        br(l, frame.ExitBlock);
+        br(l, ifx frame.IsMacro then macroExit(l, depth) else frame.ExitBlock);
         return;
     }
     if IR.byRefResultCount(l.P.Type) == 0 {

@@ -179,6 +179,8 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
     }
     callerDefers: [..] DeferEntry;
     callerDefers.Allocator = TEMP;
+    exits: [..] MacroExit;
+    exits.Allocator = TEMP;
     arrayAdd(*l.InlineFrames, InlineFrame.{
         Lit          = exp.Info.Lit,
         Type         = exp.Info.Type,
@@ -189,6 +191,7 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
         IsMacro      = true,
         Expansion    = exp,
         CallerDefers = callerDefers,
+        Exits        = exits,
     });
     for e, i: exp.Params {
         if e != null && e.Kind == .Var && argVals[i].Kind != .None {
@@ -199,7 +202,7 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
     lowerStmts(l, exp.Body);
     if !terminated(l) {
         if results.Count == 0 {
-            br(l, exitB);
+            br(l, macroExit(l, l.InlineFrames.Count));
         } else {
             emit(l, .{ Op = .Unreachable });
         }
@@ -210,8 +213,30 @@ lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, res
     l.Inserted = savedInsert;
     l.Site     = savedSite;
     l.Block    = exitB;
+    joinMacroExits(l, *frame);
     for d: frame.CallerDefers  arrayAdd(*l.Defers, d);
     return loadResults(l, results, resultSlots, resT);
+}
+
+// Joins the exits of a macro in one block. When a return is before a `defer statement, a slot keeps the
+// number of `defer statements that ran.
+joinMacroExits :: (l: *Lowerer, frame: *InlineFrame) {
+    if frame.Exits.Count < 2  return;
+    reached := tempSlot(l, Types.tS64);
+    first   := frame.Exits[0].Reached; // the exits are in the order of the code
+    joinB   := addBlock(l);
+    for x: frame.Exits {
+        l.Block = x.Block;
+        store(l, Types.tS64, IR.valSlot(reached), intConst(x.Reached));
+        br(l, joinB);
+    }
+    l.Block = joinB;
+    for i: first..<frame.CallerDefers.Count {
+        d := *frame.CallerDefers[i];
+        d.IsGuarded = true;
+        d.Reached   = reached;
+        d.Index     = i;
+    }
 }
 
 // `defer and `return in a macro body.

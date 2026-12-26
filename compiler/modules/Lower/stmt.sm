@@ -106,14 +106,24 @@ runDefers :: (l: *Lowerer, base: s64, isErr := IR.Value.{}) {
         l.NoBoundsCheck = entry.NoBoundsCheck;
         l.Inserted      = entry.Inserted;
         l.InlineFrames  = entry.Frames;
-        if !entry.IsErr || staticErr {
-            lowerBody(l, entry.Stmt);
-        } else if hasDyn {
-            runB  := addBlock(l);
-            skipB := addBlock(l);
+        if entry.IsErr && !staticErr && !hasDyn  continue;
+        byError := entry.IsErr && !staticErr;
+        skipB: IR.BlockId;
+        if byError || entry.IsGuarded  skipB = addBlock(l);
+        if byError {
+            runB := addBlock(l);
             brIf(l, isErr, runB, skipB);
             l.Block = runB;
-            lowerBody(l, entry.Stmt);
+        }
+        if entry.IsGuarded {
+            runB    := addBlock(l);
+            reached := load(l, Types.tS64, IR.valSlot(entry.Reached));
+            ran     := emit(l, .{ Op = .Cmp, Cmp = .GtS, Type = Types.tS64 }, reached, intConst(entry.Index));
+            brIf(l, ran, runB, skipB);
+            l.Block = runB;
+        }
+        lowerBody(l, entry.Stmt);
+        if byError || entry.IsGuarded {
             branchTo(l, skipB);
             l.Block = skipB;
         }
@@ -535,7 +545,7 @@ lowerSwitchStmt :: (l: *Lowerer, sw: *Ast.Switch) {
 
 // Lowers the loop body with break and continue targets.
 loopBody :: (l: *Lowerer, f: *Ast.For, breakTo: IR.BlockId, continueTo: IR.BlockId) {
-    arrayAdd(*l.Loops, Loop.{ Node = f, BreakTo = breakTo, ContinueTo = continueTo, DeferCount = l.Defers.Count });
+    arrayAdd(*l.Loops, Loop.{ Node = f, BreakTo = breakTo, ContinueTo = continueTo, DeferCount = l.Defers.Count, FrameCount = l.InlineFrames.Count });
     lowerBody(l, f.Body);
     l.Loops.Count -= 1;
     branchTo(l, continueTo);
@@ -735,7 +745,10 @@ targetLoop :: (l: *Lowerer, n: *Ast.Node) -> Loop {
 
 // Lowers the deferred statements of an exit from the body of loop.
 leaveLoopBody :: (l: *Lowerer, loop: Loop) {
+    saved := l.Defers;
+    l.Defers = exitDefers(l, loop.FrameCount);
     runDefers(l, loop.DeferCount);
+    l.Defers = saved;
 }
 
 // The deferred statements of an exit that leaves the inline frames above depth. The `defer statements

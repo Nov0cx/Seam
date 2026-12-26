@@ -1,0 +1,188 @@
+// `defer of a macro runs one time on each exit of the scope of the caller, after the deferred
+// statements of the macro.
+
+#import "Core";
+
+Err :: enum { None; Bad; }
+fail :: (ok: bool) -> Err { return ifx ok then Err.None else Err.Bad; }
+
+held := 0;
+lock   :: (name: string) { held += 1; print("lock %\n", name); }
+unlock :: (name: string) { held -= 1; print("unlock %\n", name); }
+
+guard :: (name: string) #expand { lock(name); `defer unlock(name); }
+
+// The block runs before the scope of the caller ends, with a `defer pending.
+scoped :: (name: string, body: Code) #expand {
+    lock(name);
+    `defer unlock(name);
+    defer print("end %\n", name);
+    #insert body;
+}
+nested :: (body: Code) #expand {
+    `defer print("`nested\n");
+    scoped("inner") { #insert body; }
+}
+
+Items :: struct { Count: s64; }
+forExpansion :: (items: Items, body: Code, flags: ForFlags) #expand {
+    `defer print("`items\n");
+    for i: 0..<items.Count {
+        guard("item");
+        `it      := i;
+        `itIndex := i;
+        #insert body;
+    }
+}
+
+// exit: 0 none, 1 break, 2 continue, 3 or_break, 4 return, 5 or_return.
+leave :: (exit: s64) -> Err {
+    errdefer print("errdefer\n");
+    for i: 0..<2 {
+        defer print("step %\n", i);
+        nested {
+            guard("block");
+            if exit == {
+                case 1; break;
+                case 2; continue;
+                case 3; fail(false) or_break;
+                case 4; return .None;
+                case 5; fail(false) or_return;
+            }
+        }
+        print("body\n");
+        if exit == 0  break;
+    }
+    print("after\n");
+    return .None;
+}
+
+overItems :: () {
+    for Items.{ 3 } {
+        if it == 0  continue;
+        print("item %\n", it);
+        scoped("s") { if it == 1  break; }
+    }
+}
+
+// A return before the `defer: the `defer is not reached.
+tryLock :: (ok: bool) -> bool #expand {
+    `defer print("`first\n");
+    if !ok  return false;
+    lock("try");
+    `defer unlock("try");
+    return true;
+}
+tryAll :: () {
+    for i: 0..<3 {
+        got := tryLock(i != 1);
+        print("got %\n", got);
+        if i == 2  return;
+    }
+}
+
+run :: () -> s64 {
+    for exit: 0..<6 {
+        print("-- exit %\n", exit);
+        print("%\n", leave(exit));
+    }
+    print("-- items\n");
+    overItems();
+    print("-- try\n");
+    tryAll();
+    return held;
+}
+
+main :: () { print("held %\n", run()); }
+
+/* expected
+-- exit 0
+lock inner
+lock block
+unlock block
+end inner
+unlock inner
+body
+`nested
+step 0
+after
+None
+-- exit 1
+lock inner
+lock block
+unlock block
+end inner
+unlock inner
+`nested
+step 0
+after
+None
+-- exit 2
+lock inner
+lock block
+unlock block
+end inner
+unlock inner
+`nested
+step 0
+lock inner
+lock block
+unlock block
+end inner
+unlock inner
+`nested
+step 1
+after
+None
+-- exit 3
+lock inner
+lock block
+unlock block
+end inner
+unlock inner
+`nested
+step 0
+after
+None
+-- exit 4
+lock inner
+lock block
+unlock block
+end inner
+unlock inner
+`nested
+step 0
+None
+-- exit 5
+lock inner
+lock block
+unlock block
+end inner
+unlock inner
+`nested
+step 0
+errdefer
+Bad
+-- items
+lock item
+unlock item
+lock item
+item 1
+lock s
+end s
+unlock s
+unlock item
+`items
+-- try
+lock try
+got true
+unlock try
+`first
+got false
+`first
+lock try
+got true
+unlock try
+`first
+held 0
+*/
