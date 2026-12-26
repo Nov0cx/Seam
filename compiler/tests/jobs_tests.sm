@@ -307,6 +307,60 @@ jobsObjectCacheKeepsBatches :: () @test {
     expectEq(cached, parts - 1);
 }
 
+// The lanes of a vector type and the mask of a shuffle are in the key of an object.
+jobsObjectCacheSeesVectors :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("vectors");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", "#import \"Core\";\n#load \"a.sm\";\nmain :: () { print(\"%\\n\", lane(3)); }\n");
+    bodies := string.[
+        "x := #simd [4] s32.{ 1, 2, 3, n }; y := x.XYZW; return y[0];",
+        "x := #simd [4] s32.{ 1, 2, 3, n }; y := x.WZYX; return y[0];",
+        "x := cast(#simd [4] s32) n; return x[0];",
+        "x := cast(#simd [2] s32) n; return x[0];",
+    ];
+    for body, i: bodies {
+        jobsWrite(dir, "a.sm", tprint("lane :: (n: s32) -> s32 { % }\n", body));
+        parts, cached := jobsCacheBuild(dir);
+        if i == 0  expectEq(cached, 0);
+        else       expect(cached < parts);
+    }
+}
+
+// The cached linker command of one output gives the command of another output. The name of the first
+// output is also in other arguments.
+linkCacheKeepsArguments :: () @test {
+    dir := jobsTestDirectory("link");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.obj", "x");
+    inputs := string.[ aprint(TEMP, "%/main.obj", dir) ];
+    argsFor :: (input: string, output: string) -> [] string {
+        args := newArray(5, string, TEMP);
+        args[0] = "clang";
+        args[1] = "-Wl,mainCRTStartup";
+        args[2] = input;
+        args[3] = "-o";
+        args[4] = output;
+        return args;
+    }
+    first  := argsFor(inputs[0], "main.exe");
+    second := argsFor(inputs[0], "out/hello.exe");
+    path := Link.linkCachePath(first[0..<4], inputs, "main.exe", dir);
+    expectEq(Link.linkCachePath(second[0..<4], inputs, "out/hello.exe", dir), path);
+    command, made := Link.makeLinkCache(path, first, inputs, "main.exe");
+    expect(made);
+    expect(Strings.contains(Strings.join(command, " ", TEMP), "main.exe"));
+
+    cached, found := Link.readLinkCache(path, inputs, "out/hello.exe");
+    expect(found);
+    fresh, ok := Link.makeLinkCache(aprint(TEMP, "%/other.txt", dir), second, inputs, "out/hello.exe");
+    expect(ok);
+    text := Strings.join(cached, " ", TEMP);
+    expectEq(text, Strings.join(fresh, " ", TEMP));
+    expect(Strings.contains(text, "mainCRTStartup"));
+    expect(Strings.contains(text, "out/hello.exe"));
+}
+
 // trimCache removes the files below the cache directory that no build used for CACHE_MAX_AGE, at most
 // once per CACHE_TRIM_INTERVAL. A marker time after now (the clock moved back) does not stop a trim.
 cacheTrimRemovesOldEntries :: () @test {

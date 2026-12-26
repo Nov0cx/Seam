@@ -206,6 +206,127 @@ moveFile :: (from: string, to: string) -> bool {
     return cRename(tempCString(from), tempCString(to)) == 0;
 }
 
+// The link cache keeps the linker command that the clang driver runs for a set of driver arguments.
+// A line is "a" and an argument, "i" for the input objects, or "o" and the text before and after the
+// output path without its extension, with a tab between them.
+LINK_CACHE_HEADER :: "seam link 2";
+
+// The output path without its extension in the driver arguments of makeLinkCache. No other argument has it.
+LINK_OUTPUT_MARKER :: "seam-link-output-5c1e93d7";
+
+// The cache file of the driver arguments args, which end before the output path, without the inputs.
+// PATH is part of the key because it selects the clang.
+linkCachePath :: (args: [] string, inputs: [] string, outputPath: string, cacheDir: string) -> string {
+    h := hashBytes(FNV_OFFSET, cast([] u8) LINK_CACHE_HEADER);
+    h = hashBytes(h, cast([] u8) cstr(cGetenv(tempCString("PATH"))));
+    for a: args {
+        if isInput(a, inputs)  continue;
+        h = hashBytes(h, cast([] u8) a);
+        h = hashBytes(h, cast([] u8) "\n");
+    }
+    h = hashBytes(h, cast([] u8) outputPath[outputStem(outputPath).Count..<outputPath.Count]);
+    return aprint(TEMP, "%/seam_link_%.txt", cacheDir, hex(h, TEMP));
+}
+
+// The linker command of the cache file for the inputs and the output path. False when the file does
+// not exist or the linker changed.
+readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [] string, bool {
+    none: [] string;
+    data, err := OSFS.readEntireFile(cachePath, TEMP);
+    if err != .None  return none, false;
+    stem := outputStem(outputPath);
+    command: [..] string;
+    command.Allocator = TEMP;
+    size: s64 = -1;
+    for line, i: Strings.splitLines(cast(string) data) {
+        if i == 0 {
+            if line != LINK_CACHE_HEADER  return none, false;
+        } else if i == 1 {
+            size = parseSize(line);
+        } else if line.Count > 0 && line[0] == 97 {
+            arrayAdd(*command, line[1..<line.Count]);
+        } else if line == "i" {
+            for inputs  arrayAdd(*command, it);
+        } else if line.Count > 0 && line[0] == 111 {
+            before, after, found := Strings.cut(line[1..<line.Count], "\t");
+            if !found  return none, false;
+            arrayAdd(*command, aprint(TEMP, "%%%", before, stem, after));
+        } else {
+            return none, false;
+        }
+    }
+    if command.Count == 0 || size < 0 || fileSize(command[0]) != size  return none, false;
+    useCacheEntry(cachePath);
+    return command, true;
+}
+
+// Runs the driver with -### and returns the linker command that it prints for args, which end with
+// outputPath. The driver gets LINK_OUTPUT_MARKER as the output, because the text of outputPath can also
+// be in other arguments. Writes the cache file when the command has the inputs in one run and has no
+// line breaks or tabs.
+makeLinkCache :: (cachePath: string, args: [] string, inputs: [] string, outputPath: string) -> [] string, bool {
+    none: [] string;
+    probe: [..] string;
+    probe.Allocator = TEMP;
+    arrayAdd(*probe, args[0]);
+    arrayAdd(*probe, "-###");
+    for a: args[1..<args.Count - 1]  arrayAdd(*probe, a);
+    stem := outputStem(outputPath);
+    arrayAdd(*probe, aprint(TEMP, "%%", LINK_OUTPUT_MARKER, outputPath[stem.Count..<outputPath.Count]));
+    code, output := runTool(probe, TEMP);
+    if code != 0  return none, false;
+    marked := lastCommand(output);
+    if marked.Count == 0  return none, false;
+    command := newArray(marked.Count, string, TEMP);
+    hasOutput := false;
+    for a, k: marked {
+        before, after, found := Strings.cut(a, LINK_OUTPUT_MARKER);
+        command[k] = ifx found then aprint(TEMP, "%%%", before, stem, after) else a;
+        if found  hasOutput = true;
+    }
+    if !hasOutput  return none, false;
+
+    first := -1;
+    for k: 0..<command.Count - inputs.Count + 1 {
+        same := true;
+        for j: 0..<inputs.Count {
+            if command[k + j] != inputs[j] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            first = k;
+            break;
+        }
+    }
+    size := fileSize(command[0]);
+    if first < 0 || size < 0  return command, true;
+
+    b: StringBuilder;
+    builderInit(*b, 4096, TEMP);
+    print(*b, "%\n%\n", LINK_CACHE_HEADER, size);
+    k := 0;
+    for k < command.Count {
+        if k == first {
+            builderAppend(*b, "i\n");
+            k += inputs.Count;
+            continue;
+        }
+        a := marked[k];
+        k += 1;
+        if Strings.contains(a, cast(u8) 10) || Strings.contains(a, cast(u8) 13) || Strings.contains(a, cast(u8) 9)  return command, true;
+        before, after, found := Strings.cut(a, LINK_OUTPUT_MARKER);
+        if found  print(*b, "o%\t%\n", before, after);
+        else      print(*b, "a%\n", a);
+    }
+    tmp := uniqueName("seam_link", ".txt", TEMP);
+    if OSFS.writeEntireFile(tmp, cast([] u8) builderStringView(*b)) != .None  return command, true;
+    // Another build can write the same file first.
+    if !moveFile(tmp, cachePath)  OSFS.remove(tmp);
+    return command, true;
+}
+
 #scope_file
 
 hashRound :: (state: u64, v: u64) -> u64 #force_inline {
@@ -412,7 +533,7 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
 
     cachePath := "";
     if opts.CacheDir.Count > 0 {
-        cachePath = linkCachePath(args, inputs, outputPath, opts.CacheDir);
+        cachePath = linkCachePath(args[0..<args.Count - 1], inputs, outputPath, opts.CacheDir);
         command, found := readLinkCache(cachePath, inputs, outputPath);
         if found  return runLinker(command, allocator);
     }
@@ -432,24 +553,6 @@ runLinker :: (args: [] string, allocator: Allocator) -> string {
     return "";
 }
 
-// The link cache keeps the linker command that the clang driver runs for a set of driver arguments.
-// A line is "a" and an argument, "i" for the input objects, or "o" and the text before and after the
-// output path without its extension, with a tab between them.
-LINK_CACHE_HEADER :: "seam link 1";
-
-// The cache file of the driver arguments without the inputs and the output path. PATH is part of the
-// key because it selects the clang.
-linkCachePath :: (args: [] string, inputs: [] string, outputPath: string, cacheDir: string) -> string {
-    h := hashBytes(FNV_OFFSET, cast([] u8) cstr(cGetenv(tempCString("PATH"))));
-    for a: args {
-        if a == outputPath || isInput(a, inputs)  continue;
-        h = hashBytes(h, cast([] u8) a);
-        h = hashBytes(h, cast([] u8) "\n");
-    }
-    h = hashBytes(h, cast([] u8) outputPath[outputStem(outputPath).Count..<outputPath.Count]);
-    return aprint(TEMP, "%/seam_link_%.txt", cacheDir, hex(h, TEMP));
-}
-
 isInput :: (a: string, inputs: [] string) -> bool {
     for inputs  if it == a  return true;
     return false;
@@ -460,94 +563,6 @@ outputStem :: (path: string) -> string {
     dot := Strings.lastIndexOf(path, cast(u8) 46);
     if dot <= lastSeparator(path)  return path;
     return path[0..<dot];
-}
-
-// The linker command of the cache file for the inputs and the output path. False when the file does
-// not exist or the linker changed.
-readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [] string, bool {
-    none: [] string;
-    data, err := OSFS.readEntireFile(cachePath, TEMP);
-    if err != .None  return none, false;
-    stem := outputStem(outputPath);
-    command: [..] string;
-    command.Allocator = TEMP;
-    size: s64 = -1;
-    for line, i: Strings.splitLines(cast(string) data) {
-        if i == 0 {
-            if line != LINK_CACHE_HEADER  return none, false;
-        } else if i == 1 {
-            size = parseSize(line);
-        } else if line.Count > 0 && line[0] == 97 {
-            arrayAdd(*command, line[1..<line.Count]);
-        } else if line == "i" {
-            for inputs  arrayAdd(*command, it);
-        } else if line.Count > 0 && line[0] == 111 {
-            before, after, found := Strings.cut(line[1..<line.Count], "\t");
-            if !found  return none, false;
-            arrayAdd(*command, aprint(TEMP, "%%%", before, stem, after));
-        } else {
-            return none, false;
-        }
-    }
-    if command.Count == 0 || size < 0 || fileSize(command[0]) != size  return none, false;
-    useCacheEntry(cachePath);
-    return command, true;
-}
-
-// Runs the driver with -### and returns the linker command that it prints for args. Writes the cache
-// file when the command has the inputs in one run and has no line breaks or tabs.
-makeLinkCache :: (cachePath: string, args: [] string, inputs: [] string, outputPath: string) -> [] string, bool {
-    none: [] string;
-    probe: [..] string;
-    probe.Allocator = TEMP;
-    arrayAdd(*probe, args[0]);
-    arrayAdd(*probe, "-###");
-    for a: args[1..<args.Count]  arrayAdd(*probe, a);
-    code, output := runTool(probe, TEMP);
-    if code != 0  return none, false;
-    command := lastCommand(output);
-    if command.Count == 0  return none, false;
-
-    first := -1;
-    for k: 0..<command.Count - inputs.Count + 1 {
-        same := true;
-        for j: 0..<inputs.Count {
-            if command[k + j] != inputs[j] {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            first = k;
-            break;
-        }
-    }
-    size := fileSize(command[0]);
-    if first < 0 || size < 0  return command, true;
-
-    stem := outputStem(outputPath);
-    b: StringBuilder;
-    builderInit(*b, 4096, TEMP);
-    print(*b, "%\n%\n", LINK_CACHE_HEADER, size);
-    k := 0;
-    for k < command.Count {
-        if k == first {
-            builderAppend(*b, "i\n");
-            k += inputs.Count;
-            continue;
-        }
-        a := command[k];
-        k += 1;
-        if Strings.contains(a, cast(u8) 10) || Strings.contains(a, cast(u8) 13) || Strings.contains(a, cast(u8) 9)  return command, true;
-        at := Strings.indexOf(a, stem);
-        if at >= 0  print(*b, "o%\t%\n", a[0..<at], a[(at + stem.Count)..<a.Count]);
-        else        print(*b, "a%\n", a);
-    }
-    tmp := uniqueName("seam_link", ".txt", TEMP);
-    if OSFS.writeEntireFile(tmp, cast([] u8) builderStringView(*b)) != .None  return command, true;
-    // Another build can write the same file first.
-    if !moveFile(tmp, cachePath)  OSFS.remove(tmp);
-    return command, true;
 }
 
 // The arguments of the last command in the output of clang -###: each argument is in double quotes,
