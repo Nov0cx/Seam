@@ -117,7 +117,9 @@ offsetBase :: (l: *Lowerer, addr: IR.Value, t: *Types.Type) -> IR.Value {
 
 storeOffset :: (l: *Lowerer, addr: IR.Value, offset: IR.Value, rpType: *Types.Type) {
     offT := Types.underlying(rpType).OffsetType;
-    store(l, offT, emit(l, .{ Op = .PtrCast, Type = ptrTo(l, offT) }, addr), offset);
+    at   := emit(l, .{ Op = .PtrCast, Type = ptrTo(l, offT) }, addr);
+    HM.set(l.TargetRegs, at.RegVal, true);
+    store(l, offT, at, offset);
 }
 
 // The absolute *T pointer of the relative pointer at addr.
@@ -171,7 +173,7 @@ storeRelPtr :: (l: *Lowerer, dstAddr: IR.Value, ptrVal: IR.Value, rpType: *Types
     br(l, doneB);
     l.Block = validB;
     targetI := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, ptrVal);
-    baseI   := emit(l, .{ Op = .PtrToInt, Type = Types.tS64 }, dstAddr);
+    baseI   := offsetBase(l, dstAddr, Types.tS64);
     diff    := emit(l, .{ Op = .Sub, Type = Types.tS64 }, targetI, baseI);
     stored  := diff;
     if offT.Size < 8  stored = emit(l, .{ Op = .Trunc, Type = offT }, diff);
@@ -189,7 +191,7 @@ RelMove :: struct {
 
 relMove :: (l: *Lowerer, to: IR.Value, from: IR.Value, size: IR.Value) -> RelMove {
     m: RelMove;
-    m.To    = emit(l, .{ Op = .PtrToInt, Type = Types.tU64 }, to);
+    m.To    = offsetBase(l, to, Types.tU64);
     m.Size  = size;
     fromI  := offsetBase(l, from, Types.tU64);
     m.Delta = emit(l, .{ Op = .Sub, Type = Types.tU64 }, fromI, m.To);
@@ -219,7 +221,7 @@ fixRelPtrs :: (l: *Lowerer, t: *Types.Type, addr: IR.Value, m: RelMove) {
             l.Block = setB;
             off := raw;
             if offT.Size < 8  off = emit(l, .{ Op = .Sext, Type = Types.tS64 }, raw);
-            at      := emit(l, .{ Op = .PtrToInt, Type = Types.tU64 }, addr);
+            at      := offsetBase(l, addr, Types.tU64);
             target  := emit(l, .{ Op = .Add, Type = Types.tU64 }, at, off);
             inside  := emit(l, .{ Op = .Sub, Type = Types.tU64 }, target, m.To);
             outside := emit(l, .{ Op = .Cmp, Cmp = .GeU, Type = Types.tU64 }, inside, m.Size);
@@ -259,7 +261,7 @@ fixRelElems :: (l: *Lowerer, elem: *Types.Type, data: IR.Value, count: IR.Value,
 
 // Lowers rhs into dstAddr. Compound literals are built in place.
 lowerStoreTo :: (l: *Lowerer, dstAddr: IR.Value, rhs: *Ast.Node, dstType: *Types.Type) {
-    if rhs.Kind == .CompoundLit && !HM.contains(l.Checked.Converts, rhs) {
+    if rhs.Kind == .CompoundLit && !HM.contains(l.Checked.Converts, rhs) && !HM.contains(l.Precomputed, rhs) {
         lowerCompoundInto(l, dstAddr, cast(*Ast.CompoundLit) rhs, dstType);
         return;
     }
@@ -274,11 +276,9 @@ lowerStoreTo :: (l: *Lowerer, dstAddr: IR.Value, rhs: *Ast.Node, dstType: *Types
 // True when lowerStoreTo writes parts of the value to the destination before the value is complete:
 // a compound literal, or a call with a by-reference result.
 buildsInPlace :: (l: *Lowerer, rhs: *Ast.Node, dstType: *Types.Type) -> bool {
-    // A relative pointer is an offset from its own address: the value cannot move after it is built.
-    if Types.hasRelativePtr(dstType)  return false;
     if rhs.Kind == .CompoundLit  return !HM.contains(l.Checked.Converts, rhs);
     _, _, isCall := directCall(l, rhs);
-    return isCall && dstType.Size > IR.MAX_BY_VALUE_SIZE;
+    return isCall && IR.isByRefType(dstType);
 }
 
 lowerValue :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
@@ -1021,6 +1021,34 @@ lowerCompoundInto :: (l: *Lowerer, dst: IR.Value, v: *Ast.CompoundLit, t: *Types
         } else {
             lowerStoreTo(l, addr, elem, f.Type);
         }
+    }
+}
+
+// Builds the literal v in target, or in the slot of a declaration when target is null. The elements,
+// which can read the destination, are evaluated first.
+lowerCompoundOver :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type, target: *Ast.Node, slot := IR.Value.{}) {
+    nodes: [..] *Ast.Node;
+    nodes.Allocator = TEMP;
+    precomputeElems(l, v, *nodes);
+    lowerCompoundInto(l, ifx target != null then lowerAddr(l, target) else slot, v, t);
+    for n: nodes  HM.remove(l.Precomputed, n);
+}
+
+// Evaluates the elements of the literal v, which lowerStoreTo then takes from l.Precomputed. Adds
+// them to nodes.
+precomputeElems :: (l: *Lowerer, v: *Ast.CompoundLit, nodes: *[..] *Ast.Node) {
+    for elem: v.Elems {
+        n := ifx elem.Kind == .FieldValue then (cast(*Ast.FieldValue) elem).Value else elem;
+        if n.Kind == .CompoundLit && !HM.contains(l.Checked.Converts, n) {
+            kind := Types.underlying(typeOf(l, n)).Kind;
+            if kind == .Struct || kind == .Union || kind == .Array {
+                precomputeElems(l, cast(*Ast.CompoundLit) n, nodes);
+                continue;
+            }
+        }
+        if isConst(l, n)  continue;
+        HM.set(l.Precomputed, n, lowerExpr(l, n));
+        arrayAdd(nodes, n);
     }
 }
 
