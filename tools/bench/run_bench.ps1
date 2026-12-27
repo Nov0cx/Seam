@@ -106,10 +106,8 @@ function Invoke-Bench {
 
 Write-Host "Compiler: $Compiler (warmup=$Warmup, runs=$Runs)"
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
-$odinVer = (& odin version 2>&1) -join " "
 $clangVer = ((& clang --version 2>&1) | Select-Object -First 1)
 Write-Host "CPU: $cpu"
-Write-Host "Odin: $odinVer"
 Write-Host "Clang: $clangVer"
 Write-Host ""
 

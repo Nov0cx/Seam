@@ -1,7 +1,4 @@
 return {
-    collections = {
-        { name = "seam", path = "." },
-    },
     enable_completion = true,
     enable_document_symbols = true,
     enable_hover = true,

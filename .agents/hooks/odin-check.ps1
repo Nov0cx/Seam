@@ -69,13 +69,13 @@ if (-not (Get-Command odin -ErrorAction SilentlyContinue)) {
 
 $dir = (Split-Path -Path $rel -Parent).Replace('\', '/')
 if ([string]::IsNullOrEmpty($dir)) {
-    $odinArgs = @('check', $rel, '-file', "-collection:seam=$root")
+    $odinArgs = @('check', $rel, '-file')
     $label = $rel
-} elseif ($dir -eq 'compiler' -or $dir -match '^tools/[^/]+$') {
-    $odinArgs = @('check', $dir, "-collection:seam=$root")
+} elseif ($dir -match '^tools/[^/]+$') {
+    $odinArgs = @('check', $dir)
     $label = $dir
 } else {
-    $odinArgs = @('check', $dir, '-no-entry-point', "-collection:seam=$root")
+    $odinArgs = @('check', $dir, '-no-entry-point')
     $label = $dir
 }
 

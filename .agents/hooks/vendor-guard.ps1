@@ -17,7 +17,11 @@ try {
 # Claude Code sends hook_event_name and tool_input; the other agent sends toolCall.
 $isClaude = $null -ne $payload.hook_event_name
 $allow = if ($isClaude) { '{}' } else { '{"decision":"allow"}' }
-$path = if ($isClaude) { $payload.tool_input.file_path } else { $payload.toolCall.args.Path }
+$path = if ($isClaude) {
+    if ($payload.tool_input.file_path) { $payload.tool_input.file_path } else { $payload.tool_input.notebook_path }
+} else {
+    $payload.toolCall.args.Path
+}
 if ([string]::IsNullOrWhiteSpace($path)) {
     Write-Output $allow
     exit 0

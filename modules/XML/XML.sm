@@ -179,99 +179,11 @@ Event :: struct {
 // On error, no memory is leaked and doc is empty.
 parse :: (src: string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError {
     doc := createDocument(allocator);
-    p: Parser;
-    err := parserInit(*p, src, options, doc.Allocator);
+    err := parseIntoDocument(*doc, src, options);
     if err.Kind != .None {
         freeDocument(*doc);
         return .{}, err;
     }
-
-    nodeStack: [..] *Node;
-    nodeStack.Allocator = doc.Allocator;
-
-    for true {
-        ev, ok := parserNext(*p);
-        if !ok  break;
-        if ev.Kind == .Error {
-            freeDocument(*doc);
-            return .{}, ev.Error;
-        }
-
-        if ev.Kind == {
-            case .Declaration;
-                doc.Declaration = ev.Declaration;
-
-            case .DocType;
-                doc.DocType = ev.DocType;
-
-            case .StartElement;
-                node := new(Node, doc.Allocator);
-                node.Kind = .Element;
-                node.Name = ev.Name;
-                node.Prefix = ev.Prefix;
-                node.LocalName = ev.LocalName;
-                node.NamespaceURI = ev.NamespaceURI;
-                node.Attrs = ev.Attrs;
-                node.Line = ev.Line;
-                node.Column = ev.Column;
-                if nodeStack.Count == 0 {
-                    appendDocChild(*doc, node);
-                    doc.Root = node;
-                } else {
-                    appendChild(nodeStack[nodeStack.Count - 1], node);
-                }
-                arrayAdd(*nodeStack, node);
-
-            case .EndElement;
-                if nodeStack.Count > 0  nodeStack.Count -= 1;
-
-            case .Text;
-                if nodeStack.Count > 0 {
-                    node := new(Node, doc.Allocator);
-                    node.Kind = .Text;
-                    node.Value = ev.Value;
-                    node.Line = ev.Line;
-                    node.Column = ev.Column;
-                    appendChild(nodeStack[nodeStack.Count - 1], node);
-                }
-
-            case .CDATA;
-                if nodeStack.Count > 0 {
-                    node := new(Node, doc.Allocator);
-                    node.Kind = ifx options.PreserveCDATA then NodeKind.CDATA else NodeKind.Text;
-                    node.Value = ev.Value;
-                    node.Line = ev.Line;
-                    node.Column = ev.Column;
-                    appendChild(nodeStack[nodeStack.Count - 1], node);
-                }
-
-            case .Comment;
-                if options.KeepComments {
-                    node := new(Node, doc.Allocator);
-                    node.Kind = .Comment;
-                    node.Value = ev.Value;
-                    node.Line = ev.Line;
-                    node.Column = ev.Column;
-                    if nodeStack.Count == 0  appendDocChild(*doc, node);
-                    else                     appendChild(nodeStack[nodeStack.Count - 1], node);
-                }
-
-            case .ProcessingInstruction;
-                if options.KeepProcessingInstructions {
-                    node := new(Node, doc.Allocator);
-                    node.Kind = .ProcessingInstruction;
-                    node.Name = ev.Name;
-                    node.Value = ev.Value;
-                    node.Line = ev.Line;
-                    node.Column = ev.Column;
-                    if nodeStack.Count == 0  appendDocChild(*doc, node);
-                    else                     appendChild(nodeStack[nodeStack.Count - 1], node);
-                }
-
-            case;
-        }
-    }
-
     return doc, .{};
 }
 
@@ -282,18 +194,22 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
         return .{}, .{ Kind = .FileError, Message = "failed to read XML file" };
     }
     defer free(data.Data, data.Count, allocator);
-    // Copy into the document arena if zero-copy slices would reference the freed file buffer.
+    // Copy into the document arena so zero-copy slices do not reference the freed file buffer.
     doc := createDocument(allocator);
     copyBuf := newArray(data.Count, u8, doc.Allocator);
     if data.Count > 0  copyBytes(copyBuf.Data, data.Data, data.Count);
-    src := cast(string) copyBuf;
-
-    p: Parser;
-    err := parserInit(*p, src, options, doc.Allocator);
+    err := parseIntoDocument(*doc, cast(string) copyBuf, options);
     if err.Kind != .None {
         freeDocument(*doc);
         return .{}, err;
     }
+    return doc, .{};
+}
+
+parseIntoDocument :: (doc: *Document, src: string, options: ParseOptions) -> ParseError {
+    p: Parser;
+    err := parserInit(*p, src, options, doc.Allocator);
+    if err.Kind != .None  return err;
 
     nodeStack: [..] *Node;
     nodeStack.Allocator = doc.Allocator;
@@ -301,15 +217,15 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
     for true {
         ev, ok := parserNext(*p);
         if !ok  break;
-        if ev.Kind == .Error {
-            freeDocument(*doc);
-            return .{}, ev.Error;
-        }
+        if ev.Kind == .Error  return ev.Error;
+
         if ev.Kind == {
             case .Declaration;
                 doc.Declaration = ev.Declaration;
+
             case .DocType;
                 doc.DocType = ev.DocType;
+
             case .StartElement;
                 node := new(Node, doc.Allocator);
                 node.Kind = .Element;
@@ -321,14 +237,16 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
                 node.Line = ev.Line;
                 node.Column = ev.Column;
                 if nodeStack.Count == 0 {
-                    appendDocChild(*doc, node);
+                    appendDocChild(doc, node);
                     doc.Root = node;
                 } else {
                     appendChild(nodeStack[nodeStack.Count - 1], node);
                 }
                 arrayAdd(*nodeStack, node);
+
             case .EndElement;
                 if nodeStack.Count > 0  nodeStack.Count -= 1;
+
             case .Text;
                 if nodeStack.Count > 0 {
                     node := new(Node, doc.Allocator);
@@ -338,6 +256,7 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
                     node.Column = ev.Column;
                     appendChild(nodeStack[nodeStack.Count - 1], node);
                 }
+
             case .CDATA;
                 if nodeStack.Count > 0 {
                     node := new(Node, doc.Allocator);
@@ -347,6 +266,7 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
                     node.Column = ev.Column;
                     appendChild(nodeStack[nodeStack.Count - 1], node);
                 }
+
             case .Comment;
                 if options.KeepComments {
                     node := new(Node, doc.Allocator);
@@ -354,9 +274,10 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
                     node.Value = ev.Value;
                     node.Line = ev.Line;
                     node.Column = ev.Column;
-                    if nodeStack.Count == 0  appendDocChild(*doc, node);
+                    if nodeStack.Count == 0  appendDocChild(doc, node);
                     else                     appendChild(nodeStack[nodeStack.Count - 1], node);
                 }
+
             case .ProcessingInstruction;
                 if options.KeepProcessingInstructions {
                     node := new(Node, doc.Allocator);
@@ -365,14 +286,15 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
                     node.Value = ev.Value;
                     node.Line = ev.Line;
                     node.Column = ev.Column;
-                    if nodeStack.Count == 0  appendDocChild(*doc, node);
+                    if nodeStack.Count == 0  appendDocChild(doc, node);
                     else                     appendChild(nodeStack[nodeStack.Count - 1], node);
                 }
+
             case;
         }
     }
 
-    return doc, .{};
+    return .{};
 }
 
 // Creates an empty Document backed by its own Arena. Free with freeDocument(*doc).
@@ -394,12 +316,10 @@ freeDocument :: (doc: *Document) {
     doc.* = .{};
 }
 
-// DOM construction helpers.
-
 createElement :: (doc: *Document, name: string) -> *Node {
     node := new(Node, doc.Allocator);
     node.Kind = .Element;
-    node.Name = copyString(name, doc.Allocator);
+    node.Name = Str.clone(name, doc.Allocator);
     prefix, local, ok := splitQName(node.Name);
     if ok {
         node.Prefix = prefix;
@@ -413,29 +333,29 @@ createElement :: (doc: *Document, name: string) -> *Node {
 createText :: (doc: *Document, text: string) -> *Node {
     node := new(Node, doc.Allocator);
     node.Kind = .Text;
-    node.Value = copyString(text, doc.Allocator);
+    node.Value = Str.clone(text, doc.Allocator);
     return node;
 }
 
 createCDATA :: (doc: *Document, text: string) -> *Node {
     node := new(Node, doc.Allocator);
     node.Kind = .CDATA;
-    node.Value = copyString(text, doc.Allocator);
+    node.Value = Str.clone(text, doc.Allocator);
     return node;
 }
 
 createComment :: (doc: *Document, text: string) -> *Node {
     node := new(Node, doc.Allocator);
     node.Kind = .Comment;
-    node.Value = copyString(text, doc.Allocator);
+    node.Value = Str.clone(text, doc.Allocator);
     return node;
 }
 
 createPI :: (doc: *Document, target: string, data: string) -> *Node {
     node := new(Node, doc.Allocator);
     node.Kind = .ProcessingInstruction;
-    node.Name = copyString(target, doc.Allocator);
-    node.Value = copyString(data, doc.Allocator);
+    node.Name = Str.clone(target, doc.Allocator);
+    node.Value = Str.clone(data, doc.Allocator);
     return node;
 }
 
@@ -464,26 +384,24 @@ setAttr :: (doc: *Document, elem: *Node, name: string, value: string) {
     if doc == null || elem == null  return;
     for i: 0..<elem.Attrs.Count {
         if elem.Attrs[i].Name == name {
-            elem.Attrs[i].Value = copyString(value, doc.Allocator);
+            elem.Attrs[i].Value = Str.clone(value, doc.Allocator);
             elem.Attrs[i].Specified = true;
             return;
         }
     }
     next := newArray(elem.Attrs.Count + 1, Attribute, doc.Allocator);
     for i: 0..<elem.Attrs.Count  next[i] = elem.Attrs[i];
-    nameCopy := copyString(name, doc.Allocator);
+    nameCopy := Str.clone(name, doc.Allocator);
     prefix, local, ok := splitQName(nameCopy);
     next[elem.Attrs.Count] = .{
         Name = nameCopy,
         Prefix = ifx ok then prefix else "",
         LocalName = ifx ok then local else nameCopy,
-        Value = copyString(value, doc.Allocator),
+        Value = Str.clone(value, doc.Allocator),
         Specified = true,
     };
     elem.Attrs = next;
 }
-
-// Query and traversal helpers.
 
 attr :: (node: *Node, name: string) -> value: string, ok: bool {
     if node == null  return "", false;
@@ -543,11 +461,11 @@ findPath :: (node: *Node, path: string) -> *Node {
 // Concatenates all descendant Text and CDATA nodes into a single string.
 innerText :: (node: *Node, allocator := context.Allocator) -> string {
     if node == null  return "";
-    if node.Kind == .Text || node.Kind == .CDATA  return copyString(node.Value, allocator);
+    if node.Kind == .Text || node.Kind == .CDATA  return Str.clone(node.Value, allocator);
     // Fast path: single text/CDATA child.
     if node.FirstChild != null && node.FirstChild == node.LastChild &&
        (node.FirstChild.Kind == .Text || node.FirstChild.Kind == .CDATA) {
-        return copyString(node.FirstChild.Value, allocator);
+        return Str.clone(node.FirstChild.Value, allocator);
     }
     b: StringBuilder;
     builderInit(*b, 64, allocator);
@@ -614,11 +532,4 @@ appendInnerText :: (b: *StringBuilder, node: *Node) {
         appendInnerText(b, cur);
         cur = cur.NextSibling;
     }
-}
-
-copyString :: (s: string, allocator: Allocator) -> string {
-    if s.Count == 0  return "";
-    buf := newArray(s.Count, u8, allocator);
-    copyBytes(buf.Data, s.Data, s.Count);
-    return cast(string) buf;
 }
