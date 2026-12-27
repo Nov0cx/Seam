@@ -106,7 +106,7 @@ lowerConstCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.V
                 fv := cast(*Ast.FieldValue) elem;
                 path, _ := HM.get(l.Checked.CompoundPaths, fv);
                 val := lowerConstExpr(l, fv.Value, path[path.Count - 1].Type);
-                setConstPath(l, elems, tu, path, val);
+                elems[path[0].Index] = setConstPath(l, elems[path[0].Index], path[0].Type, path[1..<path.Count], val);
             } else {
                 elems[i] = lowerConstExpr(l, elem, tu.Fields[i].Type);
             }
@@ -115,60 +115,37 @@ lowerConstCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.V
     }
     if tu.Kind == .Union {
         if v.Elems.Count == 0  return IR.valZero();
-        firstFv := cast(*Ast.FieldValue) v.Elems[0];
-        firstP, _ := HM.get(l.Checked.CompoundPaths, firstFv);
-        topIdx  := firstP[0].Index;
-        topType := tu.Fields[topIdx].Type;
-        if firstP.Count == 1 {
-            val := lowerConstExpr(l, firstFv.Value, topType);
-            return IR.valAgg(IR.addAggregate(l.M, t, oneArg(val), topIdx));
-        }
-        // Fields of a 'using' struct inside a union.
-        subElems := defaultStructElems(l, topType);
+        // More than one field: all are in one 'using' struct of the union.
+        res := IR.valZero();
         for elem: v.Elems {
             fv := cast(*Ast.FieldValue) elem;
             path, _ := HM.get(l.Checked.CompoundPaths, fv);
             val := lowerConstExpr(l, fv.Value, path[path.Count - 1].Type);
-            setConstPath(l, subElems, topType, path[1..<path.Count], val);
+            res = setConstPath(l, res, t, path, val);
         }
-        subAgg := IR.valAgg(IR.addAggregate(l.M, topType, subElems));
-        return IR.valAgg(IR.addAggregate(l.M, t, oneArg(subAgg), topIdx));
+        return res;
     }
     return IR.valZero();
 }
 
-// Writes val into nested struct elements along a field path, for named literals with 'using'.
-setConstPath :: (l: *Lowerer, elems: [] IR.Value, t: *Types.Type, path: [] Check.FieldStep, val: IR.Value) {
-    tu  := Types.underlying(t);
-    idx := path[0].Index;
-    if path.Count == 1 {
-        elems[idx] = val;
-        return;
+// The constant old of type t with val in the field at path, for named literals with 'using'.
+setConstPath :: (l: *Lowerer, old: IR.Value, t: *Types.Type, path: [] Check.FieldStep, val: IR.Value) -> IR.Value {
+    if path.Count == 0  return val;
+    tu    := Types.underlying(t);
+    idx   := path[0].Index;
+    rest  := path[1..<path.Count];
+    isAgg := old.Kind == .AggRef;
+    agg: IR.ConstAgg;
+    if isAgg  agg = l.M.Aggregates[cast(s64) old.AggVal];
+    if tu.Kind == .Union {
+        member := ifx isAgg && agg.UnionField == idx then agg.Elems[0] else IR.valZero();
+        return IR.valAgg(IR.addAggregate(l.M, t, oneArg(setConstPath(l, member, path[0].Type, rest, val)), idx));
     }
-    subT  := tu.Fields[idx].Type;
-    subTu := Types.underlying(subT);
-    subElems: [] IR.Value;
-    if elems[idx].Kind == .AggRef {
-        old := l.M.Aggregates[cast(s64) elems[idx].AggVal];
-        subElems = newArray(old.Elems.Count, IR.Value, TEMP);
-        for e, i: old.Elems  subElems[i] = e;
-    } else if subTu.Kind == .Struct {
-        subElems = defaultStructElems(l, subTu);
-    } else if subTu.Kind == .Union {
-        subIdx := path[1].Index;
-        subFt  := subTu.Fields[subIdx].Type;
-        if path.Count == 2 {
-            elems[idx] = IR.valAgg(IR.addAggregate(l.M, subT, oneArg(val), subIdx));
-        } else {
-            nested := defaultStructElems(l, subFt);
-            setConstPath(l, nested, subFt, path[2..<path.Count], val);
-            inner := IR.valAgg(IR.addAggregate(l.M, subFt, nested));
-            elems[idx] = IR.valAgg(IR.addAggregate(l.M, subT, oneArg(inner), subIdx));
-        }
-        return;
-    }
-    setConstPath(l, subElems, subTu, path[1..<path.Count], val);
-    elems[idx] = IR.valAgg(IR.addAggregate(l.M, subT, subElems));
+    // An old value that is not an aggregate is zero.
+    elems := newArray(tu.Fields.Count, IR.Value, TEMP);
+    for i: 0..<elems.Count  elems[i] = ifx isAgg then agg.Elems[i] else IR.valZero();
+    elems[idx] = setConstPath(l, elems[idx], path[0].Type, rest, val);
+    return IR.valAgg(IR.addAggregate(l.M, t, elems));
 }
 
 // The Type value of t.
