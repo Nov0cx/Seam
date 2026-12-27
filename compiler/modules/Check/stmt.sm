@@ -674,7 +674,8 @@ checkFor :: (c: *Checker, f: *Ast.For) {
             } else if u.Kind == .Slice || u.Kind == .DynamicArray {
                 info.Kind = .Slice;
                 elemType = u.Elem;
-            } else if u.Kind == .String {
+            } else if u.Kind == .String || u.Kind == .UntypedString {
+                if u.Kind == .UntypedString  convert(c, *iter, Types.tString, f.Iter);
                 info.Kind = .Slice;
                 elemType = Types.tU8;
                 if f.ByPointer  checkError(c, f.Iter.Span, "cannot iterate by pointer over a string; strings are immutable");
@@ -940,6 +941,7 @@ checkReturn :: (c: *Checker, ret: *Ast.Return) {
     for r, i: ret.Results {
         op := checkExpr(c, r, expected[i]);
         if c.Yielded  return;
+        if op.Mode == .Overloaded  op = selectOverload(c, op, expected[i], r);
         if useAsValue(c, *op, r) && checkNoCopy(c, *op, r, expected[i]) {
             convert(c, *op, expected[i], r);
         }
@@ -1026,21 +1028,21 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
 }
 
 stmtTerminatesFlow :: (c: *Checker, n: *Ast.Node) -> bool {
-    return terminatesFor(c, n, c.Expansion, c.Expansion);
+    return terminatesFor(c, n, c.Expansion, c.Expansion, false);
 }
 
 terminatesList :: (c: *Checker, stmts: [] *Ast.Node, target: *Expansion = null) -> bool {
-    return terminatesListFor(c, stmts, target, target);
+    return terminatesListFor(c, stmts, target, target, true);
 }
 
-terminatesListFor :: (c: *Checker, stmts: [] *Ast.Node, current: *Expansion, target: *Expansion) -> bool {
+terminatesListFor :: (c: *Checker, stmts: [] *Ast.Node, current: *Expansion, target: *Expansion, includeInfiniteLoop: bool) -> bool {
     for s: stmts {
-        if terminatesFor(c, s, current, target)  return true;
+        if terminatesFor(c, s, current, target, includeInfiniteLoop)  return true;
     }
     return false;
 }
 
-terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expansion) -> bool {
+terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expansion, includeInfiniteLoop: bool) -> bool {
     if n == null  return false;
     if n.Kind == .Return {
         retTarget, has := outGet(c.Out.ReturnTargets, c.Base.ReturnTargets, n);
@@ -1049,7 +1051,7 @@ terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expan
     }
     if n.Kind == .BacktickStmt {
         bt := cast(*Ast.BacktickStmt) n;
-        return bt.Stmt != null && bt.Stmt.Kind == .Return && terminatesFor(c, bt.Stmt, current, target);
+        return bt.Stmt != null && bt.Stmt.Kind == .Return && terminatesFor(c, bt.Stmt, current, target, includeInfiniteLoop);
     }
     if n.Kind == .ExprStmt {
         es := cast(*Ast.ExprStmt) n;
@@ -1057,44 +1059,162 @@ terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expan
             d := cast(*Ast.Directive) es.Expr;
             if d.Name == "insert" {
                 nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, d);
-                if ok  return terminatesListFor(c, nodes, current, target);
+                if ok  return terminatesListFor(c, nodes, current, target, includeInfiniteLoop);
             }
         }
         if es.Expr != null && es.Expr.Kind == .Call {
             exp, ok := outGet(c.Out.Expansions, c.Base.Expansions, cast(*Ast.Call) es.Expr);
-            if ok && exp != null  return !exp.HasReturn && terminatesListFor(c, exp.Body, exp, target);
+            if ok && exp != null  return !exp.HasReturn && terminatesListFor(c, exp.Body, exp, target, includeInfiniteLoop);
         }
         return false;
     }
     if n.Kind == .Branch  return true;
-    if n.Kind == .Block   return terminatesListFor(c, (cast(*Ast.Block) n).Stmts, current, target);
+    if n.Kind == .Block   return terminatesListFor(c, (cast(*Ast.Block) n).Stmts, current, target, includeInfiniteLoop);
     if n.Kind == .If {
         ifn := cast(*Ast.If) n;
         if ifn.IsStatic {
             taken, ok := outGet(c.Out.StaticIfs, c.Base.StaticIfs, n);
             if !ok  return false;
             branch := ifx taken then ifn.Body else ifn.ElseStmt;
-            return terminatesFor(c, branch, current, target);
+            return terminatesFor(c, branch, current, target, includeInfiniteLoop);
         }
         if ifn.Cond != null && ifn.Cond.Kind == .Switch {
             sw := cast(*Ast.Switch) ifn.Cond;
             hasDefault := false;
             for cc: sw.Cases {
                 if cc.Values.Count == 0  hasDefault = true;
-                if !terminatesListFor(c, cc.Body, current, target)  return false;
+                if !terminatesListFor(c, cc.Body, current, target, includeInfiniteLoop)  return false;
             }
             return (hasDefault || sw.IsComplete) && sw.Cases.Count > 0;
         }
         return ifn.Body != null && ifn.ElseStmt != null &&
-               terminatesFor(c, ifn.Body, current, target) && terminatesFor(c, ifn.ElseStmt, current, target);
+               terminatesFor(c, ifn.Body, current, target, includeInfiniteLoop) && terminatesFor(c, ifn.ElseStmt, current, target, includeInfiniteLoop);
     }
     if n.Kind == .Directive {
         d := cast(*Ast.Directive) n;
-        return (d.Name == "no_bounds_check" || d.Name == "no_warnings") && d.Operand != null && terminatesFor(c, d.Operand, current, target);
+        return (d.Name == "no_bounds_check" || d.Name == "no_warnings") && d.Operand != null && terminatesFor(c, d.Operand, current, target, includeInfiniteLoop);
+    }
+    if n.Kind == .For {
+        if !includeInfiniteLoop  return false;
+        f := cast(*Ast.For) n;
+        info, ok := outGet(c.Out.Fors, c.Base.Fors, f);
+        if ok && info.Kind == .Cond && f.Iter != null {
+            val, hasVal := outGet(c.Out.Values, c.Base.Values, f.Iter);
+            if hasVal && val.Kind == .Bool && val.BoolVal && !stmtHasBreak(c, f.Body) {
+                return true;
+            }
+        }
+        return false;
     }
     if n.Kind == .PushContext {
         pc := cast(*Ast.PushContext) n;
-        return pc.Body != null && terminatesListFor(c, pc.Body.Stmts, current, target);
+        return pc.Body != null && terminatesListFor(c, pc.Body.Stmts, current, target, includeInfiniteLoop);
+    }
+    return false;
+}
+
+stmtHasBreak :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == .For  return false;
+    if n.Kind == .Branch {
+        br := cast(*Ast.Branch) n;
+        return br.BranchKind == .Break;
+    }
+    if n.Kind == .Block {
+        for s: (cast(*Ast.Block) n).Stmts  if stmtHasBreak(c, s)  return true;
+        return false;
+    }
+    if n.Kind == .If {
+        ifn := cast(*Ast.If) n;
+        if ifn.IsStatic {
+            taken, ok := outGet(c.Out.StaticIfs, c.Base.StaticIfs, n);
+            if !ok  return true;
+            return stmtHasBreak(c, ifx taken then ifn.Body else ifn.ElseStmt);
+        }
+        if ifn.Cond != null && ifn.Cond.Kind == .Switch {
+            sw := cast(*Ast.Switch) ifn.Cond;
+            for cc: sw.Cases {
+                for s: cc.Body  if stmtHasBreak(c, s)  return true;
+            }
+            return false;
+        }
+        return exprHasOrBreak(c, ifn.Cond) || stmtHasBreak(c, ifn.Body) || stmtHasBreak(c, ifn.ElseStmt);
+    }
+    if n.Kind == .PushContext {
+        pc := cast(*Ast.PushContext) n;
+        return pc.Body != null && stmtHasBreak(c, *pc.Body.Base);
+    }
+    if n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        if d.Name == "insert" {
+            nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, d);
+            if ok  for s: nodes  if stmtHasBreak(c, s)  return true;
+            return false;
+        }
+        return stmtHasBreak(c, d.Operand);
+    }
+    if n.Kind == .ExprStmt {
+        es := cast(*Ast.ExprStmt) n;
+        if es.Expr != null && es.Expr.Kind == .Directive {
+            d := cast(*Ast.Directive) es.Expr;
+            if d.Name == "insert" {
+                nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, d);
+                if ok  for s: nodes  if stmtHasBreak(c, s)  return true;
+                return false;
+            }
+        }
+        if es.Expr != null && es.Expr.Kind == .Call {
+            exp, ok := outGet(c.Out.Expansions, c.Base.Expansions, cast(*Ast.Call) es.Expr);
+            if ok && exp != null {
+                for s: exp.Body  if stmtHasBreak(c, s)  return true;
+            }
+        }
+        return exprHasOrBreak(c, es.Expr);
+    }
+    if n.Kind == .Decl {
+        d := cast(*Ast.Decl) n;
+        for v: d.Values  if exprHasOrBreak(c, v)  return true;
+        return false;
+    }
+    if n.Kind == .Assign {
+        a := cast(*Ast.Assign) n;
+        for r: a.Rhs  if exprHasOrBreak(c, r)  return true;
+        return false;
+    }
+    if n.Kind == .Return {
+        r := cast(*Ast.Return) n;
+        for v: r.Results  if exprHasOrBreak(c, v)  return true;
+        return false;
+    }
+    return false;
+}
+
+exprHasOrBreak :: (c: *Checker, n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == .OrBranch  return (cast(*Ast.OrBranch) n).BranchKind == .OrBreak || exprHasOrBreak(c, (cast(*Ast.OrBranch) n).Expr);
+    if n.Kind == .Paren     return exprHasOrBreak(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Unary     return exprHasOrBreak(c, (cast(*Ast.Unary) n).Expr);
+    if n.Kind == .Binary {
+        b := cast(*Ast.Binary) n;
+        return exprHasOrBreak(c, b.Left) || exprHasOrBreak(c, b.Right);
+    }
+    if n.Kind == .Call {
+        call := cast(*Ast.Call) n;
+        if exprHasOrBreak(c, call.Expr)  return true;
+        for a: call.Args  if exprHasOrBreak(c, a)  return true;
+        exp, ok := outGet(c.Out.Expansions, c.Base.Expansions, call);
+        if ok && exp != null {
+            for s: exp.Body  if stmtHasBreak(c, s)  return true;
+        }
+        return false;
+    }
+    if n.Kind == .Ifx {
+        ix := cast(*Ast.Ifx) n;
+        return exprHasOrBreak(c, ix.Cond) || exprHasOrBreak(c, ix.ThenExpr) || exprHasOrBreak(c, ix.ElseExpr);
+    }
+    if n.Kind == .OrElse {
+        oe := cast(*Ast.OrElse) n;
+        return exprHasOrBreak(c, oe.Expr) || exprHasOrBreak(c, oe.Fallback);
     }
     return false;
 }

@@ -782,6 +782,42 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
         return checkCallerScopeMember(c, sel, fieldIdent);
     }
 
+    // Interface member: Gfx.Color (instance-independent shared type or shared constant).
+    if x.Mode == .Interface {
+        s := x.Iface;
+        inst := ifx s.FirstInstance != null then s.FirstInstance else s.FirstAnyInstance;
+        if inst == null {
+            checkError(c, sel.Span, "interface '%' has no imported instance to resolve '.%'", s.Name, fieldName);
+            return invalidOp();
+        }
+        e, ok := HM.get(inst.ExportScope.Entities, fieldName);
+        if !ok {
+            if canWaitForModuleMember(c, inst) {
+                yieldModuleMember(c, inst, fieldName);
+                return invalidOp();
+            }
+            checkError(c, fieldIdent.Span, "interface '%' has no member '%'", s.Name, fieldName);
+            return invalidOp();
+        }
+        if e.State != .Resolved {
+            if !c.FinalPass {
+                yieldEntity(c, e);
+                return invalidOp();
+            }
+        }
+        ensureIndependentDecls(c, s);
+        isIndep := s.Independent != null && HM.contains(s.Independent, fieldName);
+        isReqConst := s.RequiredConsts != null && HM.contains(s.RequiredConsts, fieldName);
+        isOpaque := e.Type != null && e.Type.OpaqueOwner != null;
+        isAllowed := isIndep && !isReqConst && !isOpaque && (e.Kind == .Type || e.Kind == .PolyStruct || e.Kind == .Const);
+        if !isAllowed {
+            checkError(c, fieldIdent.Span, "'%.%' depends on an instance; select it from an instance of '%' instead", s.Name, fieldName, s.Name);
+            return invalidOp();
+        }
+        HM.set(c.Out.ModuleSelectors, sel, e);
+        return resolveEntityOperand(c, e, null, fieldIdent.Span);
+    }
+
     // Module member: M.foo
     if x.Mode == .Module {
         mod := x.Mod;
@@ -1287,6 +1323,9 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
             }
             aOp := checkCallArgExpr(c, fv.Value, pt.Params[pIdx]);
             if c.Yielded  return invalidOp();
+            if aOp.Mode == .Overloaded {
+                aOp = selectOverload(c, aOp, pt.Params[pIdx], fv.Value);
+            }
             if useAsValue(c, *aOp, fv.Value) && checkNoCopy(c, *aOp, fv.Value, pt.Params[pIdx]) {
                 convertArg(c, call, *aOp, pt.Params[pIdx], fv.Value);
             }
@@ -1383,6 +1422,9 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
             elemType := pt.Params[fixedCount].Elem;
             aOp := checkExpr(c, arg, elemType);
             if c.Yielded  return invalidOp();
+            if aOp.Mode == .Overloaded {
+                aOp = selectOverload(c, aOp, elemType, arg);
+            }
             if useAsValue(c, *aOp, arg) && checkNoCopy(c, *aOp, arg, elemType) {
                 convertArg(c, call, *aOp, elemType, arg);
             }
@@ -1599,6 +1641,7 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             }
             v := checkExpr(c, call.Args[1], elemType);
             if c.Yielded  return invalidOp();
+            if v.Mode == .Overloaded  v = selectOverload(c, v, elemType, call.Args[1]);
             if useAsValue(c, *v, call.Args[1]) && checkNoCopy(c, *v, call.Args[1], elemType) {
                 convert(c, *v, elemType, call.Args[1]);
             }
@@ -1865,6 +1908,7 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
             }
             eOp := checkExpr(c, elem, u.Elem);
             if c.Yielded  return invalidOp();
+            if eOp.Mode == .Overloaded  eOp = selectOverload(c, eOp, u.Elem, elem);
             if useAsValue(c, *eOp, elem) && checkNoCopy(c, *eOp, elem, u.Elem) {
                 convert(c, *eOp, u.Elem, elem);
             }
@@ -1925,6 +1969,7 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
             ft := steps[steps.Count - 1].Type;
             vOp := checkExpr(c, fv.Value, ft);
             if c.Yielded  return invalidOp();
+            if vOp.Mode == .Overloaded  vOp = selectOverload(c, vOp, ft, fv.Value);
             if useAsValue(c, *vOp, fv.Value) && checkNoCopy(c, *vOp, fv.Value, ft) {
                 convert(c, *vOp, ft, fv.Value);
             }
@@ -1945,6 +1990,7 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
         ft := u.Fields[posIdx].Type;
         vOp := checkExpr(c, elem, ft);
         if c.Yielded  return invalidOp();
+        if vOp.Mode == .Overloaded  vOp = selectOverload(c, vOp, ft, elem);
         if useAsValue(c, *vOp, elem) && checkNoCopy(c, *vOp, elem, ft) {
             convert(c, *vOp, ft, elem);
         }
@@ -1970,8 +2016,15 @@ checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
     if ifxNode.ThenExpr == null {
         // Two-branch `ifx a else b`: returns a if truthy/non-zero/non-empty, else b.
         a := checkExpr(c, ifxNode.Cond, expected);
-        b := checkExpr(c, ifxNode.ElseExpr, ifx expected != null then expected else (ifx !isBad(a) && !Types.isUntyped(a.Type) then a.Type else null));
         if c.Yielded  return invalidOp();
+        if a.Mode == .Overloaded && expected != null  a = selectOverload(c, a, expected, ifxNode.Cond);
+        bExpected := ifx expected != null then expected else (ifx !isBad(a) && a.Mode != .Overloaded && !Types.isUntyped(a.Type) then a.Type else null);
+        b := checkExpr(c, ifxNode.ElseExpr, bExpected);
+        if c.Yielded  return invalidOp();
+        if b.Mode == .Overloaded && bExpected != null  b = selectOverload(c, b, bExpected, ifxNode.ElseExpr);
+        if a.Mode == .Overloaded && !isBad(b) && b.Mode != .Overloaded && !Types.isUntyped(b.Type) {
+            a = selectOverload(c, a, b.Type, ifxNode.Cond);
+        }
         if ifxNode.Hint != .None {
             HM.set(c.Out.BranchHints, *ifxNode.Base, ifxNode.Hint);
         } else if exprAlwaysCallsCold(c, ifxNode.ElseExpr) {
@@ -1999,8 +2052,15 @@ checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
 
     tNode := ifxNode.ThenExpr;
     a := checkExpr(c, tNode, expected);
-    b := checkExpr(c, ifxNode.ElseExpr, ifx expected != null then expected else (ifx !isBad(a) && !Types.isUntyped(a.Type) then a.Type else null));
     if c.Yielded  return invalidOp();
+    if a.Mode == .Overloaded && expected != null  a = selectOverload(c, a, expected, tNode);
+    bExpected := ifx expected != null then expected else (ifx !isBad(a) && a.Mode != .Overloaded && !Types.isUntyped(a.Type) then a.Type else null);
+    b := checkExpr(c, ifxNode.ElseExpr, bExpected);
+    if c.Yielded  return invalidOp();
+    if b.Mode == .Overloaded && bExpected != null  b = selectOverload(c, b, bExpected, ifxNode.ElseExpr);
+    if a.Mode == .Overloaded && !isBad(b) && b.Mode != .Overloaded && !Types.isUntyped(b.Type) {
+        a = selectOverload(c, a, b.Type, tNode);
+    }
     hint := ifxNode.Hint;
     if hint == .None  hint = coldHint(exprAlwaysCallsCold(c, tNode), exprAlwaysCallsCold(c, ifxNode.ElseExpr));
     if hint != .None  HM.set(c.Out.BranchHints, *ifxNode.Base, hint);
