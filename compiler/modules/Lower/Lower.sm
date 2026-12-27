@@ -212,33 +212,125 @@ forgetAbove :: (map: *HM.Map($K, $V), first: s64) {
     for key: stale  HM.remove(map, key);
 }
 
-// The text of the IR that procedure root reaches, with the numbers of a walk from root, for the key of
-// the #run cache. It does not depend on what else the module holds.
-closureText :: (m: *IR.Module, root: IR.ProcRef, allocator: Allocator) -> string {
-    c: Canon;
-    c.M = m;
-    c.Steps.Allocator = TEMP;
-    initCanonMap(*c.Procs, m.Procs.Count, 0);
-    initCanonMap(*c.Globals, m.Globals.Count, 0);
-    initCanonMap(*c.Strings, m.Strings.Count, 0);
-    initCanonMap(*c.Aggs, m.Aggregates.Count, 0);
-    visitIndex(*c.Procs, cast(s64) root);
-    if m.ContextPtr != null  canonVisit(*c, IR.valGlobal(m.DefaultContext));
-    k := 0;
-    for true {
-        for k < c.Procs.Order.Count {
-            canonVisitProc(*c, m.Procs[c.Procs.Order[k]]);
-            k += 1;
+SparseMap :: struct {
+    New:   *HM.Map(s64, s64);
+    Order: [..] s64;
+}
+
+initSparseMap :: (c: *SparseMap) {
+    c.New = HM.create(s64, s64, 16, TEMP);
+    c.Order.Allocator = TEMP;
+}
+
+visitSparse :: (c: *SparseMap, old: s64) -> bool {
+    if HM.contains(c.New, old)  return false;
+    HM.set(c.New, old, c.Order.Count);
+    arrayAdd(*c.Order, old);
+    return true;
+}
+
+SparseCanon :: struct {
+    M:       *IR.Module;
+    Procs:   SparseMap;
+    Globals: SparseMap;
+    Strings: SparseMap;
+    Aggs:    SparseMap;
+    Steps:   [..] CanonStep;
+}
+
+sparseEnter :: (c: *SparseCanon, v: IR.Value) {
+    if v.Kind == {
+        case .Global;
+            if visitSparse(*c.Globals, cast(s64) v.GlobalVal)  arrayAdd(*c.Steps, CanonStep.{ V = v });
+        case .ProcRef;
+            visitSparse(*c.Procs, cast(s64) v.ProcVal);
+        case .StringRef;
+            visitSparse(*c.Strings, cast(s64) v.StringVal);
+        case .AggRef;
+            if !HM.contains(c.Aggs.New, cast(s64) v.AggVal)  arrayAdd(*c.Steps, CanonStep.{ V = v });
+    }
+}
+
+sparseVisit :: (c: *SparseCanon, v: IR.Value) {
+    sparseEnter(c, v);
+    for c.Steps.Count > 0 {
+        step := *c.Steps[c.Steps.Count - 1];
+        child: IR.Value;
+        if step.V.Kind == .Global {
+            info := c.M.Globals[cast(s64) step.V.GlobalVal];
+            if step.Next == 0 {
+                child = info.Value;
+            } else if info.Data != null && step.Next <= info.Data.Relocs.Count {
+                child = info.Data.Relocs[step.Next - 1].Target;
+            } else {
+                c.Steps.Count -= 1;
+                continue;
+            }
+        } else {
+            a     := cast(s64) step.V.AggVal;
+            elems := c.M.Aggregates[a].Elems;
+            if step.Next >= elems.Count {
+                visitSparse(*c.Aggs, a);
+                c.Steps.Count -= 1;
+                continue;
+            }
+            child = elems[step.Next];
         }
-        if k == c.Procs.Order.Count  break;
+        step.Next += 1;
+        sparseEnter(c, child);
+    }
+}
+
+sparseVisitProc :: (c: *SparseCanon, p: *IR.Proc) {
+    for b: p.Blocks {
+        for instr: b.Instrs {
+            for arg: instr.Args  sparseVisit(c, arg);
+        }
+    }
+}
+
+sparseClosureText :: (c: *SparseCanon, allocator: Allocator) -> string {
+    k := 0;
+    for k < c.Procs.Order.Count {
+        sparseVisitProc(c, c.M.Procs[c.Procs.Order[k]]);
+        k += 1;
     }
     pm := IR.PrintMap.{ Procs = c.Procs.New, Globals = c.Globals.New, Strings = c.Strings.New, Aggs = c.Aggs.New };
-    pm.Types = HM.create(*Types.Type, s64, 64, TEMP);
+    pm.Types = HM.create(*Types.Type, s64, 32, TEMP);
     pm.TypeOrder.Allocator = TEMP;
     b: StringBuilder;
-    builderInit(*b, 4096, TEMP);
-    IR.writeClosure(*b, m, *pm, c.Procs.Order, c.Globals.Order, c.Strings.Order, c.Aggs.Order);
+    builderInit(*b, 1024, TEMP);
+    IR.writeClosure(*b, c.M, *pm, c.Procs.Order, c.Globals.Order, c.Strings.Order, c.Aggs.Order);
     return builderToString(*b, allocator);
+}
+
+// The text of the IR that procedure root reaches, with the numbers of a walk from root, for the key of
+// the #run cache. It does not depend on what else the module holds.
+closureText :: (m: *IR.Module, root: IR.ProcRef, allocator: Allocator, includeDefaultContext := true) -> string {
+    c: SparseCanon;
+    c.M = m;
+    c.Steps.Allocator = TEMP;
+    initSparseMap(*c.Procs);
+    initSparseMap(*c.Globals);
+    initSparseMap(*c.Strings);
+    initSparseMap(*c.Aggs);
+    visitSparse(*c.Procs, cast(s64) root);
+    if includeDefaultContext && m.ContextPtr != null  sparseVisit(*c, IR.valGlobal(m.DefaultContext));
+    return sparseClosureText(*c, allocator);
+}
+
+// The text of the IR that m.DefaultContext reaches. Cached once per module by the #run cache.
+defaultContextClosureText :: (m: *IR.Module, allocator: Allocator) -> string {
+    if m.ContextPtr == null  return "";
+    c: SparseCanon;
+    c.M = m;
+    c.Steps.Allocator = TEMP;
+    initSparseMap(*c.Procs);
+    initSparseMap(*c.Globals);
+    initSparseMap(*c.Strings);
+    initSparseMap(*c.Aggs);
+    sparseVisit(*c, IR.valGlobal(m.DefaultContext));
+    return sparseClosureText(*c, allocator);
 }
 
 // Lowers the code of run with its procedures and globals. The arrays of the result live in alloc.
@@ -1059,41 +1151,115 @@ removeInstr :: (block: *IR.Block, index: s64) {
     block.Instrs.Count -= 1;
 }
 
+slotOrigin :: (regOrigin: [] s32, v: IR.Value) -> s32 {
+    if v.Kind == .Slot  return cast(s32) v.SlotVal;
+    if v.Kind == .Reg   return regOrigin[cast(s64) v.RegVal];
+    return -1;
+}
+
 // The value of x := f() or x := T.{...} is built in the slot of x when the procedure does not take the
 // address of x. Else a pointer from an earlier loop iteration could read the value while it is built,
 // so the value stays in its temporary.
 mergeInPlaceDecls :: (l: *Lowerer, removed: [] bool) {
-    p       := l.P;
+    p := l.P;
+    regOrigin := newArray(p.RegTypes.Count, s32, TEMP);
+    for i: 0..<regOrigin.Count  regOrigin[i] = -1;
+
+    changed := true;
+    for changed {
+        changed = false;
+        for block: p.Blocks {
+            for instr: block.Instrs {
+                isPart := instr.Op == .FieldAddr || instr.Op == .IndexAddr || (instr.Op == .PtrCast && HM.contains(l.TargetRegs, instr.Dst));
+                if !isPart || regOrigin[cast(s64) instr.Dst] >= 0  continue;
+                orig := slotOrigin(regOrigin, instr.Args[0]);
+                if orig >= 0 {
+                    regOrigin[cast(s64) instr.Dst] = orig;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    escaped := newArray(p.Slots.Count, bool, TEMP);
+    for block: p.Blocks {
+        for instr: block.Instrs {
+            callee: *Types.Type;
+            calleeKnown := false;
+            for arg, k: instr.Args {
+                s := slotOrigin(regOrigin, arg);
+                if s < 0 || escaped[s]  continue;
+                if instr.Op == .Load || instr.Op == .FieldAddr || instr.Op == .IndexAddr {
+                    if k == 0  continue;
+                } else if instr.Op == .PtrCast || instr.Op == .PtrToInt {
+                    if HM.contains(l.TargetRegs, instr.Dst)  continue;
+                } else if instr.Op == .Store {
+                    if k == 0  continue;
+                } else if instr.Op == .Call {
+                    if !calleeKnown {
+                        calleeKnown = true;
+                        if instr.Args[0].Kind == .ProcRef {
+                            lockShared(l);
+                            callee = l.M.Procs[cast(s64) instr.Args[0].ProcVal].Type;
+                            unlockShared(l);
+                        } else if instr.Args[0].Kind == .Reg {
+                            callee = p.RegTypes[cast(s64) instr.Args[0].RegVal];
+                        }
+                    }
+                    if k > 0 && callee != null && k - 1 < Types.underlying(callee).Params.Count && IR.paramByRef(callee, k - 1)  continue;
+                    if k > 0 && callee != null && k >= instr.Args.Count - IR.byRefResultCount(callee)  continue;
+                }
+                escaped[s] = true;
+            }
+        }
+    }
+
+    slotRemap := newArray(p.Slots.Count, s32, TEMP);
+    for i: 0..<slotRemap.Count  slotRemap[i] = -1;
     deadReg := newArray(p.RegTypes.Count, bool, TEMP);
     anyDead := false;
     for d: l.InPlace {
-        if !slotIsLocal(l, p, d.Var, allowWrites = true)  continue;
+        if escaped[cast(s64) d.Var]  continue;
         removed[cast(s64) d.Tmp] = true;
+        slotRemap[cast(s64) d.Tmp] = cast(s32) d.Var;
         deadReg[cast(s64) d.Copy] = true;
         anyDead = true;
-        for bi: 0..<p.Blocks.Count {
-            block := *p.Blocks[bi];
-            i := block.Instrs.Count - 1;
-            for i >= 0 {
-                instr := *block.Instrs[i];
-                if instr.Op == .Load && instr.Dst == d.Copy {
-                    removeInstr(block, i);
-                } else if instr.Op == .Store && instr.Args.Count == 2 && isReg(instr.Args[1], d.Copy) {
-                    removeInstr(block, i);
-                } else {
-                    for k: 0..<instr.Args.Count {
-                        if isSlot(instr.Args[k], d.Tmp)  instr.Args[k] = IR.valSlot(d.Var);
-                    }
+    }
+    if !anyDead  return;
+
+    for i: 0..<slotRemap.Count {
+        target := slotRemap[i];
+        if target < 0  continue;
+        for slotRemap[target] >= 0  target = slotRemap[target];
+        slotRemap[i] = target;
+    }
+
+    for bi: 0..<p.Blocks.Count {
+        block := *p.Blocks[bi];
+        w: s64 = 0;
+        for i: 0..<block.Instrs.Count {
+            instr := *block.Instrs[i];
+            if instr.Op == .Load && instr.Dst != IR.NO_REG && deadReg[cast(s64) instr.Dst]  continue;
+            if instr.Op == .Store && instr.Args.Count == 2 && instr.Args[1].Kind == .Reg && deadReg[cast(s64) instr.Args[1].RegVal]  continue;
+            for k: 0..<instr.Args.Count {
+                if instr.Args[k].Kind == .Slot {
+                    mapped := slotRemap[cast(s64) instr.Args[k].SlotVal];
+                    if mapped >= 0  instr.Args[k] = IR.valSlot(cast(IR.Slot) mapped);
                 }
-                i -= 1;
             }
+            if w != i  block.Instrs[w] = instr.*;
+            w += 1;
         }
-        for k: 0..<p.DebugVars.Count {
-            dv := *p.DebugVars[k];
-            if isSlot(dv.Base, d.Tmp)  dv.Base = IR.valSlot(d.Var);
+        block.Instrs.Count = w;
+    }
+    for k: 0..<p.DebugVars.Count {
+        dv := *p.DebugVars[k];
+        if dv.Base.Kind == .Slot {
+            mapped := slotRemap[cast(s64) dv.Base.SlotVal];
+            if mapped >= 0  dv.Base = IR.valSlot(cast(IR.Slot) mapped);
         }
     }
-    if anyDead  removeRegs(p, deadReg);
+    removeRegs(p, deadReg);
 }
 
 // Removes the registers marked in dead, which no instruction writes or reads, and renumbers the others.

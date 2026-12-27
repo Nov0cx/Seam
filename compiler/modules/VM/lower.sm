@@ -66,8 +66,7 @@ Lowerer :: struct {
     P:          *IR.Proc;
     Code:       [..] u32;
     Consts:     *HM.Map(u64, CachedConst); // the constants in temporaries; a temporary is used only in its block
-    StrOps:     [] u32;   // by IR.StringRef: the frame bytes of the string, made in StrBlocks
-    StrBlocks:  [] s64;
+    StrCache:   *HM.Map(u32, CachedConst); // by IR.StringRef: the frame bytes of the string, made in Block
     Locs:       [] Loc;   // by IR register
     DefBlock:   [] s64;   // by IR register: the block of its instruction; -1 for a parameter
     UseCount:   [] s32;   // by IR register: the uses in instruction arguments
@@ -104,9 +103,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.SimdOps.Allocator = TEMP;
     l.Aggs.Allocator    = TEMP;
     l.Consts     = HM.create(u64, CachedConst, 32, TEMP);
-    l.StrOps     = newArray(l.M.Strings.Count, u32, TEMP);
-    l.StrBlocks  = newArray(l.M.Strings.Count, s64, TEMP);
-    for i: 0..<l.StrBlocks.Count  l.StrBlocks[i] = -1;
+    l.StrCache   = HM.create(u32, CachedConst, 8, TEMP);
     l.Locs       = newArray(p.RegTypes.Count, Loc, TEMP);
     l.DefBlock   = newArray(p.RegTypes.Count, s64, TEMP);
     l.BodyAlign  = 8;
@@ -452,8 +449,9 @@ emitImm :: (l: *Lowerer, dst: u32, bits: u64) {
 // The frame bytes of string constant s: its data address, then its count. The block makes them
 // once, at the first use.
 stringConst :: (l: *Lowerer, s: IR.StringRef) -> u32 {
-    i := cast(s64) s;
-    if l.StrBlocks[i] == l.Block  return l.StrOps[i];
+    key := cast(u32) s;
+    cached, ok := HM.get(l.StrCache, key);
+    if ok && cached.Block == l.Block  return cached.Temp;
     addr, count := stringBits(l, s);
     buf := newAgg(l, 16, 8);
     emit0(l, .StrConst);
@@ -462,8 +460,7 @@ stringConst :: (l: *Lowerer, s: IR.StringRef) -> u32 {
     word(l, cast(u32) (addr >> 32));
     word(l, cast(u32) count);
     word(l, cast(u32) (count >> 32));
-    l.StrOps[i]    = buf;
-    l.StrBlocks[i] = l.Block;
+    HM.set(l.StrCache, key, CachedConst.{ Temp = buf, Block = l.Block });
     return buf;
 }
 
