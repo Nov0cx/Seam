@@ -7,6 +7,7 @@ EntityDecl :: struct {
     SystemId:    string;
     Notation:    string;
     IsExternal:  bool;
+    Active:      bool;  // its replacement text is being expanded; a reference to it is a cycle
 }
 
 AttrType :: enum u8 {
@@ -34,6 +35,8 @@ DTD :: struct {
     Entities:      [..] EntityDecl;
     ParamEntities: [..] EntityDecl;
     AttDefs:       [..] AttDef;
+    Expansions:    s64;  // of the document: general and parameter entities
+    ExpandedSize:  s64;
 }
 
 dtdInit :: (dtd: *DTD, allocator: Allocator) {
@@ -55,6 +58,20 @@ dtdFindParamEntity :: (dtd: *DTD, name: string) -> *EntityDecl {
         if dtd.ParamEntities[i].Name == name  return *dtd.ParamEntities[i];
     }
     return null;
+}
+
+// Adds one expansion of size bytes to the counts of the document (Billion Laughs protection).
+// Returns a message when a limit is exceeded, or an empty string.
+chargeExpansion :: (dtd: *DTD, options: *ParseOptions, size: s64) -> string {
+    dtd.Expansions += 1;
+    dtd.ExpandedSize += size;
+    if options.MaxEntityExpansions > 0 && dtd.Expansions > options.MaxEntityExpansions {
+        return "entity expansion count limit exceeded";
+    }
+    if options.MaxExpandedSize > 0 && dtd.ExpandedSize > options.MaxExpandedSize {
+        return "entity expanded size limit exceeded";
+    }
+    return "";
 }
 
 // XML 1.0 §3.3: when more than one AttlistDecl is provided for a given attribute, the first is binding.
@@ -104,16 +121,20 @@ predefinedEntity :: (name: string) -> u8, bool {
     return 0, false;
 }
 
+// A text that waits for the end of the entity that it references.
+ExpandFrame :: struct {
+    Text:   string;
+    Pos:    s64;
+    Entity: *EntityDecl;
+}
+
 ExpandState :: struct {
-    DTD:          *DTD;
-    Options:      *ParseOptions;
-    Allocator:    Allocator;
-    Expansions:   s64;
-    ExpandedSize: s64;
-    Active:       [..] string;
-    Line:         s64;
-    Column:       s64;
-    Offset:       s64;
+    DTD:     *DTD;
+    Options: *ParseOptions;
+    Frames:  [..] ExpandFrame;
+    Line:    s64;
+    Column:  s64;
+    Offset:  s64;
 }
 
 // Expands character references and general entity references in text or attribute values.
@@ -151,12 +172,11 @@ expandEntities :: (
     state := ExpandState.{
         DTD = dtd,
         Options = options,
-        Allocator = allocator,
         Line = line,
         Column = col,
         Offset = offset,
     };
-    state.Active.Allocator = allocator;
+    state.Frames.Allocator = allocator;
 
     err := expandInto(*b, raw, isAttr, *state);
     if err.Kind != .None  return "", err;
@@ -168,9 +188,20 @@ expandEntities :: (
     return res, .{};
 }
 
-expandInto :: (b: *StringBuilder, s: string, isAttr: bool, st: *ExpandState) -> ParseError {
+// Not recursive: the document sets the depth of entities in entities.
+expandInto :: (b: *StringBuilder, raw: string, isAttr: bool, st: *ExpandState) -> ParseError {
+    s := raw;
     i: s64 = 0;
-    for i < s.Count {
+    for true {
+        if i >= s.Count {
+            if st.Frames.Count == 0  break;
+            frame := st.Frames[st.Frames.Count - 1];
+            st.Frames.Count -= 1;
+            frame.Entity.Active = false;
+            s = frame.Text;
+            i = frame.Pos;
+            continue;
+        }
         c := s[i];
         if isAttr && c == #char "<" {
             return .{
@@ -279,45 +310,31 @@ expandInto :: (b: *StringBuilder, s: string, isAttr: bool, st: *ExpandState) -> 
             };
         }
 
-        // Cycle check.
-        for a: st.Active {
-            if a == ref {
-                return .{
-                    Kind = .EntityCycle,
-                    Line = st.Line,
-                    Column = st.Column,
-                    Offset = st.Offset,
-                    Message = "recursive entity reference",
-                };
-            }
+        if decl.Active {
+            return .{
+                Kind = .EntityCycle,
+                Line = st.Line,
+                Column = st.Column,
+                Offset = st.Offset,
+                Message = "recursive entity reference",
+            };
         }
 
-        // Expansion limits (Billion Laughs protection).
-        st.Expansions += 1;
-        if st.Options.MaxEntityExpansions > 0 && st.Expansions > st.Options.MaxEntityExpansions {
+        limit := chargeExpansion(st.DTD, st.Options, decl.Value.Count);
+        if limit.Count > 0 {
             return .{
                 Kind = .EntityExpansionLimit,
                 Line = st.Line,
                 Column = st.Column,
                 Offset = st.Offset,
-                Message = "entity expansion count limit exceeded",
-            };
-        }
-        st.ExpandedSize += decl.Value.Count;
-        if st.Options.MaxExpandedSize > 0 && st.ExpandedSize > st.Options.MaxExpandedSize {
-            return .{
-                Kind = .EntityExpansionLimit,
-                Line = st.Line,
-                Column = st.Column,
-                Offset = st.Offset,
-                Message = "entity expanded size limit exceeded",
+                Message = limit,
             };
         }
 
-        arrayAdd(*st.Active, ref);
-        subErr := expandInto(b, decl.Value, isAttr, st);
-        st.Active.Count -= 1;
-        if subErr.Kind != .None  return subErr;
+        arrayAdd(*st.Frames, ExpandFrame.{ Text = s, Pos = i, Entity = decl });
+        decl.Active = true;
+        s = decl.Value;
+        i = 0;
     }
     return .{};
 }
@@ -457,10 +474,8 @@ parseInternalSubset :: (p: *Parser) -> ParseError {
             advance(p, 1);
             pe := dtdFindParamEntity(*p.DTD, peName);
             if pe != null && !pe.IsExternal && pe.Value.Count > 0 {
-                p.PEExpansions += 1;
-                if p.Options.MaxEntityExpansions > 0 && p.PEExpansions > p.Options.MaxEntityExpansions {
-                    return parserError(p, .EntityExpansionLimit, "parameter entity expansion limit exceeded");
-                }
+                limit := chargeExpansion(*p.DTD, *p.Options, pe.Value.Count);
+                if limit.Count > 0  return parserError(p, .EntityExpansionLimit, limit);
                 sub := Parser.{
                     Src = pe.Value,
                     Pos = 0,
@@ -469,11 +484,9 @@ parseInternalSubset :: (p: *Parser) -> ParseError {
                     Options = p.Options,
                     Allocator = p.Allocator,
                     DTD = p.DTD,
-                    PEExpansions = p.PEExpansions,
                 };
                 subErr := parseInternalSubsetSlice(*sub);
                 p.DTD = sub.DTD;
-                p.PEExpansions = sub.PEExpansions;
                 if subErr.Kind != .None  return subErr;
             }
             continue;
@@ -570,7 +583,7 @@ parseEntityDecl :: (p: *Parser) -> ParseError {
         rawVal, okVal := readQuotedLiteral(p);
         if !okVal  return parserError(p, .InvalidDocType, "unterminated entity value literal");
         // XML 1.0 §4.4.5: character references and parameter entity references are expanded in EntityValue.
-        expanded, err := expandEntityValue(rawVal, *p.DTD, p.Line, p.Column, p.Pos, p.Allocator);
+        expanded, err := expandEntityValue(rawVal, *p.DTD, *p.Options, p.Line, p.Column, p.Pos, p.Allocator);
         if err.Kind != .None  return err;
         decl.Value = expanded;
     } else if startsWithAt(p, "SYSTEM") && isSpaceOrDelimAfter(p, 6) {
@@ -632,7 +645,7 @@ parseEntityDecl :: (p: *Parser) -> ParseError {
 
 // Expands character references (&#...;) and parameter entity references (%name;) in an EntityValue.
 // General entity references (&name;) are bypassed and expanded later when referenced.
-expandEntityValue :: (raw: string, dtd: *DTD, line: s64, col: s64, offset: s64, allocator: Allocator) -> string, ParseError {
+expandEntityValue :: (raw: string, dtd: *DTD, options: *ParseOptions, line: s64, col: s64, offset: s64, allocator: Allocator) -> string, ParseError {
     if !Str.contains(raw, #char "&") && !Str.contains(raw, #char "%")  return raw, .{};
     b: StringBuilder;
     builderInit(*b, raw.Count, allocator);
@@ -645,6 +658,8 @@ expandEntityValue :: (raw: string, dtd: *DTD, line: s64, col: s64, offset: s64, 
             peName := raw[i + 1..<i + 1 + semi];
             pe := dtdFindParamEntity(dtd, peName);
             if pe == null || pe.IsExternal  return "", .{ Kind = .UnknownEntity, Line = line, Column = col, Offset = offset, Message = "unknown parameter entity in entity value" };
+            limit := chargeExpansion(dtd, options, pe.Value.Count);
+            if limit.Count > 0  return "", .{ Kind = .EntityExpansionLimit, Line = line, Column = col, Offset = offset, Message = limit };
             builderAppend(*b, pe.Value);
             i += semi + 2;
             continue;
