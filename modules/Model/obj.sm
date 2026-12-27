@@ -20,6 +20,7 @@ loadOBJ :: (l: *Loader, text: string) -> bool {
     r.ObjectIndex = HashMap.create(string, s32, 16, l.Scratch);
     r.GroupIndex = HashMap.create(string, s32, 16, l.Scratch);
     r.MaterialIndex = HashMap.create(string, s32, 16, l.Scratch);
+    r.Libraries = HashMap.create(string, bool, 16, l.Scratch);
 
     line: s64 = 0;
     rest := ifx Str.startsWith(text, "\xEF\xBB\xBF") then text[3..<text.Count] else text;
@@ -76,6 +77,7 @@ OBJ :: struct {
     GroupIndex:    *HashMap.Map(string, s32);
     Materials:     [..] Material;
     MaterialIndex: *HashMap.Map(string, s32);
+    Libraries:     *HashMap.Map(string, bool);  // the values of the mtllib lines
     Images:        [..] ImageFile;
     Textures:      [..] Texture;
     Object:        s32 = -1;
@@ -88,28 +90,34 @@ OBJ :: struct {
 
 // The next line without its comment. A '\' at the end joins the next line.
 nextLine :: (rest: *string, line: *s64, scratch: Allocator) -> string {
-    joined := "";
-    for true {
-        t := rest.*;
-        end := Str.indexOf(t, cast(u8) 10);
-        s := ifx end < 0 then t else t[0..<end];
-        rest.* = ifx end < 0 then "" else t[end + 1..<t.Count];
-        line.* += 1;
-        s = Str.trimSuffix(s, "\r");
-        more := Str.endsWith(s, "\\") && rest.*.Count > 0;
-        if more  s = s[0..<s.Count - 1];
-        if joined.Count > 0 {
-            parts := string.[joined, " ", s];
-            joined = Str.join(parts, "", scratch);
-        } else {
-            joined = s;
+    s, more := cutLine(rest, line);
+    if more {
+        b: StringBuilder;
+        builderInit(*b, 256, scratch);
+        builderAppend(*b, s);
+        for more {
+            s, more = cutLine(rest, line);
+            builderAppendByte(*b, 32);
+            builderAppend(*b, s);
         }
-        if !more  break;
+        s = builderStringView(*b);
     }
-    comment := Str.indexOf(joined, cast(u8) #char "#");
+    comment := Str.indexOf(s, cast(u8) #char "#");
     // '#' starts a comment only at the start of a word, so names can have it.
-    if comment == 0 || (comment > 0 && Str.isSpace(joined[comment - 1]))  joined = joined[0..<comment];
-    return Str.trimSpace(joined);
+    if comment == 0 || (comment > 0 && Str.isSpace(s[comment - 1]))  s = s[0..<comment];
+    return Str.trimSpace(s);
+}
+
+// more is true for a line that a '\' joins with the next line. s is without the '\'.
+cutLine :: (rest: *string, line: *s64) -> s: string, more: bool {
+    t := rest.*;
+    end := Str.indexOf(t, cast(u8) 10);
+    s := ifx end < 0 then t else t[0..<end];
+    rest.* = ifx end < 0 then "" else t[end + 1..<t.Count];
+    line.* += 1;
+    s = Str.trimSuffix(s, "\r");
+    more := Str.endsWith(s, "\\") && rest.*.Count > 0;
+    return ifx more then s[0..<s.Count - 1] else s, more;
 }
 
 // Reads up to out.Count numbers and returns how many there are.
@@ -168,7 +176,9 @@ objLine :: (r: *OBJ, line: string) -> bool {
         case "usemtl";
             r.Material = materialIndex(r, Str.trimSpace(rest));
         case "mtllib";
-            loadMTL(r, Str.trimSpace(rest));
+            // Some files name the library again for each object.
+            names := Str.trimSpace(rest);
+            if HashMap.set(r.Libraries, names, true)  loadMTL(r, names);
         case "curv", "curv2", "surf", "cstype";
             if !r.WarnedCurves  warn(r.L, "line %: curves and surfaces are not loaded", r.Line);
             r.WarnedCurves = true;
