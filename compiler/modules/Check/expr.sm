@@ -1470,11 +1470,63 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
             CVarArgs       = cVarArgs,
         };
         HM.set(c.Out.CallPlans, call, plan);
+        if directEnt != null && pt.IsVariadic && varSpread == null {
+            checkFormatCall(c, directEnt, pt, fixedCount, evals, varElems.Count);
+        }
     }
 
     if pt.Results.Count == 0  return .{ Mode = .NoValue, Type = Types.tVoid };
     if pt.Results.Count == 1  return .{ Mode = .Value, Type = pt.Results[0] };
     return .{ Mode = .Value, Type = Types.tuple(*c.Base.Table, pt.Results) };
+}
+
+checkFormatCall :: (c: *Checker, ent: *Entity, pt: *Types.Type, fixedCount: s64, evals: [] CallEval, varCount: s64) {
+    hasFormat := false;
+    fmtIdx: s64 = -1;
+    for note: ent.Notes {
+        if note.Name == "format" {
+            hasFormat = true;
+            if note.Args.Count == 1 && note.Args[0].Value.Kind == .Int {
+                fmtIdx = cast(s64) note.Args[0].Value.IntVal.Lo;
+            }
+            break;
+        }
+    }
+    if !hasFormat  return;
+    if fmtIdx < 0 {
+        i := fixedCount - 1;
+        for i >= 0 {
+            if Types.underlying(pt.Params[i]).Kind == .String {
+                fmtIdx = i;
+                break;
+            }
+            i -= 1;
+        }
+    }
+    if fmtIdx < 0 || fmtIdx >= fixedCount  return;
+
+    fmtExpr: *Ast.Node;
+    for ev: evals {
+        if ev.Kind == .Expr && ev.ParamIndex == fmtIdx {
+            fmtExpr = ev.Expr;
+            break;
+        }
+    }
+    if fmtExpr == null  return;
+    val, hasVal := outGet(c.Out.Values, c.Base.Values, fmtExpr);
+    if !hasVal || val.Kind != .String  return;
+
+    placeholders: s64 = 0;
+    for i: 0..<val.StringVal.Count {
+        if val.StringVal[i] == #char "%"  placeholders += 1;
+    }
+    valueCount := varCount;
+    for i: (fmtIdx + 1)..<fixedCount {
+        if pt.Params[i].IsAny  valueCount += 1;
+    }
+    if placeholders != valueCount {
+        checkError(c, fmtExpr.Span, "format string has % placeholder(s), but % value(s) were given", placeholders, valueCount);
+    }
 }
 
 checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
@@ -2334,6 +2386,43 @@ checkProcLitExpr :: (c: *Checker, lit: *Ast.ProcLit) -> Operand {
 checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) -> Operand {
     if d.Name == "caller_location" {
         return .{ Mode = .Value, Type = c.Base.Table.TSourceCodeLocation };
+    }
+    if d.Name == "procedure_name" {
+        depth: s64 = 0;
+        if d.HasArgs {
+            if d.Args.Count != 1 {
+                checkError(c, d.Span, "'#procedure_name' expects at most 1 argument, found %", d.Args.Count);
+                return invalidOp();
+            }
+            argOp := checkExpr(c, d.Args[0], Types.tS64);
+            if c.Yielded || isBad(argOp)  return invalidOp();
+            if argOp.Mode != .Const || argOp.Value.Kind != .Int {
+                checkError(c, d.Args[0].Span, "argument to '#procedure_name' must be a constant integer");
+                return invalidOp();
+            }
+            depth = cast(s64) argOp.Value.IntVal.Lo;
+            if depth > 0 {
+                checkError(c, d.Args[0].Span, "depth of '#procedure_name' must be 0 or negative");
+                return invalidOp();
+            }
+        }
+        name := "";
+        exp := c.Expansion;
+        for depth < 0 && exp != null {
+            exp = exp.Parent;
+            depth += 1;
+        }
+        if depth == 0 && exp != null {
+            name = exp.Name;
+        } else if depth == 0 && c.ProcInfo != null {
+            if c.ProcInfo.DisplayName.Count > 0 {
+                name = c.ProcInfo.DisplayName;
+            } else if c.ProcInfo.Lit != null {
+                pn, ok := outGet(c.Out.ProcNames, c.Base.ProcNames, c.ProcInfo.Lit);
+                if ok  name = pn;
+            }
+        }
+        return .{ Mode = .Const, Type = Types.tUntypedString, Value = Types.constString(name) };
     }
     if d.Name == "caller_scope" {
         checkError(c, d.Span, "'#caller_scope' is only allowed as the type of a parameter of an #expand procedure");
