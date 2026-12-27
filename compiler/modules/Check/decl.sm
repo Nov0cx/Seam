@@ -362,6 +362,10 @@ resolveTopEntity :: (c: *Checker, e: *Entity) {
 
 resolveLocalEntity :: (c: *Checker, e: *Entity) {
     if e.State == .Resolved  return;
+    prevActive := c.ActiveEntity;
+    c.ActiveEntity = e;
+    defer c.ActiveEntity = prevActive;
+
     e.State = .Resolving;
     resolveDeclEntity(c, e, topLevel = false);
     if c.Yielded {
@@ -1145,7 +1149,7 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
 
     // The stub on ActiveEntity lets pointers (*Node) name the type before its fields complete. The
     // declarations that wait for the entity can continue with the stub.
-    if c.ActiveEntity != null && c.ActiveEntity.Kind == .Type && c.ActiveEntity.Type == null {
+    if name.Count > 0 && c.ActiveEntity != null && c.ActiveEntity.Kind == .Type && c.ActiveEntity.Type == null && c.ActiveEntity.Name == name {
         c.ActiveEntity.Type = t;
         wakeEntityWaiters(c, c.ActiveEntity);
     }
@@ -1565,6 +1569,7 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
     hasForceInline := false;
     hasCold := false;
     conflictSpan: Source.Span;
+    exportDir: *Ast.Directive;
     for d: lit.Type.Directives {
         if d.Name == "no_bounds_check"  info.NoBoundsCheck = true;
         else if d.Name == "force_inline" {
@@ -1578,7 +1583,8 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
         else if d.Name == "target_features" {
             for arg: d.Args {
                 op := checkExpr(c, arg, Types.tString);
-                if c.Yielded || isBad(op)  continue;
+                if c.Yielded  return null;
+                if isBad(op)  continue;
                 if op.Mode != .Const || op.Value.Kind != .String {
                     checkError(c, arg.Span, "'#target_features' arguments must be constant strings");
                     continue;
@@ -1593,9 +1599,10 @@ registerProcLit :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *ProcInfo {
             info.TargetFeatures = Target.expandCpuFeatures(info.TargetFeatures);
         }
         else if d.Name == "no_warnings"   info.SuppressedWarnings = info.SuppressedWarnings | parseNoWarnings(c, d);
-        else if d.Name == "export" {
-            checkExport(c, info, d, name);
-        }
+        else if d.Name == "export"        exportDir = d;
+    }
+    if exportDir != null {
+        checkExport(c, info, exportDir, name);
     }
     info.ForceInline = hasForceInline;
     info.Cold        = hasCold;

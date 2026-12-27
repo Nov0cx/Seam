@@ -1784,3 +1784,57 @@ checkToolingExpandExplainAndOrigins :: () @test {
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
 
+checkForwardTargetFeaturesSelfStructAndRootEnum :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            #module_parameters (M: Mode = .A);
+            Mode :: enum { A; B; }
+
+            P :: #type *struct { X: Later; };
+            Later :: struct { A: s64; };
+
+            useP :: (p: P) -> s64 { return p.X.A; }
+
+            featProc :: () #target_features(FEAT) {}
+            FEAT :: "avx";
+
+            main :: () {
+                m: Mode = M;
+                _ = m;
+                Node :: struct { Next: *Node; }
+                n: Node;
+                _ = n;
+                _ = useP;
+                featProc();
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        file := Source.makeFile("decl_fixes.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        foundFeat := false;
+        for info: out.Procs {
+            if info.TargetFeatures != 0  foundFeat = true;
+        }
+        expect(foundFeat);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
