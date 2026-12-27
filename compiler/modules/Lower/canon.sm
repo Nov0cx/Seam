@@ -59,28 +59,59 @@ Canon :: struct {
     Globals: CanonMap;
     Strings: CanonMap;
     Aggs:    CanonMap;
+    Steps:   [..] CanonStep;
+}
+
+// A global or aggregate that canonVisit walks, and its next child: the elements of an aggregate; the
+// value and then the relocations of a global.
+CanonStep :: struct {
+    V:    IR.Value;
+    Next: s64;
 }
 
 // A global gets its index before its value, an aggregate after its elements, as lowering makes them.
+// The steps are a list: a #run result can be a long chain of globals.
 canonVisit :: (c: *Canon, v: IR.Value) {
+    canonEnter(c, v);
+    for c.Steps.Count > 0 {
+        step := *c.Steps[c.Steps.Count - 1];
+        child: IR.Value;
+        if step.V.Kind == .Global {
+            info := c.M.Globals[cast(s64) step.V.GlobalVal];
+            if step.Next == 0 {
+                child = info.Value;
+            } else if info.Data != null && step.Next <= info.Data.Relocs.Count {
+                child = info.Data.Relocs[step.Next - 1].Target;
+            } else {
+                c.Steps.Count -= 1;
+                continue;
+            }
+        } else {
+            a     := cast(s64) step.V.AggVal;
+            elems := c.M.Aggregates[a].Elems;
+            if step.Next >= elems.Count {
+                visitIndex(*c.Aggs, a);
+                c.Steps.Count -= 1;
+                continue;
+            }
+            child = elems[step.Next];
+        }
+        step.Next += 1;
+        canonEnter(c, child);
+    }
+}
+
+// Gives v its index when it has no children, else adds its step.
+canonEnter :: (c: *Canon, v: IR.Value) {
     if v.Kind == {
         case .Global;
-            g := cast(s64) v.GlobalVal;
-            if !visitIndex(*c.Globals, g)  return;
-            info := c.M.Globals[g];
-            canonVisit(c, info.Value);
-            if info.Data != null {
-                for r: info.Data.Relocs  canonVisit(c, r.Target);
-            }
+            if visitIndex(*c.Globals, cast(s64) v.GlobalVal)  arrayAdd(*c.Steps, CanonStep.{ V = v });
         case .ProcRef;
             visitIndex(*c.Procs, cast(s64) v.ProcVal);
         case .StringRef;
             visitIndex(*c.Strings, cast(s64) v.StringVal);
         case .AggRef;
-            a := cast(s64) v.AggVal;
-            if c.Aggs.New[a] >= 0  return;
-            for e: c.M.Aggregates[a].Elems  canonVisit(c, e);
-            visitIndex(*c.Aggs, a);
+            if c.Aggs.New[cast(s64) v.AggVal] < 0  arrayAdd(*c.Steps, CanonStep.{ V = v });
     }
 }
 
@@ -114,6 +145,7 @@ canonicalize :: (l: *Lowerer) {
     base := l.Sh.Base;
     c: Canon;
     c.M = m;
+    c.Steps.Allocator = TEMP;
     initCanonMap(*c.Procs, m.Procs.Count, base.Procs);
     initCanonMap(*c.Globals, m.Globals.Count, base.Globals);
     initCanonMap(*c.Strings, m.Strings.Count, base.Strings);
