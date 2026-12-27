@@ -166,6 +166,9 @@ framePointer :: (c: *Checker, n: *Ast.Node) -> *Ast.Node, string {
     if n.Kind == {
         case .Paren;
             return framePointer(c, (cast(*Ast.Paren) n).Expr);
+        case .Directive;
+            at, reason := framePointer(c, insertedExpr(c, n));
+            if at != null  return n, reason;
         case .Cast;
             v := cast(*Ast.Cast) n;
             return conversionFramePointer(c, n, v.Expr, t);
@@ -274,6 +277,12 @@ TailPlace :: enum u8 {
     Param;    // in a by-reference parameter of the procedure
 }
 
+// The expression of an '#insert' n, or null.
+insertedExpr :: (c: *Checker, n: *Ast.Node) -> *Ast.Node {
+    nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, cast(*Ast.Directive) n);
+    return ifx ok && nodes.Count == 1 then nodes[0] else null;
+}
+
 // Where the value of n is, with the by-reference parameter that holds it.
 tailPlace :: (c: *Checker, n: *Ast.Node) -> TailPlace, *Entity {
     if outContains(c.Out.Values, c.Base.Values, n)  return .Frame, null;
@@ -282,6 +291,10 @@ tailPlace :: (c: *Checker, n: *Ast.Node) -> TailPlace, *Entity {
         if x == null  break;
         if x.Kind == .Paren {
             x = (cast(*Ast.Paren) x).Expr;
+            continue;
+        }
+        if x.Kind == .Directive {
+            x = insertedExpr(c, x);
             continue;
         }
         if x.Kind == .Deref  return throughPointer(c, (cast(*Ast.Deref) x).Expr);
@@ -368,8 +381,7 @@ noteAddressUse :: (c: *Checker, n: *Ast.Node) {
             noteAddressUse(c, (cast(*Ast.Ifx) n).ThenExpr);
             noteAddressUse(c, (cast(*Ast.Ifx) n).ElseExpr);
         case .Directive;
-            nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, cast(*Ast.Directive) n);
-            if ok && nodes.Count == 1  noteAddressUse(c, nodes[0]);
+            noteAddressUse(c, insertedExpr(c, n));
         case .Ident;
             e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) n);
             if ok && e != null  e.AddressUsed = true;
@@ -382,6 +394,10 @@ noteChange :: (c: *Checker, n: *Ast.Node) {
     for x != null {
         if x.Kind == .Paren {
             x = (cast(*Ast.Paren) x).Expr;
+            continue;
+        }
+        if x.Kind == .Directive {
+            x = insertedExpr(c, x);
             continue;
         }
         if x.Kind == .Selector {
