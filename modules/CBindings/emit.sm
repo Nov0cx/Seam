@@ -78,7 +78,8 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
         emitConstant(*ctx, decl);
     }
 
-    // 2. Types (enums, structs, unions, typedefs).
+    // 2. Types (enums, structs, unions, typedefs) and undeclared pointer-only struct/union tags.
+    emitImplicitOpaqueTags(*ctx);
     for *decl: u.Decls {
         if decl.Skip  continue;
         ctx.Decl = decl;
@@ -117,6 +118,53 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     res := builderToString(*b, allocator);
     builderFree(*b);
     return res;
+}
+
+collectImplicitOpaqueTags :: (ctx: *EmitContext, t: *CType, seen: *HMap.Map(string, bool), out: *[..] ImplicitTag) {
+    if t == null  return;
+    if t.Kind == {
+        case .Pointer, .Array;
+            collectImplicitOpaqueTags(ctx, t.Elem, seen, out);
+        case .Proc;
+            collectImplicitOpaqueTags(ctx, t.ReturnType, seen, out);
+            for p: t.Params  collectImplicitOpaqueTags(ctx, p.Type, seen, out);
+        case .InlineStruct, .InlineUnion;
+            for f: t.Fields  collectImplicitOpaqueTags(ctx, f.Type, seen, out);
+        case .Named;
+            if (t.TagKind == .Struct || t.TagKind == .Union) && t.Name.Count > 0 {
+                if !HMap.contains(ctx.NameMap, t.Name) && !HMap.contains(ctx.SkippedTypedefs, t.Name) && !HMap.contains(seen, t.Name) {
+                    _ = HMap.set(seen, t.Name, true);
+                    arrayAdd(out, ImplicitTag.{ Name = t.Name, Kind = t.TagKind });
+                }
+            }
+        case;
+    }
+}
+
+ImplicitTag :: struct {
+    Name: string;
+    Kind: DeclKind;
+}
+
+emitImplicitOpaqueTags :: (ctx: *EmitContext) {
+    seen := HMap.create(string, bool, 16, TEMP);
+    tags: [..] ImplicitTag;
+    tags.Allocator = TEMP;
+    for *decl: ctx.Unit.Decls {
+        if decl.Skip  continue;
+        if decl.Kind == .Struct || decl.Kind == .Union {
+            for f: decl.Fields  collectImplicitOpaqueTags(ctx, f.Type, seen, *tags);
+        } else if decl.Kind == .Typedef {
+            collectImplicitOpaqueTags(ctx, decl.Type, seen, *tags);
+        } else if decl.Kind == .Proc {
+            collectImplicitOpaqueTags(ctx, decl.Type, seen, *tags);
+            for p: decl.Params  collectImplicitOpaqueTags(ctx, p.Type, seen, *tags);
+        }
+    }
+    for tag: tags {
+        kw := ifx tag.Kind == .Union then "union" else "struct";
+        builderAppend(ctx.B, tprint("\n% :: % {}\n", sanitizeIdent(tag.Name), kw));
+    }
 }
 
 emitConstant :: (ctx: *EmitContext, decl: *Decl) {
@@ -159,6 +207,21 @@ emitEnum :: (ctx: *EmitContext, decl: *Decl) {
     builderAppend(ctx.B, "}\n");
 }
 
+recordDirectives :: (isUnion: bool, packed: bool, pack: s64, alignAs: s64) -> string {
+    b: StringBuilder;
+    builderInit(*b, 32, TEMP);
+    if !isUnion  builderAppend(*b, " #c_layout");
+    if packed {
+        builderAppend(*b, " #pack");
+    } else if pack > 0 {
+        builderAppend(*b, tprint(" #pack(%)", pack));
+    }
+    if alignAs > 0 {
+        builderAppend(*b, tprint(" #align(%)", alignAs));
+    }
+    return builderStringView(*b);
+}
+
 emitStructOrUnion :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
     kw := ifx decl.Kind == .Union then "union" else "struct";
@@ -173,7 +236,7 @@ emitStructOrUnion :: (ctx: *EmitContext, decl: *Decl) {
         builderAppend(ctx.B, tprint("% :: % {}\n", name, kw));
         return;
     }
-    tag := ifx decl.Kind == .Struct then " #c_layout" else "";
+    tag := recordDirectives(decl.Kind == .Union, decl.Packed, decl.Pack, decl.AlignAs);
     builderAppend(ctx.B, tprint("\n% :: %% {\n", name, kw, tag));
     padIdx: s64 = 0;
     emitFields(ctx, declRecord(decl), "    ", *padIdx);
@@ -191,7 +254,10 @@ emitFields :: (ctx: *EmitContext, rec: RecordType, indent: string, padIdx: *s64)
             if t.Kind == .Named {
                 emitType(ctx, t, indent);
             } else {
-                builderAppend(ctx.B, ifx t.Kind == .InlineUnion then "union {\n" else "struct #c_layout {\n");
+                isUnion := t.Kind == .InlineUnion;
+                kw := ifx isUnion then "union" else "struct";
+                tag := recordDirectives(isUnion, t.Packed, t.Pack, t.AlignAs);
+                builderAppend(ctx.B, tprint("%% {\n", kw, tag));
                 emitFields(ctx, inlineRecord(t), tprint("%    ", indent), padIdx);
                 builderAppend(ctx.B, tprint("%}", indent));
             }
@@ -392,7 +458,10 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
                 else                 builderAppend(ctx.B, sanitizeIdent(t.Name));
             }
         case .InlineStruct, .InlineUnion;
-            builderAppend(ctx.B, ifx t.Kind == .InlineUnion then "union {\n" else "struct #c_layout {\n");
+            isUnion := t.Kind == .InlineUnion;
+            kw := ifx isUnion then "union" else "struct";
+            tag := recordDirectives(isUnion, t.Packed, t.Pack, t.AlignAs);
+            builderAppend(ctx.B, tprint("%% {\n", kw, tag));
             padIdx: s64 = 0;
             emitFields(ctx, inlineRecord(t), tprint("%    ", indent), *padIdx);
             builderAppend(ctx.B, tprint("%}", indent));

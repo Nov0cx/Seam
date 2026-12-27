@@ -457,6 +457,75 @@ recordDeclProblem :: (ctx: *LayoutContext, d: *Decl) -> string {
     return recordProblem(ctx, declRecord(d));
 }
 
+// Simulates Seam's Types.setFields / Types.setUnionFields with minAlign (#align) and maxFieldAlign (#pack).
+seamRecordLayout :: (ctx: *LayoutContext, fields: [] Field, isUnion: bool, minAlign: s64, maxFieldAlign: s64, placements: *[..] Placement) -> CLayout {
+    isMS := ctx.Unit.Target.OS == .Windows;
+    if isUnion {
+        size: s64 = 0;
+        align: s64 = 1;
+        for f: fields {
+            isFlexible := isUnsizedArray(f.Type);
+            l := cLayoutOf(ctx, ifx isFlexible then f.Type.Elem else f.Type);
+            if l.State != .Known  return l;
+            if isFlexible  l.Size = 0;
+            a := ifx l.Align > 1 then l.Align else 1;
+            if maxFieldAlign > 0 && a > maxFieldAlign  a = maxFieldAlign;
+            if l.Size > size  size = l.Size;
+            if a > align      align = a;
+            arrayAdd(placements, Placement.{ Pos = 0, End = l.Size * 8 });
+        }
+        if minAlign > align  align = minAlign;
+        return .{ Size = alignTo(size, align), Align = align, Required = 1 };
+    }
+    bitPos:   s64 = 0;
+    align:    s64 = 1;
+    unitSize: s64 = 0;
+    unitUsed: s64 = 0;
+    for f: fields {
+        isFlexible := isUnsizedArray(f.Type);
+        l := cLayoutOf(ctx, ifx isFlexible then f.Type.Elem else f.Type);
+        if l.State != .Known  return l;
+        if isFlexible  l.Size = 0;
+        a := ifx l.Align > 1 then l.Align else 1;
+        if maxFieldAlign > 0 && a > maxFieldAlign  a = maxFieldAlign;
+        if a > align  align = a;
+        if !f.IsBitField {
+            off := alignTo((bitPos + 7) / 8, a);
+            bitPos = (off + l.Size) * 8;
+            unitSize = 0;
+            arrayAdd(placements, Placement.{ Pos = off * 8, End = bitPos });
+            continue;
+        }
+        if isMS {
+            off: s64 = 0;
+            bitOff: s64 = 0;
+            if unitSize == l.Size && unitUsed + f.BitWidth <= l.Size * 8 {
+                off = bitPos / 8 - l.Size;
+                bitOff = unitUsed;
+            } else {
+                off = alignTo((bitPos + 7) / 8, a);
+                bitOff = 0;
+                bitPos = (off + l.Size) * 8;
+                unitSize = l.Size;
+                unitUsed = 0;
+            }
+            unitUsed += f.BitWidth;
+            pos := off * 8 + bitOff;
+            arrayAdd(placements, Placement.{ Pos = pos, End = pos + f.BitWidth });
+        } else {
+            unitBits := a * 8;
+            if bitPos / unitBits != (bitPos + f.BitWidth - 1) / unitBits {
+                bitPos = alignTo(bitPos, unitBits);
+            }
+            pos := bitPos;
+            bitPos += f.BitWidth;
+            arrayAdd(placements, Placement.{ Pos = pos, End = bitPos });
+        }
+    }
+    if minAlign > align  align = minAlign;
+    return .{ Size = alignTo((bitPos + 7) / 8, align), Align = align, Required = 1 };
+}
+
 recordProblem :: (ctx: *LayoutContext, rec: RecordType) -> string {
     a := unitAlloc(ctx.Unit);
     cause := "bitfields";
@@ -500,7 +569,9 @@ recordProblem :: (ctx: *LayoutContext, rec: RecordType) -> string {
     }
     sPlaces: [..] Placement;
     sPlaces.Allocator = a;
-    s := recordLayout(ctx, .{ Fields = fields, IsUnion = rec.IsUnion }, *sPlaces);
+    maxFieldAlign := ifx rec.Packed then cast(s64) 1 else rec.Pack;
+    minAlign := ifx rec.AlignAs > 0 then rec.AlignAs else cast(s64) 1;
+    s := seamRecordLayout(ctx, fields, rec.IsUnion, minAlign, maxFieldAlign, *sPlaces);
 
     same := s.Size == c.Size && s.Align == c.Align;
     for lowered {

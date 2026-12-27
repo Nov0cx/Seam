@@ -387,32 +387,32 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 Compiler:
 
-- [ ] `struct #align(N)` is parsed but has no effect and gives no error. After that, `CBindings` can use it for C types with an alignment attribute
-- [ ] `.Count` of an array evaluates a dereference or an index (design document, "Array `.Count` and bounds checks"): `p.*.Count` and `a[i].Count` are constants now, so a null `p` gives no error
-- [ ] `compilerGetCode` of a changed `CodeArrayType` keeps `#simd`: the node has no field for it
-- [ ] `y: s64;` in an `.smi` file gives no error. Not known if this is intended
+- [x] `struct #align(N)` is parsed but has no effect and gives no error. After that, `CBindings` can use it for C types with an alignment attribute
+- [x] `.Count` of an array evaluates a dereference or an index (design document, "Array `.Count` and bounds checks"): `p.*.Count` and `a[i].Count` are constants now, so a null `p` gives no error
+- [x] `compilerGetCode` of a changed `CodeArrayType` keeps `#simd`: the node has no field for it
+- [x] `y: s64;` in an `.smi` file gives no error. Not known if this is intended (decided: compile error in `.smi` files)
 
 Memory:
 
-- [ ] `HashMap` tests the result of its allocator: out of memory is a null access now
-- [ ] `tempRewindUnlessTemp` does not see an arena that has its chunks in `TEMP`: `Font` (`loadFile`, `rasterizeGlyph`, `shape`, `hbShape`) and `convertTTF` free their result with such an arena
+- [x] `HashMap` tests the result of its allocator: out of memory is a null access now
+- [x] `tempRewindUnlessTemp` does not see an arena that has its chunks in `TEMP`: `Font` (`loadFile`, `rasterizeGlyph`, `shape`, `hbShape`) and `convertTTF` free their result with such an arena
 
 Loaders (memory and time for bad files):
 
-- [ ] `Model`: many references to one large accessor, image or curve copy it each time. Needs arrays that the scene shares
-- [ ] `Model`: triangulation of one very large polygon and OBJ files with very many objects can be quadratic (from reading, not measured)
-- [ ] `Image`: a GIF with many small frames on a large canvas needs the canvas size for each frame. Needs a limit in `LoadOptions`
-- [ ] `XML`: the lookup of entities and attribute declarations is linear (from reading, not measured)
+- [x] `Model`: many references to one large accessor, image or curve copy it each time. Needs arrays that the scene shares
+- [x] `Model`: triangulation of one very large polygon and OBJ files with very many objects can be quadratic (from reading, not measured)
+- [x] `Image`: a GIF with many small frames on a large canvas needs the canvas size for each frame. Needs a limit in `LoadOptions`
+- [x] `XML`: the lookup of entities and attribute declarations is linear (from reading, not measured)
 
 UI:
 
-- [ ] `inspectList`: when the program removes an element of the list, the state of the widgets stays with the index
-- [ ] `textInput` of a string writes its old text over a value that the program changed while the field has the focus (from reading, not run)
+- [x] `inspectList`: when the program removes an element of the list, the state of the widgets stays with the index
+- [x] `textInput` of a string writes its old text over a value that the program changed while the field has the focus (from reading, not run)
 
 `CBindings`:
 
-- [ ] Packed C structs are opaque, because Seam has no directive for them
-- [ ] A struct that a header uses only through a pointer and never declares is an undeclared name in the output
+- [x] Packed C structs are opaque, because Seam has no directive for them
+- [x] A struct that a header uses only through a pointer and never declares is an undeclared name in the output
 
 Tests:
 
@@ -420,8 +420,8 @@ Tests:
 
 To decide with the user:
 
-- [ ] A `#pack` directive for structs
-- [ ] The default of `MaxEntityExpansions` in `XML`: 65536 for each document now, before 4096 for each text node
+- [x] A `#pack` directive for structs (decided: `struct #pack` and `struct #pack(N)`)
+- [x] The default of `MaxEntityExpansions` in `XML`: 65536 for each document now, before 4096 for each text node (decided: keep 65536 per document)
 
 ### Bugs and gaps found by the examples
 
