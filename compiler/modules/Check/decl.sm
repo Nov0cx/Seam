@@ -239,12 +239,28 @@ newEntity :: (c: *Checker, kind: EntityKind, name: *Ast.Ident) -> *Entity {
     return e;
 }
 
+// The name at index i of a declaration. Another node there, such as an '#unquote' outside of '#code' or
+// a literal that it spliced, is an error and gives '_'.
+declName :: (c: *Checker, d: *Ast.Decl, i: s64) -> *Ast.Ident {
+    n := d.Names[i];
+    if #likely n.Kind == .Ident  return cast(*Ast.Ident) n;
+    inner := ifx n.Kind == .Unary then (cast(*Ast.Unary) n).Expr else n;
+    if unquoteOf(inner) != null {
+        checkError(c, inner.Span, "'#unquote' is only allowed inside '#code'");
+    } else if n.Kind != .Bad {
+        checkError(c, n.Span, "expected a name on the left side of a declaration");
+    }
+    id := Ast.newNode(Ast.Ident, .Ident, n.Span, c.OutAlloc);
+    id.Name = "_";
+    return id;
+}
+
 declareDecl :: (c: *Checker, d: *Ast.Decl, add := true, topLevel := false) -> [] *Entity {
     entities := newArray(d.Names.Count, *Entity, c.ScratchAlloc);
 
-    for nameNode, i: d.Names {
-        if nameNode.Kind != .Ident  continue;
-        ident := cast(*Ast.Ident) nameNode;
+    for i: 0..<d.Names.Count {
+        ident := declName(c, d, i);
+        d.Names[i] = *ident.Base;
         kind := EntityKind.Var;
         if d.IsConstant {
             kind = .Const;
@@ -1366,9 +1382,8 @@ checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, d
     fieldNotes := checkNotes(c, declNoteNodes(d, fieldNoteVal));
     if c.Yielded  return;
 
-    for nameNode, i: d.Names {
-        if nameNode.Kind != .Ident  continue;
-        ident := cast(*Ast.Ident) nameNode;
+    for i: 0..<d.Names.Count {
+        ident := declName(c, d, i);
         fname := ifx ident.Name == "_" then "" else ident.Name;
         if fname.Count > 0 {
             if HM.contains(usedNames, fname) {
@@ -1463,8 +1478,8 @@ checkEnumType :: (c: *Checker, et: *Ast.EnumType, name: string, isFilePrivate :=
             }
         } else if m.Kind == .Decl {
             d := cast(*Ast.Decl) m;
-            if d.Names.Count == 1 && d.Names[0].Kind == .Ident {
-                mName = (cast(*Ast.Ident) d.Names[0]).Name;
+            if d.Names.Count == 1 {
+                mName = declName(c, d, 0).Name;
                 mSpan = d.Names[0].Span;
             }
             if d.HasValues && d.Values.Count == 1 {
