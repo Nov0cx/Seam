@@ -354,9 +354,9 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] The Seam compiler (`compiler/`) is the only compiler in development
 - [x] `compiler-bootstrap/` and `runtime/seam_runtime.c` (used only by it) are removed. The git history keeps them; the branch `bootstrap-end` and the release `v0.1.0-bootstrap` keep an earlier state
 - [x] Update CI (`.github/workflows/ci.yml`) so the Seam compiler is the primary build, test and release pipeline
-  - Jobs `windows-x64` and `linux-x64`: stage 0 builds stage 1, stage 1 builds stage 2 and stage 2 builds stage 3; the `.ll` of stage 2 and stage 3 must be byte-identical (`-keep-ll`). Stage 2 runs the unit tests (`compiler/Build.sm - test`), `test-suite` and `check seam-sketch`, and builds the optimized compiler of the release archive (`seam`, `modules/`, `examples/`, license files). A tag build passes `version=<tag>` to `compiler/Build.sm`, other builds `dev-<commit>`; `seam version` prints it with the host target and the LLVM version
+  - Jobs `windows-x64` and `linux-x64`: stage 0 builds stage 1, stage 1 builds stage 2 and stage 2 builds stage 3; the `.ll` of stage 2 and stage 3 must be byte-identical (`-keep-ll`). Stage 2 runs the unit tests (`compiler/Build.sm - test`), `test-suite` and `check examples`, and builds the optimized compiler of the release archive (`seam`, `modules/`, `examples/`, license files). A tag build passes `version=<tag>` to `compiler/Build.sm`, other builds `dev-<commit>`; `seam version` prints it with the host target and the LLVM version
   - The jobs of the ARM64 and macOS ports are removed: the Seam compiler has no target for them (see "Ports: ARM64 and macOS")
-- [x] Bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the pinned release into `build/stage0`. The chain starts at `v0.1.1-bootstrap`, the Seam compiler of the last commit with the Odin compiler (its stage 0); `v0.2.0` is the first release that the chain builds
+- [x] Bootstrap path for new checkouts: a chain of tagged releases (design document, "Bootstrap"). `tools/bootstrap.sh` downloads the latest release into `build/stage0`. The chain starts at `v0.1.1-bootstrap`, the Seam compiler of the last commit with the Odin compiler (its stage 0); `v0.2.0` is the first release that the chain builds
 
 ### Compiler bugs found by the UI sketch
 
@@ -748,13 +748,13 @@ The Odin compiler had CI jobs for these targets that could fail. The Seam compil
 ### Windows ARM64
 
 - [ ] Native build of the compiler (the Odin compiler ran under x64 emulation)
-- [ ] `LLVM-C.lib` for ARM64 and the Windows ARM64 C calling convention (`libffi` is in `vendor/libffi/windows-arm64/`)
+- [ ] `LLVM.lib` for ARM64 and the Windows ARM64 C calling convention (`libffi` is in `vendor/libffi/windows-arm64/`)
 
 ### Platform folders and release packages
 
 - [ ] `platforms/macos/`
 - [ ] Build option for platform folders outside the repository (consoles)
-- [ ] Release packages: bundle the LLVM shared library or document the LLVM install requirement for each target (done for Windows x64 and Linux x64: `README.md`)
+- [x] Release packages: LLVM is statically linked into the compiler binary (done for Windows x64 and Linux x64: `README.md`)
 
 ## Open questions
 

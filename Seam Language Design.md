@@ -86,7 +86,7 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 | Lowered IR | The format that both backends read | Machine types, ABI parts, expanded checks; target-specific |
 | Interpreter | `#run`, `#compile_time` procs, `#insert` generators, `#modify` | A register bytecode VM: lowers each procedure from Seam IR to bytecode on its first use; calls into C for `#foreign` procs via `libffi` |
 | Seam backend | Fast debug builds first; all targets and release builds long term | Self-hosted compiler only. Multi-target machine-code backend (x86-64 first, then ARM64 and other architectures). Encodes machine code itself and writes object files (COFF, ELF, Mach-O) with debug info and unwind tables; the system linker (link.exe, lld-link or ld) links them and builds the PDB. Long-term goal: become the only backend |
-| LLVM backend | Bootstrap, optimized release builds, and targets not yet in the Seam backend | Builds the module in memory through the LLVM C API and writes the object file in the compiler process; one pinned LLVM version, linked as a shared library (`LLVM-C.dll` on Windows, `libLLVM-23.so` on Linux); `clang` links the program; `-keep-ll` writes the module as `.ll` text |
+| LLVM backend | Bootstrap, optimized release builds, and targets not yet in the Seam backend | Builds the module in memory through the LLVM C API and writes the object file in the compiler process; one pinned LLVM version, statically linked from `vendor/llvm/` (`LLVM.lib` on Windows, `libLLVM.a` on Linux and macOS); `clang` links the program; `-keep-ll` writes the module as `.ll` text |
 
 **Consequences of this choice**
 
@@ -184,7 +184,7 @@ The LLVM backend does not pass LLVM aggregates to Seam procedures. It splits eac
 | --- | --- |
 | Class | A part that holds only `f32` and `f64` bytes (of any struct field, array element or union member) is SSE. Every other part is INTEGER. Padding bytes do not change the class |
 | Scalars | Integers, `bool`, enums and pointers are one INTEGER part. A `~T` is passed as the pointer to its target. `f32` and `f64` are one SSE part. `string`, slices and `Any` are two INTEGER parts |
-| SIMD vectors | A `#simd [N] T` vector up to the widest vector register enabled by the baseline target (`XMM` for 128-bit, `YMM` for 256-bit with AVX, `ZMM` for 512-bit with AVX-512) is passed and returned in vector registers when the target calling convention supports it; wider vectors use the large-value rule (read-only pointer parameter, hidden destination pointer result). Procedures with `#target_features` keep the baseline ABI of the build so baseline callers can call them without an ABI mismatch |
+| SIMD vectors | A `#simd [N] T` vector up to 16 bytes (128-bit `XMM`) is passed and returned in vector registers when the target calling convention supports it; wider vectors (32-byte and 64-byte) use the large-value rule (read-only pointer parameter, hidden destination pointer result). Procedures with `#target_features` keep the baseline ABI of the build so baseline callers can call them without an ABI mismatch |
 | Size 0 | A zero-size value has no parts and uses no register and no stack |
 | Upper bits | In a register or a stack slot, the bits above the size of the part are undefined. The callee does not read them |
 | Large values | A value larger than 16 bytes, or an aggregate that contains relative pointers, is not split. It is passed as a pointer (one INTEGER part) |
@@ -285,20 +285,27 @@ main :: () {
 
 An exported procedure cannot return a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags` or `#type,distinct`), directly or inside a pointer, relative pointer, array, slice, dynamic array, procedure type or polymorphic struct argument. A `#scope_file` procedure can return `#scope_file` types. An exported procedure can return a `#scope_file` procedure as a value when its signature contains no `#scope_file` types.
 
-**Operator precedence.** The levels follow Odin. Binary operators are left-associative.
+**Operator precedence.** The levels follow Odin. Binary operators are left-associative. Operands of binary operators, calls, indexing and slicing are evaluated left to right.
 
 | Level | Operators |
 | --- | --- |
-| 1 (highest) | Postfix: call `f(x)`, index `a[i]`, member `a.b`, dereference `p.*`, literal `T.{}` / `T.[]` |
+| 1 (highest) | Postfix: call `f(x)`, index `a[i]`, member `a.b`, dereference `p.*`, literal `T.{}` / `T.[]`, `or_return`, `or_break` |
 | 2 | Unary: `-` `!` `~` (bitwise not), `*` (address of, pointer type), `xx`, `cast(T)` |
 | 3 | `*` `/` `%` `&` `<<` `>>` |
 | 4 | `+` `-` `\|` `^` (bitwise xor) |
 | 5 | `==` `!=` `<` `<=` `>` `>=` |
 | 6 | `&&` |
 | 7 | `\|\|` |
-| 8 (lowest) | `..<` `..=` (range) |
+| 8 | `..<` `..=` (range) |
+| 9 (lowest) | `or_else` |
 
 `ifx` and `#if ... then ... else` take everything to their right, so they have the lowest precedence.
+
+**Semicolons.** Statements end with `;`. A block `}` does not need a trailing `;`, except when it is part of a declaration or expression statement (such as `x := #run -> int { return 1; };`). Top-level `struct`, `union`, `enum`, `enum_flags` and procedure definitions do not need `;` after `}`.
+
+**Switch (`if x ==`).** Multi-way branching uses `if expr == { case a; ... case b, c; ... case; ... }`. Each `case` does not fall through; `case;` is the default branch. `#complete` before `if expr ==` checks at compile time that every member of an `enum` is covered (no default `case;` needed).
+
+**`using` and `#align`.** `using field: T;` in a struct promotes the fields of `field` into the enclosing struct (and allows implicit conversion to `T` or `*T` for parameters). `using expr;` in a block brings the fields of a struct value, or the members of an enum, into the local scope. `S :: struct #align(N) { ... }` sets the minimum alignment of a struct to `N` (a power of two).
 
 **Loops.** `for` is the only loop keyword. There is no `while`.
 
@@ -388,7 +395,7 @@ if #unlikely !ok {
 
 if #likely index < cache.Count  return cache[index];
 
-switch event {
+if event == {
     case .MouseMove;             handleMove(event);
     case #unlikely .DeviceLost;  recoverDevice();
 }
@@ -505,9 +512,9 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 
 **Characters.** There is no character literal. `#char "x"` is the Unicode codepoint of a string literal with exactly one character, as an untyped int constant: `#char "a"` is 97, `#char "\t"` is 9, `#char "€"` is 8364. It converts to every integer type that holds the value (`b: u8 = #char "a";`).
 
-**Integer arithmetic, division and shifts.** Signed and unsigned addition, subtraction, multiplication and negation wrap at the type width. Integer division and remainder by zero trap with a runtime error in both debug and release builds and in the interpreter. Signed `min / -1` wraps to `min` and `min % -1` gives `0` in all builds and in the interpreter. A constant shift count outside `0..<bits` is a compile error. At runtime, a shift count less than `0` or at or above the bit width traps in debug builds and in the interpreter; release builds mask the shift count with `count & (bits - 1)`.
+**Integer arithmetic, division, shifts and float casts.** Signed and unsigned addition, subtraction, multiplication and negation wrap at the type width. Integer division and remainder by zero trap with a runtime error in both debug and release builds and in the interpreter. Signed `min / -1` wraps to `min` and `min % -1` gives `0` in all builds and in the interpreter. A constant shift count outside `0..<bits` is a compile error. At runtime, a shift count less than `0` or at or above the bit width traps in debug builds and in the interpreter; release builds mask the shift count with `count & (bits - 1)`. A constant float-to-integer cast out of range or from NaN is a compile error; at runtime, an out-of-range or NaN float-to-integer cast traps in debug builds and in the interpreter, and saturates (clamps to the target min/max, NaN to 0) in release builds.
 
-**Formatting.** `print`, `tprint` and the other procedures with a format parameter (`log`, `assert`, ...) take a format string and values. Each `%` in the format is replaced by the next value, written in the default format of its type. To write a literal `%` in a format string, escape it as `\%`. In a quoted string literal, `\%` becomes ASCII `0x10` (DLE), and format procedures write `0x10` as `%`. Two `%` in a row (`%%`) are two placeholders. In a raw string (`#string`), escapes do not run; pass `"%"` as a value instead. When the format is a constant, the compiler checks that the number of `%` is the number of values.
+**Formatting.** `print`, `tprint` and the other procedures with a format parameter (`log`, `assert`, ...) take a format string and values. Each `%` in the format is replaced by the next value, written in the default format of its type. To write a literal `%` in a format string, escape it as `\%`. In a quoted string literal, `\%` becomes ASCII `0x10` (DLE), and format procedures write `0x10` as `%`. Two `%` in a row (`%%`) are two placeholders. In a raw string (`#string`), escapes do not run; pass `"%"` as a value instead. A procedure with `@format` (or `@format(paramIndex)`) has its constant format string checked at compile time so the number of `%` matches the number of values.
 
 ```
 print("% of % files, 100\%\n", done, total);
@@ -526,9 +533,7 @@ Code selects platform or target code with `#if OS == .Windows`, `#if ARCH == .X8
 An interface file declares everything user code may touch; implementations are sealed behind it. It starts with `#interface Name(params);`. Parameters work like Jai module parameters and are visible to both the interface and every impl.
 
 ```
-Platform :: #interface "Platform";      // the interface itself, not an instance
-
-#interface Gfx(P: Platform, DEBUG_LABELS := false, MAX_VERTEX_STREAMS := 4);
+#interface Gfx(P: #interface "Platform", DEBUG_LABELS := false, MAX_VERTEX_STREAMS := 4);
 ```
 
 **Member kinds**
@@ -581,17 +586,17 @@ Plat :: #import "Platform"(impl = "win32");
 Gfx  :: #import "Gfx"(impl = "Vulkan", P = Plat);
 ```
 
-**Interfaces as capabilities.** Standard library modules expose OS services (`Fs`, `Clock`, `Random`, `Net`) as interfaces passed as interface parameters instead of calling the OS directly. Tests can bind a memory file system and a fixed clock, replays and lockstep netcode stay deterministic, and modules without `Net` cannot reach the network. This is a standard library convention and needs no new syntax.
+**Interfaces as capabilities.** Standard library modules expose OS services (`FileSystem`, `Clock`, `Random`, `Net`) as interfaces passed as interface parameters instead of calling the OS directly. Tests can bind a memory file system and a fixed clock, replays and lockstep netcode stay deterministic, and modules without `Net` cannot reach the network. This is a standard library convention and needs no new syntax.
 
 ### Capability interfaces
 
-The standard modules `Random`, `Clock`, `Fs` and `Net` are interfaces. A program loads one only with an `#import` and binds an impl there. A module that needs one takes it as an interface parameter. Every impl name is the same on each OS: `OS` is a folder impl (`Fs/OS/OS.sm`) that loads `windows.sm` or `posix.sm`, so user code does not select by OS. The test impls (`Fixed`, `Memory`) do not call the OS and give the same results on each run.
+The standard modules `Random`, `Clock`, `FileSystem` and `Net` are interfaces. A program loads one only with an `#import` and binds an impl there. A module that needs one takes it as an interface parameter. Every impl name is the same on each OS: `OS` is a folder impl (`FileSystem/OS/OS.sm`) that loads `windows.sm` or `posix.sm`, so user code does not select by OS. The test impls (`Fixed`, `Memory`) do not call the OS and give the same results on each run.
 
 | Interface | Impls | Test impl behavior |
 | --- | --- | --- |
-| `Random` | `OS` (`BCryptGenRandom`, `getrandom`), `Fixed(SEED: u64 = 0)` | A SplitMix64 stream from `SEED` |
+| `Random` | `OS` (`BCryptGenRandom`, `getentropy`), `Fixed(SEED: u64 = 0)` | A SplitMix64 stream from `SEED` |
 | `Clock` | `OS` (`QueryPerformanceCounter`, `GetSystemTimePreciseAsFileTime`, `Sleep`, `CreateWaitableTimerExW`; `clock_gettime`, `nanosleep`, `clock_nanosleep`), `Fixed(START: s64 = 0)` | `now()` is `START` plus the sum of all `sleep` and `sleepPrecise` calls; both return at once |
-| `Fs` | `OS`, `Memory` | Files and directories in memory, empty at the start |
+| `FileSystem` | `OS`, `Memory` | Files and directories in memory, empty at the start |
 | `Net` | `OS` (Winsock2, BSD sockets), `Memory` | Sockets in the process; a connect needs a listener at the address; no OS calls |
 
 ```
@@ -607,8 +612,8 @@ wallClock    :: () -> s64;                // nanoseconds since 1970-01-01 UTC
 sleep        :: (nanoseconds: s64);       // coarse OS sleep
 sleepPrecise :: (nanoseconds: s64);       // high-resolution timer and spin-wait tail
 
-// modules/Fs/Fs.smi: paths are UTF-8 with '/' separators
-#interface Fs;
+// modules/FileSystem/FileSystem.smi: paths are UTF-8 with '/' separators
+#interface FileSystem;
 File     :: struct #opaque;
 FsError  :: enum u8 { None; NotFound; Exists; AccessDenied; IsDirectory; NotDirectory; NotEmpty; Other; }
 OpenMode :: enum_flags u8 { Read; Write; Create; Truncate; Append; }
@@ -649,11 +654,13 @@ localAddress :: (s: *Socket) -> Address;
 ```
 
 ```
-Files  :: #import "Fs"(impl = "OS");             // the program binds the OS
-Loader :: #import "Loader"(impl = "Text", F = Files);   // Loader.smi: #interface Loader(F: Fs);
+Files  :: #import "FileSystem"(impl = "OS");             // the program binds the OS
+Loader :: #import "Loader"(impl = "Text", F = Files);   // Loader.smi: #interface Loader(F: #interface "FileSystem");
 ```
 
-A test binds `Fs(impl = "Memory")` and `Clock(impl = "Fixed")` and runs the same module code. A `Memory` file system that returns an allocated `File` keeps the allocator in it, as for every resource.
+A test binds `FileSystem(impl = "Memory")` and `Clock(impl = "Fixed")` and runs the same module code. A `Memory` file system that returns an allocated `File` keeps the allocator in it, as for every resource.
+
+Other standard modules in `modules/` include `Process` (child processes, command-line arguments and environment), `Window` (cross-platform OS windowing with `OS` and `Headless` impls), `Image` (decoders and encoders for PNG, JPEG, BMP, TGA, GIF, PNM, QOI, HDR, PSD, PIC), `Model` (OBJ, glTF/GLB and FBX 3D loader), `JSON`, `XML`, `INI`, `Font` (`.smf` font format, shaping and rasterization), `UI` (retained-mode immediate-API UI), `Math`, `Strings`, `HashMap`, `SOA`, `CBindings`, `Vulkan`, `OpenGL` and `DirectX`.
 
 ## Implementations
 
@@ -747,7 +754,7 @@ run :: ($G: Gfx, device: *G.Device, buf: *G.TypedBuffer($T), color: Gfx.Color) {
 }
 ```
 
-The argument of `$G` is an instance: an import constant, an interface parameter or another instance parameter. The call gives it explicitly (`run(Real, device, buf, color)`); it is not inferred from the other arguments. In the procedure, `G` is the instance: `G.Device`, `G.beginFrame(...)`, `#exists(G.drawMeshTasks)`, `G == H`. Two calls with the same instance share one procedure instance. In a `#modify` block, `G` is the instance as in the procedure: the block can read it (`#exists(G.extra)`, `G.COUNT`, `G == H`) but cannot assign to it.
+The argument of `$G` is an instance: an import constant, an interface parameter or another instance parameter. The call gives it explicitly (`run(Real, device, buf, color)`); it is not inferred from the other arguments. In the procedure, `G` is the instance: `G.Device`, `G.beginFrame(...)`, `#exists(G.drawMeshTasks)`, `G == H`. An instance-independent shared type or shared constant can also be named directly through the interface definition (`Gfx.Color`). Two calls with the same instance share one procedure instance. In a `#modify` block, `G` is the instance as in the procedure: the block can read it (`#exists(G.extra)`, `G.COUNT`, `G == H`) but cannot assign to it.
 
 **Principles to protect.** The type system around interfaces is the part of the design to protect most.
 
@@ -873,7 +880,7 @@ AllocatorProc :: #type (mode: AllocatorMode, size: s64, oldSize: s64,
 Allocator :: struct { Proc: AllocatorProc; Data: *void; }
 ```
 
-These four types are declared in the `Memory` module (`modules/Memory/Memory.sm`), together with the context fields, the allocators below and `alloc`, `free`, `new` and `newArray`. The compiler loads `Memory` into every program: its names are visible in every file without an import, and a declaration of the same name in the program hides them. `Caps` reports what an allocator supports, so code can check instead of assuming. A `.Caps` call ignores the other arguments and returns the flags as `cast(*void) cast(u64) caps`.
+These four types are declared in the `Memory` module (`modules/Prelude/Memory/Memory.sm`), together with the context fields, the allocators below and `alloc`, `free`, `new` and `newArray`. The compiler loads `Memory` into every program: its names are visible in every file without an import, and a declaration of the same name in the program hides them. `Caps` reports what an allocator supports, so code can check instead of assuming. A `.Caps` call ignores the other arguments and returns the flags as `cast(*void) cast(u64) caps`.
 
 **Dynamic arrays.** A `[..] T` has the fields `Data: *T`, `Count: s64`, `Allocated: s64` and `Allocator: Allocator`, in this order (40 bytes, the layout of `RawArray` in the `Memory` module). It allocates only through its `Allocator`. When the field is not set, the first growth sets it to `context.Allocator`, so later growth and `arrayFree` use the same allocator when the context changes. `arrayAdd` and `arrayReserve` grow the array with `growArray` and a `Resize` call; `arrayFree` gives the block back with `freeArray` and keeps the allocator. These built-ins need a context.
 
@@ -1128,7 +1135,7 @@ The `Simd` standard module (`modules/Simd/`) declares portable `#intrinsic` oper
 - Reductions and masks: `reduceAdd`, `reduceMul`, `reduceMin`, `reduceMax`, `reduceAnd`, `reduceOr`, `reduceXor`, `any(mask) -> bool`, `all(mask) -> bool`, `extractMask(mask) -> u64`.
 - Elementwise math and conversions: `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `trunc`, `round`, `fma`, `clamp`, `addSat`, `subSat`, `castLanes($T, v)`, `bitcast($T, v)`.
 - Float rules, the same in `#run` and compiled code: `reduceAdd` and `reduceMul` go from lane 0 up in the lane type. In `min`, `max`, `clamp`, `reduceMin` and `reduceMax`, a NaN operand gives the other operand. `min(a, b)` and `max(a, b)` give `b` when the operands are equal (`0.0` and `-0.0`). `reduceMin` and `reduceMax` combine the low half of the lanes with the high half until one lane is left.
-- Runtime feature query: `cpuHasFeature(feature: CpuFeature) -> bool` (checks hardware support via `cpuid`/`xgetbv` on x86-64, cached once; returns `(CPU_FEATURES & feature) != 0` in `#run`).
+- Runtime feature query: `cpuHasFeature(feature: CpuFeature) -> bool` (checks hardware support via `cpuid`/`xgetbv` on x86-64, cached once; returns `(CPU_FEATURES & feature) == feature && feature != 0` in `#run`).
 
 ### Target intrinsics and CPU feature gating
 
@@ -1178,7 +1185,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `#modify` | Run code on polymorph parameters |
 | `#compile_time` | Procs that may only run inside the compiler |
 | `#compiler` | `#compile_time` procs that the compiler implements; only in the `Compiler` module |
-| `#intrinsic` | Procs without a body that the compiler implements as instructions; only in the `Thread` module (the atomics), the `Math` module (`intrinsicSqrt`, `intrinsicFloor`, `intrinsicCeil`, `intrinsicTrunc`, `intrinsicRound`, `intrinsicFabs`, `intrinsicFma`) and the `Syscall` module (`syscall`) |
+| `#intrinsic` | Procs without a body that the compiler implements as instructions; only in `Thread` (atomics), `Math` (`intrinsicSqrt`, `intrinsicFloor`, `intrinsicCeil`, `intrinsicTrunc`, `intrinsicRound`, `intrinsicFabs`, `intrinsicFma`), `Syscall` (`syscall`), `Simd` and target SIMD modules (`SimdX86`) |
 | `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
 | `#caller_location` | Source location of the caller; used for errors that point at the user's code |
 | `#caller_scope` | Parameter type on an `#expand` macro that exposes a caller's lexical scope as `c.name` |
@@ -1220,7 +1227,7 @@ inspect :: (value: *$T)                    { #insert #run generateInspector(T); 
 
 ```
 TypeInfoTag :: enum u32 { Void; Integer; Float; Bool; String; Pointer; RelativePointer;
-                            Procedure; Struct; Union; Array; Enum; Distinct; Any; Type; }
+                            Procedure; Struct; Union; Array; Enum; Distinct; Any; Type; Simd; }
 
 TypeInfo                   :: struct { Type: TypeInfoTag; RuntimeSize: s64; }
 TypeInfoInteger            :: struct { using Info: TypeInfo; Signed: bool; }
@@ -1235,6 +1242,7 @@ TypeInfoEnum             :: struct { using Info: TypeInfo; Name: string; Interna
                                        Names: [] string; Values: [] s64; IsFlags: bool; Notes: [] Note; MemberNotes: [] [] Note; }
 TypeInfoArray              :: struct { using Info: TypeInfo; ElementType: *TypeInfo; ArrayCount: s64; IsDynamic: bool; }  // ArrayCount -1: slice or [..]
 TypeInfoDistinct           :: struct { using Info: TypeInfo; Name: string; BaseType: *TypeInfo; Notes: [] Note; }
+TypeInfoSimd               :: struct { using Info: TypeInfo; ElementType: *TypeInfo; LaneCount: s64; }
 ```
 
 `Float`, `Bool`, `String`, `Void`, `Any` and `Type` use `TypeInfo` only. `BitSize` is 0 for a field that is not a bitfield.
@@ -1247,7 +1255,7 @@ TypeInfoDistinct           :: struct { using Info: TypeInfo; Name: string; BaseT
 SourceCodeLocation :: struct { FullyPathedFilename: string; LineNumber: s64; CharacterNumber: s64; }
 ```
 
-**`compilerReport`.** `compilerReport(message: string, loc := #caller_location)` is a built-in `#compile_time` procedure. It adds a compile error with `message` at `loc` and stops the `#run` that called it. A `#compile_time` procedure that takes `loc := #caller_location` and gives it to `compilerReport` reports its errors at the user code. `compilerReport` moves to a `Compiler` module with the standard modules.
+**`compilerReport`.** `compilerReport(message: string, loc := #caller_location)` is a built-in `#compile_time` procedure. It adds a compile error with `message` at `loc` and stops the `#run` that called it. A `#compile_time` procedure that takes `loc := #caller_location` and gives it to `compilerReport` reports its errors at the user code.
 
 **`#compiles(expr)`.** A constant `bool`: `true` when `expr` type checks without errors. The check is the same as an overload trial: no instances are made and no `#run` executes, but `#modify` blocks run. Errors in `expr` are not reported.
 
@@ -1472,7 +1480,7 @@ Message                   :: struct { Kind: MessageKind; Workspace: Workspace; }
 DeclarationKind           :: enum u32 { Procedure; Type; Constant; Variable; }
 TypecheckedDeclaration    :: struct { Name: string; Kind: DeclarationKind; Polymorphic: bool; Type: Type;
                                       Location: SourceCodeLocation; Notes: [] Note;
-                                      InstanceParameters: [] string; }  // interface names of the '$G: X' parameters
+                                      InstanceParameters: [] string; Code: Code; }  // interface names of '$G: X' parameters, and syntax tree
 MessageTypechecked        :: struct { using Base: Message; Declarations: [] TypecheckedDeclaration; }
 CompilePhase              :: enum u32 { TypecheckedAllWeCan; PreWriteExecutable; PostWriteExecutable; }
 MessagePhase              :: struct { using Base: Message; Phase: CompilePhase; ExecutableName: string; }
@@ -1503,7 +1511,7 @@ MessageInterfaceInstance  :: struct { using Base: Message; InterfaceName: string
 - **`checkAllImplementations(w)`.** Typechecks every impl of the interfaces that `w` imports, also the impls that it does not import, so that CI finds impls that no longer compile. After `w` is checked, each impl of the interface folder is checked once for each instance with other arguments: with the interface arguments of the instance and the default values of its own parameters. An impl with a parameter without a default value (a wrapper such as `Trace(inner: Gfx)`) is not checked. An impl whose `#where` is false is not checked and gives no error: it does not build on this host. The errors are errors of `w`; an error in the interface file that only an impl causes has a note at that impl. These impls give no messages and no code. Call it before `w` compiles (as `setBuildOptions`) or from code that `w` runs.
 - **`implementationsOf(inst)`.** The sorted names of the impls of the interface folder of `inst` whose `#where` is true with the interface arguments of `inst` and the default values of the impl parameters, as for `checkAllImplementations`. An impl with a parameter without a default value is not in the list. The bound impl of `inst` is in the list when its `#where` is true. The workspace of `inst` compiles during the call to find the `#where` results; the messages that it makes come at the next waits. The impls that the call checks give no messages and no code, and their errors are not errors of the workspace, except errors in a `#where` and in the `#implements` line. `inst` must be the `.InterfaceInstance` message that the last `compilerWaitForMessage` returned. Another argument is an error at the call.
 
-Phase 4 adds the `Code` of each declaration to `.Typechecked`.
+`TypecheckedDeclaration.Code` holds the `Code` of each top-level declaration.
 
 **Conformance tests per interface.** A test is a procedure with the note `@test` that returns `bool` or `void`. A conformance test has one instance parameter: it is written once against a generic instance and runs for each impl. The compiler has no test command. The standard module `Testing` is a metaprogram for the build file and provides runtime expectation helpers (`expect`, `expectEq`, `expectNe`, `expectLt`, `expectLe`, `expectGt`, `expectGe`, `expectFail`): it collects the tests from the `.Typechecked` messages, and the build file gives it the instances to test, usually one per name from `implementationsOf`. At the first `TypecheckedAllWeCan`, `Testing` adds `runAllTests :: () -> s64` to the workspace. It calls each test without an instance parameter once and each conformance test once for each instance of its interface, prints `test name(Impl)... ok` or `FAIL` (followed by any recorded expectation failures with file and line), and returns the count of failed tests. When an impl has more than one instance of the interface, the parentheses hold the import arguments instead (`test pushPop(impl = "Memory", CAPACITY = 16)... ok`). A test must be in the files and strings of the workspace. This complements `checkAllImplementations` by checking that impls behave the same, not only that they compile.
 
@@ -1539,7 +1547,7 @@ case .InterfaceInstance;
 | --- | --- |
 | `seam build -trace-run` | For each `#run`: its location, why it ran (constant, `#assert`, global initializer, `#insert`, `#modify`, build metaprogram), its inputs and its untracked `#foreign` calls |
 | `seam build -profile-run` | Time and peak memory of each compile-time block |
-| `seam expand <file>` | Prints the program after `#insert`, macros, generated interfaces and `#forward`. An `or_break` that a `break = code` of an `#insert` replaces has the code in a comment |
+| `seam expand <file>` | Prints a human-readable diagnostic view of the program after `#insert`, macros, generated interfaces and `#forward` (not guaranteed to be re-parseable Seam). An `or_break` that a `break = code` of an `#insert` replaces has the code in a comment |
 | `seam explain-call <file> <name>` | For each call of `name`: the candidates, the inferred polymorph parameters, the result and message of each `#modify`, why a candidate was rejected and why the winner was selected |
 
 ```
@@ -1570,7 +1578,7 @@ profileScope :: (name := "", loc := #caller_location) #expand {
 }
 
 readOrReturn :: (path: string) #expand {
-    `data, `err := Files.readEntireFile(path);   // Files :: #import "Fs"(impl = "OS");
+    `data, `err := Files.readEntireFile(path);   // Files :: #import "FileSystem"(impl = "OS");
     if `err != .None { logError("couldn't read %: %", path, `err); `return; }
 }
 ```
@@ -1710,7 +1718,7 @@ A pure Seam C11 preprocessor and parser is the default so `#insert #run` needs n
    #implements Audio, "fmod";
    play :: (sound: *Sound, volume: f32) #foreign FMOD "fmod_shim_play";
    ```
-2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. A relative `header` path starts at the build directory (see "Build metaprogram"). Each generated entry point has `#c_call`, creates a default `Context` on entry, and calls the underlying Seam procedure. Opaque types become incomplete C types. Polymorphic and `#compile_time` procedures are skipped. Required constants are exported as read-only globals `<prefix><NAME>`. The header declares them with `SEAM_IMPORT`, which is `__declspec(dllimport)` on Windows; a program that links the static library defines `SEAM_STATIC`. C types, opaque pointers, `string` and `[] T` (as `{ Data, Count }` structs) are supported; multi-return procedures, `Any`, and non-`#c_call` procedure parameters are compile errors.
+2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. A relative `header` path starts at the build directory (see "Build metaprogram"). Each generated entry point has `#c_call`, creates a default `Context` on entry, and calls the underlying Seam procedure. Parameters of type `Allocator` whose default is `context.Allocator` are omitted from the C entry point and receive the default context allocator, so resource interfaces work with `#export_instance` and `#plugin`. Opaque types become incomplete C types. Polymorphic and `#compile_time` procedures are skipped. Required constants are exported as read-only globals `<prefix><NAME>`. The header declares them with `SEAM_IMPORT`, which is `__declspec(dllimport)` on Windows; a program that links the static library defines `SEAM_STATIC`. C types, opaque pointers, `string` and `[] T` (as `{ Data, Count }` structs) are supported; multi-return procedures, `Any`, and non-`#c_call` procedure parameters are compile errors.
 3. **Plugin impls.** `#import "Gfx"(impl = #plugin "gfx_*.dll", prefix = "gfx_")` binds an interface to a C shared library loaded at runtime that exports the symbols from (2). Opaque types are pointer-only, so the program does not need the sizes of a plugin. A plugin auto-loads the first library matching the pattern on first use, and also provides `loadPlugin(path: string) -> bool` and `unloadPlugin()` on the instance. Required constants are read at runtime from the exported globals (not compile-time constants). `#optional` procedures resolve to nullable function pointers; `#exists(Gfx.opt)` is a runtime `bool` on a plugin instance. `#add_context` is disallowed in `#plugin` impls (both in impls exported by `#export_instance` and impls marked `#implements Iface, "Name" #plugin;`).
 
 ## Design review: points to tighten
@@ -1803,8 +1811,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Binding syntax | At the import: `#import "X"(impl = ...)`; the build passes constants |
 | Binding modes | Static binding at the import (`#dynamic` binding and `#creates` / `#destroys` / `#borrows` removed 2026-12-16) |
 | Interface dependencies | Explicit parameters (`P: Platform`) |
-| Interfaces as capabilities | Standard library convention: pass `Fs`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
-| Capability interface APIs | `Random`, `Clock`, `Fs`, `Net` as in "Capability interfaces"; impls `OS` (one folder impl for every OS) and the test impls `Fixed` (`Random`, `Clock`) and `Memory` (`Fs`, `Net`); loaded only by an explicit `#import` (decided 2026-12-07) |
+| Interfaces as capabilities | Standard library convention: pass `FileSystem`, `Clock`, `Random` and `Net` as interface parameters; no new syntax |
+| Capability interface APIs | `Random`, `Clock`, `FileSystem`, `Net` as in "Capability interfaces"; impls `OS` (one folder impl for every OS) and the test impls `Fixed` (`Random`, `Clock`) and `Memory` (`FileSystem`, `Net`); loaded only by an explicit `#import` (decided 2026-12-07) |
 | Prelude modules | Every module in `modules/Prelude/` is loaded into every program, `Memory` first; imports inside a prelude module look only in the standard modules directory; their instances give no `.InterfaceInstance` messages (decided 2026-12-07) |
 | Context random | Prelude module `Rand`: a per-thread xoshiro256** state in `context.RandomState`, seeded from OS entropy at the first use; `randomSeed(seed)` makes the thread deterministic, and its new threads get jumps of its state (decided 2026-12-07) |
 | `OSMemory` | Required constants `PAGE_SIZE` and `RESERVE_GRANULE`; procs `reserve`, `commit`, `decommit`, `release`; impls `win32` and `posix`; `Memory` binds it by OS (decided 2026-12-07) |
@@ -1844,7 +1852,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `TypedCode` | Built-in type with the rules of `Code`; converts implicitly to `Code`; a macro argument is checked in the caller's scope at the call and its nodes carry `Type` (decided 2026-12-08) |
 | `#compiles(expr)` | Yes |
 | C plugin impls | Yes |
-| Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM IR as text; implements phases 1 to 4 |
+| Bootstrap compiler | Odin; Seam IR with an interpreter and LLVM C API backend; implemented phases 1 to 4 (removed at stage D) |
 | Interpreter `#foreign` calls | Uses `libffi` to call C functions from `#run` |
 | LLVM version | Pinned to LLVM 23 (major version 23) |
 | Self-hosting | The compiler moves to Seam after phase 4; at the swap the Odin compiler is removed from the repository (updated 2026-12-16) |
@@ -1899,7 +1907,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Note representation | Notes are not declared; `Note { Name; Args: [] NoteArg }`, `NoteArg { Name; Value: Any }`; arguments are constant expressions |
 | `#modify` | Runs at each call after inference; polymorph names are variables; returns `bool` or `bool, string`; assignments rewrite the instance arguments; a rejected overload candidate does not match |
 | `Type` values | `Type` is a value type represented as `*TypeInfo`; `==`, `!=` and casts to and from `*TypeInfo` only; a `#run` with a `Type` result gives a type |
-| `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; a call in `Code` that a macro gets has its own location, not that of the macro call; built-in `#compile_time` `compilerReport(message, loc := #caller_location)` until the `Compiler` module exists |
+| `#caller_location` | Built-in `SourceCodeLocation { FullyPathedFilename; LineNumber; CharacterNumber }`; a parameter default is evaluated at the call; a call in `Code` that a macro gets has its own location, not that of the macro call; `compilerReport(message, loc := #caller_location)` stays a built-in `#compile_time` procedure |
 | `#compiles(expr)` semantics | Constant `bool`; checked as an overload trial (no instances, no `#run`, `#modify` runs); errors are discarded |
 | `seam run` | Builds the program with the backend and runs the executable; the interpreter runs only `#run` code and the test suite |
 | `tempCString` | In the `Memory` module, because it needs temp storage |
@@ -1934,6 +1942,17 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `` `defer `` in a conditional operand | A `` `defer `` of a macro that is called in an operand of `&&`, `||`, `ifx` or `or_else` runs only when the operand ran (decided 2026-12-26) |
 | `errdefer` in a macro | The macro is the enclosing procedure: its last result decides, not the results of the caller (decided 2026-12-26) |
 | `#insert(break = code)` and `or_break` | The replacement of `break` also applies to `or_break` in the inserted code (decided 2026-12-26) |
+| Runtime float-to-int cast out of range | Traps in debug builds and `#run`; saturates (clamps to target min/max, NaN to 0) in release builds. Constant casts out of range or from NaN are compile errors (decided 2026-12-27) |
+| Evaluation order | Operands of binary operators, calls, indexing and slicing are evaluated left to right (decided 2026-12-27) |
+| `#export_instance` and `Allocator` | Parameters of type `Allocator` with default `context.Allocator` are omitted from `#export_instance` / `#plugin` C entry points and receive the default context allocator on entry (decided 2026-12-27) |
+| Value polymorph (`$N: T`) types | Integers, floats, `bool`, enums, `enum_flags`, `string`, `Type` and `#type,distinct` of them; structs, arrays, pointers and procedures are compile errors (decided 2026-12-27) |
+| Interface type naming (`Iface.Type`) | Instance-independent shared types and shared constants can be named through `#interface "X"` (`Gfx.Color`) (decided 2026-12-27) |
+| `seam expand` output | Human-readable diagnostic view, not guaranteed re-parseable Seam (decided 2026-12-27) |
+| Wide SIMD vectors in Seam ABI | Vectors up to 16 bytes pass in XMM registers; >16-byte vectors pass by reference (decided 2026-12-27) |
+| `cpuHasFeature` in `#run` | Checks all requested bits: `(CPU_FEATURES & feature) == feature && feature != 0` (decided 2026-12-27) |
+| `#procedure_name` | Constant `string` of the enclosing procedure name; `#procedure_name(depth)` with negative `depth` steps out through `#expand` macro callers (decided 2026-12-27) |
+| Format string checking | `@format` (or `@format(paramIndex)`) on a procedure checks that the number of `%` in a constant format string matches the number of values (decided 2026-12-27) |
+| No undefined behavior | Seam aims to have no undefined behavior: every runtime error either traps in debug and `#run` or has defined wrapping/saturating/clamping semantics in release (decided 2026-12-27) |
 
 **Open**
 

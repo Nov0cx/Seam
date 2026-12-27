@@ -13,6 +13,8 @@ Baseline measurements for the Odin bootstrap compiler before self-hosting (stage
 
 ## Workloads
 
+Note: `seam-sketch` and `tools/gen_bench` were historical workloads used during stages B and C before `seam-sketch` was replaced by `examples/` and `tools/gen_bench` was removed.
+
 - `stdlib-lib`: `tools/bench/stdlib_lib.sm` built with `-build-mode lib` (47 files, 8,740 lines across `Core`, `Strings`, `Math`, `Thread`, `SOA`, `Clock`, `Random`, `FileSystem`, `Net`, `OSMemory` and `HashMap` impls).
 - `seam-sketch`: `seam-sketch/Build.sm` build metaprogram compiling `src/main.sm` (`-O0` and `- release`) and `tests/gfx_tests.sm` (`- test`, all `Gfx` impls).
 - `multi50`: generated 50-module project (`tools/gen_bench -modules 50 50000 build/bench/multi50`, 66 files including prelude and `Core`, 50,554 lines).
