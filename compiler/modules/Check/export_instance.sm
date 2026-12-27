@@ -2,11 +2,13 @@
 // and C header generation (Apache 2.0 license, see LICENSE).
 
 ExportedProc :: struct {
-    Name:       string;
-    Symbol:     string;
-    Type:       *Types.Type;
-    Lit:        *Ast.ProcLit;
-    ParamNames: [] string;
+    Name:          string;
+    Symbol:        string;
+    Type:          *Types.Type;
+    Lit:           *Ast.ProcLit;
+    CParams:       [] *Types.Type;
+    ParamNames:    [] string;
+    OmittedParams: [] bool;
 }
 
 ExportedConst :: struct {
@@ -220,6 +222,16 @@ makeExportSymbol :: (prefix: string, name: string, allocator: Allocator) -> stri
     return builderToString(*b, allocator);
 }
 
+isDefaultContextAllocatorParam :: (paramT: *Types.Type, field: *Ast.Field) -> bool {
+    if paramT == null || field == null || field.DefaultValue == null  return false;
+    u := Types.underlying(paramT);
+    if u.Kind != .Struct || u.Name != "Allocator"  return false;
+    if field.DefaultValue.Kind != .Selector  return false;
+    sel := cast(*Ast.Selector) field.DefaultValue;
+    if sel.Expr == null || sel.Expr.Kind != .Ident || sel.Field == null || sel.Field.Kind != .Ident  return false;
+    return (cast(*Ast.Ident) sel.Expr).Name == "context" && (cast(*Ast.Ident) sel.Field).Name == "Allocator";
+}
+
 addExportedProc :: (c: *Checker, d: *Ast.Directive, inst: *Module, prefix: string, me: *Entity, procs: *[..] ExportedProc, usedSymbols: *HM.Map(string, bool)) -> bool {
     t := me.Type;
     if t == null || t.Kind != .Proc  return false;
@@ -233,13 +245,33 @@ addExportedProc :: (c: *Checker, d: *Ast.Directive, inst: *Module, prefix: strin
         noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
         return false;
     }
+    ptNode := ifx me.ProcLit != null then me.ProcLit.Type else null;
+    omitted := newArray(t.Params.Count, bool, c.OutAlloc);
+    cParams: [..] *Types.Type;
+    cParams.Allocator = c.OutAlloc;
+    pnames: [..] string;
+    pnames.Allocator = c.OutAlloc;
     for pt, i: t.Params {
+        field := ifx ptNode != null && i < ptNode.Params.Count then ptNode.Params[i] else null;
+        if isDefaultContextAllocatorParam(pt, field) {
+            omitted[i] = true;
+            continue;
+        }
         visited := HM.create(*Types.Type, bool, 8, TEMP);
         if !isCExportableType(pt, visited) {
             checkError(c, d.Span, "'#export_instance' cannot export '%' of '%': parameter % has type %, which is not supported in C export", me.Name, inst.Iface.Name, i + 1, typeName(pt));
             noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
             return false;
         }
+        arrayAdd(*cParams, pt);
+        nm := "";
+        if field != null && field.Name != null  nm = field.Name.Name;
+        if nm.Count == 0 {
+            withAllocator(c.OutAlloc) {
+                nm = sprint("arg%", cParams.Count - 1);
+            }
+        }
+        arrayAdd(*pnames, nm);
     }
     if t.Results.Count == 1 {
         visited := HM.create(*Types.Type, bool, 8, TEMP);
@@ -257,27 +289,14 @@ addExportedProc :: (c: *Checker, d: *Ast.Directive, inst: *Module, prefix: strin
     }
     HM.set(usedSymbols, sym, true);
 
-    pnames := newArray(t.Params.Count, string, c.OutAlloc);
-    ptNode := ifx me.ProcLit != null then me.ProcLit.Type else null;
-    for i: 0..<t.Params.Count {
-        nm := "";
-        if ptNode != null && i < ptNode.Params.Count && ptNode.Params[i].Name != null {
-            nm = ptNode.Params[i].Name.Name;
-        }
-        if nm.Count == 0 {
-            withAllocator(c.OutAlloc) {
-                nm = sprint("arg%", i);
-            }
-        }
-        pnames[i] = nm;
-    }
-
     arrayAdd(procs, ExportedProc.{
-        Name       = me.Name,
-        Symbol     = sym,
-        Type       = t,
-        Lit        = me.ProcLit,
-        ParamNames = pnames,
+        Name          = me.Name,
+        Symbol        = sym,
+        Type          = t,
+        Lit           = me.ProcLit,
+        CParams       = cParams,
+        ParamNames    = pnames,
+        OmittedParams = omitted,
     });
     return true;
 }
@@ -345,7 +364,7 @@ generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> str
     // Collect all referenced types in dependency order.
     for ec: ei.Consts  collectCTypes(*g, ec.Entity.Type);
     for ep: ei.Procs {
-        for pt: ep.Type.Params  collectCTypes(*g, pt);
+        for pt: ep.CParams  collectCTypes(*g, pt);
         if ep.Type.Results.Count == 1  collectCTypes(*g, ep.Type.Results[0]);
     }
 
@@ -405,10 +424,10 @@ generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> str
         builderAppend(*g.B, " ");
         builderAppend(*g.B, ep.Symbol);
         builderAppend(*g.B, "(");
-        if ep.Type.Params.Count == 0 {
+        if ep.CParams.Count == 0 {
             builderAppend(*g.B, "void");
         } else {
-            for pt, i: ep.Type.Params {
+            for pt, i: ep.CParams {
                 if i > 0  builderAppend(*g.B, ", ");
                 writeCDecl(*g, pt, ep.ParamNames[i]);
             }

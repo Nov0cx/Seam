@@ -833,18 +833,46 @@ lowerExportedInstances :: (l: *Lowerer) {
 
 lowerExportedProcWrapper :: (l: *Lowerer, ep: Check.ExportedProc) {
     targetRef := procRef(l, ep.Lit);
-    cType := Types.procType(*l.Checked.Table, ep.Type.Params, ep.Type.Results, isVariadic = false, cCall = true);
+    cType := Types.procType(*l.Checked.Table, ep.CParams, ep.Type.Results, isVariadic = false, cCall = true);
     p, _ := IR.makeProc(l.M, Strings.clone(ep.Symbol, l.M.Alloc), cType);
     p.CName     = p.Name;
     p.Export    = true;
     p.DebugName = p.Name;
 
     b := cast(IR.BlockId) 0;
+    hasCtx := IR.hasContextParam(l.M, ep.Type);
+    ctxSlot: IR.Slot;
+    if hasCtx {
+        ctxT := l.Checked.ContextType;
+        ctxSlot = IR.addSlot(p, ctxT, "ctx");
+        ctxVal := IR.emit(p, b, .{ Op = .Load, Type = ctxT, Args = oneArg(IR.valGlobal(l.M.DefaultContext)) });
+        _ = IR.emit(p, b, .{ Op = .Store, Type = ctxT, Args = twoArgs(IR.valSlot(ctxSlot), IR.valReg(ctxVal)) });
+    }
+
     args: [..] IR.Value;
     args.Allocator = TEMP;
     arrayAdd(*args, IR.valProc(targetRef));
+    cIdx: s64 = 0;
     for t, i: ep.Type.Params {
-        arg := IR.valReg(IR.param(i));
+        if i < ep.OmittedParams.Count && ep.OmittedParams[i] {
+            allocField: s64 = 0;
+            for f, fi: l.Checked.ContextType.Fields {
+                if f.Name == "Allocator" {
+                    allocField = fi;
+                    break;
+                }
+            }
+            fAddr := IR.emit(p, b, .{ Op = .FieldAddr, Type = ptrTo(l, t), Index = allocField, Args = oneArg(IR.valSlot(ctxSlot)) });
+            if IR.paramByRef(ep.Type, i) {
+                arrayAdd(*args, IR.valReg(fAddr));
+            } else {
+                fVal := IR.emit(p, b, .{ Op = .Load, Type = t, Args = oneArg(IR.valReg(fAddr)) });
+                arrayAdd(*args, IR.valReg(fVal));
+            }
+            continue;
+        }
+        arg := IR.valReg(IR.param(cIdx));
+        cIdx += 1;
         if IR.paramByRef(ep.Type, i) {
             slot := IR.valSlot(IR.addSlot(p, t, "arg"));
             _ = IR.emit(p, b, .{ Op = .Store, Type = t, Args = twoArgs(slot, arg) });
@@ -852,13 +880,7 @@ lowerExportedProcWrapper :: (l: *Lowerer, ep: Check.ExportedProc) {
         }
         arrayAdd(*args, arg);
     }
-    if IR.hasContextParam(l.M, ep.Type) {
-        ctxT := l.Checked.ContextType;
-        ctxSlot := IR.addSlot(p, ctxT, "ctx");
-        ctxVal := IR.emit(p, b, .{ Op = .Load, Type = ctxT, Args = oneArg(IR.valGlobal(l.M.DefaultContext)) });
-        _ = IR.emit(p, b, .{ Op = .Store, Type = ctxT, Args = twoArgs(IR.valSlot(ctxSlot), IR.valReg(ctxVal)) });
-        arrayAdd(*args, IR.valSlot(ctxSlot));
-    }
+    if hasCtx  arrayAdd(*args, IR.valSlot(ctxSlot));
     if ep.Type.Results.Count == 1 && IR.resultByRef(ep.Type, 0) {
         retT := ep.Type.Results[0];
         slot := IR.valSlot(IR.addSlot(p, retT, "result"));

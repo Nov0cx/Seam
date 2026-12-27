@@ -8,10 +8,12 @@ PluginProcOp :: enum u8 {
 }
 
 PluginProcEntry :: struct {
-    Name:     string;
-    Symbol:   string;
-    Optional: bool;
-    Info:     *ProcInfo;
+    Name:          string;
+    Symbol:        string;
+    Optional:      bool;
+    Info:          *ProcInfo;
+    CParams:       [] *Types.Type;
+    OmittedParams: [] bool;
 }
 
 PluginConstEntry :: struct {
@@ -325,13 +327,22 @@ resolvePluginProcWithType :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, t: *Ty
         e.Type = Types.tInvalid;
         return;
     }
+    omitted := newArray(t.Params.Count, bool, c.OutAlloc);
+    cParams: [..] *Types.Type;
+    cParams.Allocator = c.OutAlloc;
     for paramT, i: t.Params {
+        field := ifx i < pt.Params.Count then pt.Params[i] else null;
+        if isDefaultContextAllocatorParam(paramT, field) {
+            omitted[i] = true;
+            continue;
+        }
         visited := HM.create(*Types.Type, bool, 8, TEMP);
         if !isCExportableType(paramT, visited) {
             checkError(c, e.Span, "'%' cannot be satisfied by a '#plugin' impl: parameter % has type %, which is not supported by the C plugin ABI", e.Name, i + 1, typeName(paramT));
             e.Type = Types.tInvalid;
             return;
         }
+        arrayAdd(*cParams, paramT);
     }
     if t.Results.Count == 1 {
         visited := HM.create(*Types.Type, bool, 8, TEMP);
@@ -366,9 +377,11 @@ resolvePluginProcWithType :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, t: *Ty
 
     e.ProcLit = lit;
     arrayAdd(*inst.PluginInfo.Procs, PluginProcEntry.{
-        Name     = e.Name,
-        Symbol   = sym,
-        Optional = isOptional,
-        Info     = info,
+        Name          = e.Name,
+        Symbol        = sym,
+        Optional      = isOptional,
+        Info          = info,
+        CParams       = cParams,
+        OmittedParams = omitted,
     });
 }
