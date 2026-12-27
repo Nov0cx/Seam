@@ -380,26 +380,50 @@ rasterizeGlyphSDF :: (font: *Font, id: GlyphID, scale: f32, padding: s32 = 4, on
     pixels := newArray(pixelCount, u8, allocator);
     if pixels.Data == null  return .{};
 
+    EdgeBox :: struct { MinX, MaxX, MinY, MaxY: f32; }
+    boxes := newArray(edges.Count, EdgeBox, TEMP);
+    for e, i: edges {
+        minX := Math.min(e.X0, e.X1);
+        maxX := Math.max(e.X0, e.X1);
+        minY := Math.min(e.Y0, e.Y1);
+        maxY := Math.max(e.Y0, e.Y1);
+        if e.Kind != .Line {
+            minX = Math.min(minX, e.CX);
+            maxX = Math.max(maxX, e.CX);
+            minY = Math.min(minY, e.CY);
+            maxY = Math.max(maxY, e.CY);
+        }
+        boxes[i] = .{ minX, maxX, minY, maxY };
+    }
+
     invScale := 1.0 / scale;
+    maxDistSq: f32 = 1e30;
+    if pixelDistScale > 0.0 {
+        cutoff := (256.0 / pixelDistScale + 1.0) * invScale;
+        maxDistSq = cutoff * cutoff;
+    }
     for row: 0..<h {
         // Pixel center in font space (Y-up)
         fy := -(cast(f32) (offY + row) + 0.5) * invScale;
         outOff := cast(s64) row * cast(s64) w;
         for col: 0..<w {
             fx := (cast(f32) (offX + col) + 0.5) * invScale;
-            minDistSq: f32 = 1e30;
+            minDistSq := maxDistSq;
             winding: s32 = 0;
 
-            for e: edges {
-                if e.Kind == .Line {
-                    d := distSqLine(fx, fy, e.X0, e.Y0, e.X1, e.Y1);
-                    if d < minDistSq  minDistSq = d;
-                    winding += windingLine(fx, fy, e.X0, e.Y0, e.X1, e.Y1);
-                } else {
-                    d := distSqQuad(fx, fy, e.X0, e.Y0, e.CX, e.CY, e.X1, e.Y1);
-                    if d < minDistSq  minDistSq = d;
-                    winding += windingQuad(fx, fy, e.X0, e.Y0, e.CX, e.CY, e.X1, e.Y1);
+            for e, ei: edges {
+                bb := boxes[ei];
+                if fy >= bb.MinY && fy <= bb.MaxY && fx <= bb.MaxX {
+                    if e.Kind == .Line  winding += windingLine(fx, fy, e.X0, e.Y0, e.X1, e.Y1);
+                    else                winding += windingQuad(fx, fy, e.X0, e.Y0, e.CX, e.CY, e.X1, e.Y1);
                 }
+                dx := ifx fx < bb.MinX then bb.MinX - fx else ifx fx > bb.MaxX then fx - bb.MaxX else 0.0;
+                dy := ifx fy < bb.MinY then bb.MinY - fy else ifx fy > bb.MaxY then fy - bb.MaxY else 0.0;
+                if dx * dx + dy * dy >= minDistSq  continue;
+                d := ifx e.Kind == .Line
+                    then distSqLine(fx, fy, e.X0, e.Y0, e.X1, e.Y1)
+                    else distSqQuad(fx, fy, e.X0, e.Y0, e.CX, e.CY, e.X1, e.Y1);
+                if d < minDistSq  minDistSq = d;
             }
 
             distPx := Math.sqrt(minDistSq) * scale;

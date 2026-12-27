@@ -7,13 +7,15 @@
 #implements Net, "Memory";
 
 Socket :: struct {
-    Kind:      SocketKind;
-    Local:     Address;
-    Link:      *Link;    // Stream: the connection
-    Side:      s64;      // Stream: 0 for the end that connected, 1 for the accepted end
-    Pending:   [..] *Link;  // Listener: connections that are not accepted
-    Datagrams: [..] Datagram;
-    Allocator: Allocator;
+    Kind:         SocketKind;
+    Local:        Address;
+    Link:         *Link;    // Stream: the connection
+    Side:         s64;      // Stream: 0 for the end that connected, 1 for the accepted end
+    Pending:      [..] *Link;  // Listener: connections that are not accepted
+    PendingHead:  s64;
+    Datagrams:    [..] Datagram;
+    DatagramHead: s64;
+    Allocator:    Allocator;
 }
 
 resolve :: (host: string, port: u16) -> Address, NetError {
@@ -64,10 +66,18 @@ tcpListen :: (at: Address, backlog: s32 = 16, allocator := context.Allocator) ->
 }
 
 tcpAccept :: (listener: *Socket, allocator := context.Allocator) -> *Socket, NetError {
-    if listener.Pending.Count == 0  return null, .WouldBlock;
-    link := listener.Pending[0];
-    for i: 1..<listener.Pending.Count  listener.Pending[i - 1] = listener.Pending[i];
-    listener.Pending.Count -= 1;
+    if listener.PendingHead >= listener.Pending.Count  return null, .WouldBlock;
+    link := listener.Pending[listener.PendingHead];
+    listener.PendingHead += 1;
+    if listener.PendingHead == listener.Pending.Count {
+        listener.PendingHead = 0;
+        listener.Pending.Count = 0;
+    } else if listener.PendingHead >= 64 && listener.PendingHead * 2 >= listener.Pending.Count {
+        rem := listener.Pending.Count - listener.PendingHead;
+        for i: 0..<rem  listener.Pending[i] = listener.Pending[listener.PendingHead + i];
+        listener.Pending.Count = rem;
+        listener.PendingHead = 0;
+    }
     s := newSocket(.Stream, listener.Local, allocator);
     s.Link = link;
     s.Side = 1;
@@ -89,9 +99,9 @@ close :: (s: *Socket) {
             bound.Count -= 1;
             break;
         }
-        for s.Pending  closeSide(it, 1);
+        for i: s.PendingHead..<s.Pending.Count  closeSide(s.Pending[i], 1);
         arrayFree(*s.Pending);
-        for s.Datagrams  free(it.Data.Data, it.Data.Count, HEAP);
+        for i: s.DatagramHead..<s.Datagrams.Count  free(s.Datagrams[i].Data.Data, s.Datagrams[i].Data.Count, HEAP);
         arrayFree(*s.Datagrams);
     }
     free(s, sizeOf(Socket), s.Allocator);
@@ -101,22 +111,39 @@ send :: (s: *Socket, data: [] u8) -> s64, NetError {
     if s.Kind != .Stream  return 0, .Other;
     link := s.Link;
     if link.Closed[1 - s.Side]  return 0, .Closed;
-    for data  arrayAdd(*link.Buffers[1 - s.Side], it);
+    if data.Count > 0 {
+        buf := *link.Buffers[1 - s.Side];
+        old := buf.*.Count;
+        arrayReserve(buf, old + data.Count);
+        copyBytes(buf.*.Data + old, data.Data, data.Count);
+        buf.*.Count = old + data.Count;
+    }
     return data.Count, .None;
 }
 
 receive :: (s: *Socket, buffer: [] u8) -> s64, NetError {
     if s.Kind != .Stream  return 0, .Other;
     link := s.Link;
-    count := link.Buffers[s.Side].Count;
-    if count == 0 {
+    buf := *link.Buffers[s.Side];
+    head := link.Heads[s.Side];
+    avail := buf.*.Count - head;
+    if avail == 0 {
         if link.Closed[1 - s.Side]  return 0, .Closed;
         return 0, .WouldBlock;
     }
-    n := ifx count < buffer.Count then count else buffer.Count;
-    for i: 0..<n  buffer[i] = link.Buffers[s.Side][i];
-    for i: n..<count  link.Buffers[s.Side][i - n] = link.Buffers[s.Side][i];
-    link.Buffers[s.Side].Count -= n;
+    n := ifx avail < buffer.Count then avail else buffer.Count;
+    if n > 0  copyBytes(buffer.Data, buf.*.Data + head, n);
+    head += n;
+    if head == buf.*.Count {
+        head = 0;
+        buf.*.Count = 0;
+    } else if head >= 4096 && head * 2 >= buf.*.Count {
+        rem := buf.*.Count - head;
+        copyBytes(buf.*.Data, buf.*.Data + head, rem);
+        buf.*.Count = rem;
+        head = 0;
+    }
+    link.Heads[s.Side] = head;
     return n, .None;
 }
 
@@ -125,7 +152,7 @@ sendTo :: (s: *Socket, to: Address, data: [] u8) -> s64, NetError {
     target := findBound(.Datagram, to.Port);
     if target == null  return data.Count, .None;  // a datagram without a receiver is lost
     copy := newArray(data.Count, u8, HEAP);
-    for data  copy[itIndex] = it;
+    if data.Count > 0  copyBytes(copy.Data, data.Data, data.Count);
     if target.Datagrams.Allocator.Proc == null  target.Datagrams.Allocator = HEAP;
     arrayAdd(*target.Datagrams, Datagram.{ s.Local, copy });
     return data.Count, .None;
@@ -133,13 +160,21 @@ sendTo :: (s: *Socket, to: Address, data: [] u8) -> s64, NetError {
 
 receiveFrom :: (s: *Socket, buffer: [] u8) -> s64, Address, NetError {
     from: Address;
-    if s.Kind != .Datagram       return 0, from, .Other;
-    if s.Datagrams.Count == 0    return 0, from, .WouldBlock;
-    d := s.Datagrams[0];
-    for i: 1..<s.Datagrams.Count  s.Datagrams[i - 1] = s.Datagrams[i];
-    s.Datagrams.Count -= 1;
+    if s.Kind != .Datagram  return 0, from, .Other;
+    if s.DatagramHead >= s.Datagrams.Count  return 0, from, .WouldBlock;
+    d := s.Datagrams[s.DatagramHead];
+    s.DatagramHead += 1;
+    if s.DatagramHead == s.Datagrams.Count {
+        s.DatagramHead = 0;
+        s.Datagrams.Count = 0;
+    } else if s.DatagramHead >= 64 && s.DatagramHead * 2 >= s.Datagrams.Count {
+        rem := s.Datagrams.Count - s.DatagramHead;
+        for i: 0..<rem  s.Datagrams[i] = s.Datagrams[s.DatagramHead + i];
+        s.Datagrams.Count = rem;
+        s.DatagramHead = 0;
+    }
     n := ifx d.Data.Count < buffer.Count then d.Data.Count else buffer.Count;
-    for i: 0..<n  buffer[i] = d.Data[i];
+    if n > 0  copyBytes(buffer.Data, d.Data.Data, n);
     free(d.Data.Data, d.Data.Count, HEAP);
     return n, d.From, .None;
 }
@@ -162,6 +197,7 @@ SocketKind :: enum u8 {
 
 Link :: struct {
     Buffers: [2] [..] u8;  // the bytes that each side receives
+    Heads:   [2] s64;
     Closed:  [2] bool;
 }
 

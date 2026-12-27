@@ -382,9 +382,44 @@ enumValue :: (info: *TypeInfoEnum, name: string) -> s64, bool {
     return 0, false;
 }
 
+FieldEntry :: struct {
+    Member: *TypeInfoStructMember;
+    Base:   *u8;
+}
+
+collectFields :: (table: *HashMap.Map(string, FieldEntry), info: *TypeInfoStruct, base: *u8, style: KeyStyle) {
+    for * m: info.Members {
+        if findNote(m.Notes, "jsonSkip") != null  continue;
+        if m.IsUsing && m.Type.Type == .Struct {
+            collectFields(table, cast(*TypeInfoStruct) m.Type, base + m.Offset, style);
+            continue;
+        }
+        buffer: [KEY_MAX] u8;
+        key := fieldKey(m, style, *buffer);
+        if !HashMap.contains(table, key) {
+            HashMap.set(table, Str.clone(key, TEMP), FieldEntry.{ Member = m, Base = base });
+        }
+    }
+}
+
 decodeStruct :: (d: *Decoder, v: *Value, info: *TypeInfoStruct, out: *u8) -> bool {
+    fieldMap: *HashMap.Map(string, FieldEntry);
+    if info.Members.Count >= 8 && v.Members.Count >= 4 {
+        fieldMap = HashMap.create(string, FieldEntry, info.Members.Count, TEMP);
+        collectFields(fieldMap, info, out, d.Options.Keys);
+    }
     for * member: v.Members {
-        field, base := findField(info, out, member.Key, d.Options.Keys);
+        field: *TypeInfoStructMember;
+        base: *u8;
+        if fieldMap != null {
+            entry, ok := HashMap.get(fieldMap, member.Key);
+            if ok {
+                field = entry.Member;
+                base  = entry.Base;
+            }
+        } else {
+            field, base = findField(info, out, member.Key, d.Options.Keys);
+        }
         if field == null {
             if d.Options.RejectUnknownFields  return reject(d, *member.Value, .UnknownField, "the struct has no field for the key of this value");
             continue;
