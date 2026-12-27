@@ -317,7 +317,7 @@ An exported procedure cannot return a `#scope_file` named type (`struct`, `union
 
 **Switch (`if x ==`).** Multi-way branching uses `if expr == { case a; ... case b, c; ... case; ... }`. Each `case` does not fall through; `case;` is the default branch. `if #complete expr == { ... }` checks at compile time that every member of an `enum` is covered (no default `case;` needed).
 
-**`using` and `#align`.** `using field: T;` in a struct promotes the fields of `field` into the enclosing struct (and allows implicit conversion to `T` or `*T` for parameters). `using expr;` in a block brings the fields of a struct value, or the members of an enum, into the local scope. `S :: struct #align(N) { ... }` sets the minimum alignment of a struct to `N` (a power of two).
+**`using`, `#align` and `#pack`.** `using field: T;` in a struct promotes the fields of `field` into the enclosing struct (and allows implicit conversion to `T` or `*T` for parameters). `using expr;` in a block brings the fields of a struct value, or the members of an enum, into the local scope. `S :: struct #align(N) { ... }` sets the minimum alignment of a struct to `N` (a power of two). `S :: struct #pack { ... }` sets the maximum field alignment to 1 (no padding). `S :: struct #pack(N) { ... }` sets the maximum field alignment to `N` (a power of two). When both `#pack` and `#align(N)` appear, `#pack` limits each field alignment and `#align(N)` sets the minimum alignment of the struct.
 
 **Loops.** `for` is the only loop keyword. There is no `while`.
 
@@ -1362,7 +1362,7 @@ CodeProcedureType       :: struct { using Base: CodeNode; Parameters: [] *CodeFi
 CodeStructType          :: struct { using Base: CodeNode; IsUnion: bool; PolymorphicParameters: [] *CodeField;
                                     Directives: [] *CodeDirective; Members: [] *CodeNode; HasBody: bool; }
 CodeEnumType            :: struct { using Base: CodeNode; IsFlags: bool; Backing: *CodeNode; Members: [] *CodeNode; }
-CodeArrayType           :: struct { using Base: CodeNode; Count: *CodeNode; IsDynamic: bool; Element: *CodeNode; }
+CodeArrayType           :: struct { using Base: CodeNode; Count: *CodeNode; IsDynamic: bool; IsSimd: bool; Element: *CodeNode; }
 CodeRelativePointerType :: struct { using Base: CodeNode; OffsetType: *CodeNode; Element: *CodeNode; }
 CodeVariadicType        :: struct { using Base: CodeNode; Element: *CodeNode; }
 CodePoly                :: struct { using Base: CodeNode; Name: *CodeIdent; }                     // $T
@@ -1967,6 +1967,9 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#procedure_name` | Constant `string` of the enclosing procedure name; `#procedure_name(depth)` with negative `depth` steps out through `#expand` macro callers (decided 2026-12-27) |
 | Format string checking | `@format` (or `@format(paramIndex)`) on a procedure checks that the number of `%` in a constant format string matches the number of values (decided 2026-12-27) |
 | No undefined behavior | Seam aims to have no undefined behavior: every runtime error either traps in debug and `#run` or has defined wrapping/saturating/clamping semantics in release (decided 2026-12-27) |
+| Struct `#pack` and `#pack(N)` | `struct #pack` sets maximum field alignment to 1 (no padding) and `struct #pack(N)` sets it to a power-of-two `N`; `#align(N)` sets the minimum alignment of the struct (decided 2026-12-27) |
+| Variables in `.smi` files | Variable declarations (such as `y: s64;`) are a compile error in `.smi` interface files; interfaces declare only types, constants and procedures (decided 2026-12-27) |
+| `XML` `MaxEntityExpansions` | Default is 65536 expansions per document (decided 2026-12-27) |
 
 **Open**
 

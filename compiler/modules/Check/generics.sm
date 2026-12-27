@@ -480,6 +480,8 @@ makePolyStructTemplate :: (c: *Checker, v: *Ast.StructType, name: string, isFile
             emitWarning(c, .CLayoutUnion, d.Span, "'#c_layout' has no effect on a union: a union already has the C layout");
         } else if d.Name == "c_layout" {
             cLayout = true;
+        } else if d.Name == "align" || d.Name == "pack" {
+            // Checked at instantiation so arguments can use polymorphic parameters.
         } else {
             checkError(c, d.Span, "'#%' is not supported on a struct", d.Name);
             return null;
@@ -803,22 +805,20 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
     defaults: [..] PendingFieldDefault;
     defaults.Allocator = TEMP;
     usedNames := HM.create(string, bool, 16, TEMP);
-    cLayout := false;
-    for dir: tmpl.Node.Directives {
-        if dir.Name == "c_layout" && !tmpl.Node.IsUnion  cLayout = true;
-    }
+    cLayout, minAlign, maxFieldAlign := checkStructDirectives(c, tmpl.Node, t);
+    if c.Yielded  return Types.tInvalid;
     checkStructMembers(c, clonedMembers, *fields, *defaults, usedNames, tmpl.Node.IsUnion, cLayout);
     if c.Yielded  return Types.tInvalid;
-    checkLayoutSize(c, fields, tmpl.Node.IsUnion, tmpl.Node.Span);
+    checkLayoutSize(c, fields, tmpl.Node.IsUnion, tmpl.Node.Span, minAlign, maxFieldAlign);
     if c.Diags.ErrorCount > errBefore && c.PolyStructDepth > MAX_POLY_INST_DEPTH / 2  c.PolyStructOverflow = true;
 
     if c.Diags.ErrorCount > errBefore && callFile != null {
         Diag.note(c.Diags, callFile, callSpan, "in instantiation of '%'", dispName);
     }
     if tmpl.Node.IsUnion {
-        Types.setUnionFields(t, fields);
+        Types.setUnionFields(t, fields, minAlign, maxFieldAlign);
     } else {
-        Types.setFields(t, fields, c.Opts.BitfieldRule);
+        Types.setFields(t, fields, c.Opts.BitfieldRule, minAlign, maxFieldAlign);
         if cLayout && t.Size == 0 && c.Diags.ErrorCount == errBefore {
             checkError(c, tmpl.Node.Span, "a '#c_layout' struct cannot have size 0; C does not allow zero-size structs");
         }

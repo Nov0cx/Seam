@@ -452,6 +452,12 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
         return;
     }
 
+    if topLevel && !d.IsConstant && e.Module != null && (e.Module.Iface != null || isExpandSmiMod(c, e.Module)) {
+        checkError(c, e.Span, "an interface file (.smi) cannot declare variable '%'; interfaces declare only types, constants and procedures", e.Name);
+        e.Type = Types.tInvalid;
+        return;
+    }
+
     // Check explicit type annotation if present.
     explicitType: *Types.Type;
     if d.Type != null {
@@ -1156,22 +1162,8 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
     t.Span          = st.Span;
     recordTypeModule(c, t, c.Module);
 
-    cLayout := false;
-    for dir: st.Directives {
-        if dir.Name == "no_copy" {
-            t.NoCopy = true;
-        } else if dir.Name == "c_layout" {
-            if st.IsUnion {
-                emitWarning(c, .CLayoutUnion, dir.Span, "'#c_layout' has no effect on a union: a union already has the C layout");
-            } else {
-                cLayout = true;
-            }
-        } else if dir.Name == "opaque" {
-            if c.Module == null || (c.Module.Iface == null && !isExpandSmiMod(c, c.Module)) {
-                checkError(c, dir.Span, "'#opaque' is only allowed on a member of an interface file (.smi): 'Name :: struct #opaque;'");
-            }
-        }
-    }
+    cLayout, minAlign, maxFieldAlign := checkStructDirectives(c, st, t);
+    if c.Yielded  return Types.tInvalid;
 
     // The stub on ActiveEntity lets pointers (*Node) name the type before its fields complete. The
     // declarations that wait for the entity can continue with the stub.
@@ -1193,12 +1185,12 @@ checkStructType :: (c: *Checker, st: *Ast.StructType, name: string, isFilePrivat
     checkStructMembers(c, st.Members, *fields, *defaults, usedNames, st.IsUnion, cLayout);
     if c.Yielded  return Types.tInvalid;
 
-    checkLayoutSize(c, fields, st.IsUnion, st.Span);
+    checkLayoutSize(c, fields, st.IsUnion, st.Span, minAlign, maxFieldAlign);
     if st.IsUnion {
-        Types.setUnionFields(t, fields);
+        Types.setUnionFields(t, fields, minAlign, maxFieldAlign);
     } else {
         checkStructUsingCollisions(c, fields);
-        Types.setFields(t, fields, c.Opts.BitfieldRule);
+        Types.setFields(t, fields, c.Opts.BitfieldRule, minAlign, maxFieldAlign);
         if cLayout && t.Size == 0 && c.Diags.ErrorCount == errBefore {
             checkError(c, st.Span, "a '#c_layout' struct cannot have size 0; C does not allow zero-size structs");
         }
@@ -1791,12 +1783,74 @@ checkedArrayOf :: (c: *Checker, elem: *Types.Type, length: s64, span: Source.Spa
     return Types.arrayOf(*c.Base.Table, elem, length);
 }
 
+MAX_STRUCT_ALIGN :: cast(s64) 1 << 29;
+
+checkAlignDirectiveArg :: (c: *Checker, dir: *Ast.Directive, name: string) -> s64, bool {
+    if dir.Args.Count != 1 {
+        checkError(c, dir.Span, "'#%' expects 1 argument, found %", name, dir.Args.Count);
+        return 0, false;
+    }
+    op := checkExpr(c, dir.Args[0], null);
+    if c.Yielded || isBad(op)  return 0, false;
+    if op.Mode != .Const || op.Value.Kind != .Int {
+        checkError(c, dir.Args[0].Span, "'#%' expects a constant integer", name);
+        return 0, false;
+    }
+    if !Types.s128InRange(op.Value.IntVal, Types.s128FromS64(1), Types.s128FromS64(MAX_STRUCT_ALIGN)) {
+        checkError(c, dir.Args[0].Span, "'#%' alignment must be a power of two between 1 and %, found %", name, MAX_STRUCT_ALIGN, intText(op.Value.IntVal));
+        return 0, false;
+    }
+    v := Types.s128ToS64(op.Value.IntVal);
+    if (v & (v - 1)) != 0 {
+        checkError(c, dir.Args[0].Span, "'#%' alignment must be a power of two, found %", name, v);
+        return 0, false;
+    }
+    return v, true;
+}
+
+checkStructDirectives :: (c: *Checker, st: *Ast.StructType, t: *Types.Type) -> bool, s64, s64 {
+    cLayout:       bool = false;
+    minAlign:      s64  = 1;
+    maxFieldAlign: s64  = 0;
+    for dir: st.Directives {
+        if dir.Name == "no_copy" {
+            t.NoCopy = true;
+        } else if dir.Name == "c_layout" {
+            if st.IsUnion {
+                emitWarning(c, .CLayoutUnion, dir.Span, "'#c_layout' has no effect on a union: a union already has the C layout");
+            } else {
+                cLayout = true;
+            }
+        } else if dir.Name == "opaque" {
+            if c.Module == null || (c.Module.Iface == null && !isExpandSmiMod(c, c.Module)) {
+                checkError(c, dir.Span, "'#opaque' is only allowed on a member of an interface file (.smi): 'Name :: struct #opaque;'");
+            }
+        } else if dir.Name == "align" {
+            val, ok := checkAlignDirectiveArg(c, dir, "align");
+            if c.Yielded  return false, 1, 0;
+            if ok && val > minAlign  minAlign = val;
+        } else if dir.Name == "pack" {
+            if !dir.HasArgs {
+                maxFieldAlign = 1;
+            } else {
+                val, ok := checkAlignDirectiveArg(c, dir, "pack");
+                if c.Yielded  return false, 1, 0;
+                if ok  maxFieldAlign = val;
+            }
+        } else {
+            checkError(c, dir.Span, "'#%' is not supported on a struct", dir.Name);
+        }
+    }
+    return cLayout, minAlign, maxFieldAlign;
+}
+
 // Reports a struct or union that is larger than MAX_TYPE_SIZE, before the layout of fields.
-checkLayoutSize :: (c: *Checker, fields: [] Types.Field, isUnion: bool, span: Source.Span) {
+checkLayoutSize :: (c: *Checker, fields: [] Types.Field, isUnion: bool, span: Source.Span, minAlign: s64 = 1, maxFieldAlign: s64 = 0) {
     end:   s64 = 0;
-    align: s64 = 1;
+    align: s64 = ifx minAlign > 1 then minAlign else 1;
     for *f: fields {
         a := ifx f.Type.Align > 1 then f.Type.Align else 1;
+        if maxFieldAlign > 0 && a > maxFieldAlign  a = maxFieldAlign;
         if a > align  align = a;
         size := f.Type.Size;
         if isUnion {

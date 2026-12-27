@@ -11,11 +11,13 @@ genProc :: (g: *Gen, index: s64) {
     a := g.ProcAlloc;
     g.Vals       = newArray(p.RegTypes.Count, LIR.Value, a);
     g.IsMem      = newArray(p.RegTypes.Count, bool, a);
+    g.PtrAlign   = newArray(p.RegTypes.Count, u32, a);
     g.Slots      = newArray(p.Slots.Count, LIR.Slot, a);
     g.Blocks     = newArray(p.Blocks.Count, LIR.BlockId, a);
     g.BlockExtra = newArray(p.Blocks.Count, [..] LIR.BlockId, a);
     zeroBytes(cast(*u8) g.Vals.Data, g.Vals.Count * sizeOf(LIR.Value));
     for i: 0..<g.IsMem.Count  g.IsMem[i] = false;
+    for i: 0..<g.PtrAlign.Count  g.PtrAlign[i] = 0;
     for i: 0..<g.BlockExtra.Count {
         zeroBytes(cast(*u8) *g.BlockExtra[i], sizeOf([..] LIR.BlockId));
         g.BlockExtra[i].Allocator = a;
@@ -315,13 +317,15 @@ genInstr :: (g: *Gen, instr: IR.Instr) {
         case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .FToS, .FToU, .PtrToInt, .IntToPtr, .PtrCast;
             genConv(g, instr);
         case .Load;
+            pa := ptrAlignOf(g, instr.Args[0]);
             if g.Fwd[cast(s64) instr.Dst] {
                 g.Vals[cast(s64) instr.Dst] = addr(g, instr.Args[0]);
+                g.PtrAlign[cast(s64) instr.Dst] = pa;
             } else {
-                loadToReg(g, instr.Dst, addr(g, instr.Args[0]), instr.Type);
+                loadToReg(g, instr.Dst, addr(g, instr.Args[0]), instr.Type, pa);
             }
         case .Store;
-            storeValue(g, addr(g, instr.Args[0]), instr.Args[1], instr.Type);
+            storeValue(g, addr(g, instr.Args[0]), instr.Args[1], instr.Type, ptrAlignOf(g, instr.Args[0]));
         case .AtomicLoad, .AtomicStore, .AtomicRMW, .AtomicCmpxchg;
             genAtomic(g, instr);
         case .Fence;
@@ -360,7 +364,10 @@ genInstr :: (g: *Gen, instr: IR.Instr) {
                 setDst(g, instr, emit1(g, .{ Op = op, Type = mt }, val(g, instr.Args[0], instr.Type)));
             }
         case .FieldAddr;
-            g.Vals[cast(s64) instr.Dst] = ptrAdd(g, addr(g, instr.Args[0]), elemOffset(addressPointee(g, instr.Args[0]), instr.Index));
+            baseT := addressPointee(g, instr.Args[0]);
+            off   := elemOffset(baseT, instr.Index);
+            g.Vals[cast(s64) instr.Dst] = ptrAdd(g, addr(g, instr.Args[0]), off);
+            g.PtrAlign[cast(s64) instr.Dst] = fieldPtrAlign(g, instr.Args[0], baseT, off, instr.Type);
         case .IndexAddr;
             base := addr(g, instr.Args[0]);
             size := instr.Type.Size;
@@ -369,6 +376,8 @@ genInstr :: (g: *Gen, instr: IR.Instr) {
             } else {
                 setDst(g, instr, emit2(g, .{ Op = .PtrAdd, Type = LIR.PTR, Scale = size }, base, val(g, instr.Args[1], Types.tS64)));
             }
+            pa := ptrAlignOf(g, instr.Args[0]);
+            if pa > 0  g.PtrAlign[cast(s64) instr.Dst] = alignAtOffset(pa, size);
         case .Extract;
             genExtract(g, instr);
         case .MakeTuple;
@@ -412,12 +421,15 @@ genExtract :: (g: *Gen, instr: IR.Instr) {
         return;
     }
     base := valueType(g, instr.Args[0]);
-    ptr  := ptrAdd(g, valueAddr(g, instr.Args[0], base), elemOffset(base, instr.Index));
+    off  := elemOffset(base, instr.Index);
+    ptr  := ptrAdd(g, valueAddr(g, instr.Args[0], base), off);
+    pa   := fieldPtrAlign(g, instr.Args[0], base, off, instr.Type);
     if g.Fwd[cast(s64) instr.Dst] {
         g.Vals[cast(s64) instr.Dst] = ptr;
+        g.PtrAlign[cast(s64) instr.Dst] = pa;
         return;
     }
-    loadToReg(g, instr.Dst, ptr, instr.Type);
+    loadToReg(g, instr.Dst, ptr, instr.Type, pa);
 }
 
 genConv :: (g: *Gen, instr: IR.Instr) {
@@ -425,6 +437,7 @@ genConv :: (g: *Gen, instr: IR.Instr) {
     d   := cast(s64) instr.Dst;
     if instr.Op == .PtrCast {
         g.Vals[d] = addr(g, arg);
+        g.PtrAlign[d] = ptrAlignOf(g, arg);
         return;
     }
     if instr.Op == .PtrToInt {

@@ -1,0 +1,76 @@
+// Array .Count evaluates dereference/index, CodeArrayType keeps #simd, and tempRewindUnlessTemp sees TEMP arenas.
+
+#import "Core";
+#import "Compiler";
+
+Holder :: struct {
+    Arr: [4] s32;
+}
+
+sideCounter: s64 = 0;
+
+nextIndex :: () -> s64 {
+    sideCounter += 1;
+    return 1;
+}
+
+// Modify a CodeArrayType that has #simd and verify #simd is kept through compilerGetCode.
+renameSimdElem :: (c: Code) -> Code #compile_time {
+    root := compilerGetNodes(c);
+    blk := cast(*CodeBlock) root;
+    decl := cast(*CodeDeclaration) blk.Statements[0];
+    at := cast(*CodeArrayType) decl.TypeExpression;
+    assert(at.IsSimd, "expected IsSimd = true");
+    (cast(*CodeIdent) at.Element).Name = "f32";
+    return compilerGetCode(root);
+}
+
+// Allocates a string in allocator while using TEMP for scratch and calling tempRewindUnlessTemp.
+makeGreeting :: (name: string, allocator := context.Allocator) -> string {
+    mark := tempMark();
+    defer tempRewindUnlessTemp(mark, allocator);
+    // Allocate scratch in TEMP first, then allocate result in allocator.
+    scratch := newArray(64, u8, TEMP);
+    for i: 0..<64  scratch[i] = 0xAA;
+    res := newArray(name.Count, u8, allocator);
+    copyBytes(res.Data, name.Data, name.Count);
+    return cast(string) res;
+}
+
+main :: () {
+    // 1. Plain variable .Count is constant; index and dereference evaluate base.
+    grid: [2] [3] s32;
+    cConst :: grid.Count;
+    cIdx := grid[nextIndex()].Count;
+    h := Holder.{};
+    ph := *h;
+    cAutoDeref := ph.Arr.Count;
+    pArr := *h.Arr;
+    cDeref := pArr.*.Count;
+    print("counts: % % % % side=%\n", cConst, cIdx, cAutoDeref, cDeref, sideCounter);
+
+    // 2. compilerGetCode on a modified CodeArrayType preserves #simd (vector + proves #simd).
+    #insert #run renameSimdElem(#code {
+        v: #simd [4] s32;
+        v = .{ 1.0, 2.0, 3.0, 4.0 };
+        w := v + v;
+        print("simd: % % % %\n", w[0], w[1], w[2], w[3]);
+    });
+
+    // 3. tempRewindUnlessTemp does not free an Arena backed by TEMP.
+    mark := tempMark();
+    defer tempRewind(mark);
+    arena: Arena;
+    arenaInit(*arena, 256, TEMP);
+    s := makeGreeting("hello-temp-arena", arenaAllocator(*arena));
+    // Clobber TEMP after makeGreeting returned: if tempRewind ran, s would be overwritten!
+    clobber := newArray(256, u8, TEMP);
+    for i: 0..<256  clobber[i] = #char "X";
+    print("arena: %\n", s);
+}
+
+/* expected
+counts: 2 3 4 4 side=1
+simd: 2 4 6 8
+arena: hello-temp-arena
+*/

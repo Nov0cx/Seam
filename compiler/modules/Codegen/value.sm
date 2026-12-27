@@ -179,55 +179,92 @@ valueAddr :: (g: *Gen, v: IR.Value, t: *Types.Type) -> LIR.Value {
     return tmp;
 }
 
+ptrAlignOf :: (g: *Gen, v: IR.Value) -> u32 {
+    if v.Kind == .Reg  return g.PtrAlign[cast(s64) v.RegVal];
+    return 0;
+}
+
+alignAtOffset :: (baseAlign: u32, off: s64) -> u32 {
+    if off == 0  return baseAlign;
+    lowBit := cast(u64) off & (0 - cast(u64) off);
+    if lowBit < cast(u64) baseAlign  return cast(u32) lowBit;
+    return baseAlign;
+}
+
+fieldPtrAlign :: (g: *Gen, base: IR.Value, baseT: *Types.Type, off: s64, fieldT: *Types.Type) -> u32 {
+    if baseT == null || fieldT == null  return 0;
+    ft := Types.underlying(fieldT);
+    if ft.Kind == .Pointer && ft.Elem != null  ft = ft.Elem;
+    _, bAlign := memSizeAlign(baseT);
+    baseA := cast(u32) bAlign;
+    pa := ptrAlignOf(g, base);
+    if pa > 0 && pa < baseA  baseA = pa;
+    fa := alignAtOffset(baseA, off);
+    nat := cast(u32) Math.max(ft.Align, 1);
+    return ifx fa < nat then fa else cast(u32) 0;
+}
+
+effectiveAlign :: (t: *Types.Type, ptrAlign: u32) -> u32 {
+    nat := cast(u32) Math.max(t.Align, 1);
+    return ifx ptrAlign > 0 && ptrAlign < nat then ptrAlign else nat;
+}
+
 // Copies size bytes of a value of type t from src to dst.
-copyMem :: (g: *Gen, dst: LIR.Value, src: LIR.Value, t: *Types.Type) {
+copyMem :: (g: *Gen, dst: LIR.Value, src: LIR.Value, t: *Types.Type, ptrAlign: u32 = 0) {
     size, align := memSizeAlign(t);
     if size == 0  return;
-    emit2(g, .{ Op = .Copy, Size = size, Align = cast(u32) align }, dst, src);
+    a := cast(u32) align;
+    if ptrAlign > 0 && ptrAlign < a  a = ptrAlign;
+    emit2(g, .{ Op = .Copy, Size = size, Align = a }, dst, src);
 }
 
 // Writes the aggregate value v of type t to the address dst.
-copyValue :: (g: *Gen, dst: LIR.Value, v: IR.Value, t: *Types.Type) {
+copyValue :: (g: *Gen, dst: LIR.Value, v: IR.Value, t: *Types.Type, ptrAlign: u32 = 0) {
     size, align := memSizeAlign(t);
     if size == 0  return;
+    a := cast(u32) align;
+    if ptrAlign > 0 && ptrAlign < a  a = ptrAlign;
     if v.Kind == {
         case .Reg;
             r   := cast(s64) v.RegVal;
             src := g.Vals[r];
             // The value is in the destination slot: a parameter or a call result went into it, or x = x.
             if src.Kind == .Slot && dst.Kind == .Slot && src.SlotVal == dst.SlotVal  return;
-            if g.Fwd[r] && partsCopy(t) {
+            srcA := g.PtrAlign[r];
+            if srcA > 0 && srcA < a  a = srcA;
+            if g.Fwd[r] && partsCopy(t) && a >= cast(u32) align {
                 copyParts(g, dst, src, t);
             } else {
-                copyMem(g, dst, src, t);
+                copyMem(g, dst, src, t, a);
             }
         case .Zero;
-            emit1(g, .{ Op = .Fill, Size = size, Align = cast(u32) align }, dst);
+            emit1(g, .{ Op = .Fill, Size = size, Align = a }, dst);
         case .StringRef;
             data, count := stringParts(g, v);
-            emit2(g, .{ Op = .Store, Type = LIR.PTR, Align = 8 }, dst, data);
-            emit2(g, .{ Op = .Store, Type = LIR.I64, Align = 8 }, ptrAdd(g, dst, 8), count);
+            sa := ifx a < 8 then a else cast(u32) 8;
+            emit2(g, .{ Op = .Store, Type = LIR.PTR, Align = sa }, dst, data);
+            emit2(g, .{ Op = .Store, Type = LIR.I64, Align = sa }, ptrAdd(g, dst, 8), count);
         case .AggRef;
-            copyMem(g, dst, LIR.valGlobal(aggGlobal(g, v.AggVal)), t);
+            copyMem(g, dst, LIR.valGlobal(aggGlobal(g, v.AggVal)), t, a);
         case;
             assert(false, "copyValue of a scalar");
     }
 }
 
 // Writes the value v of type t to the address dst: a scalar with a store, an aggregate as copyValue.
-storeValue :: (g: *Gen, dst: LIR.Value, v: IR.Value, t: *Types.Type) {
+storeValue :: (g: *Gen, dst: LIR.Value, v: IR.Value, t: *Types.Type, ptrAlign: u32 = 0) {
     if isMemType(t) {
-        copyValue(g, dst, v, t);
+        copyValue(g, dst, v, t, ptrAlign);
         return;
     }
-    emit2(g, .{ Op = .Store, Type = machineType(t), Align = cast(u32) Math.max(t.Align, 1) }, dst, val(g, v, t));
+    emit2(g, .{ Op = .Store, Type = machineType(t), Align = effectiveAlign(t, ptrAlign) }, dst, val(g, v, t));
 }
 
 // Reads a value of type t at ptr into the register dst of Seam IR.
-loadToReg :: (g: *Gen, dst: IR.Reg, ptr: LIR.Value, t: *Types.Type) {
+loadToReg :: (g: *Gen, dst: IR.Reg, ptr: LIR.Value, t: *Types.Type, ptrAlign: u32 = 0) {
     if isMemType(t) {
-        copyMem(g, g.Vals[cast(s64) dst], ptr, t);
+        copyMem(g, g.Vals[cast(s64) dst], ptr, t, ptrAlign);
         return;
     }
-    g.Vals[cast(s64) dst] = reg(emit1(g, .{ Op = .Load, Type = machineType(t), Align = cast(u32) Math.max(t.Align, 1) }, ptr));
+    g.Vals[cast(s64) dst] = reg(emit1(g, .{ Op = .Load, Type = machineType(t), Align = effectiveAlign(t, ptrAlign) }, ptr));
 }
