@@ -392,7 +392,7 @@ Standard allocators in `modules/Prelude/Memory`:
 - `Arena`: chunked bump allocator with `arenaInit`, `arenaMark`, `arenaRewind`, `arenaReset`, `arenaFree`.
 - `VirtualArena`: virtual-memory arena backed by `OSMemory`, supporting stable addresses and in-place growth.
 - `TEMP`: per-thread temporary storage (`tempMark`, `tempRewind`, `tempRewindUnlessTemp`, `resetTemporaryStorage`, `withTempMark`, `tempCString`).
-- `TrackingAllocator`: wraps any allocator, records `#caller_location` per allocation, detects invalid frees, and reports leaks (`trackingReport`).
+- `TrackingAllocator`: wraps any allocator, records `#caller_location` per allocation, detects invalid frees, and reports leaks (`trackingReport`). Threads can share it when they can share the wrapped allocator.
 - Scope macros: `withAllocator(a) { ... }`, `pushAllocator(a)`, `withTempMark { ... }`.
 
 **Allocator parameter rule:** Every standard module procedure that allocates memory takes `allocator := context.Allocator` as its last parameter.
@@ -459,7 +459,7 @@ withAllocator :: (a: Allocator, body: Code) #expand {
 - **Hygiene:** names declared inside the macro do not collide with caller names.
 - **Backtick escape:** `` `name `` resolves or declares `name` in the caller's scope. `` `defer `` registers a defer in the caller's scope. `` `return `` returns from the caller's procedure. `` `defer `` runs only when the macro reached it. A backtick statement outside a macro body is an error, also in a `Code` block that is written in a procedure.
 - **`#caller_scope`:** a parameter `c: #caller_scope` binds implicitly to the caller's lexical scope, exposes caller bindings via `c.name`, and can be forwarded explicitly to nested `#expand` macros.
-- **Trailing blocks:** when the last parameter of an `#expand` macro is `body: Code` or `body: TypedCode`, callers may pass a block directly after the call (`withAllocator(TEMP) { ... }` or `withTempMark { ... }`).
+- **Trailing blocks:** when the last parameter of an `#expand` macro is `body: Code` or `body: TypedCode`, callers may pass a block directly after the call (`withAllocator(TEMP) { ... }` or `withTempMark { ... }`). A `(` or `[` on a line after the `}` starts the next statement.
 - **Statement substitution:** `#insert(name = code) body;` replaces occurrences of `name;` inside `body` with `code`. `#insert(break = break) body;` redirects `break` to the macro's loop. A replacement of `break` also applies to `or_break`.
 
 ## 14. Interfaces and Implementations
