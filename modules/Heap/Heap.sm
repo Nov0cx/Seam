@@ -207,7 +207,8 @@ allocateSlow :: (size: s64, alignment: s64, skip: s64 = 0) -> *void #cold {
     if #unlikely size < 0  return null;
     need := ifx size > 0 then size else 1;
     if alignment > HEAP_MIN_ALIGN  need = cast(s64) alignForward(cast(u64) need, cast(u64) alignment);
-    if #unlikely need > HEAP_MEDIUM_MAX || alignment > HEAP_SLICE_SIZE  return largeAllocate(size, alignment, skip);
+    // The round up of a size near the largest s64 gives a negative number.
+    if #unlikely cast(u64) need > HEAP_MEDIUM_MAX || alignment > HEAP_SLICE_SIZE  return largeAllocate(size, alignment, skip);
     heap := currentHeap;
     if #unlikely heap == null {
         if heapExited  return lateAllocate(size, alignment);
@@ -1193,10 +1194,13 @@ reuseLarge :: (heap: *ThreadHeap, offset: s64, size: s64, used: u64, skip: s64) 
         zeroBytes(block + skip, size - skip);
         return block;
     }
-    // New pages from the OS are zero. The block starts at a page border.
-    if segment.Committed > cast(u64) offset  OSMem.decommit(block, segment.Committed - cast(u64) offset);
-    if !OSMem.commit(block, used - cast(u64) offset) {
-        segment.Committed = cast(u64) offset;
+    // New pages from the OS are zero. The block starts at a page border. A segment that was smaller than
+    // offset also gets the pages in front of the block.
+    keep := cast(u64) offset;
+    if segment.Committed < keep  keep = segment.Committed;
+    if segment.Committed > keep  OSMem.decommit(cast(*u8) segment + keep, segment.Committed - keep);
+    if !OSMem.commit(cast(*u8) segment + keep, used - keep) {
+        segment.Committed = keep;
         releaseLarge(segment);
         return null;
     }
