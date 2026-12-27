@@ -937,7 +937,7 @@ release  :: (base: *void, size: u64);
 
 The `Memory` module binds it with `#import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix")` in its own file scope.
 
-**Temp allocator.** Each thread's context points at its own temp storage, a virtual arena. `TEMP` is an `Allocator` constant for it. The program resets it at a point it chooses, typically once per frame. The storage of a thread is a `#thread_local` variable of the `Memory` module: the first temp allocation of the thread reserves its address range and sets `context.TemporaryStorage`. A thread that the `Thread` module started releases it when its procedure returns. `tempMark()` and `tempRewind(mark)` are the procedures under `withTempMark`.
+**Temp allocator.** Each thread's context points at its own temp storage, a virtual arena. `TEMP` is an `Allocator` constant for it. The program resets it at a point it chooses, typically once per frame. The storage of a thread is a `#thread_local` variable of the `Memory` module: the first temp allocation of the thread reserves its address range and sets `context.TemporaryStorage`. A thread that the `Thread` module started releases it when its procedure returns. `tempMark()` and `tempRewind(mark)` are the procedures under `withTempMark`. A procedure that uses temp storage and returns memory of a parameter `allocator` calls `tempRewindUnlessTemp(mark, allocator)`: it does not rewind when `allocator` is `TEMP`, because the result is then after the mark.
 
 ```
 for running {
