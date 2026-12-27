@@ -903,7 +903,7 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
     }
     if t.Kind == .Array {
         if fieldName == "Count" {
-            if hasSideEffects(sel.Expr) {
+            if hasSideEffects(c, sel.Expr) {
                 return .{ Mode = .Value, Type = Types.tS64 };
             }
             return .{ Mode = .Const, Type = Types.tUntypedInt, Value = Types.constS64(t.Len) };
@@ -1301,6 +1301,10 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
                 checkError(c, fv.Name.Span, "procedure has no parameter '%'", argName);
                 continue;
             }
+            if assigned[pIdx] {
+                checkError(c, fv.Name.Span, "parameter '%' is specified more than once", argName);
+                continue;
+            }
             if pt.IsVariadic && pIdx == fixedCount {
                 if fv.Value != null && fv.Value.Kind == .Spread {
                     sp := cast(*Ast.Spread) fv.Value;
@@ -1328,10 +1332,6 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
                     arrayAdd(*varElems, fv.Value);
                     assigned[fixedCount] = true;
                 }
-                continue;
-            }
-            if assigned[pIdx] {
-                checkError(c, fv.Name.Span, "parameter '%' is specified more than once", argName);
                 continue;
             }
             aOp := checkCallArgExpr(c, fv.Value, pt.Params[pIdx]);
@@ -1723,13 +1723,11 @@ checkBuiltinCall :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
             if useAsValue(c, *cap, call.Args[1])  convert(c, *cap, Types.tS64, call.Args[1]);
             return .{ Mode = .NoValue, Type = Types.tVoid };
         }
-        if b == .ArrayPop {
-            if call.Args.Count != 1 {
-                checkError(c, call.Span, "arrayPop expects 1 argument");
-                return invalidOp();
-            }
-            return .{ Mode = .Value, Type = elemType };
+        if call.Args.Count != 1 {
+            checkError(c, call.Span, "% expects 1 argument", ifx b == .ArrayPop then "arrayPop" else (ifx b == .ArrayFree then "arrayFree" else "arrayReset"));
+            return invalidOp();
         }
+        if b == .ArrayPop  return .{ Mode = .Value, Type = elemType };
         return .{ Mode = .NoValue, Type = Types.tVoid };
     }
     return invalidOp();
@@ -1993,9 +1991,8 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
 
     posIdx: s64 = 0;
     seenNamed := false;
-    unionTop: s64 = -1;
-    initedTop := HM.create(s64, bool, 8, TEMP);
-    initedNamed := HM.create(string, bool, 8, TEMP);
+    inited: [..] [] FieldStep;
+    inited.Allocator = TEMP;
     for elem: lit.Elems {
         if elem.Kind == .FieldValue {
             fv := cast(*Ast.FieldValue) elem;
@@ -2021,25 +2018,8 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
                 checkError(c, fv.Name.Span, "cannot initialize field '%' through a 'using' pointer in a struct literal", fname);
                 continue;
             }
-            if u.Kind == .Union {
-                if unionTop < 0 {
-                    unionTop = steps[0].Index;
-                } else if steps[0].Index != unionTop {
-                    checkError(c, fv.Name.Span, "cannot initialize more than one field of union %", typeName(t));
-                    continue;
-                }
-            }
-            if HM.contains(initedNamed, fname) || (steps.Count > 1 && HM.contains(initedTop, steps[0].Index)) {
-                checkError(c, fv.Name.Span, "the field '%' has a value already", fname);
-                continue;
-            }
-            other := ifx steps.Count > 1 then otherUnionField(c, lit, elem, steps) else null;
-            if other != null {
-                checkError(c, fv.Name.Span, "cannot initialize more than one field of union %", typeName(other));
-                continue;
-            }
-            HM.set(initedNamed, fname, true);
-            if steps.Count == 1  HM.set(initedTop, steps[0].Index, true);
+            if !checkFieldIsFree(c, t, fname, steps, posIdx, inited, fv.Name.Span)  continue;
+            arrayAdd(*inited, steps);
             HM.set(c.Out.CompoundPaths, fv, steps);
             ft := steps[steps.Count - 1].Type;
             vOp := checkExpr(c, fv.Value, ft);
@@ -2074,17 +2054,29 @@ checkCompoundLit :: (c: *Checker, lit: *Ast.CompoundLit, expected: *Types.Type) 
     return .{ Mode = .Value, Type = t };
 }
 
-// The 'using' union in which steps selects another field than a named element of lit before elem, or null.
-otherUnionField :: (c: *Checker, lit: *Ast.CompoundLit, elem: *Ast.Node, steps: [] FieldStep) -> *Types.Type {
-    for prev: lit.Elems {
-        if prev == elem  break;
-        if prev.Kind != .FieldValue  continue;
-        path, _ := outGet(c.Out.CompoundPaths, c.Base.CompoundPaths, cast(*Ast.FieldValue) prev);
-        i := 0;
-        for i < path.Count && i < steps.Count && path[i].Index == steps[i].Index  i += 1;
-        if i > 0 && i < path.Count && i < steps.Count && Types.underlying(steps[i - 1].Type).Kind == .Union  return steps[i - 1].Type;
+// Reports a field of a literal of type t that shares memory with a field that has a value: one of the first
+// posCount fields or a field of inited. steps is the path to the field name.
+checkFieldIsFree :: (c: *Checker, t: *Types.Type, name: string, steps: [] FieldStep, posCount: s64, inited: [] [] FieldStep, span: Source.Span) -> bool {
+    taken := steps[0].Index < posCount;
+    for other: inited {
+        if taken  break;
+        cur  := t;
+        same := true;
+        for i: 0..<(ifx steps.Count < other.Count then steps.Count else other.Count) {
+            if steps[i].Index != other[i].Index {
+                if Types.underlying(cur).Kind == .Union {
+                    checkError(c, span, "cannot initialize more than one field of union %", typeName(cur));
+                    return false;
+                }
+                same = false;
+                break;
+            }
+            cur = steps[i].Type;
+        }
+        taken = same;
     }
-    return null;
+    if taken  checkError(c, span, "the field '%' has a value already", name);
+    return !taken;
 }
 
 checkIfx :: (c: *Checker, ifxNode: *Ast.Ifx, expected: *Types.Type) -> Operand {
@@ -2632,25 +2624,40 @@ immutableStringReason :: (c: *Checker, n: *Ast.Node) -> string, bool {
     return "", false;
 }
 
-hasSideEffects :: (n: *Ast.Node) -> bool {
+hasSideEffects :: (c: *Checker, n: *Ast.Node) -> bool {
     if n == null  return false;
     if n.Kind == .Call || n.Kind == .OrBranch || n.Kind == .OrElse  return true;
-    if n.Kind == .Paren  return hasSideEffects((cast(*Ast.Paren) n).Expr);
-    if n.Kind == .Selector  return hasSideEffects((cast(*Ast.Selector) n).Expr);
-    if n.Kind == .Deref  return hasSideEffects((cast(*Ast.Deref) n).Expr);
+    // An overloaded operator is a call.
+    if outContains(c.Out.OperatorCalls, c.Base.OperatorCalls, n)  return true;
+    if n.Kind == .Paren  return hasSideEffects(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Selector  return hasSideEffects(c, (cast(*Ast.Selector) n).Expr);
+    if n.Kind == .Deref  return hasSideEffects(c, (cast(*Ast.Deref) n).Expr);
     if n.Kind == .Index {
         idx := cast(*Ast.Index) n;
-        return hasSideEffects(idx.Expr) || hasSideEffects(idx.Index);
+        return hasSideEffects(c, idx.Expr) || hasSideEffects(c, idx.Index);
     }
-    if n.Kind == .Unary  return hasSideEffects((cast(*Ast.Unary) n).Expr);
+    if n.Kind == .Unary  return hasSideEffects(c, (cast(*Ast.Unary) n).Expr);
     if n.Kind == .Binary {
         b := cast(*Ast.Binary) n;
-        return hasSideEffects(b.Left) || hasSideEffects(b.Right);
+        return hasSideEffects(c, b.Left) || hasSideEffects(c, b.Right);
     }
-    if n.Kind == .Cast  return hasSideEffects((cast(*Ast.Cast) n).Expr);
+    if n.Kind == .Cast  return hasSideEffects(c, (cast(*Ast.Cast) n).Expr);
+    if n.Kind == .FieldValue  return hasSideEffects(c, (cast(*Ast.FieldValue) n).Value);
+    if n.Kind == .CompoundLit {
+        for elem: (cast(*Ast.CompoundLit) n).Elems  if hasSideEffects(c, elem)  return true;
+        return false;
+    }
+    if n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        if d.Name == "force_inline"  return true;
+        nodes, _ := outGet(c.Out.Inserts, c.Base.Inserts, d);
+        for node: nodes  if hasSideEffects(c, node)  return true;
+        return false;
+    }
     if n.Kind == .Ifx {
         ix := cast(*Ast.Ifx) n;
-        return hasSideEffects(ix.Cond) || hasSideEffects(ix.ThenExpr) || hasSideEffects(ix.ElseExpr);
+        if ix.Cond != null && ix.Cond.Kind == .Switch  return true;
+        return hasSideEffects(c, ix.Cond) || hasSideEffects(c, ix.ThenExpr) || hasSideEffects(c, ix.ElseExpr);
     }
     return false;
 }
