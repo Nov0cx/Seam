@@ -95,6 +95,14 @@ The interpreter's results flow back into the frontend, which is how #insert and 
 - `#run` never depends on a backend: it runs in the interpreter, so compile-time code behaves the same whichever backend builds the program.
 - LLVM's tools stay as test oracles: the encoder's bytes are checked against llvm-mc --show-encoding, and objects are checked with llvm-objdump and llvm-readobj. The backend can also print its output as assembly text for reading and diffing against the LLVM path.
 
+**Limits**
+
+The compiler stops code that has no end with an error at the code that passes the limit.
+
+| Limit | Detail |
+| --- | --- |
+| Nesting | 1024 levels of expressions and statements in one file. Each operator of a chain, such as `a + b + c`, each postfix operator, such as `a.b.c`, and each `else if` of a chain is one level. With inserted code and macro bodies the sum is 2048 levels |
+
 ### Seam IR
 
 - A module holds procedures, globals and string constants.
@@ -1055,7 +1063,7 @@ main :: () {
 | Procedure or type | Detail |
 | --- | --- |
 | `Thread` | One thread. The caller owns it. It must not move between `threadStart` and `threadJoin`, because it holds the start data and the context of the new thread |
-| `threadStart(t, proc, data) -> bool` | Starts `proc(data)` on a new thread. False when the OS cannot start it |
+| `threadStart(t, proc, data, stackSize := 0) -> bool` | Starts `proc(data)` on a new thread. `stackSize` is in bytes; `0` is the default of the OS. False when the OS cannot start it |
 | `threadJoin(t)` | Waits until the thread ends and frees its OS handle |
 | `sleepMilliseconds(ms)` | Stops the current thread for at least `ms` milliseconds |
 | `currentThreadId() -> u64` | The OS id of the current thread |

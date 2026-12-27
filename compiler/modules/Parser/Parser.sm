@@ -9,6 +9,10 @@ Ast    :: #import "Ast";
 
 MAX_ERRORS :: 20;
 
+// The deepest syntax tree. Each phase recurses into the tree, so the limit keeps the recursion inside
+// Jobs.STACK_SIZE.
+MAX_NESTING :: 1024;
+
 // Parses a file. Tokens and nodes live in allocator. Errors go to diags.
 parseFile :: (file: *Source.SourceFile, diags: *Diag.Diagnostics, allocator := context.Allocator) -> *Ast.File {
     tokens := Lexer.tokenize(file, diags, allocator);
@@ -55,6 +59,8 @@ ParserState :: struct #no_copy {
     Ctx:        ExprCtx;
     ErrorCount: s64;
     NeedSync:   bool; // an error happened; the statement list skips to the next statement
+    Depth:      s64;  // the level of the current expression or statement in the tree
+    Deepest:    s64;  // the deepest level of the tree that is in construction
 }
 
 next :: (p: *ParserState) {
@@ -135,6 +141,31 @@ parseErrorAt :: (p: *ParserState, span: Source.Span, format: string, args: ..Any
         p.I = p.Tokens.Count - 1;
         p.Tok = p.Tokens[p.I];
     }
+}
+
+// Goes one level down in the tree. Returns false at the limit; the caller must also decrement Depth then.
+enter :: (p: *ParserState) -> bool {
+    p.Depth += 1;
+    if p.Depth > p.Deepest  p.Deepest = p.Depth;
+    if #likely p.Depth <= MAX_NESTING  return true;
+    nestingError(p, p.Tok);
+    return false;
+}
+
+// The tree in construction becomes the left operand of a new node: all of it goes one level down.
+pushDown :: (p: *ParserState) -> bool {
+    p.Deepest += 1;
+    if #likely p.Deepest <= MAX_NESTING  return true;
+    nestingError(p, p.Prev);
+    return false;
+}
+
+// The rest of the file would only give errors that follow from this one, so parsing stops.
+nestingError :: (p: *ParserState, tok: Lexer.Token) #cold {
+    parseError(p, tok, "more than % nested expressions and statements; divide the code into parts", MAX_NESTING);
+    p.ErrorCount = MAX_ERRORS;
+    p.I = p.Tokens.Count - 1;
+    p.Tok = p.Tokens[p.I];
 }
 
 // A node whose span runs from lo to the end of the previous token.
@@ -224,6 +255,9 @@ endStmt :: (p: *ParserState) {
 
 parseStmt :: (p: *ParserState) -> *Ast.Node {
     lo := p.Tok.Lo;
+    defer p.Depth -= 1;
+    if #unlikely !enter(p)  return bad(p, lo);
+
     if p.InEnum && at(p, .Ident) && peek(p, 1) == .Note {
         // NAME @note; becomes a constant declaration without a value.
         n := newNode(p, Ast.Decl, .Decl, lo);
@@ -736,7 +770,17 @@ binaryPrecedence :: (kind: Lexer.TokenKind) -> s64 {
     return 0;
 }
 
+parseRightOperand :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
+    defer p.Depth -= 1;
+    if #unlikely !enter(p)  return bad(p, p.Tok.Lo);
+    return parseBinary(p, minPrec);
+}
+
 parseBinary :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
+    outerDeepest := p.Deepest;
+    p.Deepest = p.Depth;
+    defer if outerDeepest > p.Deepest  p.Deepest = outerDeepest;
+
     left := parseUnary(p);
     for true {
         prec := binaryPrecedence(p.Tok.Kind);
@@ -751,25 +795,30 @@ parseBinary :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
         }
         if op.Kind == .OrElse {
             // Right-associative: a or_else b or_else c -> a or_else (b or_else c).
-            right := parseBinary(p, prec);
+            right := parseRightOperand(p, prec);
             n := newNode(p, Ast.OrElse, .OrElse, left.Span.Lo);
             n.Expr = left;
             n.Fallback = right;
             left = *n.Base;
+            if #unlikely !pushDown(p)  return left;
             continue;
         }
-        right := parseBinary(p, prec + 1);
+        right := parseRightOperand(p, prec + 1);
         n := newNode(p, Ast.Binary, .Binary, left.Span.Lo);
         n.Op = op.Kind;
         n.Left = left;
         n.Right = right;
         left = *n.Base;
+        if #unlikely !pushDown(p)  return left;
     }
     return left;
 }
 
 parseUnary :: (p: *ParserState) -> *Ast.Node {
     lo := p.Tok.Lo;
+    defer p.Depth -= 1;
+    if #unlikely !enter(p)  return bad(p, lo);
+
     if p.Tok.Kind == {
         case .Minus;
             next(p);
@@ -842,6 +891,9 @@ parseUnary :: (p: *ParserState) -> *Ast.Node {
             n.Span = .{ lo, p.Prev.Hi };
             return *n.Base;
     }
+    outerDeepest := p.Deepest;
+    p.Deepest = p.Depth;
+    defer if outerDeepest > p.Deepest  p.Deepest = outerDeepest;
     return parsePostfix(p, parseOperand(p));
 }
 
@@ -1083,6 +1135,7 @@ parsePostfix :: (p: *ParserState, operand: *Ast.Node) -> *Ast.Node {
             case;
                 return x;
         }
+        if #unlikely !pushDown(p)  return x;
     }
     return x;
 }

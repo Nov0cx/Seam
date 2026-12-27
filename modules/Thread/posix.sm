@@ -25,8 +25,9 @@ currentThreadId :: () -> u64 {
 }
 
 // Starts proc(data) on a new thread. The thread gets a copy of the context of the caller and the next
-// free ThreadIndex. Returns false when the OS cannot start the thread.
-threadStart :: (t: *Thread, proc: ThreadProc, data: *void) -> bool {
+// free ThreadIndex. stackSize is in bytes; 0 is the default of the OS. Returns false when the OS cannot
+// start the thread.
+threadStart :: (t: *Thread, proc: ThreadProc, data: *void, stackSize: s64 = 0) -> bool {
     t.Proc = proc;
     t.Data = data;
     t.StartContext = context;
@@ -34,7 +35,12 @@ threadStart :: (t: *Thread, proc: ThreadProc, data: *void) -> bool {
     t.StartContext.ThreadIndex = t.Index;
     t.StartContext.TemporaryStorage = null; // the first temp allocation of the thread makes its own
     t.Random = randomThreadStart();
-    return pthread_create(*t.Handle, null, threadEntry, t) == 0;
+    if stackSize == 0  return pthread_create(*t.Handle, null, threadEntry, t) == 0;
+    attributes: ThreadAttributes;
+    if pthread_attr_init(*attributes) != 0  return false;
+    defer pthread_attr_destroy(*attributes);
+    if pthread_attr_setstacksize(*attributes, cast(u64) stackSize) != 0  return false;
+    return pthread_create(*t.Handle, *attributes, threadEntry, t) == 0;
 }
 
 // Waits until the thread ends and frees its OS handle.
@@ -84,7 +90,13 @@ Timespec :: struct { Seconds: s64; Nanoseconds: s64; }
 
 ThreadStartRoutine :: #type (arg: *void) -> *void #c_call;
 
-pthread_create :: (thread: *u64, attr: *void, start: ThreadStartRoutine, arg: *void) -> s32 #foreign LIBC;
+// pthread_attr_t (56 bytes on x86-64 glibc).
+ThreadAttributes :: struct { Storage: [8] u64; }
+
+pthread_attr_init :: (attr: *ThreadAttributes) -> s32 #foreign LIBC;
+pthread_attr_setstacksize :: (attr: *ThreadAttributes, size: u64) -> s32 #foreign LIBC;
+pthread_attr_destroy :: (attr: *ThreadAttributes) -> s32 #foreign LIBC;
+pthread_create :: (thread: *u64, attr: *ThreadAttributes, start: ThreadStartRoutine, arg: *void) -> s32 #foreign LIBC;
 pthread_join :: (thread: u64, result: **void) -> s32 #foreign LIBC;
 nanosleep :: (request: *void, remaining: *void) -> s32 #foreign LIBC;
 gettid :: () -> s32 #foreign LIBC;
