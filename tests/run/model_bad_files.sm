@@ -1,0 +1,115 @@
+// suite: llvm-only
+// Model: small files with counts and links that ask for much memory, and long chains of nodes.
+#import "Core";
+Model :: #import "Model";
+
+// Loads data and prints if the load needs less than limit KiB.
+measure :: (label: string, data: string, limit: s64) {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    s, err := Model.load(cast([] u8) data, .{}, .Unknown, trackingAllocator(*track));
+    print("% % %: small %, warnings %", label, err.Kind, err.Message, track.Peak < limit * KiB, s.Warnings.Count);
+    if s.Meshes.Count > 0      print(", indices %", s.Meshes[0].Primitives[0].Indices.Count);
+    if s.Animations.Count > 0  print(", channels %", s.Animations[0].Channels.Count);
+    print("\n");
+    Model.freeScene(*s);
+}
+
+ZERO_GLTF :: "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"componentType\":5126,\"count\":%,\"type\":\"VEC3\"}]}";
+
+// 600 bytes with a count that needs more.
+testMeshopt :: () {
+    b: StringBuilder;
+    builderInit(*b, 2 * KiB, TEMP);
+    builderAppend(*b, "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteLength\":600,\"byteStride\":256,\"count\":150000,\"mode\":\"ATTRIBUTES\"}}}],\"buffers\":[{\"byteLength\":600,\"uri\":\"data:;base64,oA");
+    for 0..<798  builderAppendByte(*b, #char "A");
+    builderAppend(*b, "\"}]}");
+    measure("meshopt count", builderStringView(*b), 2048);
+}
+
+testLines :: () {
+    b: StringBuilder;
+    builderInit(*b, 16 * KiB, TEMP);
+    builderAppend(*b, "v 0 0 0\nv 1 0 0\nv 0 1 0\nl 1");
+    for 0..<2000  builderAppend(*b, " \\\n 2");
+    builderAppend(*b, "\n");
+    measure("obj lines", builderStringView(*b), 2048);
+}
+
+FBX_START :: #string END
+; FBX 7.4.0 project file
+Objects: {
+	AnimationStack: 1, "AnimStack::a", "" {
+		Properties70: {
+			P: "LocalStop", "", "", "", %
+		}
+	}
+	AnimationLayer: 2, "AnimLayer::a", "" {
+	}
+	AnimationCurveNode: 3, "AnimCurveNode::T", "" {
+	}
+	AnimationCurve: 4, "AnimCurve::", "" {
+		KeyTime: 0,%
+		KeyValueFloat: 0,10
+		KeyAttrFlags: 8
+		KeyAttrDataFloat: 0,0,0,0
+		KeyAttrRefCount: 2
+	}
+END;
+
+// The curve of `models` nodes, with each connection `repeats` times.
+testCurve :: (label: string, seconds: s64, models: s64, repeats: s64) {
+    b: StringBuilder;
+    builderInit(*b, 16 * KiB, TEMP);
+    ticks := seconds * 46186158000;
+    formatToBuilder(*b, FBX_START, ticks, ticks);
+    for i: 0..<models  formatToBuilder(*b, "Model: %, \"Model::m\", \"\" {\n}\n", 10 + i);
+    builderAppend(*b, "}\nConnections: {\n");
+    for 0..<repeats {
+        builderAppend(*b, "C: \"OO\",2,1\nC: \"OO\",3,2\nC: \"OP\",4,3,\"d|X\"\n");
+        for i: 0..<models  formatToBuilder(*b, "C: \"OP\",3,%,\"Lcl Translation\"\n", 10 + i);
+    }
+    builderAppend(*b, "}\n");
+    measure(label, builderStringView(*b), 2048);
+}
+
+// Each node comes before its parent.
+testChain :: () {
+    COUNT :: 20_000;
+    nodes := newArray(COUNT, Model.Node);
+    defer free(nodes.Data, nodes.Count * sizeOf(Model.Node));
+    for * nodes  it.* = .{ Parent = ifx itIndex + 1 < COUNT then cast(s32) itIndex + 1 else -1, Translation = .{1, 0, 0} };
+    scene := Model.Scene.{ Nodes = nodes };
+    world := Model.worldMatrices(*scene);
+    defer free(world.Data, world.Count * sizeOf(Model.Mat4));
+    print("chain % %\n", world[0].Cols[3].X, world[COUNT - 1].Cols[3].X);
+
+    // A scene of the user with a cycle has no correct matrices, but the procedure ends.
+    nodes[COUNT - 1].Parent = 0;
+    cycle := Model.worldMatrices(*scene);
+    defer free(cycle.Data, cycle.Count * sizeOf(Model.Mat4));
+    print("cycle %\n", cycle.Count);
+}
+
+main :: () {
+    measure("zero", tprint(ZERO_GLTF, 3), 2048);
+    measure("zero count", tprint(ZERO_GLTF, 1_000_000), 2048);
+    testMeshopt();
+    testLines();
+    testCurve("curve", 2, 1, 1);
+    testCurve("long curves", 30_000, 4, 1);
+    testCurve("equal links", 1, 1, 40);
+    testChain();
+}
+
+/* expected
+zero None : small true, warnings 0, indices 3
+zero count InvalidData the positions of a primitive are not correct: small true, warnings 0
+meshopt count InvalidData the positions of a primitive are not correct: small true, warnings 0
+obj lines None : small true, warnings 0, indices 4000
+curve None : small true, warnings 0, channels 1
+long curves None : small true, warnings 1, channels 4
+equal links None : small true, warnings 0, channels 1
+chain 20000 1
+cycle 20000
+*/

@@ -51,7 +51,20 @@ worldMatrices :: (scene: *Scene, pose: [] Transform = .{}, allocator := context.
     world := newArray(scene.Nodes.Count, Mat4, allocator);
     states := newArray(scene.Nodes.Count, WorldState, allocator);
     defer free(states.Data, states.Count * sizeOf(WorldState), allocator);
-    for i: 0..<scene.Nodes.Count  worldMatrix(scene, pose, world, states, i);
+    for i: 0..<scene.Nodes.Count {
+        // The parents that have no matrix yet come first. They are linked from the top to the node.
+        next: s32 = -1;
+        at := cast(s32) i;
+        for at >= 0 && !states[at].Done {
+            states[at] = .{ Done = true, Next = next };
+            next = at;
+            at = scene.Nodes[at].Parent;
+        }
+        for next >= 0 {
+            worldMatrix(scene, pose, world, states, next);
+            next = states[next].Next;
+        }
+    }
     return world;
 }
 
@@ -155,6 +168,7 @@ storeQuat :: (out: [] f32, q: Quat) {
 // What the children of a node need for the scale modes.
 WorldState :: struct {
     Done:        bool;
+    Next:        s32;   // the child that comes after the node, or -1
     Unscaled:    Mat4;  // the world matrix without the scale of the node
     Scale:       Vec3;  // the scale of the node, with the parent scales that it takes
     ParentScale: Vec3;
@@ -162,16 +176,14 @@ WorldState :: struct {
 
 multiply :: (a: Vec3, b: Vec3) -> Vec3 { return .{a.X * b.X, a.Y * b.Y, a.Z * b.Z}; }
 
-worldMatrix :: (scene: *Scene, pose: [] Transform, world: [] Mat4, states: [] WorldState, index: s64) {
+// The state and the matrix of the parent are done.
+worldMatrix :: (scene: *Scene, pose: [] Transform, world: [] Mat4, states: [] WorldState, index: s32) {
     state := *states[index];
-    if state.Done  return;
-    state.Done = true;
     node := *scene.Nodes[index];
     t := ifx pose.Count > 0 then pose[index] else transformOf(node);
     parentMatrix := Math.MAT4_IDENTITY;
     state.ParentScale = .{1, 1, 1};
     if node.Parent >= 0 {
-        worldMatrix(scene, pose, world, states, node.Parent);
         parentMatrix = world[node.Parent];
         parent := *states[node.Parent];
         if node.ScaleMode != .Matrix {
