@@ -1,7 +1,8 @@
 // Fs in memory: files and directories in the process, empty at the start. Each instance has its own
 // files (zlib license, see LICENSE-ZLIB).
 //
-// The nodes and their contents are in HEAP and live until the program ends or remove frees them.
+// The nodes and their contents are in HEAP and live until the program ends or remove frees them. An
+// open file that is removed has no path, but its handles keep its contents until the last close.
 // The modification time of a node is 0 until setModificationTime changes it: the impl has no clock.
 
 #implements FileSystem, "Memory";
@@ -27,12 +28,15 @@ open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File,
     if mode & .Truncate != 0  node.Data.Count = 0;
     f := new(File, allocator);
     f.Node = node;
+    node.OpenCount += 1;
     f.Mode = mode;
     f.Allocator = allocator;
     return f, .None;
 }
 
 close :: (f: *File) {
+    f.Node.OpenCount -= 1;
+    if f.Node.Removed && f.Node.OpenCount == 0  freeNode(f.Node);
     free(f, sizeOf(File), f.Allocator);
 }
 
@@ -85,9 +89,8 @@ remove :: (path: string) -> FsError {
         if node.IsDirectory && hasChildren(p)  return .NotEmpty;
         nodes[i] = nodes[nodes.Count - 1];
         nodes.Count -= 1;
-        arrayFree(*node.Data);
-        free(cast(*void) node.Path.Data, node.Path.Count, HEAP);
-        free(node, sizeOf(Node), HEAP);
+        node.Removed = true;
+        if node.OpenCount == 0  freeNode(node);
         return .None;
     }
     return .NotFound;
@@ -137,6 +140,8 @@ Node :: struct {
     IsDirectory: bool;
     Data:        [..] u8;
     Time:        s64;     // nanoseconds since 1970-01-01 00:00 UTC
+    OpenCount:   s64;     // the handles of the file
+    Removed:     bool;    // not in nodes, the last close frees it
 }
 
 nodes: [..] *Node;
@@ -193,4 +198,10 @@ addNode :: (p: string, isDirectory: bool) -> *Node {
     node.Data.Allocator = HEAP;
     arrayAdd(*nodes, node);
     return node;
+}
+
+freeNode :: (node: *Node) {
+    arrayFree(*node.Data);
+    free(cast(*void) node.Path.Data, node.Path.Count, HEAP);
+    free(node, sizeOf(Node), HEAP);
 }
