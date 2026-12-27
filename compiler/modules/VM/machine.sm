@@ -21,6 +21,9 @@ DEFAULT_MAX_CALL_DEPTH :: 1024;
 // procedure of the module: CallIndirect runs allocatorCall for it.
 MACHINE_ALLOCATOR :: cast(u64) 0xFFFF_FFFF_FFFF_FFFF;
 
+// No OS maps the addresses below this one: an access there comes from a null pointer with an index.
+NULL_PAGE :: cast(u64) 65536;
+
 STACK_RESERVE   :: 4 * GiB;
 DATA_RESERVE    :: 64 * GiB;
 GLOBALS_RESERVE :: 4 * GiB;
@@ -88,6 +91,7 @@ SlowPath :: enum u8 {
     Copy;     // Copy, LoadAgg and StoreAgg of a size other than 16
     LoadAgg;
     StoreAgg;
+    IndexNull; // IndexAddr of a null pointer
 }
 
 ProcKind :: enum u8 {
@@ -108,7 +112,7 @@ Machine :: struct #no_copy {
     MaxDepth:     s64;
     Stack:        VirtualArena;
     Prog:         Program;
-    SlowPaths:    [cast(s64) SlowPath.StoreAgg + 1] Handler;
+    SlowPaths:    [cast(s64) SlowPath.IndexNull + 1] Handler;
     Handlers:     [OP_COUNT] Handler; // by Op, for threadCode
     M:            *IR.Module;
     Diags:        *Diag.Diagnostics;
@@ -263,9 +267,10 @@ call :: (vm: *Machine, ref: IR.ProcRef, args: [] u64) -> bool {
 // Zeroed memory that lives until the next begin. Returns null after an error at the instruction ip
 // of frame f, or at no location when f is null.
 allocData :: (vm: *Machine, size: s64, align: s64, f: *u8, ip: *u32) -> *u8 {
-    p := cast(*u8) virtualArenaPush(*vm.Data, Math.max(size, cast(s64) 1), Math.max(align, cast(s64) 1));
+    p: *u8;
+    if #likely size <= vm.Data.Reserved  p = cast(*u8) virtualArenaPush(*vm.Data, Math.max(size, cast(s64) 1), Math.max(align, cast(s64) 1));
     if #unlikely p == null {
-        outOfMemory(vm);
+        allocError(vm, f, ip, "out of memory: an allocation of % bytes", size);
         return null;
     }
     if #unlikely !checkMemory(vm, f, ip)  return null;
@@ -291,9 +296,11 @@ Region :: struct {
     Base:  u64; // Global and String: the start of the item
 }
 
-// The memory that [addr, addr+size) is in. A range that is only partly in one item is None.
+// The memory that [addr, addr+size) is in. A range that is only partly in one item is None, and so is
+// a negative size.
 regionOf :: (vm: *Machine, addr: u64, size: s64) -> Region {
-    end := addr + cast(u64) Math.max(size, cast(s64) 0);
+    end := addr + cast(u64) size;
+    if size < 0 || end < addr  return .{};
     if inArena(*vm.Data, addr, addr + 1) {
         if end <= cast(u64) vm.Data.Base + cast(u64) vm.Data.Used  return .{ Kind = .Data };
         return .{};
@@ -332,6 +339,12 @@ regionOf :: (vm: *Machine, addr: u64, size: s64) -> Region {
     }
     if inArena(*vm.Stack, addr, end)  return .{ Kind = .Stack };
     return .{};
+}
+
+// The size of count values of size bytes each. -1 for a negative count and when the size is too large.
+sizeOfItems :: (count: s64, size: s64) -> s64 {
+    if count < 0 || (size > 0 && count > 0x7FFF_FFFF_FFFF_FFFF / size)  return -1;
+    return count * size;
 }
 
 // A compile error at span in the running procedure, for a CompilerHandler or CodeHandler. Returns false.
@@ -468,18 +481,23 @@ spanOf :: (f: *u8, ip: *u32) -> Source.Span {
     return spanAt(code, pcOf(code, ip)).Span;
 }
 
-// Checks the memory limit. The error points at the code that asked for the memory, not into the
-// Memory module.
+// Checks the memory limit.
 checkMemory :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     limit := vm.Opts.MaxMemory;
     if #likely limit <= 0 || memoryUsed(vm) <= limit  return true;
+    return allocError(vm, f, ip, "memory limit of % bytes exceeded", limit);
+}
+
+// An error of an allocation. It points at the code that asked for the memory, not into the Memory
+// module. Returns false.
+allocError :: (vm: *Machine, f: *u8, ip: *u32, format: string, args: ..Any) -> bool #cold {
     for f != null {
         h := header(f);
-        if !Strings.startsWith(h.Code.Proc.StdName, "Memory.")  return trap(vm, f, ip, "memory limit of % bytes exceeded", limit);
+        if !Strings.startsWith(h.Code.Proc.StdName, "Memory.")  return trap(vm, f, ip, format, ..args);
         ip = h.RetIP;
         f  = h.Caller;
     }
-    Diag.error(vm.Diags, vm.M.File, .{}, "memory limit of % bytes exceeded", limit);
+    Diag.error(vm.Diags, vm.M.File, .{}, format, ..args);
     return false;
 }
 
@@ -641,11 +659,11 @@ allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bo
     align   := cast(s64) rd(f, args[4]);
     result: u64 = 0;
     if mode == ALLOCATE || mode == RESIZE {
-        if #unlikely size < 0  return trap(vm, f, ip, "allocation of a negative size %", size);
+        if #unlikely size < 0  return allocError(vm, f, ip, "allocation of a negative size %", size);
         if align < 16 || (align & (align - 1)) != 0  align = 16;
         p := allocData(vm, size, align, f, ip);
         if p == null  return false;
-        if mode == RESIZE && old != 0  copyBytes(p, cast(*u8) old, Math.min(oldSize, size));
+        if mode == RESIZE && old != 0 && oldSize > 0  copyBytes(p, cast(*u8) old, Math.min(oldSize, size));
         if isTemp {
             vm.TempUsed = cast(s64) alignForward(cast(u64) vm.TempUsed, cast(u64) align) + Math.max(size, cast(s64) 1);
         }
@@ -675,7 +693,7 @@ builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
             from := rd(f, args[1]);
             size := cast(s64) rd(f, args[2]);
             if !checkBytes(vm, f, ip, to, size)  return false;
-            if #unlikely from == 0 && size > 0   return trap(vm, f, ip, "null pointer dereference");
+            if #unlikely from < NULL_PAGE && size > 0  return trap(vm, f, ip, "null pointer dereference");
             copyBytes(cast(*u8) to, cast(*u8) from, size);
         case .ZeroBytes;
             to   := rd(f, args.*);
@@ -690,7 +708,7 @@ builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
 checkBytes :: (vm: *Machine, f: *u8, ip: *u32, to: u64, size: s64) -> bool {
     if #unlikely size < 0   return trap(vm, f, ip, "copy or zero of a negative size %", size);
     if #unlikely size == 0  return true;
-    if #unlikely to == 0    return trap(vm, f, ip, "null pointer dereference");
+    if #unlikely to < NULL_PAGE  return trap(vm, f, ip, "null pointer dereference");
     if #unlikely readOnlyWrite(vm, to, size)  return trap(vm, f, ip, "write to read-only memory");
     return true;
 }
@@ -839,7 +857,7 @@ codeQuote :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
 
 atomicRMW :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     a := rd(f, ip[2]);
-    if #unlikely a == 0  return trap(vm, f, ip, "null pointer dereference");
+    if #unlikely a < NULL_PAGE  return trap(vm, f, ip, "null pointer dereference");
     info  := ip[4];
     aop   := cast(IR.AtomicOp) (info & 0xFF);
     class := (info >> 8) & 0xFF;
@@ -856,7 +874,7 @@ atomicRMW :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
 
 atomicCmpxchg :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
     a := rd(f, ip[3]);
-    if #unlikely a == 0  return trap(vm, f, ip, "null pointer dereference");
+    if #unlikely a < NULL_PAGE  return trap(vm, f, ip, "null pointer dereference");
     size := cast(s64) ip[6];
     if #unlikely readOnlyWrite(vm, a, size)  return trap(vm, f, ip, "write to read-only memory");
     old: u64 = 0;

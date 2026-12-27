@@ -82,7 +82,7 @@ Converter :: struct {
     Base:  *Types.Type; // CodeNode
     // compilerGetCode: the nodes that are not changed, and the nodes made from each struct.
     Same:  *HM.Map(u64, bool);
-    Built: *HM.Map(u64, *Ast.Node);
+    Built: *HM.Map(u64, *Ast.Node); // null for a node whose parts are not complete
 }
 
 converter :: (run: *ActiveRun, span: Source.Span) -> Converter {
@@ -169,7 +169,7 @@ getList :: (cv: *Converter, addr: u64, st: *Types.Type, name: string) -> [] u64 
     raw := (cast(*[] u64) fieldAddr(cv, addr, st, name)).*;
     empty: [] u64;
     if raw.Count == 0  return empty;
-    if raw.Count < 0 || VM.regionOf(cv.Run.Machine, cast(u64) raw.Data, raw.Count * 8).Kind == .None {
+    if VM.regionOf(cv.Run.Machine, cast(u64) raw.Data, VM.sizeOfItems(raw.Count, 8)).Kind == .None {
         failCode(cv, "the list '%' of a Code node is not memory of the program", name);
         return empty;
     }
@@ -235,8 +235,8 @@ childSlots :: (cv: *Converter, addr: u64, st: *Types.Type) -> [] u64 {
             arrayAdd(*out, at);
         } else if isNodeList(f.Type) {
             raw := (cast(*[] u64) at).*;
-            if raw.Count <= 0  continue;
-            if VM.regionOf(cv.Run.Machine, cast(u64) raw.Data, raw.Count * 8).Kind == .None {
+            if raw.Count == 0  continue;
+            if VM.regionOf(cv.Run.Machine, cast(u64) raw.Data, VM.sizeOfItems(raw.Count, 8)).Kind == .None {
                 failCode(cv, "the list '%' of a Code node is not memory of the program", f.Name);
                 continue;
             }
@@ -612,11 +612,69 @@ partHint :: (cv: *Converter, addr: u64, st: *Types.Type) -> Ast.BranchHint {
     return cast(Ast.BranchHint) h;
 }
 
+// The parts that code can omit. A part of another field can be null only when the parser made it so.
+OPTIONAL_PARTS := string.[
+    "CodeCall.TrailingBlock", "CodeCompoundLiteral.TypeExpression", "CodeIfx.Then", "CodeProcedure.Block",
+    "CodeEnumType.Backing", "CodeArrayType.Count", "CodeVariadicType.Element", "CodeDeclaration.TypeExpression",
+    "CodeIf.Else", "CodeFor.ReverseIf", "CodeField.Name", "CodeField.TypeExpression", "CodeField.DefaultValue",
+];
+
+// Checks that the node at addr has the parts that its kind needs.
+checkParts :: (cv: *Converter, addr: u64, st: *Types.Type, origin: *CodeOrigin) {
+    sameKind := origin.Bytes.Count == st.Size && getU32(cv, addr, st, "Kind") == origin.Kind;
+    if st.Name == "CodeDirective" {
+        // Each directive has its own parts.
+        if sameKind && getPtr(cv, addr, st, "Operand") == 0 && getPtr(cv, addr, st, "Block") == 0 {
+            v := cast(*Ast.Directive) origin.Node;
+            if v.Operand != null || v.Block != null  failCode(cv, "a CodeDirective has no Operand and no Block");
+        }
+        return;
+    }
+    if st.Name == "CodeIf" || st.Name == "CodeIfx" {
+        // A switch has its code in the condition.
+        cond := getPtr(cv, addr, st, "Condition");
+        if cond != 0 && HM.contains(cv.Run.CodeNodes, cond) && nodeKindOf(cast(s64) getU32(cv, cond, cv.Base, "Kind")) == .Switch  return;
+    }
+    for f: st.Fields {
+        if !isNodePointer(f.Type) || (cast(*u64) (addr + cast(u64) f.Offset)).* != 0  continue;
+        if sameKind && (cast(*u64) (origin.Bytes.Data + f.Offset)).* == 0  continue;
+        part := tprint("%.%", st.Name, f.Name);
+        isOptional := false;
+        for OPTIONAL_PARTS  if it == part  isOptional = true;
+        if !isOptional {
+            failCode(cv, "the part '%' of a % is null", f.Name, st.Name);
+            return;
+        }
+    }
+    if st.Name == "CodeDeclaration" {
+        if getList(cv, addr, st, "Names").Count == 0  failCode(cv, "a CodeDeclaration has no Names");
+        if getPtr(cv, addr, st, "TypeExpression") == 0 && getList(cv, addr, st, "Values").Count == 0  failCode(cv, "a CodeDeclaration has no TypeExpression and no Values");
+    } else if st.Name == "CodeAssign" {
+        if getList(cv, addr, st, "Left").Count == 0 || getList(cv, addr, st, "Right").Count == 0  failCode(cv, "a CodeAssign needs Left and Right");
+    } else if st.Name == "CodeField" {
+        if getPtr(cv, addr, st, "TypeExpression") == 0 && getPtr(cv, addr, st, "DefaultValue") == 0  failCode(cv, "a CodeField has no TypeExpression and no DefaultValue");
+    }
+}
+
+// The nodes of a list, each an expression or a statement.
+partNodes :: (cv: *Converter, addr: u64, st: *Types.Type, name: string) -> [] *Ast.Node {
+    list := getList(cv, addr, st, name);
+    out  := newArray(list.Count, *Ast.Node, cv.Alloc);
+    for x, i: list {
+        out[i] = build(cv, x);
+        if out[i] == null  failCode(cv, "the list '%' of a Code node has a null node", name);
+    }
+    return out;
+}
+
 // The syntax node of the node at addr. Nodes that are not changed give the node they came from.
 build :: (cv: *Converter, addr: u64) -> *Ast.Node {
     if addr == 0 || cv.Err.Count > 0  return null;
     done, isBuilt := HM.get(cv.Built, addr);
-    if isBuilt  return done;
+    if isBuilt {
+        if done == null  failCode(cv, "a Code node contains itself");
+        return done;
+    }
     origin, known := HM.get(cv.Run.CodeNodes, addr);
     if !known {
         failCode(cv, "a Code node that compilerGetNodes did not make in this #run");
@@ -628,6 +686,10 @@ build :: (cv: *Converter, addr: u64) -> *Ast.Node {
     }
     st, kind := structAt(cv, addr);
     if st == null  return null;
+    // Null until the node is complete, to find a node that contains itself.
+    HM.set(cv.Built, addr, null);
+    checkParts(cv, addr, st, *origin);
+    if cv.Err.Count > 0  return null;
     span := origin.Node.Span;
     a    := cv.Alloc;
     n: *Ast.Node;
@@ -766,9 +828,7 @@ build :: (cv: *Converter, addr: u64) -> *Ast.Node {
             v := Ast.newNode(Ast.EnumType, .EnumType, span, a);
             v.IsFlags = getBool(cv, addr, st, "IsFlags");
             v.Backing = partExpr(cv, addr, st, "Backing");
-            list := getList(cv, addr, st, "Members");
-            v.Members = newArray(list.Count, *Ast.Node, a);
-            for x, i: list  v.Members[i] = build(cv, x);
+            v.Members = partNodes(cv, addr, st, "Members");
             n = cast(*Ast.Node) v;
         case .ArrayType;
             v := Ast.newNode(Ast.ArrayType, .ArrayType, span, a);
@@ -791,11 +851,9 @@ build :: (cv: *Converter, addr: u64) -> *Ast.Node {
             n = cast(*Ast.Node) v;
         case .Directive;
             v := Ast.newNode(Ast.Directive, .Directive, span, a);
-            v.Name   = getString(cv, addr, st, "Name");
-            v.Target = build(cv, getPtr(cv, addr, st, "Target"));
-            list := getList(cv, addr, st, "Arguments");
-            v.Args = newArray(list.Count, *Ast.Node, a);
-            for x, i: list  v.Args[i] = build(cv, x);
+            v.Name      = getString(cv, addr, st, "Name");
+            v.Target    = build(cv, getPtr(cv, addr, st, "Target"));
+            v.Args      = partNodes(cv, addr, st, "Arguments");
             v.HasArgs   = v.Args.Count > 0;
             v.Params    = partTypedList(cv, addr, st, "Parameters", Ast.Field, .Field);
             v.HasParams = v.Params.Count > 0;
@@ -978,7 +1036,7 @@ codeList :: (cv: *Converter, addr: u64) -> [] Check.CodeHandle {
     raw := (cast(*[] Check.CodeHandle) addr).*;
     empty: [] Check.CodeHandle;
     if raw.Count == 0  return empty;
-    if VM.regionOf(cv.Run.Machine, cast(u64) raw.Data, raw.Count * 8).Kind == .None {
+    if VM.regionOf(cv.Run.Machine, cast(u64) raw.Data, VM.sizeOfItems(raw.Count, 8)).Kind == .None {
         failCode(cv, "the list of Code is not memory of the program");
         return empty;
     }
