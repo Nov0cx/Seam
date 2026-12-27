@@ -133,7 +133,6 @@ roundConstFloat :: (c: *Checker, x: *Operand, t: *Types.Type, n: *Ast.Node) -> b
         return false;
     }
     x.Value.FloatVal = v;
-    // An overload trial can have recorded the value in another precision.
     HM.set(c.Out.Values, n, x.Value);
     return true;
 }
@@ -168,9 +167,20 @@ floatToConstInt :: (c: *Checker, v: f64, t: *Types.Type, span: Source.Span) -> T
     return i, true;
 }
 
+// Saves the type and value of n for the end of the trial, before a conversion changes them: the operand of n
+// can be in ArgCache for the next trial.
+keepForTrial :: (c: *Checker, n: *Ast.Node) {
+    if c.Trials == 0  return;
+    t, hasType := nodeType(c, n);
+    if !hasType  return;
+    v, _ := outGet(c.Out.Values, c.Base.Values, n);
+    arrayAdd(*c.TrialNodes, TrialNode.{ Node = n, Type = t, Value = v });
+}
+
 // Gives an untyped constant its default concrete type (s64, f32, bool, string).
 finalize :: (c: *Checker, x: *Operand, n: *Ast.Node) {
     if isBad(x.*) || !Types.isUntyped(x.Type)  return;
+    keepForTrial(c, n);
     if x.Type.Kind == .UntypedNull {
         checkError(c, n.Span, "'null' needs a type");
         x.* = invalidOp();
@@ -211,6 +221,7 @@ convert :: (c: *Checker, x: *Operand, target: *Types.Type, n: *Ast.Node) -> bool
         return true;
     }
     if x.Type == target  return true;
+    keepForTrial(c, n);
 
     // Untyped constants convert to matching concrete (or distinct) types with range checks.
     if Types.isUntyped(x.Type) {
@@ -220,8 +231,6 @@ convert :: (c: *Checker, x: *Operand, target: *Types.Type, n: *Ast.Node) -> bool
                 if u.Kind == .Int {
                     if x.Mode == .Const && x.Value.Kind == .Int {
                         if !checkIntRange(c, x.Value.IntVal, u, n.Span)  return false;
-                        // An overload trial can have recorded the value as a float.
-                        HM.set(c.Out.Values, n, x.Value);
                     }
                     x.Type = target;
                     setNodeType(c, n, target);
