@@ -19,9 +19,17 @@ x11Open :: (w: *Window, desc: WindowDesc) -> bool {
 
     screen := x11.DefaultScreen(dpy);
     root := x11.RootWindow(dpy, screen);
+    winX: s32 = 0;
+    winY: s32 = 0;
+    if (desc.Flags & .Centered) != 0 && x11.DisplayWidth != null && x11.DisplayHeight != null {
+        sw := x11.DisplayWidth(dpy, screen);
+        sh := x11.DisplayHeight(dpy, screen);
+        if sw > desc.Width   winX = (sw - desc.Width) / 2;
+        if sh > desc.Height  winY = (sh - desc.Height) / 2;
+    }
     handle := x11.CreateSimpleWindow(
         dpy, root,
-        0, 0,
+        winX, winY,
         cast(u32) desc.Width, cast(u32) desc.Height,
         0, 0, 0,
     );
@@ -42,6 +50,36 @@ x11Open :: (w: *Window, desc: WindowDesc) -> bool {
     mark := tempMark();
     x11.StoreName(dpy, handle, tempCString(desc.Title));
     tempRewind(mark);
+
+    if x11.ChangeProperty != null {
+        if (desc.Flags & .Borderless) != 0 {
+            motifAtom := x11.InternAtom(dpy, "_MOTIF_WM_HINTS".Data, 0);
+            if motifAtom != 0 {
+                // flags = MWM_HINTS_DECORATIONS (2), decorations = 0.
+                hints := [5] u32.[ 2, 0, 0, 0, 0 ];
+                x11.ChangeProperty(dpy, handle, motifAtom, motifAtom, 32, 0, cast(*u8) hints.Data, 5);
+            }
+        }
+        if (desc.Flags & .Maximized) != 0 {
+            wmState := x11.InternAtom(dpy, "_NET_WM_STATE".Data, 0);
+            maxH    := x11.InternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ".Data, 0);
+            maxV    := x11.InternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT".Data, 0);
+            if wmState != 0 && maxH != 0 && maxV != 0 {
+                atoms := [2] u64.[ maxH, maxV ];
+                x11.ChangeProperty(dpy, handle, wmState, 4, 32, 0, cast(*u8) atoms.Data, 2); // XA_ATOM = 4
+            }
+        }
+        if (desc.Flags & .Resizable) == 0 {
+            sizeHints: [18] u64;
+            sizeHints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
+            wVal := cast(u64) cast(u32) desc.Width;
+            hVal := cast(u64) cast(u32) desc.Height;
+            // XSizeHints on 64-bit: flags(0), x/y(1), w/h(2), min_w/min_h(3), max_w/max_h(4)
+            sizeHints[3] = wVal | (hVal << 32);
+            sizeHints[4] = wVal | (hVal << 32);
+            x11.ChangeProperty(dpy, handle, 40, 41, 32, 0, cast(*u8) sizeHints.Data, 18); // XA_WM_NORMAL_HINTS=40, XA_WM_SIZE_HINTS=41
+        }
+    }
 
     if (desc.Flags & .Hidden) == 0  x11.MapWindow(dpy, handle);
     x11.Flush(dpy);
@@ -337,6 +375,9 @@ X11Procs :: struct {
     CreateImage:        #type (dpy: *void, visual: *void, depth: u32, format: s32, offset: s32, data: *u8, w: u32, h: u32, pad: s32, bpl: s32) -> *XImage #c_call;
     PutImage:           #type (dpy: *void, drawable: u64, gc: *void, img: *XImage, sx: s32, sy: s32, dx: s32, dy: s32, w: u32, h: u32) -> s32 #c_call;
     XFree:              #type (data: *void) -> s32 #c_call;
+    ChangeProperty:     #type (dpy: *void, win: u64, prop: u64, type: u64, format: s32, mode: s32, data: *u8, nelements: s32) -> s32 #c_call;
+    DisplayWidth:       #type (dpy: *void, screen: s32) -> s32 #c_call;
+    DisplayHeight:      #type (dpy: *void, screen: s32) -> s32 #c_call;
 }
 
 x11: X11Procs;
@@ -377,6 +418,9 @@ loadX11 :: () -> bool {
     loadSym(*x11.CreateImage,        h, "XCreateImage");
     loadSym(*x11.PutImage,           h, "XPutImage");
     loadSym(*x11.XFree,              h, "XFree");
+    loadSym(*x11.ChangeProperty,     h, "XChangeProperty");
+    loadSym(*x11.DisplayWidth,       h, "XDisplayWidth");
+    loadSym(*x11.DisplayHeight,      h, "XDisplayHeight");
 
     if x11.OpenDisplay == null || x11.CreateSimpleWindow == null || x11.NextEvent == null {
         x11.Handle = null;
