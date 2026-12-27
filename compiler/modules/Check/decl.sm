@@ -2312,8 +2312,26 @@ findStructField :: (s: *Types.Type, name: string, allocator: Allocator) -> [] Fi
     return empty, false;
 }
 
-// Brings fields of a 'using' procedure parameter into scope as FieldAlias entities.
-addUsingParamFields :: (c: *Checker, param: *Entity, baseDeref: bool, s: *Types.Type, prefix: [] FieldStep) {
+// The name after 'using'.
+UsingName :: struct {
+    Name: string;
+    Mark: string; // the mark in its hygienic key, or empty
+    Span: Source.Span;
+}
+
+usingName :: (name: string, key: string, span: Source.Span) -> UsingName {
+    mark := ifx key.Count > name.Count then key[name.Count + 1..<key.Count] else "";
+    return .{ Name = name, Mark = mark, Span = span };
+}
+
+// The scope key of a name that a 'using' brings in.
+usingKey :: (c: *Checker, name: string, site: UsingName) -> string {
+    return ifx site.Mark.Count > 0 then Strings.clone(tprint("%`%", name, site.Mark), c.OutAlloc) else "";
+}
+
+// Brings fields of the variable or parameter 'param' into scope as FieldAlias entities. prefix is the path
+// from param to s.
+addUsingFields :: (c: *Checker, param: *Entity, baseDeref: bool, s: *Types.Type, prefix: [] FieldStep, site: UsingName) {
     for f, idx: s.Fields {
         step := FieldStep.{ Index = idx, Type = f.Type, BitOffset = f.BitOffset, BitSize = f.BitSize };
         if f.Name.Count > 0 {
@@ -2325,6 +2343,7 @@ addUsingParamFields :: (c: *Checker, param: *Entity, baseDeref: bool, s: *Types.
             alias.Kind           = .FieldAlias;
             alias.State          = .Resolved;
             alias.Name           = f.Name;
+            alias.Key            = usingKey(c, f.Name, site);
             alias.Span           = param.Span;
             alias.File           = param.File;
             alias.Module         = param.Module;
@@ -2334,10 +2353,10 @@ addUsingParamFields :: (c: *Checker, param: *Entity, baseDeref: bool, s: *Types.
             alias.UsingBaseDeref = baseDeref;
             alias.UsingSteps     = path;
 
-            if HM.contains(c.Scope.Entities, f.Name) {
-                checkError(c, param.Span, "'%' from 'using %' collides with another name in this scope", f.Name, param.Name);
+            if HM.contains(c.Scope.Entities, scopeKey(alias)) {
+                checkError(c, site.Span, "'%' from 'using %' collides with another name in this scope", f.Name, site.Name);
             } else {
-                HM.set(c.Scope.Entities, f.Name, alias);
+                HM.set(c.Scope.Entities, scopeKey(alias), alias);
                 if c.ProcInfo != null  arrayAdd(*c.ProcInfo.UsingAliases, alias);
             }
         }
@@ -2347,7 +2366,7 @@ addUsingParamFields :: (c: *Checker, param: *Entity, baseDeref: bool, s: *Types.
                 nextPrefix := newArray(prefix.Count + 1, FieldStep, TEMP);
                 for p, j: prefix  nextPrefix[j] = p;
                 nextPrefix[prefix.Count] = .{ Index = idx, Type = f.Type, Deref = subDeref };
-                addUsingParamFields(c, param, baseDeref, sub, nextPrefix);
+                addUsingFields(c, param, baseDeref, sub, nextPrefix, site);
             }
         }
     }

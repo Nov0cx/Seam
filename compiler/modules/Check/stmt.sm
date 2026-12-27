@@ -44,7 +44,7 @@ checkProcBody :: (c: *Checker, info: *ProcInfo) {
         sub, baseDeref, ok := unwrapUsingStruct(param.Type);
         if ok {
             empty: [] FieldStep;
-            addUsingParamFields(c, param, baseDeref, sub, empty);
+            addUsingFields(c, param, baseDeref, sub, empty, usingName(param.Name, param.Key, param.Span));
         }
     }
 
@@ -970,16 +970,21 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
         d := cast(*Ast.Decl) u.Stmt;
         checkLocalDecl(c, d);
         if c.Yielded  return;
+        if d.IsConstant {
+            checkError(c, u.Span, "'using' needs a variable, not a constant");
+            return;
+        }
         for nameNode: d.Names {
             if nameNode.Kind != .Ident  continue;
             e, ok := outGet(c.Out.Defs, c.Base.Defs, cast(*Ast.Ident) nameNode);
             if !ok || e == null || e.Type == null || e.Type.Kind == .Invalid  continue;
+            if yieldUsingTarget(c, e.Type)  return;
             sub, baseDeref, isStruct := unwrapUsingStruct(e.Type);
             if !isStruct {
                 checkError(c, u.Span, "'using' requires a struct or pointer to struct, found %", typeName(e.Type));
             } else if checkOpaqueUse(c, sub, u.Span) {
                 empty: [] FieldStep;
-                addUsingParamFields(c, e, baseDeref, sub, empty);
+                addUsingFields(c, e, baseDeref, sub, empty, usingName(e.Name, e.Key, e.Span));
             }
         }
         return;
@@ -988,6 +993,11 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
         es := cast(*Ast.ExprStmt) u.Stmt;
         op := checkExpr(c, es.Expr, null);
         if c.Yielded || isBad(op)  return;
+        site := UsingName.{ Span = u.Span };
+        if es.Expr.Kind == .Ident {
+            id := cast(*Ast.Ident) es.Expr;
+            site = usingName(id.Name, identKey(c, id), u.Span);
+        }
         if op.Mode == .Type {
             et := Types.underlying(op.Type);
             if et.Kind == .Enum {
@@ -996,6 +1006,7 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
                     me.Kind   = .Const;
                     me.State  = .Resolved;
                     me.Name   = m.Name;
+                    me.Key    = usingKey(c, m.Name, site);
                     me.Span   = u.Span;
                     me.File   = c.File;
                     me.Module = c.Module;
@@ -1011,12 +1022,21 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
         }
         if es.Expr != null && es.Expr.Kind == .Ident {
             e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) es.Expr);
-            if ok && e != null && e.Type != null {
+            if ok && e != null && e.Type != null && op.Mode == .Var {
+                if yieldUsingTarget(c, e.Type)  return;
                 sub, baseDeref, isStruct := unwrapUsingStruct(e.Type);
                 if isStruct {
                     if !checkOpaqueUse(c, sub, u.Span)  return;
-                    empty: [] FieldStep;
-                    addUsingParamFields(c, e, baseDeref, sub, empty);
+                    prefix: [] FieldStep;
+                    if e.Kind == .FieldAlias {
+                        // A field that another 'using' brings in: start at the variable that holds it.
+                        prefix = newArray(e.UsingSteps.Count, FieldStep, TEMP);
+                        for step, i: e.UsingSteps  prefix[i] = step;
+                        prefix[prefix.Count - 1].Deref = baseDeref;
+                        baseDeref = e.UsingBaseDeref;
+                        e = e.UsingBase;
+                    }
+                    addUsingFields(c, e, baseDeref, sub, prefix, site);
                     return;
                 }
             }
@@ -1025,6 +1045,14 @@ checkUsingStmt :: (c: *Checker, u: *Ast.Using) {
         return;
     }
     checkError(c, u.Span, "'using' statement expects a declaration");
+}
+
+// True when the check waits for the struct that 'using' on a value of type t needs.
+yieldUsingTarget :: (c: *Checker, t: *Types.Type) -> bool {
+    target := incompleteUsingTarget(t);
+    if target == null || c.FinalPass  return false;
+    yieldTypeComplete(c, target);
+    return true;
 }
 
 stmtTerminatesFlow :: (c: *Checker, n: *Ast.Node) -> bool {
