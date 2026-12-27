@@ -7,6 +7,7 @@ PRELUDE_DIR   :: "Prelude";
 Module :: struct {
     Name:          string;
     EntryPath:     string; // canonical path of the entry file
+    Importer:      *Module; // the module with the import that made this one
     IsRoot:        bool;
     Implicit:      bool;   // prelude module or a module imported by one
     Standard:      bool;   // the entry file is in the standard modules directory
@@ -350,12 +351,36 @@ newModule :: (c: *Checker, name: string, entryPath: string, isRoot: bool) -> *Mo
     m := new(Module, c.OutAlloc);
     m.Name        = Strings.clone(name, c.OutAlloc);
     m.EntryPath   = entryPath;
+    m.Importer    = c.Module;
     m.IsRoot      = isRoot;
     m.Standard    = isStandardPath(c, entryPath);
     m.ExportScope = newScope(c, c.Universe);
     m.LoadedFiles = HM.create(string, bool, 8, c.OutAlloc);
     m.WhereTasks.Allocator = c.ScratchAlloc;
     return m;
+}
+
+// Reports an import that nests too deep. Returns false then. Only the imports of a module by itself count
+// for the limits across tasks, so a program can have a long chain of different modules.
+checkImportNesting :: (c: *Checker, d: *Ast.Directive, modName: string, canon: string) -> bool {
+    depth: s64 = 0;
+    m := c.Module;
+    for m != null {
+        if m.EntryPath == canon || (m.Instance != null && m.Instance.EntryPath == canon)  depth += 1;
+        m = m.Importer;
+    }
+    if c.ImportDepth >= MAX_IMPORT_DEPTH || depth >= MAX_IMPORT_DEPTH {
+        checkError(c, d.Span, "module import depth limit exceeded while importing '%'", modName);
+        return false;
+    }
+    if depth == 0  return true;
+    if c.RecursiveImports >= MAX_RECURSIVE_IMPORTS {
+        if !c.ImportOverflow  limitError(c, c.File, d.Span, "the module '%' makes more than % imports of itself", modName, MAX_RECURSIVE_IMPORTS);
+        c.ImportOverflow = true;
+        return false;
+    }
+    c.RecursiveImports += 1;
+    return true;
 }
 
 // Loads all files of mod (entry file + transitive #loads) and schedules top-level tasks.
@@ -919,10 +944,7 @@ resolveImport :: (c: *Checker, d: *Ast.Directive) -> *Module {
         if exists  return cached;
     }
 
-    if c.ImportDepth >= MAX_IMPORT_DEPTH {
-        checkError(c, d.Span, "module import depth limit exceeded while importing '%'", modName);
-        return null;
-    }
+    if !checkImportNesting(c, d, modName, canon)  return null;
 
     mod := newModule(c, modName, canon, isRoot = false);
     if modName == "Compiler"  c.CompilerMod = mod;
