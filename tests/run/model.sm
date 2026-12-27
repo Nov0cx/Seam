@@ -1,4 +1,5 @@
-// Model module: OBJ with MTL, glTF, GLB and FBX (text and binary), poses, skins, morph targets, errors and leaks.
+// Model module: OBJ with MTL, glTF, GLB and FBX (text and binary), poses, skins, morph targets, errors, leaks and scenes in
+// temp storage.
 #import "Core";
 #import "Math";
 Model :: #import "Model";
@@ -327,6 +328,98 @@ checkFBX :: (label: string, data: [] u8) {
     print(" %\n", s.Animations[0].Name);
 }
 
+addBytes :: (h: *u64, items: [] $T) {
+    size := items.Count * sizeOf(T);
+    step := size / 4096 + 1;  // a part of large data is enough
+    for i: 0..<size / step  h.* = (h.* ^ cast(u64) (cast(*u8) items.Data)[i * step]) * 0x100_0000_01B3;
+}
+
+// A hash of the data of a scene.
+digest :: (s: *Model.Scene) -> u64 {
+    h: u64 = 0xCBF2_9CE4_8422_2325;
+    for * s.Nodes {
+        addBytes(*h, cast([] u8) it.Name);
+        addBytes(*h, it.Children);
+        addBytes(*h, f32.[it.Translation.X, it.Translation.Y, it.Translation.Z, it.Rotation.X, it.Rotation.W, it.Scale.X]);
+    }
+    for * mesh: s.Meshes {
+        addBytes(*h, cast([] u8) mesh.Name);
+        for * p: mesh.Primitives {
+            addBytes(*h, p.Indices);
+            addBytes(*h, p.Positions);
+            addBytes(*h, p.Normals);
+            addBytes(*h, p.Tangents);
+            for p.UVs      addBytes(*h, it);
+            for p.Joints   addBytes(*h, it);
+            for p.Weights  addBytes(*h, it);
+            for * p.Targets  addBytes(*h, it.Positions);
+        }
+    }
+    for * s.Materials  addBytes(*h, cast([] u8) it.Name);
+    for * s.Images     addBytes(*h, it.Data);
+    for * s.Skins {
+        addBytes(*h, it.Joints);
+        addBytes(*h, it.InverseBinds);
+    }
+    for * animation: s.Animations  for * animation.Channels {
+        addBytes(*h, it.Times);
+        addBytes(*h, it.Values);
+    }
+    return h;
+}
+
+// Loads the file in the heap and in temp storage, also through an arena with its chunks there.
+testTemp :: (path: string) {
+    OPTIONS :: Model.LoadOptions.{ ComputeTangents = true };
+    a, err := Model.loadFile(MemFS, path, OPTIONS);
+    defer Model.freeScene(*a);
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB, TEMP);
+    ALLOCATORS := Allocator.[TEMP, arenaAllocator(*arena)];
+    print("temp % %:", path, err.Kind);
+    for ALLOCATORS {
+        mark := tempMark();
+        b, errTemp := Model.loadFile(MemFS, path, OPTIONS, it);
+        // The next temp memory must not be in the scene.
+        after := newArray(256 * KiB, u8, TEMP);
+        for i: 0..<after.Count / 64  after[i * 64] = 0xAB;
+        print(" % %", errTemp.Kind, digest(*a) == digest(*b));
+        tempRewind(mark);
+    }
+    print("\n");
+}
+
+testTempData :: (name: string, data: [] u8) {
+    MemFS.writeEntireFile(name, data);
+    testTemp(name);
+    MemFS.remove(name);
+}
+
+// An image fills most of the first chunk of the scene, so the positions are in a new chunk.
+testTempLarge :: () {
+    IMAGE :: 259_000;
+    VERTICES :: 300;
+    TEXT :: "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0}],\"images\":[{\"bufferView\":2}],\"buffers\":[{\"byteLength\":262608}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":3600},{\"buffer\":0,\"byteOffset\":3600,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":3608,\"byteLength\":259000}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":300,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1},{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+    textSize := (TEXT.Count + 3) & ~3;
+    binarySize := VERTICES * 12 + 8 + IMAGE;
+    glb := newArray(28 + textSize + binarySize, u8);
+    defer free(glb.Data, glb.Count);
+    header := u32.[0x4654_6C67, 2, cast(u32) glb.Count, cast(u32) textSize, 0x4E4F_534A];
+    copyMemory(glb.Data, header.Data, 20);
+    for i: 0..<textSize  glb[20 + i] = 32;
+    copyMemory(glb.Data + 20, TEXT.Data, TEXT.Count);
+    chunk := u32.[cast(u32) binarySize, 0x004E_4942];
+    copyMemory(glb.Data + 20 + textSize, chunk.Data, 8);
+    positions := f32.[0, 0, 0, 1, 0, 0, 0, 1, 0];
+    copyMemory(glb.Data + 28 + textSize, positions.Data, 36);
+    indices := u16.[0, 1, 2];
+    copyMemory(glb.Data + 28 + textSize + VERTICES * 12, indices.Data, 6);
+    testTempData("large.glb", glb);
+
+    MemFS.writeEntireFile("a file.png", glb);
+    testTemp("a.obj");
+}
+
 testErrors :: (glb: [] u8, fbx: [] u8) {
     SOURCES :: string.[
         "hello", "", "f 1 2 3\n", "{\"asset\":{\"version\":\"1.0\"}}",
@@ -371,6 +464,11 @@ main :: () {
         checkFBX("fbx text", cast([] u8) FBX_ASCII);
         checkFBX("fbx binary", fbx);
         testErrors(glb, fbx);
+        testTempLarge();
+        testTempData("m.gltf", cast([] u8) GLTF);
+        testTempData("m.glb", glb);
+        testTempData("text.fbx", cast([] u8) FBX_ASCII);
+        testTempData("binary.fbx", fbx);
         MemFS.remove("a.obj");
         MemFS.remove("a.mtl");
         MemFS.remove("a file.png");
@@ -406,5 +504,11 @@ error InvalidData 0: an index in the glTF text is not correct
 error FileError 0: a buffer file of the glTF model cannot be read
 error InvalidData 3: the FBX text ends in a node
 truncated: 0 loaded
+temp large.glb None: None true None true
+temp a.obj None: None true None true
+temp m.gltf None: None true None true
+temp m.glb None: None true None true
+temp text.fbx None: None true None true
+temp binary.fbx None: None true None true
 blocks 0
 */
