@@ -29,35 +29,67 @@ AttDef :: struct {
     Type:         AttrType;
     DefaultKind:  AttrDefaultKind;
     DefaultValue: string;
+    NextForElem:  s64 = -1;
 }
 
 DTD :: struct {
-    Entities:      [..] EntityDecl;
-    ParamEntities: [..] EntityDecl;
-    AttDefs:       [..] AttDef;
-    Expansions:    s64;  // of the document: general and parameter entities
-    ExpandedSize:  s64;
+    Allocator:      Allocator;
+    Entities:       [..] EntityDecl;
+    ParamEntities:  [..] EntityDecl;
+    AttDefs:        [..] AttDef;
+    EntityMap:      *HM.Map(string, s64);
+    ParamEntityMap: *HM.Map(string, s64);
+    AttDefMap:      *HM.Map(string, s64);
+    ElemAttHead:    *HM.Map(string, s64);
+    ElemAttTail:    *HM.Map(string, s64);
+    Expansions:     s64;  // of the document: general and parameter entities
+    ExpandedSize:   s64;
 }
 
 dtdInit :: (dtd: *DTD, allocator: Allocator) {
+    dtd.Allocator = allocator;
     dtd.Entities.Allocator = allocator;
     dtd.ParamEntities.Allocator = allocator;
     dtd.AttDefs.Allocator = allocator;
 }
 
+dtdAttKey :: (elemName: string, attrName: string, allocator: Allocator) -> string {
+    buf := newArray(elemName.Count + 1 + attrName.Count, u8, allocator);
+    if elemName.Count > 0  copyBytes(buf.Data, elemName.Data, elemName.Count);
+    buf[elemName.Count] = 0;
+    if attrName.Count > 0  copyBytes(buf.Data + elemName.Count + 1, attrName.Data, attrName.Count);
+    return cast(string) buf;
+}
+
 // XML 1.0 §4.2: when the same entity is declared more than once, the first declaration is binding.
 dtdFindEntity :: (dtd: *DTD, name: string) -> *EntityDecl {
-    for i: 0..<dtd.Entities.Count {
-        if dtd.Entities[i].Name == name  return *dtd.Entities[i];
-    }
-    return null;
+    if dtd.EntityMap == null  return null;
+    idx, ok := HM.get(dtd.EntityMap, name);
+    if !ok  return null;
+    return *dtd.Entities[idx];
+}
+
+dtdAddEntity :: (dtd: *DTD, decl: EntityDecl) {
+    if dtd.EntityMap == null  dtd.EntityMap = HM.create(string, s64, 16, dtd.Allocator);
+    if HM.contains(dtd.EntityMap, decl.Name)  return;
+    idx := dtd.Entities.Count;
+    arrayAdd(*dtd.Entities, decl);
+    HM.set(dtd.EntityMap, decl.Name, idx);
 }
 
 dtdFindParamEntity :: (dtd: *DTD, name: string) -> *EntityDecl {
-    for i: 0..<dtd.ParamEntities.Count {
-        if dtd.ParamEntities[i].Name == name  return *dtd.ParamEntities[i];
-    }
-    return null;
+    if dtd.ParamEntityMap == null  return null;
+    idx, ok := HM.get(dtd.ParamEntityMap, name);
+    if !ok  return null;
+    return *dtd.ParamEntities[idx];
+}
+
+dtdAddParamEntity :: (dtd: *DTD, decl: EntityDecl) {
+    if dtd.ParamEntityMap == null  dtd.ParamEntityMap = HM.create(string, s64, 16, dtd.Allocator);
+    if HM.contains(dtd.ParamEntityMap, decl.Name)  return;
+    idx := dtd.ParamEntities.Count;
+    arrayAdd(*dtd.ParamEntities, decl);
+    HM.set(dtd.ParamEntityMap, decl.Name, idx);
 }
 
 // Adds one expansion of size bytes to the counts of the document (Billion Laughs protection).
@@ -76,11 +108,46 @@ chargeExpansion :: (dtd: *DTD, options: *ParseOptions, size: s64) -> string {
 
 // XML 1.0 §3.3: when more than one AttlistDecl is provided for a given attribute, the first is binding.
 dtdFindAttDef :: (dtd: *DTD, elemName: string, attrName: string) -> *AttDef {
-    for i: 0..<dtd.AttDefs.Count {
-        d := *dtd.AttDefs[i];
-        if d.ElementName == elemName && d.AttrName == attrName  return d;
+    if dtd.AttDefMap == null  return null;
+    stackBuf: [256] u8;
+    key: string;
+    total := elemName.Count + 1 + attrName.Count;
+    if total <= 256 {
+        if elemName.Count > 0  copyBytes(*stackBuf[0], elemName.Data, elemName.Count);
+        stackBuf[elemName.Count] = 0;
+        if attrName.Count > 0  copyBytes(*stackBuf[elemName.Count + 1], attrName.Data, attrName.Count);
+        key = cast(string) stackBuf[0..<total];
+        idx, ok := HM.get(dtd.AttDefMap, key);
+        if !ok  return null;
+        return *dtd.AttDefs[idx];
     }
-    return null;
+    mark := tempMark();
+    defer tempRewind(mark);
+    key = dtdAttKey(elemName, attrName, TEMP);
+    idx, ok := HM.get(dtd.AttDefMap, key);
+    if !ok  return null;
+    return *dtd.AttDefs[idx];
+}
+
+dtdAddAttDef :: (dtd: *DTD, def: AttDef) {
+    if dtd.AttDefMap == null {
+        dtd.AttDefMap = HM.create(string, s64, 16, dtd.Allocator);
+        dtd.ElemAttHead = HM.create(string, s64, 16, dtd.Allocator);
+        dtd.ElemAttTail = HM.create(string, s64, 16, dtd.Allocator);
+    }
+    if dtdFindAttDef(dtd, def.ElementName, def.AttrName) != null  return;
+    idx := dtd.AttDefs.Count;
+    d := def;
+    d.NextForElem = -1;
+    arrayAdd(*dtd.AttDefs, d);
+    HM.set(dtd.AttDefMap, dtdAttKey(d.ElementName, d.AttrName, dtd.Allocator), idx);
+    tail, hasTail := HM.get(dtd.ElemAttTail, d.ElementName);
+    if hasTail {
+        dtd.AttDefs[tail].NextForElem = idx;
+    } else {
+        HM.set(dtd.ElemAttHead, d.ElementName, idx);
+    }
+    HM.set(dtd.ElemAttTail, d.ElementName, idx);
 }
 
 // Parses a character reference body after "&#" and before ";" (e.g. "65" or "x41").
@@ -636,9 +703,9 @@ parseEntityDecl :: (p: *Parser) -> ParseError {
 
     // First declaration wins.
     if isParam {
-        if dtdFindParamEntity(*p.DTD, name) == null  arrayAdd(*p.DTD.ParamEntities, decl);
+        dtdAddParamEntity(*p.DTD, decl);
     } else {
-        if dtdFindEntity(*p.DTD, name) == null  arrayAdd(*p.DTD.Entities, decl);
+        dtdAddEntity(*p.DTD, decl);
     }
     return .{};
 }
@@ -740,15 +807,13 @@ parseAttlistDecl :: (p: *Parser) -> ParseError {
             defVal = expanded;
         }
 
-        if dtdFindAttDef(*p.DTD, elemName, attrName) == null {
-            arrayAdd(*p.DTD.AttDefs, AttDef.{
-                ElementName = elemName,
-                AttrName = attrName,
-                Type = attrType,
-                DefaultKind = defKind,
-                DefaultValue = defVal,
-            });
-        }
+        dtdAddAttDef(*p.DTD, AttDef.{
+            ElementName = elemName,
+            AttrName = attrName,
+            Type = attrType,
+            DefaultKind = defKind,
+            DefaultValue = defVal,
+        });
     }
     return parserError(p, .UnexpectedEOF, "unterminated <!ATTLIST>");
 }

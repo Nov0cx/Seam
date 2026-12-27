@@ -95,13 +95,27 @@ decodeBase64 :: (s: string, allocator: Allocator) -> [] u8, bool {
 
 #scope_file
 
+CachedElements :: struct {
+    Has: bool;
+    Ok:  bool;
+    E:   Elements;
+}
+
+CachedSlice :: struct {
+    Data:   *void;
+    Count:  s64;
+    MaxVal: u32;
+}
+
 GLTF :: struct {
-    L:       *Loader;
-    Root:    *JSON.Value;
-    Buffers: [] [] u8;
-    Views:   [] [] u8;  // the decoded data of compressed buffer views
-    DataSize: s64;     // the bytes of the text and of all buffers
-    Bad:     bool;     // an index is outside its array
+    L:             *Loader;
+    Root:          *JSON.Value;
+    Buffers:       [] [] u8;
+    Views:         [] [] u8;  // the decoded data of compressed buffer views
+    DataSize:      s64;       // the bytes of the text and of all buffers
+    Bad:           bool;      // an index is outside its array
+    ElementsCache: [] CachedElements;
+    SliceCache:    *HashMap.Map(u64, CachedSlice);
 }
 
 // Error messages are constants, so only the common compressions have their own text.
@@ -302,7 +316,14 @@ componentSize :: (type: s64) -> s64 {
 elementsOf :: (g: *GLTF, accessor: s32) -> Elements, bool {
     accessors := list(g, "accessors");
     if accessor < 0 || accessor >= accessors.Count  return .{}, false;
-    a := *accessors[accessor];
+    if g.ElementsCache.Count == 0  g.ElementsCache = newArray(accessors.Count, CachedElements, g.L.Scratch);
+    if g.ElementsCache[accessor].Has  return g.ElementsCache[accessor].E, g.ElementsCache[accessor].Ok;
+    e, ok := elementsOfUncached(g, *accessors[accessor]);
+    g.ElementsCache[accessor] = .{ Has = true, Ok = ok, E = e };
+    return e, ok;
+}
+
+elementsOfUncached :: (g: *GLTF, a: *JSON.Value) -> Elements, bool {
     e := Elements.{
         Count = JSON.getS64(a, "count"),
         Type = JSON.getS64(a, "componentType"),
@@ -389,6 +410,17 @@ readComponent :: (p: *u8, type: s64, normalized: bool) -> f32 {
 // when lastOne is true; the last component is then 1.
 readVectors :: (g: *GLTF, accessor: s32, $T: Type, allocator: Allocator, lastOne := false) -> [] T, bool {
     WIDTH :: sizeOf(T) / 4;
+    useCache := accessor >= 0 && allocator.Proc == g.L.A.Proc && allocator.Data == g.L.A.Data;
+    cacheKey := (cast(u64) accessor << 8) | (cast(u64) WIDTH << 1) | (ifx lastOne then cast(u64) 1 else cast(u64) 0);
+    if useCache && g.SliceCache != null {
+        cached, found := HashMap.get(g.SliceCache, cacheKey);
+        if found {
+            r: [] T;
+            r.Data = cast(*T) cached.Data;
+            r.Count = cached.Count;
+            return r, true;
+        }
+    }
     e, ok := elementsOf(g, accessor);
     if !ok || (e.Components != WIDTH && !(lastOne && e.Components == WIDTH - 1))  return .{}, false;
     r := newArray(e.Count, T, allocator);
@@ -400,6 +432,10 @@ readVectors :: (g: *GLTF, accessor: s32, $T: Type, allocator: Allocator, lastOne
         if e.Components < WIDTH  out[WIDTH - 1] = 1;
         out += WIDTH;
     }
+    if useCache {
+        if g.SliceCache == null  g.SliceCache = HashMap.create(u64, CachedSlice, 32, g.L.Scratch);
+        HashMap.set(g.SliceCache, cacheKey, .{ Data = r.Data, Count = r.Count });
+    }
     return r, true;
 }
 
@@ -407,6 +443,8 @@ loadTextures :: (g: *GLTF) {
     l := g.L;
     images := list(g, "images");
     l.Scene.Images = newArray(images.Count, ImageFile, l.A);
+    bvCache  := HashMap.create(s64, [] u8, 16, l.Scratch);
+    uriCache := HashMap.create(string, [] u8, 16, l.Scratch);
     for * images {
         image := *l.Scene.Images[itIndex];
         image.Name = textOf(g, it, "name");
@@ -419,11 +457,29 @@ loadTextures :: (g: *GLTF) {
             if image.MIMEType.Count == 0  image.MIMEType = Str.clone(mime, l.A);
         } else if uri.Count > 0 {
             image.Path = decodePercent(uri, l.A);
-            if !l.Options.SkipImageFiles  image.Data, _ = readExternal(l, image.Path, l.A);
+            if !l.Options.SkipImageFiles {
+                cached, found := HashMap.get(uriCache, image.Path);
+                if found {
+                    image.Data = cached;
+                } else {
+                    image.Data, _ = readExternal(l, image.Path, l.A);
+                    HashMap.set(uriCache, image.Path, image.Data);
+                }
+            }
         } else {
-            data, _, ok := bufferView(g, JSON.getS64(it, "bufferView", -1));
-            if ok  image.Data = copyItems(data, l.A);
-            else   warn(l, "image % has no data", itIndex);
+            bvIdx := JSON.getS64(it, "bufferView", -1);
+            cached, found := HashMap.get(bvCache, bvIdx);
+            if found {
+                image.Data = cached;
+            } else {
+                data, _, ok := bufferView(g, bvIdx);
+                if ok {
+                    image.Data = copyItems(data, l.A);
+                    HashMap.set(bvCache, bvIdx, image.Data);
+                } else {
+                    warn(l, "image % has no data", itIndex);
+                }
+            }
         }
     }
 
@@ -645,13 +701,28 @@ loadPrimitive :: (g: *GLTF, v: *JSON.Value, p: *Primitive, targetNames: [] JSON.
     if p.Weights.Count > 0 {
         p.Joints = newArray(p.Weights.Count, [] [4] u16, l.A);
         for set: 0..<p.Weights.Count {
-            e, okJoints := elementsOf(g, reference(g, attributes, setName(g, "JOINTS", set), list(g, "accessors").Count));
+            jAcc := reference(g, attributes, setName(g, "JOINTS", set), list(g, "accessors").Count);
+            jKey := (cast(u64) jAcc << 8) | 0x40;
+            if jAcc >= 0 && g.SliceCache != null {
+                cached, found := HashMap.get(g.SliceCache, jKey);
+                if found {
+                    if cached.Count != count  return fail(l, .InvalidData, "the joints of a primitive are not correct");
+                    joints: [] [4] u16;
+                    joints.Data = cast(*[4] u16) cached.Data;
+                    joints.Count = cached.Count;
+                    p.Joints[set] = joints;
+                    continue;
+                }
+            }
+            e, okJoints := elementsOf(g, jAcc);
             if !okJoints || e.Components != 4 || e.Count != count || (e.Type != 5121 && e.Type != 5123) {
                 return fail(l, .InvalidData, "the joints of a primitive are not correct");
             }
             joints := newArray(count, [4] u16, l.A);
             size := componentSize(e.Type);
             for i: 0..<count  for c: 0..<4  joints[i][c] = cast(u16) readUnsigned(e.Data + i * e.Stride + c * size, e.Type);
+            if g.SliceCache == null  g.SliceCache = HashMap.create(u64, CachedSlice, 32, g.L.Scratch);
+            HashMap.set(g.SliceCache, jKey, .{ Data = joints.Data, Count = joints.Count });
             p.Joints[set] = joints;
         }
     }
@@ -684,14 +755,33 @@ loadPrimitive :: (g: *GLTF, v: *JSON.Value, p: *Primitive, targetNames: [] JSON.
     // The indices as a list of points, lines or triangles.
     source: [] u32;
     if JSON.get(v, "indices") != null {
-        e, okIndices := elementsOf(g, reference(g, v, "indices", list(g, "accessors").Count));
-        if !okIndices || e.Components != 1 || (e.Type != 5121 && e.Type != 5123 && e.Type != 5125) {
-            return fail(l, .InvalidData, "the indices of a primitive are not correct");
+        idxAcc := reference(g, v, "indices", list(g, "accessors").Count);
+        idxKey := (cast(u64) idxAcc << 8) | 0x41;
+        cachedFound := false;
+        if idxAcc >= 0 && g.SliceCache != null {
+            cached, found := HashMap.get(g.SliceCache, idxKey);
+            if found {
+                if cached.Count > 0 && cast(s64) cached.MaxVal >= count  return fail(l, .InvalidData, "an index is larger than the number of vertices");
+                source.Data = cast(*u32) cached.Data;
+                source.Count = cached.Count;
+                cachedFound = true;
+            }
         }
-        source = newArray(e.Count, u32, l.A);
-        for i: 0..<e.Count {
-            source[i] = readUnsigned(e.Data + i * e.Stride, e.Type);
-            if cast(s64) source[i] >= count  return fail(l, .InvalidData, "an index is larger than the number of vertices");
+        if !cachedFound {
+            e, okIndices := elementsOf(g, idxAcc);
+            if !okIndices || e.Components != 1 || (e.Type != 5121 && e.Type != 5123 && e.Type != 5125) {
+                return fail(l, .InvalidData, "the indices of a primitive are not correct");
+            }
+            source = newArray(e.Count, u32, l.A);
+            maxVal: u32 = 0;
+            for i: 0..<e.Count {
+                vIdx := readUnsigned(e.Data + i * e.Stride, e.Type);
+                source[i] = vIdx;
+                if vIdx > maxVal  maxVal = vIdx;
+                if cast(s64) vIdx >= count  return fail(l, .InvalidData, "an index is larger than the number of vertices");
+            }
+            if g.SliceCache == null  g.SliceCache = HashMap.create(u64, CachedSlice, 32, g.L.Scratch);
+            HashMap.set(g.SliceCache, idxKey, .{ Data = source.Data, Count = source.Count, MaxVal = maxVal });
         }
     } else {
         source = newArray(count, u32, l.A);

@@ -191,30 +191,104 @@ triangulate :: (points: [] Vec3, out: *[..] u32, scratch: Allocator) {
         return;
     }
 
-    rest := newArray(n, u32, scratch);
-    for i: 0..<n  rest[i] = cast(u32) i;
+    // Doubly-linked polygon ring with reflex-only ear test and spatial grid for large polygons.
+    prev := newArray(n, s32, scratch);
+    next := newArray(n, s32, scratch);
+    alive := newArray(n, bool, scratch);
+    isReflex := newArray(n, bool, scratch);
+    reflexList: [..] u32;
+    reflexList.Allocator = scratch;
+    minX := flat[0].X; maxX := flat[0].X;
+    minY := flat[0].Y; maxY := flat[0].Y;
+    for i: 0..<n {
+        prev[i] = cast(s32) ((i + n - 1) % n);
+        next[i] = cast(s32) ((i + 1) % n);
+        alive[i] = true;
+        a := flat[prev[i]];
+        b := flat[i];
+        c := flat[next[i]];
+        if b.X < minX  minX = b.X;
+        if b.X > maxX  maxX = b.X;
+        if b.Y < minY  minY = b.Y;
+        if b.Y > maxY  maxY = b.Y;
+        if Math.cross(b - a, c - a) < 0.0 {
+            isReflex[i] = true;
+            arrayAdd(*reflexList, cast(u32) i);
+        }
+    }
+
+    // Spatial grid over reflex vertices when there are many.
+    useGrid := reflexList.Count > 16 && (maxX > minX || maxY > minY);
+    gridW: s64 = 1;
+    gridHead: [] s32;
+    gridNext: [] s32;
+    invW: f32 = 0.0;
+    invH: f32 = 0.0;
+    if useGrid {
+        gridW = 4;
+        for gridW * gridW < reflexList.Count && gridW < 64  gridW *= 2;
+        gridHead = newArray(gridW * gridW, s32, scratch);
+        gridNext = newArray(n, s32, scratch);
+        for * gridHead  it.* = -1;
+        for * gridNext  it.* = -1;
+        spanX := maxX - minX;
+        spanY := maxY - minY;
+        invW = ifx spanX > 0.0 then cast(f32) gridW / spanX else 0.0;
+        invH = ifx spanY > 0.0 then cast(f32) gridW / spanY else 0.0;
+        for v: reflexList {
+            cx := Math.clamp(cast(s64) ((flat[v].X - minX) * invW), cast(s64) 0, gridW - 1);
+            cy := Math.clamp(cast(s64) ((flat[v].Y - minY) * invH), cast(s64) 0, gridW - 1);
+            cell := cy * gridW + cx;
+            gridNext[v] = gridHead[cell];
+            gridHead[cell] = cast(s32) v;
+        }
+    }
+
     count := n;
-    at: s64 = 0;
+    cur: s32 = 0;
     misses: s64 = 0;
     for count > 3 {
-        at %= count;
-        before := rest[(at + count - 1) % count];
-        ear := rest[at];
-        after := rest[(at + 1) % count];
-        // Without an ear (a polygon that crosses itself), cut the next corner.
-        if misses < count && !isEar(flat, rest[0..<count], before, ear, after) {
-            at += 1;
+        before := cast(u32) prev[cur];
+        ear    := cast(u32) cur;
+        after  := cast(u32) next[cur];
+        ok := true;
+        if misses < count {
+            if isReflex[cur] {
+                ok = false;
+            } else if useGrid {
+                ok = isEarGrid(flat, alive, isReflex, gridHead, gridNext, gridW, minX, minY, invW, invH, before, ear, after);
+            } else {
+                ok = isEarReflex(flat, alive, isReflex, reflexList, before, ear, after);
+            }
+        }
+        if !ok {
+            cur = next[cur];
             misses += 1;
             continue;
         }
         addTriangle(out, before, ear, after);
-        for i: at..<count - 1  rest[i] = rest[i + 1];
+        alive[cur] = false;
+        isReflex[cur] = false;
+        next[before] = cast(s32) after;
+        prev[after]  = cast(s32) before;
+        // Update reflex status of neighbors (a reflex vertex can become convex; a convex one stays convex).
+        if isReflex[before] {
+            pa := flat[prev[before]];
+            pb := flat[before];
+            pc := flat[after];
+            if Math.cross(pb - pa, pc - pa) >= 0.0  isReflex[before] = false;
+        }
+        if isReflex[after] {
+            pa := flat[before];
+            pb := flat[after];
+            pc := flat[next[after]];
+            if Math.cross(pb - pa, pc - pa) >= 0.0  isReflex[after] = false;
+        }
         count -= 1;
         misses = 0;
-        // Go on with the corner after the next one, so the triangles do not all share one corner.
-        at += 1;
+        cur = next[after];
     }
-    addTriangle(out, rest[0], rest[1], rest[2]);
+    addTriangle(out, cast(u32) prev[cur], cast(u32) cur, cast(u32) next[cur]);
 }
 
 // Joins equal vertices. A vertex is Stride 32-bit words; the bytes must be equal.
@@ -263,16 +337,52 @@ addTriangle :: (out: *[..] u32, a: u32, b: u32, c: u32) {
     arrayAdd(out, c);
 }
 
-isEar :: (points: [] Vec2, rest: [] u32, before: u32, ear: u32, after: u32) -> bool {
+isEarReflex :: (points: [] Vec2, alive: [] bool, isReflex: [] bool, reflexList: [] u32, before: u32, ear: u32, after: u32) -> bool {
     a := points[before];
     b := points[ear];
     c := points[after];
     if Math.cross(b - a, c - a) <= 0.0  return false;
-    for rest {
-        if it == before || it == ear || it == after  continue;
-        p := points[it];
+    loX := Math.min(a.X, Math.min(b.X, c.X));
+    hiX := Math.max(a.X, Math.max(b.X, c.X));
+    loY := Math.min(a.Y, Math.min(b.Y, c.Y));
+    hiY := Math.max(a.Y, Math.max(b.Y, c.Y));
+    for v: reflexList {
+        if !alive[v] || !isReflex[v] || v == before || v == ear || v == after  continue;
+        p := points[v];
+        if p.X < loX || p.X > hiX || p.Y < loY || p.Y > hiY  continue;
         if p == a || p == b || p == c  continue;
         if Math.cross(b - a, p - a) >= 0.0 && Math.cross(c - b, p - b) >= 0.0 && Math.cross(a - c, p - c) >= 0.0  return false;
+    }
+    return true;
+}
+
+isEarGrid :: (points: [] Vec2, alive: [] bool, isReflex: [] bool, gridHead: [] s32, gridNext: [] s32, gridW: s64, minX: f32, minY: f32, invW: f32, invH: f32, before: u32, ear: u32, after: u32) -> bool {
+    a := points[before];
+    b := points[ear];
+    c := points[after];
+    if Math.cross(b - a, c - a) <= 0.0  return false;
+    loX := Math.min(a.X, Math.min(b.X, c.X));
+    hiX := Math.max(a.X, Math.max(b.X, c.X));
+    loY := Math.min(a.Y, Math.min(b.Y, c.Y));
+    hiY := Math.max(a.Y, Math.max(b.Y, c.Y));
+    cx0 := Math.clamp(cast(s64) ((loX - minX) * invW), cast(s64) 0, gridW - 1);
+    cx1 := Math.clamp(cast(s64) ((hiX - minX) * invW), cast(s64) 0, gridW - 1);
+    cy0 := Math.clamp(cast(s64) ((loY - minY) * invH), cast(s64) 0, gridW - 1);
+    cy1 := Math.clamp(cast(s64) ((hiY - minY) * invH), cast(s64) 0, gridW - 1);
+    for cy: cy0..=cy1 {
+        row := cy * gridW;
+        for cx: cx0..=cx1 {
+            v := gridHead[row + cx];
+            for v >= 0 {
+                uv := cast(u32) v;
+                v = gridNext[v];
+                if !alive[uv] || !isReflex[uv] || uv == before || uv == ear || uv == after  continue;
+                p := points[uv];
+                if p.X < loX || p.X > hiX || p.Y < loY || p.Y > hiY  continue;
+                if p == a || p == b || p == c  continue;
+                if Math.cross(b - a, p - a) >= 0.0 && Math.cross(c - b, p - b) >= 0.0 && Math.cross(a - c, p - c) >= 0.0  return false;
+            }
+        }
     }
     return true;
 }
