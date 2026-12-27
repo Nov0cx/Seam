@@ -303,7 +303,7 @@ An exported procedure cannot return a `#scope_file` named type (`struct`, `union
 
 **Semicolons.** Statements end with `;`. A block `}` does not need a trailing `;`, except when it is part of a declaration or expression statement (such as `x := #run -> int { return 1; };`). Top-level `struct`, `union`, `enum`, `enum_flags` and procedure definitions do not need `;` after `}`.
 
-**Switch (`if x ==`).** Multi-way branching uses `if expr == { case a; ... case b, c; ... case; ... }`. Each `case` does not fall through; `case;` is the default branch. `#complete` before `if expr ==` checks at compile time that every member of an `enum` is covered (no default `case;` needed).
+**Switch (`if x ==`).** Multi-way branching uses `if expr == { case a; ... case b, c; ... case; ... }`. Each `case` does not fall through; `case;` is the default branch. `if #complete expr == { ... }` checks at compile time that every member of an `enum` is covered (no default `case;` needed).
 
 **`using` and `#align`.** `using field: T;` in a struct promotes the fields of `field` into the enclosing struct (and allows implicit conversion to `T` or `*T` for parameters). `using expr;` in a block brings the fields of a struct value, or the members of an enum, into the local scope. `S :: struct #align(N) { ... }` sets the minimum alignment of a struct to `N` (a power of two).
 

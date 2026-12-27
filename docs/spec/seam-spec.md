@@ -8,7 +8,7 @@ Version 0.5 (Phases 1 to 4)
 
 Seam is a statically typed systems programming language with explicit memory management, compile-time execution, and module-level interfaces. Interface files (`.smi`) declare contracts; implementations (`.sm`) satisfy them and are bound at the `#import` site.
 
-This specification defines the Seam language implemented in Phases 1 to 4 of the compiler. Planned features of Phase 6 (`#forward`, `#export_instance`, `#plugin`) are marked explicitly.
+This specification defines the Seam language implemented in Phases 1 to 4 and Phase 6 of the compiler, including `#forward`, `#export_instance`, `#plugin`, SIMD, and `Syscall`.
 
 ### Design Principles
 
@@ -28,7 +28,7 @@ Source files are encoded in UTF-8.
 
 ### Identifiers
 
-An identifier starts with an ASCII letter (`a` to `z`, `A` to `Z`) or underscore (`_`), followed by letters, digits (`0` to `9`), or underscores. Identifiers are case-sensitive.
+An identifier starts with an ASCII letter (`a` to `z`, `A` to `Z`), underscore (`_`), or non-ASCII UTF-8 byte, followed by letters, digits (`0` to `9`), underscores, or non-ASCII UTF-8 bytes. Identifiers are case-sensitive.
 
 ### Keywords
 
@@ -57,7 +57,8 @@ Directives start with `#` and use `lower_snake_case`:
 #tail             #likely           #unlikely           #no_bounds_check
 #no_warnings      #thread_local     #add_context        #complete
 #symmetric        #string           #compiler           #intrinsic
-#char
+#char             #forward          #export_instance    #plugin
+#simd             #target_features  #align              #procedure_name
 ```
 
 ### Literals
@@ -189,7 +190,7 @@ Every variable without an explicit initializer is zero-initialized (including pa
 
 ### Untyped Constants
 
-Numeric, boolean, and string literals are untyped constants. An untyped constant converts implicitly to any target type that can represent its value without overflow or truncation. Out-of-range conversions (`x: u8 = 300;`) are compile errors. An untyped float converts to an integer type only if its fractional part is zero. When no target type is given, untyped constants default to `s64`, `f64` (or `f32` where context dictates), `bool`, or `string`.
+Numeric, boolean, and string literals are untyped constants. An untyped constant converts implicitly to any target type that can represent its value without overflow or truncation. Out-of-range conversions (`x: u8 = 300;`) are compile errors. An untyped float converts to an integer type only if its fractional part is zero. When no target type is given, untyped constants default to `s64`, `f32` (`float`), `bool`, or `string`.
 
 ### Compound Constants
 
@@ -282,7 +283,7 @@ if value == {
 }
 ```
 
-`#complete` before an enum switch requires every enum member to be covered by a `case`.
+`if #complete value == { ... }` requires every member of an enum to be covered by a `case`.
 
 Compile-time conditional compilation uses `#if cond { ... } else { ... }`, allowed at file scope, inside structs, inside interfaces, and inside procedures. Untaken branches are not typechecked.
 
@@ -378,7 +379,7 @@ Modules extend `Context` at top level with `#add_context`:
 #add_context FrameIndex: u64 = 0;
 ```
 
-Default `Context` fields include `ThreadIndex`, `Allocator`, `TemporaryStorage`, `AllocLocation`, `RandomState`, `Logger`, `LoggerData`, and `AssertionFailed`.
+Default `Context` fields include `ThreadIndex`, `Allocator`, `TemporaryStorage`, `AllocLocation`, `RandomState`, `Logger`, and `AssertionFailed`.
 
 ### Allocator Protocol
 
@@ -390,7 +391,7 @@ Standard allocators in `modules/Prelude/Memory`:
 - `HEAP_PLATFORM`: the heap of the OS (`HeapAlloc` on Windows, C `malloc` / `realloc` / `free` on Linux and macOS), for blocks that C code frees with `free`.
 - `Arena`: chunked bump allocator with `arenaInit`, `arenaMark`, `arenaRewind`, `arenaReset`, `arenaFree`.
 - `VirtualArena`: virtual-memory arena backed by `OSMemory`, supporting stable addresses and in-place growth.
-- `TEMP`: per-thread temporary storage (`tempMark`, `tempRewind`, `resetTemporaryStorage`, `withTempMark`, `tempCString`).
+- `TEMP`: per-thread temporary storage (`tempMark`, `tempRewind`, `tempRewindUnlessTemp`, `resetTemporaryStorage`, `withTempMark`, `tempCString`).
 - `TrackingAllocator`: wraps any allocator, records `#caller_location` per allocation, detects invalid frees, and reports leaks (`trackingReport`).
 - Scope macros: `withAllocator(a) { ... }`, `pushAllocator(a)`, `withTempMark { ... }`.
 
@@ -398,11 +399,19 @@ Standard allocators in `modules/Prelude/Memory`:
 
 ## 11. Threads and Atomics
 
-- Built-in constant `OS` of type `OperatingSystem :: enum { Windows; Linux; MacOS; }`.
+- Built-in target constants: `OS` (`OperatingSystem`), `ARCH` (`Architecture`), and `CPU_FEATURES` (`CpuFeature`).
 - `#thread_local` declares thread-local global variables.
-- `Thread` module provides OS threads (`threadCreate`, `threadJoin`, `threadSleep`, `currentThreadId`), `Mutex`, `Condition`, `Semaphore`, and `Once`. A new thread inherits a copy of its parent's `Context` with a fresh `ThreadIndex`, its own `TemporaryStorage`, and a jumped `RandomState`.
+- `Thread` module provides OS threads (`threadStart`, `threadJoin`, `sleepMilliseconds`, `currentThreadId`), `Mutex`, `Condition`, `Semaphore`, and `Once`. A new thread inherits a copy of its parent's `Context` with a fresh `ThreadIndex`, its own `TemporaryStorage`, and a jumped `RandomState`.
 - Starting threads inside `#run` is a compile-time error.
-- Atomic `#intrinsic` procedures in `Thread` (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchangeStrong`, `atomicCompareExchangeWeak`, `atomicAdd`, `atomicSub`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicNand`, `atomicMin`, `atomicMax`, `atomicFence`, `cpuRelax`) accept a compile-time constant `MemoryOrder` (`.Relaxed`, `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`).
+- Atomic `#intrinsic` procedures in `Thread` (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange`, `atomicCompareExchangeWeak`, `atomicAdd`, `atomicSub`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicNand`, `atomicMin`, `atomicMax`, `atomicIncrementWrap`, `atomicDecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`) accept a compile-time constant `MemoryOrder` (`.Relaxed`, `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`).
+
+### System Calls (`Syscall`)
+
+The `Syscall` module declares `syscall :: (number: s64, args: ..s64) -> s64 #intrinsic;` for direct Linux x86-64 kernel system calls (0 to 6 integer, enum, or pointer arguments). Calling `syscall` on other targets is a compile error, and calling it in `#run` is an error.
+
+### SIMD
+
+Portable vector types are written `#simd [N] T` (`N >= 2` power of two, numeric scalar `T`, total size at most 64 bytes, `alignOf == sizeOf`). Elementwise arithmetic, bitwise, shift, and comparison operations (returning unsigned lane masks) work identically in `#run` and compiled builds. Uppercase swizzles (`.XYZW` / `.RGBA`) support 1, 2, or 4 lanes. The `Simd` module provides portable `#intrinsic` operations and runtime `cpuHasFeature`, and `SimdX86` provides x86-64 intrinsics gated by `#if ARCH == .X86_64`, `CPU_FEATURES`, and `#target_features(...)`.
 
 ## 12. Compile-Time Execution and Metaprogramming
 
@@ -461,7 +470,7 @@ An interface file starts with `#interface Name;` or `#interface Name(params...);
 
 | Member Kind | Interface Syntax | Implementation Requirement | User Access |
 | --- | --- | --- | --- |
-| Shared type | Full type definition | None | Full access; identical across all instances |
+| Shared type | Full type definition | None | Full access; identical across instances unless dependent on instance parameters |
 | Opaque type | `Device :: struct #opaque;` | Full struct definition | Pointer only (`*Device`) |
 | Required constant | `IMPL_NAME :: string;` | Constant value of matching type | Compile-time constant |
 | Required procedure | Signature without body | Exact matching body (or `#signature`) | Callable |
@@ -487,9 +496,11 @@ An implementation file starts with `#implements Interface, "ImplName";` (or `#im
 - **Generic over instances:** `run :: ($G: #interface "Gfx", d: *G.Device)` instantiates once per interface instance.
 - **Conformance tests:** `@test` procedures with one `$G: Interface` parameter are collected by the `Testing` module and run against every implementation returned by `implementationsOf`.
 
-### Planned Interface Features (Phase 6)
+### Advanced Interface Features (Phase 6)
 
-- **Phase 6:** `#forward inner;` declaration-level wrapper forwarding, `#export_instance` C API generation, and `#plugin` runtime dynamic library loading.
+- **`#forward inner;`:** declaration-level wrapper forwarding for undeclared constants, opaque type aliases, required/default procs, and present optional procs.
+- **`#export_instance`:** generates `#c_call` C ABI entry points (creating a default `Context` on entry and omitting default `context.Allocator` parameters), exported required constants, and an optional C header.
+- **`#plugin`:** `#import "Iface"(impl = #plugin "pattern", prefix = "...")` binds an interface to a runtime shared library with auto-loading, `loadPlugin`, `unloadPlugin`, and runtime `#exists` for optional procs.
 
 ## 15. C Interop
 
@@ -539,6 +550,23 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 | `Net` | Interface | TCP and UDP sockets (`OS`, `Memory`) |
 | `HashMap` | Interface | Generic hash map (`SwissSWAR`, `BackwardShift`, `LinearTombstone`) |
 | `SOA` | Module | Struct-of-arrays container built with `#insert` and reflection |
+| `Heap` | Module | Native thread-local heap allocator (`HEAP_NATIVE`) backed by `OSMemory` |
+| `Syscall` | Module | Direct Linux x86-64 kernel `syscall` intrinsic |
+| `Simd` | Module | Portable `#simd [N] T` operations and runtime `cpuHasFeature` |
+| `SimdX86` | Module | x86-64 SSE2, SSE4.1, AVX, AVX2 and FMA intrinsics |
+| `Process` | Interface | Child processes, command-line arguments and environment (`OS`) |
+| `Window` | Interface | Cross-platform OS windowing and input (`OS`, `Headless`) |
+| `Image` | Module | Decoders (PNG, JPEG, BMP, TGA, GIF, PNM, QOI, HDR, PSD, PIC) and encoders (PNG, BMP, TGA, QOI) |
+| `Model` | Module | 3D model loader for OBJ/MTL, glTF 2.0/GLB and FBX |
+| `JSON` | Module | RFC 8259 / JSON5 parser, writer, streaming events, Pointer/Patch/Merge Patch and struct reflection |
+| `XML` | Module | XML 1.0 + Namespaces DOM and streaming parser and writer |
+| `INI` | Module | INI parser and writer |
+| `Font` | Module | Data-only `.smf` font format, shaping, HarfBuzz bridge, rasterizer and SDF generator |
+| `UI` | Module | Retained-mode UI library behind an immediate-mode API |
+| `CBindings` | Module | C11 header parser, transform IR, Seam emitter and layout oracle |
+| `Vulkan` | Module | Vulkan 1.4 C API bindings and dynamic loader |
+| `OpenGL` | Module | OpenGL 1.0 to 4.6 bindings and dynamic loader |
+| `DirectX` | Module | DXGI, D3D12, D3D11 and D3DCompiler bindings and runtime DLL loaders |
 | `Compiler` | Module | Workspaces, build options, messages, `Code` AST API, declared input helpers |
 | `Testing` | Module | `@test` collection, conformance runner, `expect` / `expectEq` / ... helpers |
 
@@ -554,7 +582,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 - `seam expand <file>`: print source after `#insert`, macros, and generated interfaces.
 - `seam explain-call <file> <name>`: explain overload resolution for calls to `<name>`.
 - `seam run <file>`: compile with LLVM and execute.
-- `seam build <file> [-o <path>] [-release] [-O0] [-build-mode exe|dll|lib] [-module-path <dir>] [-library-path <dir>] [-clang <path>] [-keep-ll] [-sanitize thread] [-jobs <N>] [-no-cache] [-trace-run] [-profile-run] [-timings] [-Werror] [-no-warnings] [- arg...]`: build a program or run a build metaprogram. `-sanitize thread` is available only on Linux.
+- `seam build <file> [-o <path>] [-release] [-O2] [-O0] [-cpu <name>] [-features <list>] [-build-mode exe|dll|lib] [-module-path <dir>] [-library-path <dir>] [-clang <path>] [-keep-ll] [-sanitize thread] [-jobs <N>] [-part-procs <N>] [-no-cache] [-trace-run] [-profile-run] [-timings] [-Werror] [-no-warnings] [- arg...]`: build a program or run a build metaprogram. `-sanitize thread` is available only on Linux.
 - `seam test-suite`: run `tests/run`, `tests/build`, and `tests/error`.
 - `seam clean-cache`: remove the cache of object files, linker commands and `#run` results.
 - `seam fuzz`: differential fuzzer comparing the interpreter with debug and release builds of the LLVM backend.
@@ -673,7 +701,7 @@ OverloadOp    ::= "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
                 | "&=" | "|=" | "^=" | "<<=" | ">>="
                 | "[" "]" | "[" "]" "=" | "*" "[" "]" ;
 
-IfStmt        ::= [ "#complete" ] "if" [ BranchHint ] Expr "==" "{" { CaseClause } "}"
+IfStmt        ::= "if" [ "#complete" ] Expr "==" "{" { CaseClause } "}"
                 | "if" [ BranchHint ] Expr Stmt [ "else" Stmt ] ;
 
 CaseClause    ::= "case" [ BranchHint ] [ ExprList ] ";" { Stmt } ;
@@ -684,7 +712,7 @@ ForStmt       ::= "for" [ "*" ] [ "<" [ "=" Expr ] ]
 
 ReturnStmt    ::= "return" [ ExprList ] ";" ;
 DeferStmt     ::= ( "defer" | "errdefer" ) Stmt ;
-BranchStmt    ::= ( "break" | "continue" ) [ Ident ] ";" ;
+BranchStmt    ::= ( "break" | "continue" ) ";" ;
 UsingStmt     ::= "using" Stmt ;
 PushContextStmt ::= "push_context" Expr Block ;
 BacktickStmt  ::= "`" ( DeferStmt | ReturnStmt | SimpleStmt [ ";" ] ) ;
@@ -884,16 +912,17 @@ Untyped constants have pseudo-types `untyped_int(v)`, `untyped_float(v)`, `untyp
 | Untyped representable | `τ₁` is untyped and `v` is representable in `τ₂` (integers: `min(τ₂) ≤ v ≤ max(τ₂)`; floats to int: `frac(v) = 0`) | `1` |
 | Same-sign int widening | `τ₁, τ₂` both signed or both unsigned and `width(τ₁) < width(τ₂)` | `2` |
 | Float widening | `τ₁ ≡ f32` and `τ₂ ≡ f64` | `2` |
-| Null pointer | `τ₁ = null` and `τ₂ ∈ {*τ, ~(δ) τ, proc(...)}` | `2` |
+| Null pointer | `τ₁ = null` and `τ₂ ∈ {*τ, ~(δ) τ, proc(...)}` | `1` |
 | Pointer to `*void` | `τ₁ ≡ *τ` and `τ₂ ≡ *void` | `2` |
 | Slice decay | `τ₁ ∈ {[n] τ, [..] τ}` and `τ₂ ≡ [] τ` | `2` |
-| Any boxing | `τ₂ ≡ Any` and `τ₁` is a concrete value type | `2` |
+| Any boxing | `τ₂ ≡ Any` and `τ₁` is a concrete value type | `3` |
 | Code decay | `τ₁ ≡ TypedCode` and `τ₂ ≡ Code` | `2` |
+| Auto-quoted Code | Implicit `#code` wrapping for a `Code` parameter | `4` |
 
 Given overload set `S` and argument types `(α₁, …, αₙ)`, candidate `f ∈ S` is viable if arguments match positional, named, default, variadic, and polymorphic parameters (and `#modify` succeeds). Candidate `f` beats `g` iff:
 
-1. `max_i cost(αᵢ, paramᵢ(f)) < max_i cost(αᵢ, paramᵢ(g))`, or on tie `∑_i cost(αᵢ, paramᵢ(f)) < ∑_i cost(αᵢ, paramᵢ(g))`;
-2. On equal cost, concrete `f` beats polymorphic `g`.
+1. `∑_i cost(αᵢ, paramᵢ(f)) < ∑_i cost(αᵢ, paramᵢ(g))`;
+2. On equal total cost, concrete `f` beats polymorphic `g`.
 
 If no single viable candidate strictly beats all others, the call is a compile error.
 
