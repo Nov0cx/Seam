@@ -383,6 +383,46 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [ ] `#tail` accepts all valid by-reference arguments: an element of a dynamic array (`list[0]`; now `(*list[0]).*` is necessary), a field through a relative pointer, an `ifx` between two valid places
 - [ ] An error in the initializer of a global `a, b := f();` is reported one time, not for each name
 
+### Open after the analysis fixes
+
+Compiler:
+
+- [ ] `struct #align(N)` is parsed but has no effect and gives no error. After that, `CBindings` can use it for C types with an alignment attribute
+- [ ] `.Count` of an array evaluates a dereference or an index (design document, "Array `.Count` and bounds checks"): `p.*.Count` and `a[i].Count` are constants now, so a null `p` gives no error
+- [ ] `compilerGetCode` of a changed `CodeArrayType` keeps `#simd`: the node has no field for it
+- [ ] `y: s64;` in an `.smi` file gives no error. Not known if this is intended
+
+Memory:
+
+- [ ] `HashMap` tests the result of its allocator: out of memory is a null access now
+- [ ] `tempRewindUnlessTemp` does not see an arena that has its chunks in `TEMP`: `Font` (`loadFile`, `rasterizeGlyph`, `shape`, `hbShape`) and `convertTTF` free their result with such an arena
+
+Loaders (memory and time for bad files):
+
+- [ ] `Model`: many references to one large accessor, image or curve copy it each time. Needs arrays that the scene shares
+- [ ] `Model`: triangulation of one very large polygon and OBJ files with very many objects can be quadratic (from reading, not measured)
+- [ ] `Image`: a GIF with many small frames on a large canvas needs the canvas size for each frame. Needs a limit in `LoadOptions`
+- [ ] `XML`: the lookup of entities and attribute declarations is linear (from reading, not measured)
+
+UI:
+
+- [ ] `inspectList`: when the program removes an element of the list, the state of the widgets stays with the index
+- [ ] `textInput` of a string writes its old text over a value that the program changed while the field has the focus (from reading, not run)
+
+`CBindings`:
+
+- [ ] Packed C structs are opaque, because Seam has no directive for them
+- [ ] A struct that a header uses only through a pointer and never declares is an undeclared name in the output
+
+Tests:
+
+- [ ] The Wayland and X11 code of `Window` has no test in the suite, because it needs a display server
+
+To decide with the user:
+
+- [ ] A `#pack` directive for structs
+- [ ] The default of `MaxEntityExpansions` in `XML`: 65536 for each document now, before 4096 for each text node
+
 ### Bugs and gaps found by the examples
 
 - [x] `#export_instance`: the header declares the exported constants with `SEAM_IMPORT` (`__declspec(dllimport)` on Windows, `SEAM_STATIC` for the static library), so a C program links them
