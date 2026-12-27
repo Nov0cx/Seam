@@ -1,5 +1,12 @@
 // #code, #unquote and #insert: Code values and inserted AST code (Apache 2.0 license, see LICENSE).
 
+MAX_INSERT_DEPTH :: 64;
+
+// The most '#insert' directives with more than FREE_INSERT_DEPTH levels. The depth limit alone allows
+// 2^64 insertions of a text that inserts itself two times.
+MAX_DEEP_INSERTS  :: 4096;
+FREE_INSERT_DEPTH :: 4;
+
 // A Code value: index + 1 of its CodeValue in CheckedFile.Codes. 0 is the empty code.
 CodeHandle :: #type,distinct s64;
 
@@ -668,6 +675,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
     empty: [] *Ast.Node;
     cached, hasCached := outGet(c.Out.Inserts, c.Base.Inserts, d);
     if hasCached  return cached, true;
+    if !checkInsertNesting(c)  return empty, false;
 
     replacements: *HM.Map(string, *Ast.Node);
     if d.Args.Count > 0 {
@@ -767,6 +775,37 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
     if hasExits  HM.set(c.InsertExits, *d.Base, exits);
     HM.set(c.Out.Inserts, d, nodes);
     return nodes, true;
+}
+
+// Reports an '#insert' in inserted code that has no end. Returns false then. The error is at the outermost
+// '#insert'. After it, no inserted code inserts other code.
+checkInsertNesting :: (c: *Checker) -> bool {
+    depth: s64 = 1;
+    outer: *Origin;
+    o := c.Origin;
+    for o != null {
+        if o.Kind == .Insert {
+            depth += 1;
+            outer = o;
+        }
+        o = o.Parent;
+    }
+    if depth == 1  return true;
+    if c.InsertOverflow {
+        if c.ProcInfo != null  c.ProcInfo.UsesFailed = true;
+        return false;
+    }
+    if depth > FREE_INSERT_DEPTH  c.DeepInserts += 1;
+    if depth <= MAX_INSERT_DEPTH && c.DeepInserts <= MAX_DEEP_INSERTS  return true;
+
+    c.InsertOverflow = true;
+    if c.ProcInfo != null  c.ProcInfo.UsesFailed = true;
+    if depth > MAX_INSERT_DEPTH {
+        limitError(c, outer.File, outer.Span, "more than % nested '#insert' directives; the insertion does not end", MAX_INSERT_DEPTH);
+    } else {
+        limitError(c, outer.File, outer.Span, "more than % '#insert' directives with more than % levels; the insertion does not end", MAX_DEEP_INSERTS, FREE_INSERT_DEPTH);
+    }
+    return false;
 }
 
 // A copy of the replacement rep of an #insert with the targets exits. It is code of the macro, also in

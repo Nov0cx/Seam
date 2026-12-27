@@ -104,6 +104,7 @@ The compiler stops code that has no end with an error at the code that passes th
 | Nesting | 1024 levels of expressions and statements in one file. Each operator of a chain, such as `a + b + c`, each postfix operator, such as `a.b.c`, and each `else if` of a chain is one level. With inserted code and macro bodies the sum is 2048 levels |
 | Imports | A module that imports itself with other arguments: 64 levels, and 1024 recursive imports in a program |
 | Instances | Recursive instances of polymorphic procedures and structs: 64 levels, and 1024 instances of one procedure or struct that its own instances make |
+| `#insert` | Inserted code that inserts other code: 64 levels, and 4096 directives with more than 4 levels |
 | Macros | 64 nested `#expand` calls (see "Macros") |
 
 ### Seam IR
