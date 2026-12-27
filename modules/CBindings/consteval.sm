@@ -1,0 +1,481 @@
+// C integer constant expressions (zlib license, see LICENSE-ZLIB).
+
+// A typed integer. Size 0 is an unknown type. Bits is sign- or zero-extended from Size to 64 bits.
+CValue :: struct {
+    Bits:     u64;
+    Size:     s64;
+    Unsigned: bool;
+    Ok:       bool;
+}
+
+makeCValue :: (bits: u64, size: s64, unsigned: bool) -> CValue {
+    v := bits;
+    if size < 8 {
+        shift := 64 - size * 8;
+        v = v << shift;
+        v = ifx unsigned then v >> shift else cast(u64) (cast(s64) v >> shift);
+    }
+    return .{ Bits = v, Size = size, Unsigned = unsigned, Ok = true };
+}
+
+// Keeps the first reason. The result has no value, but it keeps the type for an operand that C does not evaluate.
+evalFail :: (p: *Parser, reason: string, type := CValue.{}) -> CValue {
+    if p.EvalReason.Count == 0  p.EvalReason = cloneString(reason, p.Alloc);
+    return .{ Size = type.Size, Unsigned = type.Unsigned };
+}
+
+// Evaluates the expression up to the closing token: ',', ';', ')', ']', '}' or the end.
+evalConst :: (p: *Parser) -> CValue {
+    p.EvalReason = "";
+    v := evalTernary(p);
+    skipIgnorable(p);
+    if !isExprEnd(pPeek(p).Kind) {
+        v = evalFail(p, tprint("'%' in a constant expression is not supported", pPeek(p).Text));
+        depth: s64 = 0;
+        for pPeek(p).Kind != .Eof {
+            k := pPeek(p).Kind;
+            if depth == 0 && isExprEnd(k)  break;
+            if k == .LBrace || k == .LParen || k == .LBracket       depth += 1;
+            else if k == .RBrace || k == .RParen || k == .RBracket  depth -= 1;
+            p.Pos += 1;
+        }
+    }
+    if v.Ok  p.EvalReason = "";
+    return v;
+}
+
+isExprEnd :: (k: TokenKind) -> bool {
+    return k == .Comma || k == .Semi || k == .RParen || k == .RBracket || k == .RBrace || k == .Eof;
+}
+
+promoteCValue :: (v: CValue) -> CValue {
+    if v.Size == 0 || v.Size >= 4  return v;
+    return .{ Bits = v.Bits, Size = 4, Ok = v.Ok };
+}
+
+convertCValue :: (v: CValue, size: s64, unsigned: bool) -> CValue {
+    if !v.Ok  return .{ Size = size, Unsigned = unsigned };
+    return makeCValue(v.Bits, size, unsigned);
+}
+
+// The usual arithmetic conversions.
+commonCType :: (a: CValue, b: CValue) -> size: s64, unsigned: bool {
+    if a.Size == b.Size  return a.Size, a.Unsigned || b.Unsigned;
+    if a.Size > b.Size   return a.Size, a.Unsigned;
+    return b.Size, b.Unsigned;
+}
+
+evalTernary :: (p: *Parser) -> CValue {
+    cond := evalBinary(p, 1);
+    if !pMatch(p, .Question)  return cond;
+    a := promoteCValue(evalTernary(p));
+    if !pMatch(p, .Colon)  return evalFail(p, "a ':' is missing");
+    b := promoteCValue(evalTernary(p));
+    if !cond.Ok || a.Size == 0 || b.Size == 0  return evalFail(p, "an operand of '?:' is not known");
+    size, unsigned := commonCType(a, b);
+    return convertCValue(ifx cond.Bits != 0 then a else b, size, unsigned);
+}
+
+cBinaryPrecedence :: (k: TokenKind) -> s64 {
+    if k == {
+        case .LogOr;                  return 1;
+        case .LogAnd;                 return 2;
+        case .Pipe;                   return 3;
+        case .Caret;                  return 4;
+        case .Amp;                    return 5;
+        case .Eq, .Ne;                return 6;
+        case .Lt, .Le, .Gt, .Ge;      return 7;
+        case .LShift, .RShift;        return 8;
+        case .Plus, .Minus;           return 9;
+        case .Star, .Slash, .Percent; return 10;
+    }
+    return 0;
+}
+
+evalBinary :: (p: *Parser, minPrec: s64) -> CValue {
+    a := evalUnary(p);
+    for true {
+        op := pPeek(p).Kind;
+        prec := cBinaryPrecedence(op);
+        if prec < minPrec  break;
+        p.Pos += 1;
+        a = applyCBinary(p, op, a, evalBinary(p, prec + 1));
+    }
+    return a;
+}
+
+cInt :: (p: *Parser, v: bool) -> CValue {
+    return makeCValue(ifx v then 1 else 0, ifx p.IsPreproc then 8 else 4, false);
+}
+
+applyCBinary :: (p: *Parser, op: TokenKind, left: CValue, right: CValue) -> CValue {
+    a := promoteCValue(left);
+    b := promoteCValue(right);
+    if a.Size == 0 || b.Size == 0  return evalFail(p, "an operand is not known");
+
+    if op == .LogOr || op == .LogAnd {
+        // The left operand decides when it is true for '||' and false for '&&'.
+        isOr := op == .LogOr;
+        if a.Ok && (a.Bits != 0) == isOr  return cInt(p, isOr);
+        if !a.Ok || !b.Ok                 return evalFail(p, "an operand is not known", cInt(p, false));
+        return cInt(p, b.Bits != 0);
+    }
+
+    if op == .LShift || op == .RShift {
+        if !a.Ok || !b.Ok                    return evalFail(p, "an operand is not known", a);
+        if b.Bits >= cast(u64) (a.Size * 8)  return evalFail(p, "a shift count is out of range", a);
+        count := cast(s64) b.Bits;
+        if op == .LShift  return makeCValue(a.Bits << count, a.Size, a.Unsigned);
+        if a.Unsigned     return makeCValue(a.Bits >> count, a.Size, true);
+        return makeCValue(cast(u64) (cast(s64) a.Bits >> count), a.Size, false);
+    }
+
+    size, unsigned := commonCType(a, b);
+    a = convertCValue(a, size, unsigned);
+    b = convertCValue(b, size, unsigned);
+    isCompare := cBinaryPrecedence(op) == 6 || cBinaryPrecedence(op) == 7;
+    if !a.Ok || !b.Ok  return evalFail(p, "an operand is not known", ifx isCompare then cInt(p, false) else a);
+
+    if isCompare {
+        less := ifx unsigned then a.Bits < b.Bits else cast(s64) a.Bits < cast(s64) b.Bits;
+        equal := a.Bits == b.Bits;
+        if op == {
+            case .Eq; return cInt(p, equal);
+            case .Ne; return cInt(p, !equal);
+            case .Lt; return cInt(p, less);
+            case .Le; return cInt(p, less || equal);
+            case .Gt; return cInt(p, !less && !equal);
+            case;     return cInt(p, !less);
+        }
+    }
+
+    negA := !unsigned && cast(s64) a.Bits < 0;
+    negB := !unsigned && cast(s64) b.Bits < 0;
+    if op == {
+        case .Pipe;  return makeCValue(a.Bits | b.Bits, size, unsigned);
+        case .Caret; return makeCValue(a.Bits ^ b.Bits, size, unsigned);
+        case .Amp;   return makeCValue(a.Bits & b.Bits, size, unsigned);
+        case .Plus, .Minus;
+            res := ifx op == .Plus then a.Bits + b.Bits else a.Bits - b.Bits;
+            r := makeCValue(res, size, unsigned);
+            if unsigned  return r;
+            // A signed sum overflows when both addends have one sign and the result has the other.
+            negAddend := ifx op == .Plus then negB else !negB;
+            overflow64 := negA == negAddend && (cast(s64) res < 0) != negA;
+            if r.Bits != res || overflow64  return evalFail(p, "signed integer overflow", a);
+            return r;
+        case .Star;
+            x := cMagnitude(a);
+            y := cMagnitude(b);
+            if unsigned  return makeCValue(a.Bits * b.Bits, size, true);
+            if x != 0 && y > 0xFFFF_FFFF_FFFF_FFFF / x  return evalFail(p, "signed integer overflow", a);
+            return signedResult(p, x * y, negA != negB, size);
+    }
+
+    if b.Bits == 0  return evalFail(p, "division by zero", a);
+    if unsigned     return makeCValue(ifx op == .Slash then a.Bits / b.Bits else a.Bits % b.Bits, size, true);
+    x := cMagnitude(a);
+    y := cMagnitude(b);
+    if op == .Slash  return signedResult(p, x / y, negA != negB, size);
+    return signedResult(p, x % y, negA, size);
+}
+
+// The absolute value of a signed value. The smallest value also has one.
+cMagnitude :: (v: CValue) -> u64 {
+    return ifx cast(s64) v.Bits < 0 then ~v.Bits + 1 else v.Bits;
+}
+
+signedResult :: (p: *Parser, magnitude: u64, neg: bool, size: s64) -> CValue {
+    limit := cast(u64) 1 << (size * 8 - 1);
+    if magnitude > limit || (magnitude == limit && !neg) {
+        return evalFail(p, "signed integer overflow", .{ Size = size });
+    }
+    return makeCValue(ifx neg then ~magnitude + 1 else magnitude, size, false);
+}
+
+evalUnary :: (p: *Parser) -> CValue {
+    t := pPeek(p);
+    if t.Kind == {
+        case .Ident; return evalIdent(p);
+        case .IntLit;
+            p.Pos += 1;
+            return evalCIntLiteral(p, t.Text);
+        case .CharLit;
+            p.Pos += 1;
+            return evalCCharLiteral(p, t.Text);
+        case .FloatLit;
+            p.Pos += 1;
+            return evalFail(p, "a floating-point expression is not supported");
+        case .Eof; return evalFail(p, "an operand is missing");
+        case .LParen;
+            p.Pos += 1;
+            if !p.IsPreproc && isTypeStart(p, pPeek(p)) {
+                type := parseTypeName(p);
+                _ = pMatch(p, .RParen);
+                if pPeek(p).Kind == .LBrace  return evalFail(p, "a compound literal is not an integer constant");
+                return castCValue(p, evalUnary(p), type);
+            }
+            v := evalTernary(p);
+            if !pMatch(p, .RParen)  return evalFail(p, "a ')' is missing");
+            return v;
+        case .Plus;
+            p.Pos += 1;
+            return promoteCValue(evalUnary(p));
+        case .Minus;
+            p.Pos += 1;
+            v := promoteCValue(evalUnary(p));
+            if !v.Ok       return v;
+            if v.Unsigned  return makeCValue(~v.Bits + 1, v.Size, true);
+            return signedResult(p, cMagnitude(v), cast(s64) v.Bits > 0, v.Size);
+        case .Tilde;
+            p.Pos += 1;
+            v := promoteCValue(evalUnary(p));
+            return ifx v.Ok then makeCValue(~v.Bits, v.Size, v.Unsigned) else v;
+        case .Bang;
+            p.Pos += 1;
+            v := evalUnary(p);
+            if !v.Ok  return evalFail(p, "an operand is not known", ifx v.Size != 0 then cInt(p, false) else v);
+            return cInt(p, v.Bits == 0);
+    }
+    return evalFail(p, tprint("'%' in a constant expression is not supported", t.Text));
+}
+
+evalIdent :: (p: *Parser) -> CValue {
+    name := pAdvance(p).Text;
+    if p.IsPreproc {
+        // An identifier that is not a macro is 0. So is a call of an operator like `__has_builtin(x)`.
+        skipBalanced(p, .LParen, .RParen);
+        return makeCValue(0, 8, false);
+    }
+    if name == "sizeof"     return evalSizeOf(p);
+    if isAlignOfWord(name)  return evalAlignOf(p, name);
+    v, ok := HMap.get(p.EnumValues, name);
+    if !ok    return evalFail(p, tprint("'%' is not an integer constant", name));
+    if !v.Ok  return evalFail(p, tprint("the value of '%' is not known", name));
+    return v;
+}
+
+isAlignOfWord :: (name: string) -> bool {
+    return name == "_Alignof" || name == "alignof" || name == "__alignof__" || name == "__alignof";
+}
+
+evalAlignOf :: (p: *Parser, name: string) -> CValue {
+    if pPeek(p).Kind != .LParen || !isTypeStart(p, pPeek(p, 1)) {
+        return evalFail(p, tprint("the operand of '%' is not a type", name));
+    }
+    p.Pos += 1;
+    l := cLayoutOf(*p.Layouts, parseTypeName(p));
+    _ = pMatch(p, .RParen);
+    if l.State != .Known  return evalFail(p, l.Reason);
+    return makeCValue(cast(u64) l.Align, p.Unit.Target.PointerSize, true);
+}
+
+evalSizeOf :: (p: *Parser) -> CValue {
+    ptrSize := p.Unit.Target.PointerSize;
+    if pPeek(p).Kind == .LParen && isTypeStart(p, pPeek(p, 1)) {
+        p.Pos += 1;
+        l := cLayoutOf(*p.Layouts, parseTypeName(p));
+        _ = pMatch(p, .RParen);
+        if pPeek(p).Kind == .LBrace  return evalFail(p, "'sizeof' of a compound literal is not supported");
+        if l.State != .Known         return evalFail(p, l.Reason);
+        return makeCValue(cast(u64) l.Size, ptrSize, true);
+    }
+
+    // `sizeof "text"` and `sizeof("text")`.
+    start := p.Pos;
+    for pMatch(p, .LParen) {}
+    parens := p.Pos - start;
+    first := p.Pos;
+    for pPeek(p).Kind == .StringLit  p.Pos += 1;
+    if p.Pos > first {
+        text, ok := decodeCStrings(p.Toks[first..<p.Pos], p.Alloc);
+        for _: 0..<parens  if !pMatch(p, .RParen)  ok = false;
+        if !ok  return evalFail(p, "'sizeof' of this string is not supported");
+        return makeCValue(cast(u64) text.Count + 1, ptrSize, true);
+    }
+    p.Pos = start;
+
+    v := evalUnary(p);
+    if v.Size == 0  return evalFail(p, "the operand of 'sizeof' is not known");
+    return makeCValue(cast(u64) v.Size, ptrSize, true);
+}
+
+castCValue :: (p: *Parser, v: CValue, type: *CType) -> CValue {
+    t := resolveTypedefs(*p.Layouts, type);
+    if t.Kind == {
+        case .Pointer, .Proc;              return evalFail(p, "a pointer constant is not supported");
+        case .Float, .Double, .LongDouble; return evalFail(p, "a floating-point expression is not supported");
+    }
+    size, unsigned, ok := cIntegerType(*p.Layouts, t);
+    if !ok                      return evalFail(p, "a cast to this type is not supported");
+    if t.Kind == .Bool && v.Ok  return makeCValue(ifx v.Bits != 0 then 1 else 0, size, true);
+    return convertCValue(v, size, unsigned);
+}
+
+evalCIntLiteral :: (p: *Parser, literal: string) -> CValue {
+    text := literal;
+    msSize: s64 = 0; // from the Microsoft suffixes i8, i16, i32 and i64
+    for suffix: string.["i64", "I64", "i32", "I32", "i16", "I16", "i8", "I8"] {
+        if Str.endsWith(text, suffix) {
+            text = text[0..<text.Count - suffix.Count];
+            bits, _ := Str.parseS64(suffix[1..<suffix.Count]);
+            msSize = bits / 8;
+            break;
+        }
+    }
+    raw, unsigned, ok := parseCIntLiteral(text);
+    if !ok  return evalFail(p, tprint("the integer literal '%' is not supported", literal));
+    bits := cast(u64) raw;
+    if p.IsPreproc  return makeCValue(bits, 8, unsigned || raw < 0);
+    if msSize > 0   return makeCValue(bits, msSize, unsigned);
+
+    longs: s64 = 0;
+    for i: 0..<text.Count {
+        if text[i] == #char "l" || text[i] == #char "L"  longs += 1;
+    }
+    size: s64 = 4;
+    if longs == 1      size = p.Unit.Target.LongSize;
+    else if longs > 1  size = 8;
+
+    // The literal has the first type of `int`, `long` and `long long` that holds the value.
+    // Only a literal that is not decimal also tries the unsigned types.
+    tryUnsigned := unsigned || text[0] == #char "0";
+    if size == 4 {
+        if !unsigned && bits <= 0x7FFF_FFFF    return makeCValue(bits, 4, false);
+        if tryUnsigned && bits <= 0xFFFF_FFFF  return makeCValue(bits, 4, true);
+    }
+    return makeCValue(bits, 8, unsigned || raw < 0);
+}
+
+evalCCharLiteral :: (p: *Parser, text: string) -> CValue {
+    size: s64 = 1; // of the character type
+    if Str.startsWith(text, "U")                                    size = 4;
+    else if Str.startsWith(text, "u") && text[1] != #char "8"       size = 2;
+    else if Str.startsWith(text, "L")  size = ifx p.Unit.Target.OS == .Windows then 2 else 4;
+
+    body := text[Str.indexOf(text, #char "'")..<text.Count];
+    if body.Count >= 3 && body[body.Count - 1] == #char "'" {
+        s, ok := decodeCEscapes(body[1..<body.Count - 1], p.Alloc);
+        if ok && s.Count == 1 && (size == 1 || s[0] < 128) {
+            // A character without a prefix is an `int` with the value of a signed `char`.
+            v := makeCValue(cast(u64) s[0], 1, false);
+            if p.IsPreproc  return makeCValue(v.Bits, 8, false);
+            if size == 1    return makeCValue(v.Bits, 4, false);
+            return makeCValue(v.Bits, size, text[0] != #char "L" || size == 2);
+        }
+    }
+    return evalFail(p, tprint("the character literal % is not supported", text));
+}
+
+// Converts the captured object-like macros to constants. A macro that looks like a constant but
+// has no known value becomes a declaration with a Problem.
+collectMacroConstants :: (pp: *Preprocessor, p: *Parser) {
+    u := pp.Unit;
+    a := unitAlloc(u);
+    for mc: pp.MacroConsts {
+        exp := expandTokens(pp, mc.Tokens, .[mc.Name]);
+        toks := stripParens(cast([] Token) exp);
+        if toks.Count == 0  continue;
+
+        decl := Decl.{
+            Kind       = .Constant,
+            Name       = mc.Name,
+            CName      = mc.Name,
+            SourceFile = mc.File,
+            Line       = mc.Line,
+        };
+
+        allStrings := true;
+        for toks {
+            if it.Kind != .StringLit  allStrings = false;
+        }
+        isNegFloat := toks.Count == 2 && toks[0].Kind == .Minus && toks[1].Kind == .FloatLit;
+
+        if allStrings {
+            text, ok := decodeCStrings(toks, a);
+            decl.ConstKind = .String;
+            if ok  decl.RawValue = quoteSeamString(text, a);
+            else   decl.Problem = "the string literal is not supported";
+        } else if isNegFloat || (toks.Count == 1 && toks[0].Kind == .FloatLit) {
+            text, ok := seamFloatText(toks[toks.Count - 1].Text, a);
+            decl.ConstKind = .Float;
+            decl.RawValue = ifx isNegFloat then aprint(a, "-%", text) else text;
+            if !ok  decl.Problem = "the floating-point literal is not supported";
+        } else {
+            if !isExpression(toks)  continue;
+            p.Toks = toks;
+            p.Pos = 0;
+            v := evalConst(p);
+            if v.Ok && p.Pos == toks.Count {
+                decl.ConstKind = ifx v.Unsigned then ConstKind.UInt else ConstKind.Int;
+                decl.IntValue = cast(s64) v.Bits;
+                decl.UIntValue = v.Bits;
+            } else if !hasLiteral(toks) {
+                continue;
+            } else {
+                decl.ConstKind = .Expr;
+                decl.Problem = ifx p.EvalReason.Count > 0 then p.EvalReason else "it is not a constant expression";
+            }
+        }
+        arrayAdd(*u.Decls, decl);
+    }
+}
+
+// Removes parentheses around the full expression.
+stripParens :: (toks: [] Token) -> [] Token {
+    cur := toks;
+    for cur.Count >= 2 && cur[0].Kind == .LParen && cur[cur.Count - 1].Kind == .RParen {
+        depth: s64 = 0;
+        for tok: cur {
+            if tok.Kind == .LParen  depth += 1;
+            if tok.Kind == .RParen  depth -= 1;
+            if depth == 0 && itIndex < cur.Count - 1  return cur;
+        }
+        cur = cur[1..<cur.Count - 1];
+    }
+    return cur;
+}
+
+// False for attributes, calls, statements and aliases of one name.
+isExpression :: (toks: [] Token) -> bool {
+    if toks[0].Kind == .Ident && !hasLiteral(toks[0..<1]) {
+        if toks.Count == 1 || toks[1].Kind == .LParen  return false;
+    }
+    for toks {
+        if it.Kind == {
+            case .IntLit, .CharLit, .FloatLit, .StringLit, .Ident, .Tilde, .Bang, .Question, .Colon;
+            case .LParen, .RParen, .LBracket, .RBracket;
+            case;
+                if cBinaryPrecedence(it.Kind) == 0  return false;
+        }
+    }
+    return true;
+}
+
+// True for a macro that is meant as a value. A macro of only names can also be a type or an attribute.
+hasLiteral :: (toks: [] Token) -> bool {
+    for toks {
+        if it.Kind == .IntLit || it.Kind == .CharLit || it.Kind == .FloatLit      return true;
+        if it.Kind == .Ident && (it.Text == "sizeof" || isAlignOfWord(it.Text))  return true;
+    }
+    return false;
+}
+
+// The Seam text of a decimal C float literal: digits on both sides of the point and no suffix.
+seamFloatText :: (text: string, allocator: Allocator) -> string, bool {
+    end := text.Count;
+    last := Str.toLower(text[end - 1]);
+    if last == #char "f" || last == #char "l"  end -= 1;
+    b: StringBuilder;
+    builderInit(*b, text.Count + 2, allocator);
+    for i: 0..<end {
+        ch := text[i];
+        if ch == #char "'"  continue;
+        if ch == #char "." && i == 0  builderAppendByte(*b, #char "0");
+        builderAppendByte(*b, ch);
+        if ch == #char "." && (i + 1 >= end || !Str.isDigit(text[i + 1]))  builderAppendByte(*b, #char "0");
+    }
+    res := builderStringView(*b);
+    _, ok := Str.parseF64(res);
+    return res, ok;
+}

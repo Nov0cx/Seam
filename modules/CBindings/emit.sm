@@ -7,8 +7,19 @@ EmitContext :: struct {
     SkippedTypedefs: *HMap.Map(string, *CType); // CName -> underlying CType for skipped typedefs
     LibConst:        string;
     B:               *StringBuilder;
+    Layouts:         LayoutContext;
+    Decl:            *Decl; // the declaration in progress, for messages
 }
 
+// Reports a declaration that has no correct Seam form, in Unit.Diagnostics and as a comment in the output.
+emitProblem :: (ctx: *EmitContext, name: string, result: string, reason: string) {
+    msg := tprint("'%' %: %", name, result, reason);
+    unitAddDiag(ctx.Unit, ctx.Decl.SourceFile, ctx.Decl.Line, msg, false);
+    builderAppend(ctx.B, tprint("// CBindings: %\n", msg));
+}
+
+// Writes the Seam declarations. A type that Seam cannot give the C layout is opaque, and a constant or a
+// procedure without a correct Seam form is not written. Unit.Diagnostics then has a message.
 emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> string {
     b: StringBuilder;
     builderInit(*b, 8192, allocator);
@@ -42,6 +53,8 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
         LibConst        = libConst,
         B               = *b,
     };
+    layoutInit(*ctx.Layouts, u);
+    for decl: u.Decls  layoutAddType(*ctx.Layouts, decl, itIndex);
 
     if opts.HeaderComment.Count > 0 {
         builderAppend(*b, opts.HeaderComment);
@@ -59,14 +72,16 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     }
 
     // 1. Constants.
-    for decl: u.Decls {
+    for *decl: u.Decls {
         if decl.Skip || decl.Kind != .Constant  continue;
+        ctx.Decl = decl;
         emitConstant(*ctx, decl);
     }
 
     // 2. Types (enums, structs, unions, typedefs).
-    for decl: u.Decls {
+    for *decl: u.Decls {
         if decl.Skip  continue;
+        ctx.Decl = decl;
         if decl.Kind == .Enum     emitEnum(*ctx, decl);
         else if decl.Kind == .Struct || decl.Kind == .Union  emitStructOrUnion(*ctx, decl);
         else if decl.Kind == .Typedef  emitTypedef(*ctx, decl);
@@ -76,8 +91,9 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     if opts.DynamicLoader {
         emitDynamicProcTable(*ctx);
     } else {
-        for decl: u.Decls {
+        for *decl: u.Decls {
             if decl.Skip || decl.Kind != .Proc  continue;
+            ctx.Decl = decl;
             emitForeignProc(*ctx, decl);
         }
     }
@@ -91,9 +107,9 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
 
     // 4. Layout asserts (for structs with verified layout data).
     if opts.VerifyLayouts {
-        for decl: u.Decls {
-            if decl.Skip || (decl.Kind != .Struct && decl.Kind != .Union) || decl.Opaque  continue;
-            if !decl.Layout.Verified  continue;
+        for *decl: u.Decls {
+            if decl.Skip || (decl.Kind != .Struct && decl.Kind != .Union) || !decl.Layout.Verified  continue;
+            if recordDeclProblem(*ctx.Layouts, decl).Count > 0  continue;
             emitLayoutAsserts(*ctx, decl);
         }
     }
@@ -103,7 +119,11 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     return res;
 }
 
-emitConstant :: (ctx: *EmitContext, decl: Decl) {
+emitConstant :: (ctx: *EmitContext, decl: *Decl) {
+    if decl.Problem.Count > 0 {
+        emitProblem(ctx, decl.CName, "is not a constant in Seam", decl.Problem);
+        return;
+    }
     name := sanitizeIdent(decl.Name);
     if decl.ConstKind == .Int {
         builderAppend(ctx.B, tprint("% :: %;\n", name, decl.IntValue));
@@ -114,69 +134,124 @@ emitConstant :: (ctx: *EmitContext, decl: Decl) {
     }
 }
 
-emitEnum :: (ctx: *EmitContext, decl: Decl) {
+emitEnum :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
     kw := ifx decl.IsFlags then "enum_flags" else "enum";
     backing := decl.EnumBacking;
-    if backing.Count == 0  backing = ifx decl.IsFlags then "u32" else "s32";
+    if backing.Count == 0 {
+        backing = enumBacking(ctx.Unit.Target, cast([] EnumItem) decl.EnumItems, decl.Packed, decl.IsFlags);
+    }
+    isUnsigned := backing[0] == #char "u";
 
     builderAppend(ctx.B, tprint("\n% :: % % {\n", name, kw, backing));
     for item: decl.EnumItems {
+        if item.Problem.Count > 0 {
+            builderAppend(ctx.B, "    ");
+            emitProblem(ctx, item.CName, "is not a member in Seam", item.Problem);
+            continue;
+        }
         mName := sanitizeEnumMember(item.Name);
-        builderAppend(ctx.B, tprint("    % :: %;\n", mName, item.Value));
+        // The bits of the C value in the backing type.
+        bits := makeCValue(cast(u64) item.Value, seamIntSize(backing), isUnsigned).Bits;
+        if isUnsigned  builderAppend(ctx.B, tprint("    % :: %;\n", mName, bits));
+        else           builderAppend(ctx.B, tprint("    % :: %;\n", mName, cast(s64) bits));
     }
     builderAppend(ctx.B, "}\n");
 }
 
-emitStructOrUnion :: (ctx: *EmitContext, decl: Decl) {
+emitStructOrUnion :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
     kw := ifx decl.Kind == .Union then "union" else "struct";
     if decl.Opaque || decl.Fields.Count == 0 {
         builderAppend(ctx.B, tprint("\n% :: % {}\n", name, kw));
         return;
     }
+    problem := recordDeclProblem(*ctx.Layouts, decl);
+    if problem.Count > 0 {
+        builderAppend(ctx.B, "\n");
+        emitProblem(ctx, decl.CName, "is opaque in Seam", problem);
+        builderAppend(ctx.B, tprint("% :: % {}\n", name, kw));
+        return;
+    }
     tag := ifx decl.Kind == .Struct then " #c_layout" else "";
     builderAppend(ctx.B, tprint("\n% :: %% {\n", name, kw, tag));
-    emitFields(ctx, cast([] Field) decl.Fields, "    ");
+    padIdx: s64 = 0;
+    emitFields(ctx, declRecord(decl), "    ", *padIdx);
     builderAppend(ctx.B, "}\n");
 }
 
-emitFields :: (ctx: *EmitContext, fields: [] Field, indent: string) {
-    padIdx: s64 = 0;
-    for f: fields {
-        if f.Name.Count == 0 && (f.Type.Kind == .InlineStruct || f.Type.Kind == .InlineUnion) {
-            kw := ifx f.Type.Kind == .InlineUnion then "union" else "struct";
-            tag := ifx f.Type.Kind == .InlineStruct then " #c_layout" else "";
-            builderAppend(ctx.B, tprint("%using _anon%: %% {\n", indent, padIdx, kw, tag));
-            padIdx += 1;
-            emitFields(ctx, f.Type.Fields, tprint("%    ", indent));
-            builderAppend(ctx.B, tprint("%};\n", indent));
+// padIdx numbers the fields without a C name. An anonymous struct shares the names of its parent.
+emitFields :: (ctx: *EmitContext, rec: RecordType, indent: string, padIdx: *s64) {
+    for seamField: lowerFields(*ctx.Layouts, rec) {
+        f := seamField.Field;
+        t := f.Type;
+        if f.Name.Count == 0 && !f.IsBitField && t.Kind != .Array {
+            builderAppend(ctx.B, tprint("%using _anon%: ", indent, padIdx.*));
+            padIdx.* += 1;
+            if t.Kind == .Named {
+                emitType(ctx, t, indent);
+            } else {
+                builderAppend(ctx.B, ifx t.Kind == .InlineUnion then "union {\n" else "struct #c_layout {\n");
+                emitFields(ctx, inlineRecord(t), tprint("%    ", indent), padIdx);
+                builderAppend(ctx.B, tprint("%}", indent));
+            }
+            builderAppend(ctx.B, ";\n");
             continue;
         }
         fName := f.Name;
         if fName.Count == 0 {
-            fName = tprint("_pad%", padIdx);
-            padIdx += 1;
+            fName = tprint("_pad%", padIdx.*);
+            padIdx.* += 1;
         } else {
             fName = sanitizeIdent(fName);
         }
         builderAppend(ctx.B, tprint("%%: ", indent, fName));
-        emitType(ctx, f.Type, indent);
-        if f.BitWidth > 0 {
+        if f.IsBitField {
+            emitBitFieldType(ctx, t);
             builderAppend(ctx.B, tprint(" #bits %", f.BitWidth));
+        } else {
+            emitType(ctx, t, indent);
         }
         builderAppend(ctx.B, ";\n");
     }
 }
 
-emitTypedef :: (ctx: *EmitContext, decl: Decl) {
+// '#bits' is only for integers: a bool or enum bitfield has the integer type of the same size.
+emitBitFieldType :: (ctx: *EmitContext, t: *CType) {
+    resolved := resolveTypedefs(*ctx.Layouts, t);
+    size, unsigned, ok := cIntegerType(*ctx.Layouts, resolved);
+    if !ok || (resolved.Kind != .Bool && resolved.Kind != .Named && resolved.Kind != .InlineEnum) {
+        emitType(ctx, t, "");
+        return;
+    }
+    builderAppend(ctx.B, tprint("%%", ifx unsigned then "u" else "s", size * 8));
+}
+
+emitTypedef :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
+    problem := typedefProblem(*ctx.Layouts, decl);
+    // An alias of an opaque type is correct. The declaration of that type has the message.
+    if problem.Count > 0 && (decl.Type.Kind != .Named || decl.AlignAs > 0) {
+        builderAppend(ctx.B, "\n");
+        emitProblem(ctx, decl.CName, "is opaque in Seam", problem);
+        builderAppend(ctx.B, tprint("% :: struct {}\n", name));
+        return;
+    }
     builderAppend(ctx.B, tprint("\n% :: ", name));
     emitType(ctx, decl.Type, "");
     builderAppend(ctx.B, ";\n");
 }
 
-emitForeignProc :: (ctx: *EmitContext, decl: Decl) {
+// Reports a procedure that Seam cannot call.
+hasProcProblem :: (ctx: *EmitContext, decl: *Decl) -> bool {
+    problem := procProblem(*ctx.Layouts, cast([] Param) decl.Params, decl.Type);
+    if problem.Count == 0  return false;
+    emitProblem(ctx, decl.CName, "is not a procedure in Seam", problem);
+    return true;
+}
+
+emitForeignProc :: (ctx: *EmitContext, decl: *Decl) {
+    if hasProcProblem(ctx, decl)  return;
     name := sanitizeIdent(decl.Name);
     builderAppend(ctx.B, tprint("% :: (", name));
     emitParamList(ctx, cast([] Param) decl.Params, decl.Variadic);
@@ -195,13 +270,15 @@ emitForeignProc :: (ctx: *EmitContext, decl: Decl) {
 
 emitDynamicProcTable :: (ctx: *EmitContext) {
     builderAppend(ctx.B, "\nProcs :: struct {\n");
-    for decl: ctx.Unit.Decls {
+    for *decl: ctx.Unit.Decls {
         if decl.Skip || decl.Kind != .Proc  continue;
+        ctx.Decl = decl;
         name := sanitizeIdent(decl.Name);
         if decl.Variadic {
             builderAppend(ctx.B, tprint("    %: *void; // variadic C proc (%)\n", name, decl.CName));
             continue;
         }
+        if hasProcProblem(ctx, decl)  continue;
         builderAppend(ctx.B, tprint("    %: (", name));
         emitParamList(ctx, cast([] Param) decl.Params, false);
         builderAppendByte(ctx.B, #char ")");
@@ -227,11 +304,12 @@ emitParamList :: (ctx: *EmitContext, params: [] Param, variadic: bool) {
     }
 }
 
-emitLayoutAsserts :: (ctx: *EmitContext, decl: Decl) {
+emitLayoutAsserts :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
     builderAppend(ctx.B, tprint("#assert sizeOf(%) == %;\n", name, decl.Layout.Size));
+    builderAppend(ctx.B, tprint("#assert alignOf(%) == %;\n", name, decl.Layout.Align));
     for f: decl.Fields {
-        if f.BitWidth > 0 || !f.HasOffset || f.Name.Count == 0  continue;
+        if f.IsBitField || !f.HasOffset || f.Name.Count == 0  continue;
         fName := sanitizeIdent(f.Name);
         builderAppend(ctx.B, tprint("#assert offsetOf(%, %) == %;\n", name, fName, f.Offset));
     }
@@ -276,17 +354,26 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
         case .IntPtr;     builderAppend(ctx.B, ifx ptrBits == 64 then "s64" else "s32");
         case .UIntPtr;    builderAppend(ctx.B, ifx ptrBits == 64 then "u64" else "u32");
         case .Pointer;
-            builderAppendByte(ctx.B, #char "*");
+            // A Seam procedure type is already a pointer to the C function.
+            if resolveTypedefs(*ctx.Layouts, t.Elem).Kind != .Proc  builderAppendByte(ctx.B, #char "*");
             emitType(ctx, t.Elem, indent);
+        case .Unsupported; builderAppend(ctx.B, "void");
         case .Array;
-            if t.ArrayCount >= 0 {
-                builderAppend(ctx.B, tprint("[%] ", t.ArrayCount));
-                emitType(ctx, t.Elem, indent);
+            if t.ArrayCount == ARRAY_COUNT_UNKNOWN {
+                builderAppend(ctx.B, "void");
             } else {
-                builderAppendByte(ctx.B, #char "*");
+                // A flexible array member adds no bytes.
+                builderAppend(ctx.B, tprint("[%] ", ifx t.ArrayCount >= 0 then t.ArrayCount else 0));
                 emitType(ctx, t.Elem, indent);
             }
         case .Proc;
+            problem := procProblem(*ctx.Layouts, t.Params, t.ReturnType);
+            if problem.Count > 0 {
+                unitAddDiag(ctx.Unit, ctx.Decl.SourceFile, ctx.Decl.Line,
+                            tprint("'%' has a function pointer that is '*void' in Seam: %", ctx.Decl.CName, problem), false);
+                builderAppend(ctx.B, "*void");
+                return;
+            }
             builderAppend(ctx.B, "#type (");
             emitParamList(ctx, t.Params, t.Variadic);
             builderAppendByte(ctx.B, #char ")");
@@ -304,16 +391,13 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
                 if resolved != null  emitType(ctx, resolved, indent);
                 else                 builderAppend(ctx.B, sanitizeIdent(t.Name));
             }
-        case .InlineStruct;
-            builderAppend(ctx.B, "struct #c_layout {\n");
-            emitFields(ctx, t.Fields, tprint("%    ", indent));
-            builderAppend(ctx.B, tprint("%}", indent));
-        case .InlineUnion;
-            builderAppend(ctx.B, "union {\n");
-            emitFields(ctx, t.Fields, tprint("%    ", indent));
+        case .InlineStruct, .InlineUnion;
+            builderAppend(ctx.B, ifx t.Kind == .InlineUnion then "union {\n" else "struct #c_layout {\n");
+            padIdx: s64 = 0;
+            emitFields(ctx, inlineRecord(t), tprint("%    ", indent), *padIdx);
             builderAppend(ctx.B, tprint("%}", indent));
         case .InlineEnum;
-            builderAppend(ctx.B, "s32");
+            builderAppend(ctx.B, enumBacking(ctx.Unit.Target, t.EnumItems, t.Packed, false));
     }
 }
 

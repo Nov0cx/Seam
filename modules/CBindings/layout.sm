@@ -1,0 +1,526 @@
+// C struct layout of the target, and the check that the Seam declaration has the same layout
+// (zlib license, see LICENSE-ZLIB).
+
+LayoutState :: enum u8 {
+    Known;
+    Undeclared; // the headers do not declare the type
+    Failed;     // Reason says why
+}
+
+CLayout :: struct {
+    State:    LayoutState;
+    Size:     s64;
+    Align:    s64;
+    Required: s64;    // MSVC: the alignment that `#pragma pack` does not reduce
+    Reason:   string;
+}
+
+LayoutContext :: struct {
+    Unit:     *Unit;
+    Types:    *HMap.Map(string, s64);     // CName -> index in Unit.Decls of a struct, union, enum or typedef
+    Layouts:  *HMap.Map(string, CLayout); // known layouts of structs and unions
+    Problems: *HMap.Map(string, string);  // typeProblem of structs and unions
+}
+
+RecordType :: struct {
+    Fields:  [] Field;
+    IsUnion: bool;
+    Pack:    s64;
+    Packed:  bool;
+    AlignAs: s64;
+}
+
+// The bits of a field in its struct.
+Placement :: struct {
+    Pos: s64;
+    End: s64;
+}
+
+layoutInit :: (ctx: *LayoutContext, u: *Unit) {
+    a := unitAlloc(u);
+    ctx.Unit = u;
+    ctx.Types = HMap.create(string, s64, 128, a);
+    ctx.Layouts = HMap.create(string, CLayout, 128, a);
+    ctx.Problems = HMap.create(string, string, 128, a);
+}
+
+// A definition replaces a forward declaration.
+layoutAddType :: (ctx: *LayoutContext, decl: Decl, index: s64) {
+    if decl.CName.Count == 0  return;
+    if decl.Kind != .Struct && decl.Kind != .Union && decl.Kind != .Enum && decl.Kind != .Typedef  return;
+    old, exists := HMap.get(ctx.Types, decl.CName);
+    if exists && decl.Opaque && !ctx.Unit.Decls[old].Opaque  return;
+    _ = HMap.set(ctx.Types, decl.CName, index);
+}
+
+findTypeDecl :: (ctx: *LayoutContext, name: string) -> *Decl {
+    index, ok := HMap.get(ctx.Types, name);
+    if !ok  return null;
+    return *ctx.Unit.Decls[index];
+}
+
+// Follows typedefs to the type that is not a typedef name.
+resolveTypedefs :: (ctx: *LayoutContext, type: *CType) -> *CType {
+    t := type;
+    for _: 0..<64 {
+        if t.Kind != .Named  return t;
+        d := findTypeDecl(ctx, t.Name);
+        if d == null || d.Kind != .Typedef || d.Type == null  return t;
+        t = d.Type;
+    }
+    return t;
+}
+
+declRecord :: (d: *Decl) -> RecordType {
+    return .{ Fields = cast([] Field) d.Fields, IsUnion = d.Kind == .Union, Pack = d.Pack, Packed = d.Packed, AlignAs = d.AlignAs };
+}
+
+inlineRecord :: (t: *CType) -> RecordType {
+    return .{ Fields = t.Fields, IsUnion = t.Kind == .InlineUnion, Pack = t.Pack, Packed = t.Packed, AlignAs = t.AlignAs };
+}
+
+isUnsizedArray :: (t: *CType) -> bool {
+    return t.Kind == .Array && t.ArrayCount == ARRAY_UNSIZED;
+}
+
+// Size and signedness of the C type of an enum. On Windows it is `int`, also with values above S32_MAX.
+enumShape :: (target: Target, items: [] EnumItem, packed: bool) -> size: s64, unsigned: bool {
+    lo: s64 = 0;
+    hi: u64 = 0;
+    for items {
+        if it.Problem.Count > 0  continue;
+        if it.Value < 0 && !it.IsUnsigned {
+            if it.Value < lo  lo = it.Value;
+        } else if cast(u64) it.Value > hi {
+            hi = cast(u64) it.Value;
+        }
+    }
+    if !packed && target.OS == .Windows  return 4, false;
+    for size: s64.[1, 2, 4] {
+        if size < 4 && !packed  continue;
+        limit := cast(u64) 1 << (size * 8 - 1);
+        if lo == 0 && hi / 2 < limit                                   return size, true;
+        if lo < 0 && hi < limit && lo >= -(cast(s64) (limit - 1)) - 1  return size, false;
+    }
+    return 8, lo == 0;
+}
+
+// The Seam backing type of an enum.
+enumBacking :: (target: Target, items: [] EnumItem, packed: bool, isFlags: bool) -> string {
+    size, unsigned := enumShape(target, items, packed);
+    if isFlags {
+        unsigned = true;
+    } else if size == 4 {
+        // s32 is the default. u32 is for values that only an unsigned type holds.
+        hasNeg := false;
+        hasHigh := false;
+        for items {
+            if it.Problem.Count > 0  continue;
+            if it.Value < 0 && !it.IsUnsigned         hasNeg = true;
+            else if cast(u64) it.Value > 0x7FFF_FFFF  hasHigh = true;
+        }
+        unsigned = hasHigh && !hasNeg;
+    }
+    if size == {
+        case 1; return ifx unsigned then "u8" else "s8";
+        case 2; return ifx unsigned then "u16" else "s16";
+        case 4; return ifx unsigned then "u32" else "s32";
+    }
+    return ifx unsigned then "u64" else "s64";
+}
+
+seamIntSize :: (name: string) -> s64 {
+    if name == "s8" || name == "u8"    return 1;
+    if name == "s16" || name == "u16"  return 2;
+    if name == "s32" || name == "u32"  return 4;
+    return 8;
+}
+
+// Size and signedness of an integer, bool or enum type.
+cIntegerType :: (ctx: *LayoutContext, type: *CType) -> size: s64, unsigned: bool, ok: bool {
+    t := resolveTypedefs(ctx, type);
+    target := ctx.Unit.Target;
+    if t.Kind == {
+        case .Bool, .UChar, .UInt8;       return 1, true, true;
+        case .Char, .SChar, .Int8;        return 1, false, true;
+        case .Short, .Int16;              return 2, false, true;
+        case .UShort, .UInt16;            return 2, true, true;
+        case .Int, .Int32;                return 4, false, true;
+        case .UInt, .UInt32;              return 4, true, true;
+        case .Long;                       return target.LongSize, false, true;
+        case .ULong;                      return target.LongSize, true, true;
+        case .LongLong, .Int64;           return 8, false, true;
+        case .ULongLong, .UInt64;         return 8, true, true;
+        case .SSizeT, .PtrDiffT, .IntPtr; return target.PointerSize, false, true;
+        case .SizeT, .UIntPtr;            return target.PointerSize, true, true;
+        case .InlineEnum;
+            size, unsigned := enumShape(target, t.EnumItems, t.Packed);
+            return size, unsigned, true;
+        case .Named;
+            d := findTypeDecl(ctx, t.Name);
+            if d != null && d.Kind == .Enum {
+                size, unsigned := enumShape(target, cast([] EnumItem) d.EnumItems, d.Packed);
+                return size, unsigned, true;
+            }
+    }
+    return 0, false, false;
+}
+
+knownLayout :: (size: s64, align: s64) -> CLayout {
+    return .{ Size = size, Align = align, Required = 1 };
+}
+
+failedLayout :: (reason: string) -> CLayout {
+    return .{ State = .Failed, Reason = reason };
+}
+
+cLayoutOf :: (ctx: *LayoutContext, t: *CType) -> CLayout {
+    if t.Kind == {
+        case .Float;       return knownLayout(4, 4);
+        case .Double;      return knownLayout(8, 8);
+        case .LongDouble;
+            longDouble: s64 = ifx ctx.Unit.Target.OS == .Windows then 8 else 16;
+            return knownLayout(longDouble, longDouble);
+        case .Pointer;     return knownLayout(ctx.Unit.Target.PointerSize, ctx.Unit.Target.PointerSize);
+        case .Unsupported; return failedLayout(t.Name);
+        case .Array;
+            if t.ArrayCount == ARRAY_COUNT_UNKNOWN  return failedLayout(tprint("the size of an array is not known: %", t.Name));
+            if t.ArrayCount == ARRAY_UNSIZED        return failedLayout("an array has no size");
+            l := cLayoutOf(ctx, t.Elem);
+            l.Size *= t.ArrayCount;
+            return l;
+        case .InlineStruct, .InlineUnion;
+            return recordLayout(ctx, inlineRecord(t));
+        case .Named;
+            d := findTypeDecl(ctx, t.Name);
+            if d == null  return .{ State = .Undeclared, Reason = tprint("the type '%' is not declared", t.Name) };
+            if d.Kind == .Typedef {
+                l := cLayoutOf(ctx, d.Type);
+                if d.AlignAs > 0 {
+                    l.Align = d.AlignAs;
+                    l.Required = d.AlignAs;
+                }
+                return l;
+            }
+            if d.Kind != .Enum {
+                memo, ok := HMap.get(ctx.Layouts, t.Name);
+                if ok  return memo;
+                if d.Problem.Count > 0  return failedLayout(d.Problem);
+                // A definition that the user marks as opaque keeps its fields.
+                if d.Opaque && d.Fields.Count == 0  return failedLayout(tprint("the type '%' is incomplete", t.Name));
+                l := recordLayout(ctx, declRecord(d));
+                if l.State == .Known  _ = HMap.set(ctx.Layouts, t.Name, l);
+                return l;
+            }
+    }
+    size, _, ok := cIntegerType(ctx, t);
+    if ok  return knownLayout(size, size);
+    return failedLayout("a type has no size");
+}
+
+alignTo :: (value: s64, align: s64) -> s64 {
+    return (value + align - 1) / align * align;
+}
+
+// value, but not more than limit. The limit 0 is no limit.
+limitTo :: (value: s64, limit: s64) -> s64 {
+    return ifx limit > 0 && limit < value then limit else value;
+}
+
+recordLayout :: (ctx: *LayoutContext, rec: RecordType, placements: *[..] Placement = null) -> CLayout {
+    isMS := ctx.Unit.Target.OS == .Windows;
+    end:      s64 = 0; // System V: the end of the data in bits
+    size:     s64 = 0; // the size without the tail padding
+    align:    s64 = 1;
+    required: s64 = 1;
+    unitSize: s64 = 0;    // MSVC: the open bitfield unit in bytes, 0 = none
+    unitUsed: s64 = 0;    // MSVC: the used bits of the open unit
+    bitRequired: s64 = 1; // MSVC: required of the bitfields. A struct that contains this one ignores it
+
+    for f: rec.Fields {
+        // A flexible array member has size 0 and the alignment of its element.
+        isFlexible := isUnsizedArray(f.Type);
+        l := cLayoutOf(ctx, ifx isFlexible then f.Type.Elem else f.Type);
+        if l.State != .Known  return l;
+        if isFlexible  l.Size = 0;
+
+        packed := rec.Packed || f.Packed;
+        a := ifx packed then 1 else l.Align;
+        place: Placement;
+        if isMS {
+            req := ifx f.AlignAs > l.Required then f.AlignAs else l.Required;
+            a = limitTo(a, rec.Pack);
+            if req > a  a = req;
+            if !f.IsBitField {
+                if req > required  required = req;
+                unitSize = 0;
+                if a > align  align = a;
+                off := ifx rec.IsUnion then 0 else alignTo(size, a);
+                if off + l.Size > size  size = off + l.Size;
+                place = .{ Pos = off * 8, End = (off + l.Size) * 8 };
+            } else if rec.IsUnion {
+                if (f.BitWidth > 0 || unitSize > 0) && l.Size > size  size = l.Size;
+                unitSize = ifx f.BitWidth > 0 then l.Size else 0;
+                place.End = f.BitWidth;
+            } else if f.BitWidth == 0 {
+                // It has an effect only after a bitfield.
+                if unitSize > 0 {
+                    if req > bitRequired  bitRequired = req;
+                    size = alignTo(size, a);
+                    if a > align  align = a;
+                }
+                unitSize = 0;
+                place = .{ Pos = size * 8, End = size * 8 };
+            } else {
+                // Only the bitfield that opens a unit has an effect on the alignment.
+                if unitSize != l.Size || unitUsed + f.BitWidth > l.Size * 8 {
+                    if req > bitRequired  bitRequired = req;
+                    size = alignTo(size, a) + l.Size;
+                    if a > align  align = a;
+                    unitSize = l.Size;
+                    unitUsed = 0;
+                }
+                place.Pos = (size - unitSize) * 8 + unitUsed;
+                place.End = place.Pos + f.BitWidth;
+                unitUsed += f.BitWidth;
+            }
+        } else {
+            // `#pragma pack` replaces the 'packed' attribute of a bitfield.
+            if f.IsBitField && rec.Pack > 0  a = l.Align;
+            if f.AlignAs > a  a = f.AlignAs;
+            a = limitTo(a, rec.Pack);
+            pos := ifx rec.IsUnion then 0 else end;
+            if !f.IsBitField {
+                pos = alignTo(pos, a * 8);
+                place = .{ Pos = pos, End = pos + l.Size * 8 };
+            } else {
+                if f.BitWidth == 0 {
+                    pos = alignTo(pos, (ifx f.AlignAs > l.Align then f.AlignAs else l.Align) * 8);
+                } else if f.AlignAs > 0 && (rec.Pack == 0 || f.AlignAs <= rec.Pack) {
+                    pos = alignTo(pos, f.AlignAs * 8);
+                } else if !packed && rec.Pack == 0 && pos % (a * 8) + f.BitWidth > l.Size * 8 {
+                    pos = alignTo(pos, a * 8);
+                }
+                place = .{ Pos = pos, End = pos + f.BitWidth };
+            }
+            // An unnamed bitfield does not change the alignment of the struct.
+            if a > align && (!f.IsBitField || f.CName.Count > 0)  align = a;
+            if place.End > end  end = place.End;
+            size = (end + 7) / 8;
+        }
+        if placements != null  arrayAdd(placements, place);
+    }
+
+    if rec.AlignAs > align     align = rec.AlignAs;
+    if rec.AlignAs > required  required = rec.AlignAs;
+    if !isMS  return .{ Size = alignTo(size, align), Align = align, Required = 1 };
+
+    rounding := limitTo(align, rec.Pack);
+    if required > rounding     rounding = required;
+    if bitRequired > rounding  rounding = bitRequired;
+    size = alignTo(size, rounding);
+    // An empty struct has 4 bytes.
+    if size == 0  size = ifx required >= 4 then align else 4;
+    // A type with an alignment attribute keeps its full alignment.
+    return .{ Size = size, Align = align, Required = ifx rec.AlignAs > 0 then align else required };
+}
+
+// A field of the Seam declaration. Source is the index of the C field, or -1 for padding.
+SeamField :: struct {
+    Field:  Field;
+    Source: s64;
+}
+
+// The fields of the Seam struct. Explicit padding replaces `unsigned : 0` and the unnamed bitfields that
+// Seam does not place as C does. A bitfield of a union goes into its own anonymous struct.
+lowerFields :: (ctx: *LayoutContext, rec: RecordType) -> [] SeamField {
+    a := unitAlloc(ctx.Unit);
+    out: [..] SeamField;
+    out.Allocator = a;
+    places: [..] Placement;
+    places.Allocator = a;
+    c := recordLayout(ctx, rec, *places);
+
+    if c.State != .Known || rec.IsUnion {
+        for f: rec.Fields {
+            if !f.IsBitField || !rec.IsUnion {
+                arrayAdd(*out, SeamField.{ Field = f, Source = itIndex });
+            } else if f.CName.Count > 0 {
+                wrap := newCType(ctx.Unit, .InlineStruct);
+                wrap.Fields = newArray(1, Field, a);
+                wrap.Fields[0] = f;
+                wrap.Fields[0].Packed = false;
+                wrap.Fields[0].AlignAs = 0;
+                arrayAdd(*out, SeamField.{ Field = .{ Type = wrap, Offset = -1 }, Source = itIndex });
+            }
+        }
+        return cast([] SeamField) out;
+    }
+
+    isMS := ctx.Unit.Target.OS == .Windows;
+    unit: *CType;     // MSVC: the type of the open bitfield unit
+    end: s64 = 0;     // the end of the previous field in bits
+    unitEnd: s64 = 0; // the end of the open unit in bits
+    for f: rec.Fields {
+        place := places[itIndex];
+        if !f.IsBitField {
+            arrayAdd(*out, SeamField.{ Field = f, Source = itIndex });
+            unit = null;
+            end = place.End;
+            continue;
+        }
+        l := cLayoutOf(ctx, f.Type);
+        if isMS {
+            if f.BitWidth > 0 {
+                if unit == null || place.Pos >= unitEnd  unitEnd = place.Pos + l.Size * 8;
+                unit = f.Type;
+                arrayAdd(*out, SeamField.{ Field = f, Source = itIndex });
+            } else if unit != null {
+                if unitEnd > end {
+                    arrayAdd(*out, SeamField.{ Field = bitPadding(unit, unitEnd - end), Source = -1 });
+                }
+                if place.End > unitEnd {
+                    bytes := newCType(ctx.Unit, .Array);
+                    bytes.Elem = newCType(ctx.Unit, .UInt8);
+                    bytes.ArrayCount = (place.End - unitEnd) / 8;
+                    arrayAdd(*out, SeamField.{ Field = .{ Type = bytes, Offset = -1 }, Source = -1 });
+                }
+                unit = null;
+            }
+        } else if f.CName.Count > 0 || (f.BitWidth > 0 && l.Align <= c.Align) {
+            arrayAdd(*out, SeamField.{ Field = f, Source = itIndex });
+        } else if l.Align <= c.Align {
+            if place.End > end  arrayAdd(*out, SeamField.{ Field = bitPadding(f.Type, place.End - end), Source = -1 });
+        } else {
+            byteType := newCType(ctx.Unit, .UInt8);
+            for end < place.End {
+                bits := 8 - end % 8;
+                if bits > place.End - end  bits = place.End - end;
+                arrayAdd(*out, SeamField.{ Field = bitPadding(byteType, bits), Source = -1 });
+                end += bits;
+            }
+        }
+        end = place.End;
+    }
+    return cast([] SeamField) out;
+}
+
+bitPadding :: (type: *CType, bits: s64) -> Field {
+    return .{ Type = type, IsBitField = true, BitWidth = bits, Offset = -1 };
+}
+
+// The reason why a Seam declaration cannot hold a value of type t with the C layout, or "".
+typeProblem :: (ctx: *LayoutContext, t: *CType) -> string {
+    if t.Kind == {
+        case .Unsupported; return t.Name;
+        case .LongDouble;
+            if ctx.Unit.Target.OS != .Windows  return "Seam has no type for the 16-byte 'long double' of the target";
+        case .Array;
+            if t.ArrayCount < 0  return cLayoutOf(ctx, t).Reason;
+            return typeProblem(ctx, t.Elem);
+        case .InlineStruct, .InlineUnion;
+            return recordProblem(ctx, inlineRecord(t));
+        case .Named;
+            d := findTypeDecl(ctx, t.Name);
+            if d == null  return "";
+            if d.Kind == .Enum     return enumProblem(ctx, d);
+            if d.Kind == .Typedef  return typedefProblem(ctx, d);
+            memo, ok := HMap.get(ctx.Problems, t.Name);
+            if ok  return memo;
+            _ = HMap.set(ctx.Problems, t.Name, "a type contains itself");
+            problem := recordDeclProblem(ctx, d);
+            if problem.Count > 0  problem = aprint(unitAlloc(ctx.Unit), "the type '%' is opaque in Seam", t.Name);
+            _ = HMap.set(ctx.Problems, t.Name, problem);
+            return problem;
+    }
+    return "";
+}
+
+enumProblem :: (ctx: *LayoutContext, d: *Decl) -> string {
+    if d.EnumBacking.Count == 0  return "";
+    size, _ := enumShape(ctx.Unit.Target, cast([] EnumItem) d.EnumItems, d.Packed);
+    if seamIntSize(d.EnumBacking) == size  return "";
+    return tprint("the enum '%' has the backing type %, but % bytes in C", d.CName, d.EnumBacking, size);
+}
+
+typedefProblem :: (ctx: *LayoutContext, d: *Decl) -> string {
+    if d.AlignAs > 0 && d.AlignAs != cLayoutOf(ctx, d.Type).Align {
+        return tprint("the type '%' has an alignment attribute, and Seam has no alignment directive", d.CName);
+    }
+    return typeProblem(ctx, d.Type);
+}
+
+recordDeclProblem :: (ctx: *LayoutContext, d: *Decl) -> string {
+    if d.Problem.Count > 0  return d.Problem;
+    if d.Opaque             return "the type is opaque";
+    if d.Fields.Count == 0  return "the type is empty";
+    return recordProblem(ctx, declRecord(d));
+}
+
+recordProblem :: (ctx: *LayoutContext, rec: RecordType) -> string {
+    a := unitAlloc(ctx.Unit);
+    cause := "bitfields";
+    changesLayout := false;
+    for f: rec.Fields {
+        problem := typeProblem(ctx, ifx isUnsizedArray(f.Type) then f.Type.Elem else f.Type);
+        if problem.Count > 0 {
+            if f.CName.Count > 0  return aprint(a, "field '%': %", f.CName, problem);
+            return aprint(a, "a member without a name: %", problem);
+        }
+        if f.IsBitField && f.CName.Count == 0 {
+            changesLayout = true;
+            cause = "an unnamed bitfield";
+        }
+    }
+    for f: rec.Fields {
+        if f.Packed || f.AlignAs > 0 {
+            changesLayout = true;
+            cause = tprint("the attributes of field '%'", f.CName);
+        }
+    }
+    if rec.AlignAs > 0      { changesLayout = true; cause = "an alignment attribute"; }
+    else if rec.Packed      { changesLayout = true; cause = "a 'packed' attribute"; }
+    else if rec.Pack > 0    { changesLayout = true; cause = tprint("'#pragma pack(%)'", rec.Pack); }
+
+    cPlaces: [..] Placement;
+    cPlaces.Allocator = a;
+    c := recordLayout(ctx, rec, *cPlaces);
+    // The size of a type from another module is not known. It matters only when C changes the default layout.
+    if c.State == .Undeclared && !changesLayout  return "";
+    if c.State != .Known                         return cloneString(c.Reason, a);
+
+    lowered := lowerFields(ctx, rec);
+    fields := newArray(lowered.Count, Field, a);
+    for lowered {
+        fields[itIndex] = it.Field;
+        fields[itIndex].Packed = false;
+        fields[itIndex].AlignAs = 0;
+        // In Seam each bitfield has a name.
+        if it.Field.IsBitField  fields[itIndex].CName = "_";
+    }
+    sPlaces: [..] Placement;
+    sPlaces.Allocator = a;
+    s := recordLayout(ctx, .{ Fields = fields, IsUnion = rec.IsUnion }, *sPlaces);
+
+    same := s.Size == c.Size && s.Align == c.Align;
+    for lowered {
+        if it.Source < 0 || sPlaces[itIndex].Pos == cPlaces[it.Source].Pos  continue;
+        if rec.Fields[it.Source].CName.Count > 0 || !it.Field.IsBitField  same = false;
+    }
+    if same  return "";
+    return aprint(a, "Seam cannot express the C layout with % (size % and alignment % in C, size % and alignment % in Seam)",
+                  cause, c.Size, c.Align, s.Size, s.Align);
+}
+
+// The reason why a Seam procedure type cannot have these parameters and this result, or "".
+procProblem :: (ctx: *LayoutContext, params: [] Param, result: *CType) -> string {
+    for p: params {
+        problem := typeProblem(ctx, p.Type);
+        if problem.Count > 0  return tprint("parameter %: %", itIndex + 1, problem);
+    }
+    if result != null {
+        problem := typeProblem(ctx, result);
+        if problem.Count > 0  return tprint("result: %", problem);
+    }
+    return "";
+}

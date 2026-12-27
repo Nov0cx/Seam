@@ -373,25 +373,112 @@ parseCIntLiteral :: (text: string) -> val: s64, isUnsigned: bool, ok: bool {
         else if c >= #char "A" && c <= #char "F"  d = cast(u64) (c - #char "A" + 10);
         else  return 0, false, false;
         if d >= base  return 0, false, false;
+        if acc > (0xFFFF_FFFF_FFFF_FFFF - d) / base  return 0, false, false;
         acc = acc * base + d;
     }
     return cast(s64) acc, isUnsigned, true;
 }
 
-parseCCharLiteral :: (text: string) -> val: s64, ok: bool {
-    // Find first quote.
-    q := Str.indexOf(text, #char "'");
-    if q < 0 || q + 2 >= text.Count  return 0, false;
-    c := text[q + 1];
-    if c == #char "\\" && q + 2 < text.Count {
-        esc := text[q + 2];
-        if esc == #char "n"   return 10, true;
-        if esc == #char "r"   return 13, true;
-        if esc == #char "t"   return 9, true;
-        if esc == #char "0"   return 0, true;
-        if esc == #char "\\"  return 92, true;
-        if esc == #char "'"   return 39, true;
-        return cast(s64) esc, true;
+// Decodes the content of a C string or character literal (without the quotes) to bytes.
+// ok is false for a malformed escape, a universal character name or a value above 255.
+decodeCEscapes :: (text: string, allocator: Allocator) -> string, bool {
+    b: StringBuilder;
+    builderInit(*b, text.Count, allocator);
+    i: s64 = 0;
+    for i < text.Count {
+        c := text[i];
+        i += 1;
+        if c != #char "\\" {
+            builderAppendByte(*b, c);
+            continue;
+        }
+        if i >= text.Count  return "", false;
+        esc := text[i];
+        i += 1;
+        if esc >= #char "0" && esc <= #char "7" {
+            v := cast(s64) (esc - #char "0");
+            for _: 0..<2 {
+                if i >= text.Count || text[i] < #char "0" || text[i] > #char "7"  break;
+                v = v * 8 + cast(s64) (text[i] - #char "0");
+                i += 1;
+            }
+            if v > 255  return "", false;
+            builderAppendByte(*b, cast(u8) v);
+        } else if esc == #char "x" {
+            v: s64 = 0;
+            start := i;
+            for i < text.Count {
+                d := hexDigitValue(text[i]);
+                if d < 0  break;
+                v = v * 16 + d;
+                if v > 255  return "", false;
+                i += 1;
+            }
+            if i == start  return "", false;
+            builderAppendByte(*b, cast(u8) v);
+        } else if esc == {
+            case #char "n"; builderAppendByte(*b, 10);
+            case #char "r"; builderAppendByte(*b, 13);
+            case #char "t"; builderAppendByte(*b, 9);
+            case #char "a"; builderAppendByte(*b, 7);
+            case #char "b"; builderAppendByte(*b, 8);
+            case #char "v"; builderAppendByte(*b, 11);
+            case #char "f"; builderAppendByte(*b, 12);
+            case #char "e"; builderAppendByte(*b, 27);
+            case #char "\\", #char "'", #char "\"", #char "?"; builderAppendByte(*b, esc);
+            case; return "", false;
+        }
     }
-    return cast(s64) c, true;
+    return builderStringView(*b), true;
+}
+
+hexDigitValue :: (c: u8) -> s64 {
+    if c >= #char "0" && c <= #char "9"  return cast(s64) (c - #char "0");
+    if c >= #char "a" && c <= #char "f"  return cast(s64) (c - #char "a") + 10;
+    if c >= #char "A" && c <= #char "F"  return cast(s64) (c - #char "A") + 10;
+    return -1;
+}
+
+// Decodes adjacent C string literals into one string. ok is false when a literal is wide or malformed.
+decodeCStrings :: (toks: [] Token, allocator: Allocator) -> string, bool {
+    b: StringBuilder;
+    builderInit(*b, 32, allocator);
+    for toks {
+        text := it.Text;
+        if Str.startsWith(text, "u8")  text = text[2..<text.Count];
+        if text.Count < 2 || text[0] != #char "\"" || text[text.Count - 1] != #char "\""  return "", false;
+        part, ok := decodeCEscapes(text[1..<text.Count - 1], allocator);
+        if !ok  return "", false;
+        builderAppend(*b, part);
+    }
+    return builderStringView(*b), true;
+}
+
+// Writes s as a Seam string literal.
+quoteSeamString :: (s: string, allocator: Allocator) -> string {
+    HEX :: "0123456789ABCDEF";
+    b: StringBuilder;
+    builderInit(*b, s.Count + 2, allocator);
+    builderAppendByte(*b, #char "\"");
+    for i: 0..<s.Count {
+        c := s[i];
+        if c == {
+            case #char "\"", #char "\\";
+                builderAppendByte(*b, #char "\\");
+                builderAppendByte(*b, c);
+            case 10; builderAppend(*b, "\\n");
+            case 13; builderAppend(*b, "\\r");
+            case 9;  builderAppend(*b, "\\t");
+            case;
+                if c < 32 || c == 127 {
+                    builderAppend(*b, "\\x");
+                    builderAppendByte(*b, HEX[c >> 4]);
+                    builderAppendByte(*b, HEX[c & 15]);
+                } else {
+                    builderAppendByte(*b, c);
+                }
+        }
+    }
+    builderAppendByte(*b, #char "\"");
+    return builderStringView(*b);
 }

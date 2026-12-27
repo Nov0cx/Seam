@@ -1,0 +1,124 @@
+// CBindings layouts: the generated file has a '#assert' for the size, alignment and offsets that clang gives
+// for the header, and a workspace compiles it. Seam has no '#pragma pack', so a packed struct is opaque with a message.
+#import "Core";
+#import "Compiler";
+Str  :: #import "Strings";
+OSFS :: #import "FileSystem"(impl = "OS");
+CB   :: #import "CBindings";
+
+HEADER :: #string END
+#include <stdint.h>
+
+typedef int (*handler)(int code, void *user);
+typedef int plain(int code);
+
+typedef struct matrix { int m[2][3]; float row[4], *rows[2]; } matrix;
+
+typedef struct callbacks {
+    void    (*table[3])(int);
+    int     (*grid)[4];
+    int     (*(*nested)(void))(int);
+    plain    *one;
+    handler   named[2];
+    uint8_t   last;
+} callbacks;
+
+typedef struct message { uint32_t count; uint8_t kind; uint16_t payload[]; } message;
+typedef struct aligned_tail { uint8_t count; double values[]; } aligned_tail;
+
+typedef struct zero_width {
+    uint32_t a : 3;
+    uint32_t   : 0;
+    uint32_t b : 5;
+    uint8_t  c;
+    uint32_t d : 9, : 4, e : 2;
+} zero_width;
+
+typedef enum shade { SHADE_DARK, SHADE_LIGHT } shade;
+typedef struct small_bits { _Bool on : 1; shade tone : 2; uint32_t rest; } small_bits;
+
+typedef struct nested_members {
+    uint8_t tag;
+    union {
+        struct { uint16_t low, high; };
+        struct { uint32_t x; union { uint8_t y; double z; }; };
+    };
+} nested_members;
+
+#pragma pack(push, 8)
+typedef struct same_with_pack { uint8_t tag; uint64_t value; } same_with_pack;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct packed_bytes { uint8_t r, g, b; } packed_bytes;
+typedef struct packed { uint8_t tag; uint32_t value; } packed;
+#pragma pack(pop)
+
+typedef struct holds_packed { int id; packed value; } holds_packed;
+typedef struct points_to_packed { packed *value; int id; } points_to_packed;
+typedef struct __attribute__((aligned(16))) aligned_struct { float v[4]; } aligned_struct;
+
+void takesPacked(packed value);
+void takesMatrix(float m[4][3]);
+END;
+
+#run build();
+
+build :: () #compile_time {
+    setBuildOptionsDc(.{ DoOutput = false });
+    dir := getBuildOptions().OutputPath;
+    if dir.Count == 0  dir = compilerWorkingDirectory();
+    dir = tprint("%/cb_layout", Str.replaceAll(dir, "\\", "/", TEMP));
+    _ = OSFS.makeDirectory(dir);
+    header := tprint("%/layout.h", dir);
+    err := OSFS.writeEntireFile(header, cast([] u8) HEADER);
+    assert(err == .None, "failed to write layout.h");
+
+    opts := CB.ParseOptions.{};
+    u := CB.parseFile(OSFS, header, opts);
+    defer CB.freeUnit(*u);
+    CB.filterHeaders(*u, .["layout.h"]);
+    print("verified: %\n", CB.verifyLayouts(*u, header, opts, dir));
+    code := CB.emit(*u, .{ SystemLibrary = "libc" }, TEMP);
+
+    lines := Str.splitLines(code);
+    for true {
+        line, more := Str.lineNext(*lines);
+        if !more  break;
+        if Str.startsWith(line, "// CBindings:")  print("%\n", line);
+    }
+    for text: string.["m: [2] [3] s32;", "table: [3] #type (p0: s32) #c_call;", "grid: *[4] s32;", "one: plain;",
+                      "payload: [0] u16;", "(m: *[3] f32)", "#assert alignOf(message) == 4;"] {
+        if !Str.contains(code, text)  print("missing: %\n", text);
+    }
+
+    w := compilerCreateWorkspace("cb_layout");
+    wOpts := getBuildOptions(w);
+    wOpts.OutputType = .NoOutput;
+    setBuildOptions(wOpts, w);
+    compilerBeginIntercept(w);
+    addBuildString(tprint("#import \"Core\";\n%\nmain :: () {}\n", code), w);
+    failed := false;
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null  break;
+        if msg.Kind == .Complete {
+            failed = (cast(*MessageComplete) msg).Failed;
+            break;
+        }
+    }
+    compilerEndIntercept(w);
+    print("failed: %\n", failed);
+
+    _ = OSFS.remove(header);
+    _ = OSFS.remove(dir);
+}
+
+/* expected
+verified: true
+// CBindings: 'packed' is opaque in Seam: Seam cannot express the C layout with '#pragma pack(1)' (size 5 and alignment 1 in C, size 8 and alignment 4 in Seam)
+// CBindings: 'holds_packed' is opaque in Seam: field 'value': the type 'packed' is opaque in Seam
+// CBindings: 'aligned_struct' is opaque in Seam: Seam cannot express the C layout with an alignment attribute (size 16 and alignment 16 in C, size 16 and alignment 4 in Seam)
+// CBindings: 'takesPacked' is not a procedure in Seam: parameter 1: the type 'packed' is opaque in Seam
+failed: false
+*/

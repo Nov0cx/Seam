@@ -1720,7 +1720,9 @@ printf    :: (fmt: *u8, args: ..) -> s32 #foreign LIBC #c_variadic;
 });
 ```
 
-A pure Seam C11 preprocessor and parser is the default so `#insert #run` needs no external tool and stays cacheable. In `Build.sm`, `generateBindings` can set `PreprocessWithClang = true` for headers that pull in large OS SDK headers, and can run the target C compiler as a layout oracle (`VerifyLayouts = true`) to emit exact `#assert sizeOf(...)` and `#assert offsetOf(...)` checks. Multi-platform libraries emit one file per target OS and one dispatcher file that loads them with `#if OS`.
+A pure Seam C11 preprocessor and parser is the default so `#insert #run` needs no external tool and stays cacheable. In `Build.sm`, `generateBindings` can set `PreprocessWithClang = true` for headers that pull in large OS SDK headers, and can run the target C compiler as a layout oracle (`VerifyLayouts = true`) to emit exact `#assert sizeOf(...)`, `#assert alignOf(...)` and `#assert offsetOf(...)` checks. Multi-platform libraries emit one file per target OS and one dispatcher file that loads them with `#if OS`.
+
+A declaration in the output always has the layout and the value of C. `CBindings` computes the C layout of the target (`#pragma pack`, alignment attributes, bitfields) and compares it with the layout of the Seam struct. When they are different, the type is an opaque `struct {}`, and so is each type that contains it by value. A procedure that has such a type by value is not in the output. A macro or an enum member whose value is not an integer, a floating-point literal or a string literal is also not in the output. Each case gives a message, also as a comment in the output. A flexible array member is `[0] T`.
 
 **C and interfaces**
 

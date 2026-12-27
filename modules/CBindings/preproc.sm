@@ -23,6 +23,11 @@ CondFrame :: struct {
     BranchTaken:  bool;
 }
 
+PackEntry :: struct {
+    Label: string;
+    Pack:  s64;
+}
+
 Preprocessor :: struct {
     Unit:         *Unit;
     Opts:         ParseOptions;
@@ -31,7 +36,7 @@ Preprocessor :: struct {
     PragmaOnce:   *HMap.Map(string, bool);
     Output:       [..] Token;
     MacroConsts:  [..] MacroConst;
-    PackStack:    [..] s64;
+    PackStack:    [..] PackEntry;
     CurrentPack:  s64;
     IncludeDepth: s64;
 }
@@ -131,7 +136,11 @@ END, true;
         return #string END
 typedef unsigned long long size_t;
 typedef long long ptrdiff_t;
+#ifdef _WIN32
 typedef unsigned short wchar_t;
+#else
+typedef int wchar_t;
+#endif
 #define NULL ((void*)0)
 END, true;
     }
@@ -160,6 +169,18 @@ END, true;
 #define INT_MIN (-2147483647 - 1)
 #define INT_MAX 2147483647
 #define UINT_MAX 4294967295U
+#ifdef _WIN32
+#define LONG_MIN (-2147483647L - 1)
+#define LONG_MAX 2147483647L
+#define ULONG_MAX 4294967295UL
+#else
+#define LONG_MIN (-9223372036854775807L - 1)
+#define LONG_MAX 9223372036854775807L
+#define ULONG_MAX 18446744073709551615UL
+#endif
+#define LLONG_MIN (-9223372036854775807LL - 1)
+#define LLONG_MAX 9223372036854775807LL
+#define ULLONG_MAX 18446744073709551615ULL
 END, true;
     }
     if name == "sys/types.h" {
@@ -213,10 +234,18 @@ preprocProcess :: (pp: *Preprocessor, source: string, file: string) {
 
         // Expand macros on this line and emit to Output.
         expanded := expandTokens(pp, lineToks, .[]);
-        for tok: expanded {
-            t := tok;
+        k: s64 = 0;
+        for k < expanded.Count {
+            end := pragmaOperatorEnd(cast([] Token) expanded, k);
+            if end > k {
+                handlePragmaOperator(pp, expanded[k..<end], file);
+                k = end;
+                continue;
+            }
+            t := expanded[k];
             t.File = file;
             arrayAdd(*pp.Output, t);
+            k += 1;
         }
     }
 }
@@ -263,7 +292,7 @@ handleDirective :: (pp: *Preprocessor, line: [] Token, file: string, conds: *[..
     }
     if dir == "if" {
         cond := false;
-        if active  cond = evalPreprocExpr(pp, rest) != 0;
+        if active  cond = evalPreprocExpr(pp, rest);
         arrayAdd(conds, CondFrame.{
             ParentActive = active,
             BranchActive = cond,
@@ -277,7 +306,7 @@ handleDirective :: (pp: *Preprocessor, line: [] Token, file: string, conds: *[..
         if !top.ParentActive || top.BranchTaken {
             top.BranchActive = false;
         } else {
-            cond := evalPreprocExpr(pp, rest) != 0;
+            cond := evalPreprocExpr(pp, rest);
             top.BranchActive = cond;
             if cond  top.BranchTaken = true;
         }
@@ -361,38 +390,83 @@ handleDefine :: (pp: *Preprocessor, rest: [] Token, file: string, line: s64) {
     }
 }
 
+// The index after `__pragma(...)` or `_Pragma("...")` at start, or start when there is none.
+pragmaOperatorEnd :: (toks: [] Token, start: s64) -> s64 {
+    if toks[start].Kind != .Ident || start + 1 >= toks.Count || toks[start + 1].Kind != .LParen  return start;
+    if toks[start].Text != "__pragma" && toks[start].Text != "_Pragma"  return start;
+    depth: s64 = 0;
+    for i: start + 1..<toks.Count {
+        if toks[i].Kind == .LParen  depth += 1;
+        if toks[i].Kind == .RParen  depth -= 1;
+        if depth == 0  return i + 1;
+    }
+    return start;
+}
+
+handlePragmaOperator :: (pp: *Preprocessor, toks: [] Token, file: string) {
+    body := toks[2..<toks.Count - 1];
+    if toks[0].Text == "_Pragma" {
+        text, ok := decodeCStrings(body, pp.Alloc);
+        if !ok  return;
+        lexed: [] Token = lexC(text, file, pp.Alloc);
+        body = lexed;
+    }
+    handlePragma(pp, body, file, toks[0].Line);
+}
+
 handlePragma :: (pp: *Preprocessor, rest: [] Token, file: string, line: s64) {
     if rest.Count == 0 || rest[0].Kind != .Ident  return;
     if rest[0].Text == "once" {
         _ = HMap.set(pp.PragmaOnce, file, true);
         return;
     }
-    if rest[0].Text == "pack" && rest.Count >= 3 && rest[1].Kind == .LParen {
-        // #pragma pack(push, N) | pack(push) | pack(pop) | pack(N) | pack()
-        p := rest[2];
-        if p.Kind == .RParen {
-            pp.CurrentPack = 0;
-        } else if p.Kind == .IntLit {
-            v, _, ok := parseCIntLiteral(p.Text);
-            if ok  pp.CurrentPack = v;
-        } else if p.Kind == .Ident && p.Text == "push" {
-            arrayAdd(*pp.PackStack, pp.CurrentPack);
-            if rest.Count >= 5 && rest[3].Kind == .Comma && rest[4].Kind == .IntLit {
-                v, _, ok := parseCIntLiteral(rest[4].Text);
-                if ok  pp.CurrentPack = v;
-            }
-        } else if p.Kind == .Ident && p.Text == "pop" {
-            if pp.PackStack.Count > 0 {
-                pp.CurrentPack = pp.PackStack[pp.PackStack.Count - 1];
-                pp.PackStack.Count -= 1;
-            } else {
-                pp.CurrentPack = 0;
-            }
+    if rest[0].Text != "pack" || rest.Count < 3 || rest[1].Kind != .LParen  return;
+
+    // pack(push[, id][, N]) | pack(pop[, id][, N]) | pack(N) | pack()
+    isPush := false;
+    isPop := false;
+    pack: s64 = -1;
+    label := "";
+    args := expandTokens(pp, rest[2..<rest.Count], .[]);
+    for tok: args {
+        if tok.Kind == .RParen {
+            if itIndex == 0  pack = 0;
+            break;
         }
-        arrayAdd(*pp.Output, Token.{
-            Kind = .PragmaPack, File = file, Line = line, PackValue = pp.CurrentPack,
-        });
+        if tok.Kind == .Comma  continue;
+        if tok.Kind == .IntLit {
+            v, _, ok := parseCIntLiteral(tok.Text);
+            if ok  pack = v;
+        } else if tok.Kind == .Ident && itIndex == 0 && tok.Text == "push" {
+            isPush = true;
+        } else if tok.Kind == .Ident && itIndex == 0 && tok.Text == "pop" {
+            isPop = true;
+        } else if tok.Kind == .Ident && itIndex == 0 && tok.Text == "show" {
+            return;
+        } else if tok.Kind == .Ident && itIndex > 0 && label.Count == 0 {
+            label = tok.Text;
+        } else {
+            unitAddDiag(pp.Unit, file, line, "the arguments of '#pragma pack' are not supported", true);
+            return;
+        }
     }
+
+    if isPush {
+        arrayAdd(*pp.PackStack, PackEntry.{ Label = label, Pack = pp.CurrentPack });
+    } else if isPop {
+        target := pp.PackStack.Count - 1;
+        if label.Count > 0 {
+            for target >= 0 && pp.PackStack[target].Label != label  target -= 1;
+        }
+        if target >= 0 {
+            pp.CurrentPack = pp.PackStack[target].Pack;
+            pp.PackStack.Count = target;
+        }
+    }
+    if pack >= 0  pp.CurrentPack = pack;
+    arrayAdd(*pp.Output, Token.{
+        Kind = .PragmaPack, File = file, Line = line, PackValue = pp.CurrentPack,
+    });
 }
 
 handleInclude :: (pp: *Preprocessor, rest: [] Token, curFile: string, line: s64) {
@@ -621,13 +695,8 @@ pasteText :: (tok: Token, params: [] string, args: [..] [] Token) -> string {
     return tok.Text;
 }
 
-// Preprocessor #if constant expression evaluator.
-PPExpr :: struct {
-    Toks: [] Token;
-    Pos:  s64;
-}
-
-evalPreprocExpr :: (pp: *Preprocessor, raw: [] Token) -> s64 {
+// Evaluates the condition of `#if` and `#elif`. A condition that is not a constant expression is false.
+evalPreprocExpr :: (pp: *Preprocessor, raw: [] Token) -> bool {
     // First resolve `defined(X)` and `defined X`, then expand macros.
     pre: [..] Token;
     pre.Allocator = pp.Alloc;
@@ -653,163 +722,10 @@ evalPreprocExpr :: (pp: *Preprocessor, raw: [] Token) -> s64 {
     }
 
     expanded := expandTokens(pp, cast([] Token) pre, .[]);
-    e := PPExpr.{ Toks = cast([] Token) expanded, Pos = 0 };
-    return ppParseTernary(*e);
-}
-
-ppPeek :: (e: *PPExpr) -> Token {
-    if e.Pos >= e.Toks.Count  return .{ Kind = .Eof };
-    return e.Toks[e.Pos];
-}
-
-ppParseTernary :: (e: *PPExpr) -> s64 {
-    cond := ppParseLogOr(e);
-    if ppPeek(e).Kind == .Question {
-        e.Pos += 1;
-        a := ppParseTernary(e);
-        if ppPeek(e).Kind == .Colon  e.Pos += 1;
-        b := ppParseTernary(e);
-        return ifx cond != 0 then a else b;
+    p := Parser.{ Unit = pp.Unit, Alloc = pp.Alloc, Toks = cast([] Token) expanded, IsPreproc = true };
+    v := evalConst(*p);
+    if !v.Ok && raw.Count > 0 {
+        unitAddDiag(pp.Unit, raw[0].File, raw[0].Line, tprint("the '#if' condition is taken as false: %", p.EvalReason), false);
     }
-    return cond;
-}
-
-ppParseLogOr :: (e: *PPExpr) -> s64 {
-    v := ppParseLogAnd(e);
-    for ppPeek(e).Kind == .LogOr {
-        e.Pos += 1;
-        r := ppParseLogAnd(e);
-        v = ifx (v != 0 || r != 0) then 1 else 0;
-    }
-    return v;
-}
-
-ppParseLogAnd :: (e: *PPExpr) -> s64 {
-    v := ppParseBitOr(e);
-    for ppPeek(e).Kind == .LogAnd {
-        e.Pos += 1;
-        r := ppParseBitOr(e);
-        v = ifx (v != 0 && r != 0) then 1 else 0;
-    }
-    return v;
-}
-
-ppParseBitOr :: (e: *PPExpr) -> s64 {
-    v := ppParseBitXor(e);
-    for ppPeek(e).Kind == .Pipe {
-        e.Pos += 1;
-        v |= ppParseBitXor(e);
-    }
-    return v;
-}
-
-ppParseBitXor :: (e: *PPExpr) -> s64 {
-    v := ppParseBitAnd(e);
-    for ppPeek(e).Kind == .Caret {
-        e.Pos += 1;
-        v ^= ppParseBitAnd(e);
-    }
-    return v;
-}
-
-ppParseBitAnd :: (e: *PPExpr) -> s64 {
-    v := ppParseEq(e);
-    for ppPeek(e).Kind == .Amp {
-        e.Pos += 1;
-        v &= ppParseEq(e);
-    }
-    return v;
-}
-
-ppParseEq :: (e: *PPExpr) -> s64 {
-    v := ppParseRel(e);
-    for ppPeek(e).Kind == .Eq || ppPeek(e).Kind == .Ne {
-        op := ppPeek(e).Kind;
-        e.Pos += 1;
-        r := ppParseRel(e);
-        if op == .Eq  v = ifx v == r then 1 else 0;
-        else          v = ifx v != r then 1 else 0;
-    }
-    return v;
-}
-
-ppParseRel :: (e: *PPExpr) -> s64 {
-    v := ppParseShift(e);
-    for true {
-        op := ppPeek(e).Kind;
-        if op != .Lt && op != .Le && op != .Gt && op != .Ge  break;
-        e.Pos += 1;
-        r := ppParseShift(e);
-        if op == .Lt       v = ifx v < r then 1 else 0;
-        else if op == .Le  v = ifx v <= r then 1 else 0;
-        else if op == .Gt  v = ifx v > r then 1 else 0;
-        else               v = ifx v >= r then 1 else 0;
-    }
-    return v;
-}
-
-ppParseShift :: (e: *PPExpr) -> s64 {
-    v := ppParseAdd(e);
-    for ppPeek(e).Kind == .LShift || ppPeek(e).Kind == .RShift {
-        op := ppPeek(e).Kind;
-        e.Pos += 1;
-        r := ppParseAdd(e);
-        if op == .LShift  v = v << r;
-        else              v = v >> r;
-    }
-    return v;
-}
-
-ppParseAdd :: (e: *PPExpr) -> s64 {
-    v := ppParseMul(e);
-    for ppPeek(e).Kind == .Plus || ppPeek(e).Kind == .Minus {
-        op := ppPeek(e).Kind;
-        e.Pos += 1;
-        r := ppParseMul(e);
-        if op == .Plus  v += r;
-        else            v -= r;
-    }
-    return v;
-}
-
-ppParseMul :: (e: *PPExpr) -> s64 {
-    v := ppParseUnary(e);
-    for ppPeek(e).Kind == .Star || ppPeek(e).Kind == .Slash || ppPeek(e).Kind == .Percent {
-        op := ppPeek(e).Kind;
-        e.Pos += 1;
-        r := ppParseUnary(e);
-        if op == .Star         v *= r;
-        else if op == .Slash   v = ifx r != 0 then v / r else 0;
-        else                   v = ifx r != 0 then v % r else 0;
-    }
-    return v;
-}
-
-ppParseUnary :: (e: *PPExpr) -> s64 {
-    t := ppPeek(e);
-    if t.Kind == .Plus  { e.Pos += 1; return ppParseUnary(e); }
-    if t.Kind == .Minus { e.Pos += 1; return -ppParseUnary(e); }
-    if t.Kind == .Tilde { e.Pos += 1; return ~ppParseUnary(e); }
-    if t.Kind == .Bang  { e.Pos += 1; return ifx ppParseUnary(e) == 0 then 1 else 0; }
-    if t.Kind == .LParen {
-        e.Pos += 1;
-        v := ppParseTernary(e);
-        if ppPeek(e).Kind == .RParen  e.Pos += 1;
-        return v;
-    }
-    if t.Kind == .IntLit {
-        e.Pos += 1;
-        v, _, _ := parseCIntLiteral(t.Text);
-        return v;
-    }
-    if t.Kind == .CharLit {
-        e.Pos += 1;
-        v, _ := parseCCharLiteral(t.Text);
-        return v;
-    }
-    if t.Kind == .Ident {
-        e.Pos += 1;
-        return 0; // Unexpanded identifier evaluates to 0 in #if.
-    }
-    return 0;
+    return v.Ok && v.Bits != 0;
 }
