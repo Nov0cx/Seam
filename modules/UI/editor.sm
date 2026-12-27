@@ -3,6 +3,9 @@
 // Widgets for tools: numbers to drag, colors, tables, trees, plots, a canvas with a node graph, a
 // curve editor, a timeline and a viewport for a rendered image.
 
+FIELD_DIGITS :: 6;      // after the point, in the text field of a number
+
+// Start is the value at the start of a drag or when the text field opened.
 DragState :: struct { Start: f64; Editing: bool; Buffer: [..] u8; }
 
 freeDragState :: (data: *void) { arrayFree(*(cast(*DragState) data).Buffer); }
@@ -18,8 +21,12 @@ dragValue :: (text: string, value: *$T, step: f64 = 0.01, lo: f64 = 0, hi: f64 =
     e := el;
     if e.Key.Count == 0  e.Key = "value";
     changed := dragNumber(*v, "", step, lo, hi, ifx IS_INT then 0 else 3, e);
-    #if IS_INT  value.* = cast(T) round(v);
-    else        value.* = cast(T) v;
+    if changed {
+        #if IS_INT  next := cast(T) round(v);
+        else        next := cast(T) v;
+        changed = next != value.*;
+        value.* = next;
+    }
     last := context.UI.Last;
     popNode();
     context.UI.Last = last;
@@ -52,7 +59,6 @@ dragNumber :: (value: *f64, name: string, step: f64, lo: f64, hi: f64, digits: s
     // The state is on a parent that stays when the text field takes the place of the number.
     box := pushNode(.{ Key = fprint("drag%", e.Key), W = FILL, MinW = 40 });
     st := nodeState(box, DragState, freeDragState);
-    changed := false;
     next := value.*;
     if st.Editing {
         done := false;
@@ -62,8 +68,10 @@ dragNumber :: (value: *f64, name: string, step: f64, lo: f64, hi: f64, digits: s
             uiFocus(n);
             selectAll(n);
         } else if done || ui.FocusID != n.ID {
-            v, ok := parseNumber(cast(string) st.Buffer[0..<st.Buffer.Count]);
-            if ok  next = v;
+            typed := cast(string) st.Buffer[0..<st.Buffer.Count];
+            v, ok := parseNumber(typed);
+            // The text has fewer digits than the value: a text without an edit does not count.
+            if ok && typed != numberText(st.Start, FIELD_DIGITS)  next = v;
             st.Editing = false;
             uiRequestPass();
         }
@@ -80,7 +88,7 @@ dragNumber :: (value: *f64, name: string, step: f64, lo: f64, hi: f64, digits: s
         if ui.Input.Mods & .Shift != 0  speed *= 0.1;
         if ui.Input.Mods & .Ctrl != 0   speed *= 10;
         if s.DragStarted  st.Start = value.*;
-        if s.Dragging {
+        if s.Dragging && s.DragX != 0 {
             // The start moves with the pointer, so a change of the speed does not jump.
             st.Start += cast(f64) s.DragX * speed;
             next = ifx step > 0 then round(st.Start / speed) * speed else st.Start;
@@ -91,17 +99,20 @@ dragNumber :: (value: *f64, name: string, step: f64, lo: f64, hi: f64, digits: s
         }
         if s.DoubleClicked || (s.Clicked && s.State & .FocusVisible != 0) {
             st.Editing = true;
+            st.Start = value.*;
             st.Buffer.Allocator = ui.Heap;
             st.Buffer.Count = 0;
-            for i: 0..<numberText(value.*, 6).Count  arrayAdd(*st.Buffer, numberText(value.*, 6)[i]);
+            shown := numberText(value.*, FIELD_DIGITS);
+            for i: 0..<shown.Count  arrayAdd(*st.Buffer, shown[i]);
             uiRequestPass();
         }
         ui.Last = n;
     }
     popNode();
-    if next == value.*  return changed;
+    // A NaN is not equal to itself: it is not an edit.
+    if next == value.* || next != next  return false;
     if lo != hi  next = clamp(next, lo, hi);
-    changed = next != value.*;
+    changed := next != value.*;
     value.* = next;
     return changed;
 }
@@ -882,6 +893,10 @@ curveEditor :: (keys: *[..] CurveKey, height: f32 = 180, el: Element = .{}, loc 
         k := pow(1.15, -s.WheelY);
         at := curveValueAt(st, size, s.Mouse);
         for a: 0..<2 {
+            // The precision of f32 limits the zoom.
+            span := st.Hi[a] - st.Lo[a];
+            if k < 1 && span * k < leastSpan(st.Lo[a], st.Hi[a])  continue;
+            if k > 1 && span * k > 1e30                           continue;
             st.Lo[a] = at[a] + (st.Lo[a] - at[a]) * k;
             st.Hi[a] = at[a] + (st.Hi[a] - at[a]) * k;
         }
@@ -904,16 +919,17 @@ curveEditor :: (keys: *[..] CurveKey, height: f32 = 180, el: Element = .{}, loc 
 
     // Grid.
     for a: 0..<2 {
-        step := cast(f32) niceStep(cast(f64) (st.Hi[a] - st.Lo[a]) / cast(f64) max(1.0, size[a] / ifx a == 0 then 70.0 else 36.0));
-        v := ceil(st.Lo[a] / step) * step;
-        for v <= st.Hi[a] {
+        lo := cast(f64) st.Lo[a];
+        hi := cast(f64) st.Hi[a];
+        step := niceStep((hi - lo) / cast(f64) max(1.0, size[a] / ifx a == 0 then 70.0 else 36.0));
+        for i: cast(s64) ceil(lo / step)..=cast(s64) floor(hi / step) {
+            v := cast(f32) (cast(f64) i * step);
             p := curvePoint(st, size, ifx a == 0 then v else st.Lo[0], ifx a == 0 then st.Lo[1] else v);
             if a == 0  paintRect(xywh(p[0], 0, 1, size[1]), fade(t.Border, 0.5), n = n);
             else       paintRect(xywh(0, p[1], size[0], 1), fade(t.Border, 0.5), n = n);
             text := numberText(cast(f64) v, 3);
             if a == 0  paintText(p[0] + 3, size[1] - 14, text, t.TextFaint, 11, over = false, n = n);
             else       paintText(3, p[1] - 13, text, t.TextFaint, 11, over = false, n = n);
-            v += step;
         }
     }
 
@@ -1332,6 +1348,9 @@ curveValueAt :: (st: *CurveState, size: Vec2, p: Vec2) -> Vec2 {
     return .{ st.Lo[0] + p[0] / size[0] * (st.Hi[0] - st.Lo[0]), st.Lo[1] + (1 - p[1] / size[1]) * (st.Hi[1] - st.Lo[1]) };
 }
 
+// The smallest range of a curve editor at this position that f32 can divide into pixels.
+leastSpan :: (lo: f32, hi: f32) -> f32 { return max(1e-6, max(abs(lo), abs(hi)) * 1e-4); }
+
 fitCurve :: (st: *CurveState, keys: [] CurveKey) {
     lo := Vec2.{ 0, 0 };
     hi := Vec2.{ 1, 1 };
@@ -1343,7 +1362,7 @@ fitCurve :: (st: *CurveState, keys: [] CurveKey) {
         }
     }
     for a: 0..<2 {
-        pad := ifx hi[a] - lo[a] > 1e-6 then (hi[a] - lo[a]) * 0.12 else 0.5;
+        pad := max(ifx hi[a] - lo[a] > 1e-6 then (hi[a] - lo[a]) * 0.12 else 0.5, leastSpan(lo[a], hi[a]));
         st.Lo[a] = lo[a] - pad;
         st.Hi[a] = hi[a] + pad;
     }
