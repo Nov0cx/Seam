@@ -38,7 +38,7 @@ loadGLB :: (l: *Loader, data: [] u8) -> bool {
 loadGLTF :: (l: *Loader, text: string, binary: [] u8) -> bool {
     doc, err := JSON.parse(text, .{}, l.Scratch);
     if err.Kind != .None  return fail(l, .InvalidData, err.Message, err.Line);
-    g := GLTF.{ L = l, Root = *doc.Root };
+    g := GLTF.{ L = l, Root = *doc.Root, DataSize = text.Count };
     asset := JSON.get(g.Root, "asset");
     version := JSON.getString(asset, "minVersion", JSON.getString(asset, "version"));
     if version != "2.0"  return fail(l, .UnsupportedVersion, "only version 2.0 of glTF is supported");
@@ -100,6 +100,7 @@ GLTF :: struct {
     Root:    *JSON.Value;
     Buffers: [] [] u8;
     Views:   [] [] u8;  // the decoded data of compressed buffer views
+    DataSize: s64;     // the bytes of the text and of all buffers
     Bad:     bool;     // an index is outside its array
 }
 
@@ -230,6 +231,7 @@ loadBuffers :: (g: *GLTF, binary: [] u8) -> bool {
         }
         if size < 0 || (uri.Count > 0 && size > data.Count)  return fail(l, .InvalidData, "a buffer is shorter than its byteLength");
         g.Buffers[itIndex] = data[0..<Math.min(size, data.Count)];
+        g.DataSize += g.Buffers[itIndex].Count;
     }
     return true;
 }
@@ -329,8 +331,9 @@ elementsOf :: (g: *GLTF, accessor: s32) -> Elements, bool {
         if e.Count > 0 && (e.Count - 1) * e.Stride + size > data.Count - offset  return .{}, false;
         e.Data = data.Data + offset;
     } else {
-        // Without a buffer view all elements are zero. The limit stops small files that need all the memory.
-        if e.Count > 1 << 26  return .{}, false;
+        // Without a buffer view all elements are zero. Each vertex or key also needs an index, another
+        // attribute or a time, and a byte of the file gives at most 3 of them (a triangle of meshopt).
+        if e.Count > g.DataSize * 3  return .{}, false;
         e.Data = newArray(e.Count * size, u8, g.L.Scratch).Data;
     }
 
@@ -802,14 +805,15 @@ loadNodes :: (g: *GLTF) -> bool {
         }
         if !loadInstances(g, v, node)  return fail(l, .InvalidData, "the instances of a node are not correct");
     }
+    walks := newArray(items.Count, s64, l.Scratch);  // the walk to the root that came to the node first
     for i: 0..<items.Count {
-        steps: s64 = 0;
-        at := s.Nodes[i].Parent;
-        for at >= 0 {
+        walk := i + 1;
+        at := cast(s32) i;
+        for at >= 0 && walks[at] == 0 {
+            walks[at] = walk;
             at = s.Nodes[at].Parent;
-            steps += 1;
-            if steps > items.Count  return fail(l, .InvalidData, "a node is its own parent");
         }
+        if at >= 0 && walks[at] == walk  return fail(l, .InvalidData, "a node is its own parent");
     }
     linkNodes(l, true);
 
