@@ -211,6 +211,8 @@ zBuildDynamic :: (r: *ZBitReader, litLen: *ZHuffman, dist: *ZHuffman) -> bool {
 
 #scope_export
 
+// Stops after expectedSize bytes when expectedSize is above 0. The checksum is not tested then, because it
+// is for all of the data.
 zlibDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8, Error {
     if src.Count < 6  return .{}, .CorruptData;
     cmf := src[0];
@@ -221,6 +223,8 @@ zlibDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8
 
     out, endOff, err := deflateDecompressInternal(src[2..<src.Count], expectedSize, allocator);
     if err != .None  return .{}, err;
+
+    if endOff < 0  return out, .None;
 
     // Verify 4-byte Adler-32 trailer immediately following the DEFLATE stream.
     adlerOff := 2 + endOff;
@@ -237,17 +241,20 @@ zlibDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8
     return out, .None;
 }
 
+// Stops after expectedSize bytes when expectedSize is above 0.
 deflateDecompress :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8, Error {
     out, _, err := deflateDecompressInternal(src, expectedSize, allocator);
     return out, err;
 }
 
+// The second value is the offset after the DEFLATE stream, or -1 when the stream has more than expectedSize bytes.
 deflateDecompressInternal :: (src: [] u8, expectedSize: s64, allocator: Allocator) -> [] u8, s64, Error {
     r := ZBitReader.{ Data = src };
 
     out: [..] u8;
     out.Allocator = allocator;
     if expectedSize > 0  arrayReserve(*out, expectedSize);
+    limit := ifx expectedSize > 0 then expectedSize else 0x7FFF_FFFF_FFFF_FFFF;
     errdefer arrayFree(*out);
 
     litLen: ZHuffman;
@@ -277,9 +284,11 @@ deflateDecompressInternal :: (src: [] u8, expectedSize: s64, allocator: Allocato
             if r.Pos + cast(s64) len > r.Data.Count  return .{}, 0, .CorruptData;
             if len > 0 {
                 oldCount := out.Count;
-                arrayReserve(*out, oldCount + cast(s64) len);
-                copyBytes(out.Data + oldCount, r.Data.Data + r.Pos, cast(s64) len);
-                out.Count = oldCount + cast(s64) len;
+                n := Math.min(cast(s64) len, limit - oldCount);
+                arrayReserve(*out, oldCount + n);
+                copyBytes(out.Data + oldCount, r.Data.Data + r.Pos, n);
+                out.Count = oldCount + n;
+                if n < cast(s64) len  return deflateFinish(out, -1, allocator);
                 r.Pos += cast(s64) len;
             }
         } else if btype == 1 || btype == 2 {
@@ -290,6 +299,7 @@ deflateDecompressInternal :: (src: [] u8, expectedSize: s64, allocator: Allocato
                 sym, okS := zDecodeSymbol(*r, *litLen);
                 if !okS  return .{}, 0, .CorruptData;
                 if sym < 256 {
+                    if out.Count >= limit  return deflateFinish(out, -1, allocator);
                     arrayAdd(*out, cast(u8) sym);
                 } else if sym == 256 {
                     break;
@@ -316,12 +326,14 @@ deflateDecompressInternal :: (src: [] u8, expectedSize: s64, allocator: Allocato
                     if distance <= 0 || cast(s64) distance > out.Count  return .{}, 0, .CorruptData;
 
                     oldCount := out.Count;
-                    arrayReserve(*out, oldCount + cast(s64) length);
+                    n := Math.min(cast(s64) length, limit - oldCount);
+                    arrayReserve(*out, oldCount + n);
                     srcIdx := oldCount - cast(s64) distance;
-                    for i: 0..<cast(s64) length {
+                    for i: 0..<n {
                         out.Data[oldCount + i] = out.Data[srcIdx + i];
                     }
-                    out.Count = oldCount + cast(s64) length;
+                    out.Count = oldCount + n;
+                    if n < cast(s64) length  return deflateFinish(out, -1, allocator);
                 }
             }
         } else {
@@ -332,19 +344,18 @@ deflateDecompressInternal :: (src: [] u8, expectedSize: s64, allocator: Allocato
     }
 
     // Compute exact byte offset after the DEFLATE stream (discard remaining sub-byte bits).
-    endPos := r.Pos - cast(s64) (r.Bits / 8);
+    return deflateFinish(out, r.Pos - cast(s64) (r.Bits / 8), allocator);
+}
 
-    // Shrink/hand over as exact slice if allocated size differs so free(Data, Count, Allocator) matches.
+// Gives the output as an exact slice, so that free(Data, Count, Allocator) matches. The caller frees `out` on an error.
+deflateFinish :: (out: [..] u8, endPos: s64, allocator: Allocator) -> [] u8, s64, Error {
     if out.Allocated == out.Count {
         return out.Data[0..<out.Count], endPos, .None;
     }
     exact := newArray(out.Count, u8, allocator);
-    if exact.Data == null && out.Count > 0 {
-        arrayFree(*out);
-        return .{}, 0, .OutOfMemory;
-    }
+    if exact.Data == null && out.Count > 0  return .{}, 0, .OutOfMemory;
     if out.Count > 0  copyBytes(exact.Data, out.Data, out.Count);
-    arrayFree(*out);
+    free(out.Data, out.Allocated, allocator);
     return exact, endPos, .None;
 }
 
