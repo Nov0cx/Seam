@@ -450,7 +450,45 @@ genConv :: (g: *Gen, instr: IR.Instr) {
         case .FToU;     op = .FToU;
         case .IntToPtr; op = .IntToPtr;
     }
-    setDst(g, instr, emit1(g, .{ Op = op, From = machineType(from), Type = machineType(instr.Type) }, val(g, arg, from)));
+    v := val(g, arg, from);
+    if g.Opts.Checks && (instr.Op == .FToS || instr.Op == .FToU) {
+        ft := machineType(from);
+        toT := Types.underlying(instr.Type);
+        lo: f64;
+        hi: f64;
+        loIncl := false;
+        if instr.Op == .FToS {
+            if toT.Size == {
+                case 1; lo = -129.0; hi = 128.0;
+                case 2; lo = -32769.0; hi = 32768.0;
+                case 4;
+                    if from.Size == 4 { lo = -2147483648.0; loIncl = true; }
+                    else              { lo = -2147483649.0; }
+                    hi = 2147483648.0;
+                case;
+                    lo = -9223372036854775808.0;
+                    hi = 9223372036854775808.0;
+                    loIncl = true;
+            }
+        } else {
+            lo = -1.0;
+            if toT.Size == {
+                case 1; hi = 256.0;
+                case 2; hi = 65536.0;
+                case 4; hi = 4294967296.0;
+                case;   hi = 18446744073709551616.0;
+            }
+        }
+        loOk := emit2(g, .{ Op = .Cmp, Cmp = ifx loIncl then LIR.CmpKind.GeF else LIR.CmpKind.GtF, Type = ft }, v, LIR.valFloat(lo));
+        hiOk := emit2(g, .{ Op = .Cmp, Cmp = .LtF, Type = ft }, v, LIR.valFloat(hi));
+        inRange := emit2(g, .{ Op = .And, Type = LIR.I8 }, reg(loOk), reg(hiOk));
+        bad := emit2(g, .{ Op = .Xor, Type = LIR.I8 }, reg(inRange), LIR.valInt(1));
+        okBlock := beginTrap(g, reg(bad));
+        file, line, col := trapLocation(g);
+        callRuntime(g, .TrapFloatCast, .[ file, line, col ]);
+        endTrap(g, okBlock);
+    }
+    setDst(g, instr, emit1(g, .{ Op = op, From = machineType(from), Type = machineType(instr.Type) }, v));
 }
 
 convSourceType :: (g: *Gen, instr: IR.Instr) -> *Types.Type {
