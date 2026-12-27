@@ -1648,7 +1648,7 @@ forExpansion :: (set: *SparseSet($T), body: Code, flags: ForFlags) #expand {
 
 A `for` statement looks up `forExpansion` in the scope of the loop. It also looks in the exported declarations of the module that declares the type of the loop value (after one `*`), so `for part: Strings.split(s, ",")` works with a named import. The overloads from both places form one set; a procedure found in both places counts once. A `#scope_file` `forExpansion` is found only by the scope lookup.
 
-**Trailing blocks.** If a macro's last parameter is `body: Code` or `body: TypedCode`, it can be called with a block after the parentheses. Parentheses can be dropped when there are no other arguments. This is the syntax for allocator blocks and similar scoped constructs.
+**Trailing blocks.** If a macro's last parameter is `body: Code` or `body: TypedCode`, it can be called with a block after the parentheses. Parentheses can be dropped when there are no other arguments. This is the syntax for allocator blocks and similar scoped constructs. A `(` or `[` on a line after the `}` starts the next statement.
 
 ```
 withAllocator(arenaAllocator(arena)) {
