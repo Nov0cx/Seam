@@ -1,5 +1,4 @@
 // Deterministic generator of valid Seam programs for differential fuzzing (Apache 2.0 license, see LICENSE).
-// The same seed and options give the same program as the Odin generator of the bootstrap compiler.
 
 GenOptions :: struct {
     AllowTraps: bool; // allow occasional runtime traps (division by zero, bounds, shift, slice)
@@ -49,7 +48,10 @@ generateProgram :: (seed: u64, opts: GenOptions, allocator: Allocator) -> string
         g.Procs.Allocator = TEMP;
         g.Locals.Allocator = TEMP;
         print(*g.B, "// Generated differential fuzz program (seed=%)\n", seed);
-        w(*g, "#import \"Core\";\n\n");
+        w(*g, "#import \"Core\";\n");
+        w(*g, "Simd :: #import \"Simd\";\n");
+        w(*g, "Th :: #import \"Thread\";\n");
+        w(*g, "FuzzRand :: #import \"Random\"(impl = \"Fixed\", SEED = 42);\n\n");
         emitTypes(*g);
         emitGlobals(*g);
         emitProcs(*g);
@@ -266,6 +268,11 @@ emitTypes :: (g: *Gen) {
         for f: s.Fields  print(*g.B, "    %: %;\n", f.Name, typeName(f.Kind));
         w(g, "}\n\n");
     }
+
+    w(g, "FuzzUnion :: union { I: s64; U: u64; F: f64; }\n");
+    w(g, "FuzzCStruct :: struct #c_layout { A: s32; B: s16; C: u8; }\n");
+    w(g, "fuzzPolyMix :: (a: $T, b: T) -> T { return a + b; }\n");
+    w(g, "fuzzMacroStep :: (a: s64, b: s64) -> s64 #expand { return (a ^ b) + 1; }\n\n");
 }
 
 emitGlobals :: (g: *Gen) {
@@ -504,11 +511,39 @@ emitMain :: (g: *Gen) {
     noResults: [] TypeKind;
     for i: 0..<nstmts  emitStmt(g, 0, false, noResults);
 
+    emitExtraFeatures(g);
+
     writeIndent(g);
     w(g, "print(\"END % % % [% % % %]\\n\", gAcc, gS32, gU32, gArr[0], gArr[1], gArr[2], gArr[3]);\n");
 
     g.Indent = 0;
     w(g, "}\n");
+}
+
+// Exercises unions, generics, macros, interfaces, #simd, atomics, dynamic arrays and #c_layout structs.
+emitExtraFeatures :: (g: *Gen) {
+    a := rngInt(*g.Rng, 50) - 25;
+    b := rngInt(*g.Rng, 50) - 25;
+    c := rngInt(*g.Rng, 100) + 1;
+    w(g, "    fu: FuzzUnion;\n");
+    print(*g.B, "    fu.I = % ^ gZ;\n", a);
+    print(*g.B, "    fc := FuzzCStruct.{ A = cast(s32) (%), B = cast(s16) (%), C = cast(u8) (%) };\n", a, b, c & 0xFF);
+    print(*g.B, "    fpVal := fuzzPolyMix(cast(s64) (%), cast(s64) (%));\n", a, b);
+    print(*g.B, "    fmVal := fuzzMacroStep(fpVal, cast(s64) fc.A);\n");
+    print(*g.B, "    vA := #simd [4] s32.{ cast(s32) (%), cast(s32) (%), 3, 4 };\n", a, b);
+    w(g, "    vB := #simd [4] s32.{ 1, 2, 3, 4 };\n");
+    w(g, "    vSum := Simd.reduceAdd(vA + vB);\n");
+    w(g, "    atom: s64 = 0;\n");
+    print(*g.B, "    Th.atomicStore(*atom, cast(s64) (%));\n", c);
+    print(*g.B, "    atomOld := Th.atomicAdd(*atom, cast(s64) (%));\n", a);
+    w(g, "    atomNew := Th.atomicLoad(*atom);\n");
+    w(g, "    da: [..] s64;\n");
+    w(g, "    defer arrayFree(*da);\n");
+    w(g, "    arrayAdd(*da, fmVal);\n");
+    w(g, "    arrayAdd(*da, cast(s64) vSum);\n");
+    w(g, "    arrayAdd(*da, atomNew);\n");
+    w(g, "    rb := FuzzRand.nextU64();\n");
+    w(g, "    print(\"EXT % % % % % % %\\n\", fu.U, fc.C, fmVal, vSum, atomOld, da.Count, rb);\n");
 }
 
 emitLocalDecl :: (g: *Gen, k: TypeKind) {

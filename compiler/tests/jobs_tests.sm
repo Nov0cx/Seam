@@ -544,3 +544,56 @@ jobsCheckKeepsDiagnostics :: () @test {
         }
     }
 }
+
+runTrapCase :: (dir: string, stem: string, src: string, release: bool, expectedMsg: string) {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    alloc := arenaAllocator(*arena);
+
+    smName := aprint(alloc, "%.sm", stem);
+    jobsWrite(dir, smName, src);
+    outDir := aprint(alloc, "%/out_%", dir, stem);
+    expect(Link.makeDirectories(outDir));
+    exePath := aprint(alloc, "%/%%", outDir, stem, ifx OS == .Windows then ".exe" else "");
+
+    bo := Build.Options.{ CacheDir = aprint(alloc, "%/cache", dir), Verify = true };
+    output: StringBuilder;
+    builderInit(*output, 64, alloc);
+    h: Workspace.Host;
+    Workspace.init(OSFS, *h, .{
+        OutputPath     = exePath,
+        OutDir         = outDir,
+        Output         = Build.outputHook(*bo),
+        Out            = *output,
+        DefaultStdDirs = suiteStdDirs[0..<1],
+        Release        = release,
+    }, alloc);
+    defer Workspace.destroy(*h);
+    file, err := Source.loadFile(OSFS, aprint(alloc, "%/%", dir, smName), alloc);
+    expectEq(err, .None);
+    def := Workspace.addDefault(*h, file);
+    Workspace.runUntil(*h, def, .Checked);
+    Workspace.completeAll(*h);
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, alloc);
+    Workspace.writeDiagnostics(*h, *diags);
+    expectEq(diags.ErrorCount, cast(s64) 0);
+
+    code, out := Link.runProgram(.[ exePath ], alloc);
+    expect(code != 0);
+    expect(Strings.contains(out, expectedMsg), tprint("trap %: expected '%', got '%'", stem, expectedMsg, out));
+}
+
+// Built executables stop with a runtime error on language traps (bounds, division, shift, slice).
+backendLanguageTraps :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("traps");
+    defer Link.removeTree(dir);
+
+    runTrapCase(dir, "bounds", "main :: () { a := [3] s64.[1, 2, 3]; i := 5; _ = a[i]; }\n", false, "runtime error: index 5 out of bounds");
+    runTrapCase(dir, "div_dbg", "main :: () { a := 10; b := 0; _ = a / b; }\n", false, "runtime error: division by zero");
+    runTrapCase(dir, "div_rel", "main :: () { a := 10; b := 0; _ = a / b; }\n", true, "runtime error: division by zero");
+    runTrapCase(dir, "shift", "main :: () { x: u64 = 1; n: u64 = 64; _ = x << n; }\n", false, "runtime error: shift count");
+    runTrapCase(dir, "slice", "main :: () { a := [3] s64.[1, 2, 3]; hi := 5; _ = a[0..<hi]; }\n", false, "runtime error: slice bounds");
+}
