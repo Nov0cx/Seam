@@ -27,6 +27,7 @@ Read `Seam Language Design.md` before any work. It is the specification. All syn
 - Record each decision in the "Decided" table. Close the item in "Open" when it is decided. Do not decide an open question without the user.
 - Protect the type rules for interfaces: instance identity for opaque types, shared types identical across instances, no implicit conversions between instances.
 - No hidden allocations or costs. No classes, no per-object vtables, no general runtime polymorphism.
+- Goal: no undefined behavior (UB). Every runtime operation must have defined behavior (trap in debug builds and `#run`, or defined wrapping/saturating/clamping semantics in release builds; never rely on LLVM `poison` or UB).
 - Seam code follows the table in "Naming" in the design document. This applies to built-in names, standard modules, examples, tests and Seam code in test strings:
   - CamelCase: types, modules, struct and union members, enum members, generic parameters, module and implementation files.
   - camelCase: procedures, variables, parameters, `@` notes.
