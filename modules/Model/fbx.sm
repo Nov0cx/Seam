@@ -30,6 +30,8 @@ FBX :: struct {
     Images:   [..] ImageFile;
     Textures: [..] Texture;
     UVNames:  [..] FBXUVName;
+    SamplesLeft: s64;          // the most samples that animations can still add between the keys
+    WarnedSamples: bool;
 }
 
 FBXObject :: struct {
@@ -78,6 +80,8 @@ loadFBX :: (l: *Loader, data: [] u8) -> bool {
     if !ok             return false;
     if version < 6000  return fail(l, .UnsupportedVersion, "FBX versions before 6.0 are not supported");
     f := FBX.{ L = l, Root = root, Version = version, Ticks = 46186158000.0, Unit = 0.01 };
+    // A curve with a few keys can be hours long, so the size of the file limits the samples.
+    f.SamplesLeft = (1 << 18) + data.Count * 16;
     f.Objects.Allocator = l.Scratch;
     f.Links.Allocator = l.Scratch;
     f.Models.Allocator = l.Scratch;
@@ -281,13 +285,20 @@ readObjects :: (f: *FBX) -> bool {
     settings := child(f.Root, "GlobalSettings");
     if settings != null  f.Settings = makeObject(settings, 0);
 
+    known := HashMap.create(string, bool, 256, l.Scratch);
     connections := child(f.Root, "Connections");
     c := ifx connections != null then connections.First else null;
     for c != null {
         if c.Props.Count >= 3 {
             source, okSource := findObject(byID, byName, *c.Props[1]);
             target, okTarget := findObject(byID, byName, *c.Props[2]);
-            if okSource && okTarget  addLink(f, source, target, propText(c, 3));
+            property := propText(c, 3);
+            // The links are a graph, and the loader follows each path, so a second equal link would multiply
+            // the paths. The materials of a node are a list, where an object can be more than one time.
+            isList := okTarget && property.Count == 0 && f.Objects[target].Kind == "Model";
+            if okSource && okTarget && (isList || HashMap.set(known, linkKey(source, target, property, l.Scratch), true)) {
+                addLink(f, source, target, property);
+            }
         }
         c = c.Next;
     }
@@ -301,6 +312,14 @@ findObject :: (byID: *HashMap.Map(s64, s32), byName: *HashMap.Map(string, s32), 
     }
     index, ok := HashMap.get(byName, p.Text);
     return index, ok;
+}
+
+linkKey :: (source: s32, target: s32, property: string, allocator: Allocator) -> string {
+    ends := s32.[source, target];
+    key := newArray(sizeOf([2] s32) + property.Count, u8, allocator);
+    copyMemory(key.Data, *ends, sizeOf([2] s32));
+    copyMemory(key.Data + sizeOf([2] s32), property.Data, property.Count);
+    return cast(string) key;
 }
 
 addLink :: (f: *FBX, source: s32, target: s32, property: string) {
