@@ -80,7 +80,7 @@ Interfaces (`.smi`) and impls (`.sm`), bound at the import. The modules `Canvas`
 |---|---|
 | `basic_binding.sm` | Import an interface with an impl |
 | `interface_parameters.sm` | Interface parameters, two instances side by side |
-| `generic_over_instances.sm` | Procedures that take an instance (`$C: Canvas`), an interface that takes another |
+| `generic_over_instances.sm` | Procedures that take an instance (`$C: Canvas`) |
 | `capabilities.sm` | OS services as interfaces: the same code on the OS and in memory |
 
 ## 08_advanced_interfaces
