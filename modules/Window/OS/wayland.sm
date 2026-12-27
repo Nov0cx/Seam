@@ -129,9 +129,17 @@ wlClose :: (w: *Window) {
 }
 
 wlPoll :: (w: *Window) {
-    if w.WL.Display == null  return;
-    wl.DisplayDispatchPending(w.WL.Display);
-    wl.DisplayFlush(w.WL.Display);
+    dpy := w.WL.Display;
+    if dpy == null  return;
+    // prepare_read fails while events wait in the queue. The socket is read only after it works.
+    for wl.DisplayPrepareRead(dpy) != 0 {
+        if wl.DisplayDispatchPending(dpy) < 0  return;
+    }
+    wl.DisplayFlush(dpy);
+    fd := PollFd.{ Descriptor = wl.DisplayGetFd(dpy), Events = POLLIN };
+    if cPoll(*fd, 1, 0) > 0  wl.DisplayReadEvents(dpy);
+    else                     wl.DisplayCancelRead(dpy);
+    wl.DisplayDispatchPending(dpy);
 }
 
 wlWait :: (w: *Window) -> bool {
@@ -262,6 +270,15 @@ PROT_WRITE  : s32 : 2;
 MAP_SHARED  : s32 : 1;
 MAP_PRIVATE : s32 : 2;
 
+POLLIN      : s16 : 1;
+
+PollFd :: struct #c_layout {
+    Descriptor: s32;
+    Events:     s16;
+    Returned:   s16;
+}
+
+cPoll        :: (fds: *PollFd, count: u64, timeout: s32) -> s32 #foreign LIBC "poll";
 memfd_create :: (name: *u8, flags: u32) -> s32 #foreign LIBC;
 ftruncate    :: (fd: s32, length: s64) -> s32 #foreign LIBC;
 cClose       :: (fd: s32) -> s32 #foreign LIBC "close";
@@ -684,6 +701,10 @@ WaylandProcs :: struct {
     DisplayRoundtrip:       #type (dpy: *void) -> s32 #c_call;
     DisplayDispatch:        #type (dpy: *void) -> s32 #c_call;
     DisplayDispatchPending: #type (dpy: *void) -> s32 #c_call;
+    DisplayPrepareRead:     #type (dpy: *void) -> s32 #c_call;
+    DisplayReadEvents:      #type (dpy: *void) -> s32 #c_call;
+    DisplayCancelRead:      #type (dpy: *void) #c_call;
+    DisplayGetFd:           #type (dpy: *void) -> s32 #c_call;
     ProxyDestroy:           #type (proxy: *void) #c_call;
     ProxyGetVersion:        #type (proxy: *void) -> u32 #c_call;
     ProxyAddListener:       #type (proxy: *void, impl: *void, data: *void) -> s32 #c_call;
@@ -732,6 +753,10 @@ loadWayland :: () -> bool {
     loadSym(*wl.DisplayRoundtrip,       h, "wl_display_roundtrip");
     loadSym(*wl.DisplayDispatch,        h, "wl_display_dispatch");
     loadSym(*wl.DisplayDispatchPending, h, "wl_display_dispatch_pending");
+    loadSym(*wl.DisplayPrepareRead,     h, "wl_display_prepare_read");
+    loadSym(*wl.DisplayReadEvents,      h, "wl_display_read_events");
+    loadSym(*wl.DisplayCancelRead,      h, "wl_display_cancel_read");
+    loadSym(*wl.DisplayGetFd,           h, "wl_display_get_fd");
     loadSym(*wl.ProxyDestroy,           h, "wl_proxy_destroy");
     loadSym(*wl.ProxyGetVersion,        h, "wl_proxy_get_version");
     loadSym(*wl.ProxyAddListener,       h, "wl_proxy_add_listener");
