@@ -1,0 +1,55 @@
+// suite: llvm-only
+// suite: tsan
+// Threads that share one tracking allocator: each frees its blocks and those of another thread.
+
+#import "Core";
+#import "Thread";
+
+THREADS :: 4;
+ROUNDS  :: 5000;
+SLOTS   :: 16;
+
+Work :: struct {
+    Allocator: Allocator;
+    Blocks:    [SLOTS] *void;
+}
+
+churn :: (data: *void) {
+    w := cast(*Work) data;
+    context.Allocator = w.Allocator;
+    for i: 0..<ROUNDS {
+        k := i % SLOTS;
+        free(w.Blocks[k]);
+        w.Blocks[k] = alloc(16 + i % 64);
+        if i % 5 == 0  w.Blocks[k] = resize(w.Blocks[k], 16 + i % 64, 200);
+    }
+}
+
+release :: (data: *void) {
+    w := cast(*Work) data;
+    for w.Blocks  free(it, allocator = w.Allocator);
+}
+
+runAll :: (proc: ThreadProc, works: *[THREADS] Work, shift: s64) {
+    threads: [THREADS] Thread;
+    for * t, i: threads  threadStart(t, proc, *works.*[(i + shift) % THREADS]);
+    for * threads  threadJoin(it);
+}
+
+main :: () {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker, HEAP);
+    works: [THREADS] Work;
+    for * works  it.Allocator = trackingAllocator(*tracker);
+    runAll(churn, *works, 0);
+    print("%\n", tracker.Count);
+    runAll(release, *works, 1);
+    print("% % %\n", tracker.Count, tracker.Total, tracker.First == null);
+    print("leaks %\n", trackingReport(*tracker));
+}
+
+/* expected
+64
+0 0 true
+leaks 0
+*/

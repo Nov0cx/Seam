@@ -973,7 +973,7 @@ withTempMark {
 }                                            // rewound here, earlier temp data survives
 ```
 
-**Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`: `alloc`, `resize`, `free`, `new` and `newArray` write their location into `context.AllocLocation`, a field that the `Memory` module adds. Debug builds can install it as the default for the whole program.
+**Tracking allocator.** It wraps any allocator and records each allocation with its `#caller_location`: `alloc`, `resize`, `free`, `new` and `newArray` write their location into `context.AllocLocation`, a field that the `Memory` module adds. Its list has a lock, so threads can share it when they can share the wrapped allocator: the heap, not an arena. Debug builds can install it as the default for the whole program.
 
 ### Prelude modules
 

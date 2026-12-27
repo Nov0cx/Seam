@@ -77,7 +77,7 @@ new :: ($T: Type, allocator := context.Allocator, loc := #caller_location) -> *T
 
 // count new elements. They are zero: newArray does not write field defaults. Empty when it fails.
 newArray :: (count: s64, $T: Type, allocator := context.Allocator, loc := #caller_location) -> [] T {
-    p := cast(*T) alloc(count * sizeOf(T), alignOf(T), allocator, loc);
+    p := cast(*T) alloc(arrayBytes(count, sizeOf(T)), alignOf(T), allocator, loc);
     if #unlikely p == null {
         empty: [] T;
         return empty;
@@ -113,7 +113,7 @@ growArray :: (array: *RawArray, capacity: s64, elementSize: s64, alignment: s64,
     if capacity <= array.Allocated  return;
     if array.Allocator.Proc == null  array.Allocator = context.Allocator;
     if elementSize > 0 {
-        data := resize(array.Data, array.Allocated * elementSize, capacity * elementSize, alignment, array.Allocator, loc);
+        data := resize(array.Data, array.Allocated * elementSize, arrayBytes(capacity, elementSize), alignment, array.Allocator, loc);
         if #unlikely data == null  memoryPanic(loc, "out of memory in a dynamic array");
         array.Data = data;
     }
@@ -143,6 +143,7 @@ heapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, ali
 
 platformHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
     align := ifx alignment > 16 then alignment else 16;
+    if #unlikely size < 0 || size > S64_MAX - align  return null;
     if mode == {
         case .Allocate;
             p := heapAllocate(size, align);
@@ -266,11 +267,12 @@ arenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, al
         case .Allocate;
             return arenaPush(a, size, alignment);
         case .Resize;
+            if #unlikely size < 0  return null;
             // The last block grows or shrinks in place when its chunk has the space.
             c := a.Current;
             if oldMemory != null && c != null && cast(*u8) oldMemory + oldSize == arenaChunkData(c) + c.Used {
                 start := c.Used - oldSize;
-                if start + size <= c.Size {
+                if size <= c.Size - start {
                     if size < oldSize  zeroMemory(cast(*u8) oldMemory + size, oldSize - size);
                     c.Used = start + size;
                     return oldMemory;
@@ -296,14 +298,16 @@ arenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, al
     return null;
 }
 
-// size zeroed bytes at alignment. A new chunk when the current one is full.
+// size zeroed bytes at alignment. A new chunk when the current one is full. Null when the size is
+// negative or the backing allocator has no memory.
 arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
+    if #unlikely size < 0  return null;
     align := cast(u64) (ifx alignment > 0 then alignment else 16);
     c := a.Current;
     for c != null {
         base  := cast(u64) arenaChunkData(c);
         start := cast(s64) (alignForward(base + cast(u64) c.Used, align) - base);
-        if start + size <= c.Size {
+        if size <= c.Size - start {
             c.Used = start + size;
             return arenaChunkData(c) + start;
         }
@@ -311,6 +315,7 @@ arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
         c = c.Next;
         a.Current = c;
     }
+    if #unlikely size > S64_MAX - ARENA_CHUNK_HEADER - cast(s64) align  return null;
     // A chunk with its header is ChunkSize bytes, so that a power of two fits the size classes of a heap.
     want := ARENA_CHUNK_HEADER + size + cast(s64) align;
     if want < a.ChunkSize  want = a.ChunkSize;
@@ -360,12 +365,12 @@ virtualArenaAllocator :: (va: *VirtualArena) -> Allocator {
     return .{ virtualArenaProc, va };
 }
 
-// size zeroed bytes at alignment, or null when the reserved range is full.
+// size zeroed bytes at alignment, or null when the reserved range is full or the size is negative.
 virtualArenaPush :: (va: *VirtualArena, size: s64, alignment: s64) -> *void {
     align := cast(u64) (ifx alignment > 0 then alignment else 16);
     start := cast(s64) alignForward(cast(u64) va.Used, align);
-    end   := start + size;
-    if #unlikely end > va.Reserved  return null;
+    if #unlikely size < 0 || size > va.Reserved - start  return null;
+    end := start + size;
     if end > va.Committed {
         committed := cast(s64) alignForward(cast(u64) end, cast(u64) va.CommitStep);
         if committed > va.Reserved  committed = va.Reserved;
@@ -397,6 +402,7 @@ virtualArenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *v
         case .Allocate;
             return virtualArenaPush(va, size, alignment);
         case .Resize;
+            if #unlikely size < 0  return null;
             // The last block grows or shrinks in place, so addresses stay stable.
             if oldMemory != null && cast(*u8) oldMemory + oldSize == va.Base + va.Used {
                 start := va.Used - oldSize;
@@ -504,12 +510,16 @@ releaseThreadTemporaryStorage :: () {
 
 // Tracking allocator: wraps another allocator and records each live block with its call site ===
 
+// Threads can share it when they can share Inner: Lock is for the list and the counters, and is not held
+// in a call of Inner. So with HEAP they can, with an arena they cannot. A FreeAll needs that no other
+// thread uses the allocator or its blocks.
 TrackingAllocator :: struct {
     Inner: Allocator;
     First: *TrackedBlock;  // the live blocks, the newest first
     Count: s64;
     Total: s64;            // live bytes
     Peak:  s64;
+    Lock:  u32;            // zero is free
 }
 
 // The header before each block of a TrackingAllocator.
@@ -531,6 +541,7 @@ trackingInit :: (t: *TrackingAllocator, inner := context.Allocator) {
     t.Count = 0;
     t.Total = 0;
     t.Peak = 0;
+    t.Lock = 0;
 }
 
 trackingAllocator :: (t: *TrackingAllocator) -> Allocator {
@@ -545,6 +556,7 @@ trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void,
         case .Allocate;
             align   := ifx alignment > 16 then alignment else 16;
             padding := cast(s64) alignForward(cast(u64) sizeOf(TrackedBlock), cast(u64) align);
+            if #unlikely size < 0 || size > S64_MAX - padding  return null;
             inner   := cast(*u8) t.Inner.Proc(.Allocate, size + padding, 0, null, align, t.Inner.Data);
             if #unlikely inner == null  return null;
             memory := inner + padding;
@@ -553,13 +565,15 @@ trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void,
             b.Padding = padding;
             b.Location = context.AllocLocation;
             b.Live = TRACKED_LIVE;
-            b.Next = t.First;
             b.Previous = null;
+            lockTracking(t);
+            b.Next = t.First;
             if t.First != null  t.First.Previous = b;
             t.First = b;
             t.Count += 1;
             t.Total += size;
             if t.Total > t.Peak  t.Peak = t.Total;
+            unlockTracking(t);
             return memory;
         case .Resize;
             p := trackingProc(.Allocate, size, 0, null, alignment, data);
@@ -571,7 +585,9 @@ trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void,
         case .Free;
             if oldMemory == null  return null;
             b := trackedBlock(oldMemory);
+            lockTracking(t);
             if #unlikely b.Live != TRACKED_LIVE {
+                unlockTracking(t);
                 loc := context.AllocLocation;
                 writeStdout("tracking allocator: free of a block that is not live (freed twice or never allocated) at ");
                 writeStdout(loc.FullyPathedFilename);
@@ -586,12 +602,15 @@ trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void,
             b.Live = TRACKED_FREED;
             t.Count -= 1;
             t.Total -= b.Size;
+            unlockTracking(t);
             t.Inner.Proc(.Free, 0, b.Size + b.Padding, cast(*u8) oldMemory - b.Padding, 0, t.Inner.Data);
         case .FreeAll;
             t.Inner.Proc(.FreeAll, 0, 0, null, 0, t.Inner.Data);
+            lockTracking(t);
             t.First = null;
             t.Count = 0;
             t.Total = 0;
+            unlockTracking(t);
         case .Caps;
             return cast(*void) cast(u64) (caps(t.Inner) & (.Free | .FreeAll));
         case;
@@ -601,6 +620,8 @@ trackingProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void,
 
 // Prints each live block with its call site and returns their number.
 trackingReport :: (t: *TrackingAllocator) -> s64 {
+    lockTracking(t);
+    defer unlockTracking(t);
     b := t.First;
     for b != null {
         writeStdout("leak: ");
@@ -623,6 +644,30 @@ trackedBlock :: (memory: *void) -> *TrackedBlock {
 
 OSMem :: #import "OSMemory"(impl = #if OS == .Windows then "win32" else "posix");
 NativeHeap :: #import "Heap";
+Atomics :: #import "Thread"(ATOMICS_ONLY = true);
+
+S64_MAX :: 0x7FFF_FFFF_FFFF_FFFF;
+
+// The size of count elements. A size that does not fit in s64 becomes S64_MAX and a negative count -1:
+// no allocator gives a block for these.
+arrayBytes :: (count: s64, elementSize: s64) -> s64 #force_inline {
+    limit := ifx elementSize > 0 then S64_MAX / elementSize else S64_MAX;
+    if #unlikely cast(u64) count > cast(u64) limit  return ifx count < 0 then -1 else S64_MAX;
+    return count * elementSize;
+}
+
+lockTracking :: (t: *TrackingAllocator) {
+    spins := 0;
+    for Atomics.atomicExchange(*t.Lock, 1, .Acquire) != 0 {
+        spins += 1;
+        if spins < 64  Atomics.cpuRelax();
+        else           memoryYield();
+    }
+}
+
+unlockTracking :: (t: *TrackingAllocator) {
+    Atomics.atomicStore(*t.Lock, 0, .Release);
+}
 
 memoryPanic :: (loc: SourceCodeLocation, message: string) #cold {
     if loc.FullyPathedFilename.Count > 0 {
