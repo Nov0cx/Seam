@@ -77,6 +77,9 @@ Gen :: struct {
     LSeamAbis:    *HM.Map(*Types.Type, *SeamAbi);
     LCAbis:       *HM.Map(*Types.Type, *CAbi);
     LCResults:    *HM.Map(*Types.Type, *Types.Type);
+    LAggGlobals:  *HM.Map(IR.AggRef, LIR.Global);
+    LRuntime:     [RUNTIME_FN_COUNT] LIR.ProcRef;
+    LHasRuntime:  [RUNTIME_FN_COUNT] bool;
     M:            *IR.Module;
     Out:          *LIR.Module;
     Opts:         Options;
@@ -175,8 +178,10 @@ initLocalCaches :: (g: *Gen) {
     g.LSeamSigs = HM.create(*Types.Type, LIR.SigRef, 64, s);
     g.LCSigs    = HM.create(*Types.Type, LIR.SigRef, 16, s);
     g.LSeamAbis = HM.create(*Types.Type, *SeamAbi, 64, s);
-    g.LCAbis    = HM.create(*Types.Type, *CAbi, 16, s);
-    g.LCResults = HM.create(*Types.Type, *Types.Type, 4, s);
+    g.LCAbis      = HM.create(*Types.Type, *CAbi, 16, s);
+    g.LCResults   = HM.create(*Types.Type, *Types.Type, 4, s);
+    g.LAggGlobals = HM.create(IR.AggRef, LIR.Global, 16, s);
+    for i: 0..<RUNTIME_FN_COUNT  g.LHasRuntime[i] = false;
 }
 
 lockShared :: (g: *Gen) {
@@ -301,18 +306,34 @@ encodeValue :: (g: *Gen, v: IR.Value, t: *Types.Type) -> [] u8, [] LIR.Reloc {
 
 // A private constant with the bytes of a constant aggregate.
 aggGlobal :: (g: *Gen, ref: IR.AggRef) -> LIR.Global {
+    local, hit := HM.get(g.LAggGlobals, ref);
+    if hit  return local;
     lockShared(g);
-    defer unlockShared(g);
     existing, found := HM.get(g.AggGlobals, ref);
-    if found  return existing;
+    if found {
+        unlockShared(g);
+        HM.set(g.LAggGlobals, ref, existing);
+        return existing;
+    }
+    unlockShared(g);
+
     t := g.M.Aggregates[cast(s64) ref].Type;
     bytes, relocs := encodeValue(g, IR.valAgg(ref), t);
     if bytes.Count == 0 {
         bytes = newArray(1, u8, g.Alloc);
         bytes[0] = 0;
     }
+    sym := name(g, ".agg.%", cast(u32) ref);
+
+    lockShared(g);
+    defer unlockShared(g);
+    existing, found = HM.get(g.AggGlobals, ref);
+    if found {
+        HM.set(g.LAggGlobals, ref, existing);
+        return existing;
+    }
     gl := LIR.addGlobal(g.Out, .{
-        Name    = name(g, ".agg.%", cast(u32) ref),
+        Name    = sym,
         Size    = bytes.Count,
         Align   = Math.max(t.Align, 1),
         Bytes   = bytes,
@@ -320,6 +341,7 @@ aggGlobal :: (g: *Gen, ref: IR.AggRef) -> LIR.Global {
         Private = true,
     });
     HM.set(g.AggGlobals, ref, gl);
+    HM.set(g.LAggGlobals, ref, gl);
     return gl;
 }
 
