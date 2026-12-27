@@ -322,8 +322,12 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
     plan, planned := outGet(c.Out.CallPlans, c.Base.CallPlans, v);
     if !planned  return invalidOp();
 
+    // After the depth limit or an error in a deep expansion, the expansions around this one expand no
+    // other calls: two calls with 64 levels would make 2^64.
     depth := ifx c.Expansion != null then c.Expansion.Depth + 1 else 1;
-    if depth > MAX_EXPANSION_DEPTH {
+    if depth == 1  c.ExpansionOverflow = false;
+    if c.ExpansionOverflow && !c.OverflowDropped  return invalidOp();
+    if depth > MAX_EXPANSION_DEPTH || c.ExpansionOverflow {
         Diag.error(c.Diags, c.File, v.Span, "more than % nested #expand calls; the expansion does not end", MAX_EXPANSION_DEPTH);
         e := c.Expansion;
         for e != null && e.Depth > depth - 4 {
@@ -342,6 +346,7 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
             outer = outer.Parent;
         }
         c.ExpansionOverflow = true;
+        c.OverflowDropped   = c.Speculative > 0;
         return invalidOp();
     }
 
@@ -484,7 +489,10 @@ checkExpansion :: (c: *Checker, v: *Ast.Call, info: *ProcInfo, x: Operand) -> Op
         emitOriginNotes(c, expOrigin);
     }
     if c.Diags.ErrorCount != errors {
-        if c.ExpansionOverflow && depth == 1  c.ExpansionOverflow = false;
+        if depth > MAX_EXPANSION_DEPTH / 2 && c.Speculative == 0 && !c.ExpansionOverflow {
+            c.ExpansionOverflow = true;
+            c.OverflowDropped   = false;
+        }
         return invalidOp();
     }
     return x;

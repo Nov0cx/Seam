@@ -312,6 +312,9 @@ ProcInfo :: struct {
     InstanceName:       string;
     DisplayName:        string;
     PolyDepth:          s64;
+    Template:           *PolyProcTemplate; // of a polymorphic instance
+    Parent:             *ProcInfo; // the procedure whose body made this one
+    Recursive:          bool;      // an instance that another instance of the template made
     InstFile:           *Source.SourceFile;
     InstSpan:           Source.Span;
     InstErrors:         [] Diag.Diagnostic; // the errors of the signature of a polymorphic instance
@@ -459,6 +462,7 @@ CheckContext :: struct {
     Scope:              *Scope;
     Module:             *Module;
     ProcInfo:           *ProcInfo;
+    Maker:              *ProcInfo; // the body that the check is for: the ProcInfo.Parent of new procedures, also in signatures and struct members
     LoopDepth:          s64;
     CurrentLoop:        *Ast.For;
     BreakReplacement:   *BreakReplacement; // of an or_break; null in an inner loop, a defer and a macro body
@@ -552,6 +556,7 @@ Checker :: struct #no_copy {
     Trials:           s64; // depth of trials whose diagnostics are dropped (beginTrial)
     InPolySig:        bool;
     PolyStructDepth:  s64;
+    PolyStructOverflow: bool; // the depth limit was exceeded in the outermost struct instance of the current check
     PolyStructOrigins: *HM.Map(*Types.Type, PolyStructOrigin);
     PolyPlaceholders: [..] *Types.Type;
     ArgCache:         *HM.Map(*Ast.Node, Operand);
@@ -592,7 +597,8 @@ Checker :: struct #no_copy {
     ForBodyQuotes:       *HM.Map(*Ast.Directive, bool);
     ForExpansionCalls:   *HM.Map(*Ast.Call, *Ast.For);
     ImplicitIdents:      *HM.Map(*Ast.Ident, bool);
-    ExpansionOverflow:   bool;
+    ExpansionOverflow:   bool; // the depth limit was exceeded in the outermost expansion of the current check
+    OverflowDropped:     bool; // a trial dropped the error of ExpansionOverflow
     ActiveExplain:       *ExplainCandidate;
 }
 
@@ -1010,6 +1016,13 @@ attachOriginNotes :: (c: *Checker, fromIndex: s64, origin: *Origin) {
         arrayAdd(*c.Diags.List, d);
         if d.Severity == .Error  emitOriginNotes(c, origin);
     }
+}
+
+// The error of a limit for code that has no end. It goes to the output at once: a task that waits and a
+// trial drop their errors, and the limit is reported only one time.
+limitError :: (c: *Checker, file: *Source.SourceFile, span: Source.Span, format: string, args: ..Any) #cold {
+    co := ifx c.ActiveTask != null then taskCheckOnly(c.ActiveTask) else null;
+    Diag.error(ifx co != null then *co.Diags else c.OutDiags, file, span, format, ..args);
 }
 
 checkError :: (c: *Checker, span: Source.Span, format: string, args: ..Any) #cold {

@@ -3,6 +3,10 @@
 
 MAX_POLY_INST_DEPTH :: 64;
 
+// The most instances of one template that other instances of the template make. The depth limit alone
+// allows 2^64 instances of a procedure that makes two new instances of itself.
+MAX_RECURSIVE_INSTANCES :: 1024;
+
 // A concrete compile-time argument to a polymorphic struct or procedure:
 // a type (IsType == true), an interface instance (Mod != null) or a typed constant value.
 PolyArg :: struct {
@@ -41,6 +45,7 @@ PolyStructTemplate :: struct {
     IsFilePrivate: bool;
     Params:        [] PolyStructParam;
     Instances:     [..] PolyStructInstance;
+    RecursiveCount: s64; // the instances that other instances of the template made
 }
 
 PolyStructOrigin :: struct {
@@ -70,6 +75,8 @@ PolyProcTemplate :: struct {
     ModifyFrom:     *PolyProcTemplate;
     InstanceParams: [] string;
     IsExported:     bool;
+    RecursiveCount: s64;  // the instances with ProcInfo.Recursive
+    Overflow:       bool; // RecursiveCount passed the limit; the error is reported
 }
 
 // Floats are equal when their bits are: 0.0 and -0.0 are two values, and NaN is equal to itself.
@@ -635,7 +642,21 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
     }
     if leaveDraft(c)  return Types.tInvalid;
 
-    if c.PolyStructDepth >= MAX_POLY_INST_DEPTH {
+    // After a limit or an error in a deep instance, the struct instances around it make no other new
+    // instances: two branches with 64 levels would make 2^64.
+    if c.PolyStructDepth == 0  c.PolyStructOverflow = false;
+    recursive := false;
+    for a: c.ActiveTypes {
+        origin, known := HM.get(c.PolyStructOrigins, a);
+        if known && origin.Tmpl == tmpl  recursive = true;
+    }
+    if recursive && tmpl.RecursiveCount >= MAX_RECURSIVE_INSTANCES && !c.PolyStructOverflow {
+        c.PolyStructOverflow = true;
+        checkError(c, callSpan, "the polymorphic struct '%' makes more than % instances of itself", tmpl.Name, MAX_RECURSIVE_INSTANCES);
+        return Types.tInvalid;
+    }
+    if c.PolyStructOverflow || c.PolyStructDepth >= MAX_POLY_INST_DEPTH {
+        c.PolyStructOverflow = true;
         checkError(c, callSpan, "polymorphic struct instantiation depth limit exceeded for '%'", tmpl.Name);
         return Types.tInvalid;
     }
@@ -655,6 +676,7 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
         recordTypeModule(c, t, tmpl.Module);
         instIdx = tmpl.Instances.Count;
         arrayAdd(*tmpl.Instances, PolyStructInstance.{ Args = args, Type = t });
+        if recursive  tmpl.RecursiveCount += 1;
         HM.set(c.PolyStructOrigins, t, PolyStructOrigin.{ Tmpl = tmpl, Args = args });
     }
 
@@ -701,6 +723,7 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
     checkStructMembers(c, clonedMembers, *fields, *defaults, usedNames, tmpl.Node.IsUnion, cLayout);
     if c.Yielded  return Types.tInvalid;
     checkLayoutSize(c, fields, tmpl.Node.IsUnion, tmpl.Node.Span);
+    if c.Diags.ErrorCount > errBefore && c.PolyStructDepth > MAX_POLY_INST_DEPTH / 2  c.PolyStructOverflow = true;
 
     if c.Diags.ErrorCount > errBefore && callFile != null {
         Diag.note(c.Diags, callFile, callSpan, "in instantiation of '%'", dispName);
@@ -1819,9 +1842,23 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         return known;
     }
 
-    nextDepth := ifx c.ProcInfo != null then c.ProcInfo.PolyDepth + 1 else 1;
+    nextDepth: s64 = 1;
+    recursive := false;
+    maker := c.Maker;
+    for maker != null {
+        if maker.Template != null  nextDepth += 1;
+        if maker.Template == tmpl  recursive = true;
+        maker = maker.Parent;
+    }
     if nextDepth > MAX_POLY_INST_DEPTH {
         checkError(c, callSpan, "polymorphic instantiation depth limit exceeded for '%'", tmpl.Name);
+        return null;
+    }
+    if recursive && tmpl.RecursiveCount >= MAX_RECURSIVE_INSTANCES {
+        if leaveDraft(c)  return null;
+        if !tmpl.Overflow  limitError(c, c.File, callSpan, "the polymorphic procedure '%' makes more than % instances of itself", tmpl.Name, MAX_RECURSIVE_INSTANCES);
+        tmpl.Overflow = true;
+        if c.ProcInfo != null  c.ProcInfo.UsesFailed = true;
         return null;
     }
 
@@ -1851,6 +1888,9 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
     info.InstanceName = symName;
     info.DisplayName  = dispName;
     info.PolyDepth    = nextDepth;
+    info.Template     = tmpl;
+    info.Parent       = c.Maker;
+    info.Recursive    = recursive;
     info.InstFile     = callFile;
     info.InstSpan     = callSpan;
     info.TailParams.Allocator   = c.OutAlloc;
@@ -1898,6 +1938,7 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         return info;
     }
     arrayAdd(*tmpl.Instances, PolyProcInstance.{ Args = args, Info = info });
+    if recursive  tmpl.RecursiveCount += 1;
     if info.IsMacro {
         info.BodyState = .Done;
         return info;
