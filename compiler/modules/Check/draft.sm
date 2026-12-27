@@ -84,15 +84,16 @@ markUsedAsValue :: (c: *Checker, info: *ProcInfo) {
 
 // Checks the ready procedure bodies as one batch of drafts and commits them in the order of the queue.
 runProcBatch :: (c: *Checker) {
-    count := c.ReadyProcs.Count;
+    count := taskQueueCount(c.ReadyProcs);
     b: DraftBatch;
     b.Checker = c;
     b.Drafts  = newArray(count, Draft, c.ScratchAlloc);
-    for t, i: c.ReadyProcs {
+    for i: 0..<count {
+        t := c.ReadyProcs.Items[c.ReadyProcs.Head + i];
         t.InQueue = false;
         b.Drafts[i].Task = t;
     }
-    c.ReadyProcs.Count = 0;
+    taskQueueClear(*c.ReadyProcs);
 
     workers := Jobs.slots(c.Opts.Pool);
     if workers > count  workers = count;
@@ -152,12 +153,11 @@ makeDraftWorker :: (c: *Checker, i: s64) -> *Checker {
     trap(*w.TrackedImports);
     trap(*w.PreludeMods);
     trap(*w.Tasks);
-    trap(*w.ReadyDecls);
-    trap(*w.ReadyProcs);
+    trap(*w.ReadyDecls.Items);
+    trap(*w.ReadyProcs.Items);
     trap(*w.WaitingDecls);
     trap(*w.WaitingProcs);
     trap(*w.Producers);
-    trap(*w.NameWaiters);
     trap(*w.Typechecked);
     trap(*w.NewInstances);
     trap(*w.PolyPlaceholders);
@@ -322,18 +322,12 @@ commitDraft :: (c: *Checker, d: *Draft) {
     if d.Instances.Count > 0 {
         replaced := HM.create(*Ast.ProcLit, *Ast.ProcLit, 0, TEMP);
         for inst: d.Instances {
-            known: *ProcInfo;
-            for prev: inst.Tmpl.Instances {
-                if polyArgsEqual(prev.Args, inst.Args) {
-                    known = prev.Info;
-                    break;
-                }
-            }
+            known := findPolyInstance(c, inst.Tmpl, inst.Args);
             if known != null {
                 HM.set(replaced, inst.Info.Lit, known.Lit);
                 continue;
             }
-            arrayAdd(*inst.Tmpl.Instances, PolyProcInstance.{ Args = inst.Args, Info = inst.Info });
+            addPolyProcInstance(c, inst.Tmpl, inst.Args, inst.Info);
             if inst.Info.Recursive  inst.Tmpl.RecursiveCount += 1;
             enqueueProcBody(c, inst.Info);
         }

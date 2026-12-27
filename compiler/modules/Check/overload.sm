@@ -194,21 +194,58 @@ isSpreadArg :: (arg: *Ast.Node) -> bool {
     return node != null && node.Kind == .Spread;
 }
 
+cacheArgNode :: (c: *Checker, node: *Ast.Node, cached: *[..] *Ast.Node) -> bool {
+    if node == null || HM.contains(c.ArgCache, node)  return true;
+    if !needsHint(node) {
+        op := checkExpr(c, node, null);
+        if c.Yielded  return false;
+        if op.Mode == .Invalid || (op.Type != null && op.Type.Kind == .Invalid)  return false;
+        HM.set(c.ArgCache, node, op);
+        arrayAdd(cached, node);
+        return true;
+    }
+    if node.Kind == .Paren  return cacheArgNode(c, (cast(*Ast.Paren) node).Expr, cached);
+    if node.Kind == .CompoundLit {
+        cl := cast(*Ast.CompoundLit) node;
+        ok := true;
+        for elem: cl.Elems {
+            val := elem;
+            if elem.Kind == .FieldValue  val = (cast(*Ast.FieldValue) elem).Value;
+            if !cacheArgNode(c, val, cached) {
+                if c.Yielded  return false;
+                ok = false;
+            }
+        }
+        return ok;
+    }
+    if node.Kind == .Binary {
+        b := cast(*Ast.Binary) node;
+        ok1 := cacheArgNode(c, b.Left, cached);
+        if c.Yielded  return false;
+        ok2 := cacheArgNode(c, b.Right, cached);
+        return ok1 && ok2;
+    }
+    if node.Kind == .Ifx {
+        ix := cast(*Ast.Ifx) node;
+        if ix.IsStatic  return true;
+        ok1 := cacheArgNode(c, ix.ThenExpr, cached);
+        if c.Yielded  return false;
+        ok2 := cacheArgNode(c, ix.ElseExpr, cached);
+        return ok1 && ok2;
+    }
+    return true;
+}
+
 // Checks the arguments that need no type hint once, with real errors, and caches the operands for the trials.
 cacheCallArgs :: (c: *Checker, v: *Ast.Call, members: [] *Entity, cached: *[..] *Ast.Node) -> bool {
     ok := true;
     for arg, i: v.Args {
         if isPossibleCodeArg(members, arg, i)  continue;
         node := argValueNode(arg);
-        if node == null || needsHint(node) || HM.contains(c.ArgCache, node)  continue;
-        op := checkExpr(c, node, null);
-        if c.Yielded  return false;
-        if op.Mode == .Invalid || (op.Type != null && op.Type.Kind == .Invalid) {
+        if !cacheArgNode(c, node, cached) {
+            if c.Yielded  return false;
             ok = false;
-            continue;
         }
-        HM.set(c.ArgCache, node, op);
-        arrayAdd(cached, node);
     }
     return ok;
 }

@@ -49,12 +49,20 @@ addToScopeMap :: (c: *Checker, table: *HM.Map(string, *Entity), e: *Entity) -> b
     existing, has := HM.get(table, key);
     if !has {
         HM.set(table, key, e);
+        if c.Draft == null {
+            if isOperatorName(e.Name) || e.Name == "forExpansion"  c.ProducersBlocked = false;
+            wakeNameWaitersFor(c, e.Name);
+        }
         return true;
     }
     if !(isOverloadable(existing) && isOverloadable(e))  return false;
     if existing.Kind == .OverloadSet {
         arrayAdd(*existing.Overloads, e);
         e.OverloadSet = existing;
+        if c.Draft == null {
+            if isOperatorName(e.Name) || e.Name == "forExpansion"  c.ProducersBlocked = false;
+            wakeNameWaitersFor(c, e.Name);
+        }
         return true;
     }
     set := new(Entity, c.OutAlloc);
@@ -78,6 +86,10 @@ addToScopeMap :: (c: *Checker, table: *HM.Map(string, *Entity), e: *Entity) -> b
     } else if existing.Kind == .PolyProc && existing.PolyProc != null {
         existing.PolyProc.SymbolBase = polyOverloadBase(c, existing);
     }
+    if c.Draft == null {
+        if isOperatorName(e.Name) || e.Name == "forExpansion"  c.ProducersBlocked = false;
+        wakeNameWaitersFor(c, e.Name);
+    }
     return true;
 }
 
@@ -88,13 +100,14 @@ LevelLookup :: struct {
     Ambiguous: bool;
 }
 
-levelAdd :: (c: *Checker, lv: *LevelLookup, e: *Entity, own: bool) {
+levelAdd :: (lv: *LevelLookup, e: *Entity, own: bool) {
     if lv.Ambiguous  return;
     if lv.First == null {
         lv.First = e;
         lv.FirstOwn = own;
         return;
     }
+    if lv.First == e  return;
     if !own && lv.FirstOwn && !isOverloadable(lv.First)  return;
     if !(isOverloadable(lv.First) && isOverloadable(e)) {
         if !own && !lv.FirstOwn && lv.First != e {
@@ -103,11 +116,11 @@ levelAdd :: (c: *Checker, lv: *LevelLookup, e: *Entity, own: bool) {
         return;
     }
     if lv.Set == null {
-        set := new(Entity, c.OutAlloc);
+        set := new(Entity, TEMP);
         set.Kind  = .OverloadSet;
         set.State = .Resolved;
         set.Name  = lv.First.Name;
-        set.Overloads.Allocator = c.OutAlloc;
+        set.Overloads.Allocator = TEMP;
         appendOverloadMembers(set, lv.First);
         lv.Set = set;
     }
@@ -139,7 +152,7 @@ lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
             if cur.Module == null || !isOverloadable(e) {
                 return .{ Entity = e };
             }
-            levelAdd(c, *lv, e, own = true);
+            levelAdd(*lv, e, own = true);
         }
 
         usedTrackers: [..] *TrackedImport;
@@ -151,7 +164,7 @@ lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
                 if lv.First == null && !isOverloadable(me) {
                     return .{ Entity = me };
                 }
-                levelAdd(c, *lv, me, own = true);
+                levelAdd(*lv, me, own = true);
             }
             if cur.Module.Instance != null && lv.First == null {
                 ie, hasIe := HM.get(cur.Module.Instance.ExportScope.Entities, name);
@@ -159,13 +172,13 @@ lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
                     if !isOverloadable(ie) {
                         return .{ Entity = ie };
                     }
-                    levelAdd(c, *lv, ie, own = true);
+                    levelAdd(*lv, ie, own = true);
                 }
             }
             for m: cur.Imports {
                 ie, hasIe := HM.get(m.ExportScope.Entities, name);
                 if hasIe {
-                    levelAdd(c, *lv, ie, own = false);
+                    levelAdd(*lv, ie, own = false);
                     tr, hasTr := HM.get(cur.ImportTrackers, m);
                     if hasTr  arrayAdd(*usedTrackers, tr);
                 }
@@ -173,7 +186,7 @@ lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
             for m: cur.Module.ExportScope.Imports {
                 ie, hasIe := HM.get(m.ExportScope.Entities, name);
                 if hasIe {
-                    levelAdd(c, *lv, ie, own = false);
+                    levelAdd(*lv, ie, own = false);
                     tr, hasTr := HM.get(cur.Module.ExportScope.ImportTrackers, m);
                     if hasTr  arrayAdd(*usedTrackers, tr);
                 }
@@ -182,7 +195,7 @@ lookup :: (c: *Checker, s: *Scope, name: string) -> LookupResult {
             for m: cur.Imports {
                 ie, hasIe := HM.get(m.ExportScope.Entities, name);
                 if hasIe {
-                    levelAdd(c, *lv, ie, own = false);
+                    levelAdd(*lv, ie, own = false);
                     tr, hasTr := HM.get(cur.ImportTrackers, m);
                     if hasTr  arrayAdd(*usedTrackers, tr);
                 }

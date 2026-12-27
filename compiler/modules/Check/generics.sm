@@ -29,6 +29,7 @@ PolyStructInstance :: struct {
     Type:    *Types.Type;
     Members: [] *Ast.Node;
     Errors:  [] Diag.Diagnostic; // the errors of the members
+    Next:    s64 = -1;
 }
 
 PolyStructTemplate :: struct {
@@ -46,6 +47,7 @@ PolyStructTemplate :: struct {
     IsFilePrivate: bool;
     Params:        [] PolyStructParam;
     Instances:     [..] PolyStructInstance;
+    InstanceMap:   *HM.Map(u64, s64);
     RecursiveCount: s64; // the instances that other instances of the template made
 }
 
@@ -57,6 +59,7 @@ PolyStructOrigin :: struct {
 PolyProcInstance :: struct {
     Args: [] PolyArg;
     Info: *ProcInfo;
+    Next: s64 = -1;
 }
 
 PolyProcTemplate :: struct {
@@ -69,6 +72,7 @@ PolyProcTemplate :: struct {
     Origin:         *Origin;
     PolyNames:      [] string;
     Instances:      [..] PolyProcInstance;
+    InstanceMap:    *HM.Map(u64, s64);
     SymbolBase:     string;
     CanonType:      *Types.Type;
     CanonDone:      bool;
@@ -79,6 +83,93 @@ PolyProcTemplate :: struct {
     IsExported:     bool;
     RecursiveCount: s64;  // the instances with ProcInfo.Recursive
     Overflow:       bool; // RecursiveCount passed the limit; the error is reported
+}
+
+hashPolyMix :: (h: u64, v: u64) -> u64 {
+    return (h ^ v) * 0x100000001b3;
+}
+
+hashPolyArgs :: (args: [] PolyArg) -> u64 {
+    h: u64 = 0xcbf29ce484222325;
+    h = hashPolyMix(h, cast(u64) args.Count);
+    for a: args {
+        h = hashPolyMix(h, ifx a.IsType then 1 else 0);
+        h = hashPolyMix(h, cast(u64) a.Type);
+        h = hashPolyMix(h, cast(u64) a.Mod);
+        if !a.IsType && a.Mod == null {
+            h = hashPolyMix(h, cast(u64) a.Value.Kind);
+            if a.Value.Kind == {
+                case .Int;
+                    h = hashPolyMix(h, a.Value.IntVal.Lo);
+                    h = hashPolyMix(h, cast(u64) a.Value.IntVal.Hi);
+                case .Float;
+                    fv := a.Value.FloatVal;
+                    h = hashPolyMix(h, (cast(*u64) *fv).*);
+                case .Bool;
+                    h = hashPolyMix(h, ifx a.Value.BoolVal then 1 else 0);
+                case .String;
+                    for i: 0..<a.Value.StringVal.Count {
+                        h = hashPolyMix(h, cast(u64) a.Value.StringVal[i]);
+                    }
+            }
+        }
+    }
+    return h;
+}
+
+findPolyStructInstance :: (tmpl: *PolyStructTemplate, args: [] PolyArg) -> *Types.Type, s64 {
+    if tmpl.InstanceMap != null {
+        h := hashPolyArgs(args);
+        idx, ok := HM.get(tmpl.InstanceMap, h);
+        for ok && idx >= 0 {
+            if polyArgsEqual(tmpl.Instances[idx].Args, args)  return tmpl.Instances[idx].Type, idx;
+            idx = tmpl.Instances[idx].Next;
+        }
+        return null, -1;
+    }
+    for inst, i: tmpl.Instances {
+        if polyArgsEqual(inst.Args, args)  return inst.Type, i;
+    }
+    return null, -1;
+}
+
+addPolyStructInstance :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyArg, t: *Types.Type) -> s64 {
+    idx := tmpl.Instances.Count;
+    arrayAdd(*tmpl.Instances, PolyStructInstance.{ Args = args, Type = t, Next = -1 });
+    if tmpl.InstanceMap == null && tmpl.Instances.Count >= 4 {
+        tmpl.InstanceMap = HM.create(u64, s64, 16, c.OutAlloc);
+        for i: 0..<tmpl.Instances.Count {
+            ih := hashPolyArgs(tmpl.Instances[i].Args);
+            prev, has := HM.get(tmpl.InstanceMap, ih);
+            tmpl.Instances[i].Next = ifx has then prev else -1;
+            HM.set(tmpl.InstanceMap, ih, i);
+        }
+    } else if tmpl.InstanceMap != null {
+        h := hashPolyArgs(args);
+        prev, has := HM.get(tmpl.InstanceMap, h);
+        tmpl.Instances[idx].Next = ifx has then prev else -1;
+        HM.set(tmpl.InstanceMap, h, idx);
+    }
+    return idx;
+}
+
+addPolyProcInstance :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, info: *ProcInfo) {
+    idx := tmpl.Instances.Count;
+    arrayAdd(*tmpl.Instances, PolyProcInstance.{ Args = args, Info = info, Next = -1 });
+    if tmpl.InstanceMap == null && tmpl.Instances.Count >= 4 {
+        tmpl.InstanceMap = HM.create(u64, s64, 16, c.OutAlloc);
+        for i: 0..<tmpl.Instances.Count {
+            ih := hashPolyArgs(tmpl.Instances[i].Args);
+            prev, has := HM.get(tmpl.InstanceMap, ih);
+            tmpl.Instances[i].Next = ifx has then prev else -1;
+            HM.set(tmpl.InstanceMap, ih, i);
+        }
+    } else if tmpl.InstanceMap != null {
+        h := hashPolyArgs(args);
+        prev, has := HM.get(tmpl.InstanceMap, h);
+        tmpl.Instances[idx].Next = ifx has then prev else -1;
+        HM.set(tmpl.InstanceMap, h, idx);
+    }
 }
 
 // Floats are equal when their bits are: 0.0 and -0.0 are two values, and NaN is equal to itself.
@@ -629,15 +720,7 @@ isActiveType :: (c: *Checker, t: *Types.Type) -> bool {
 instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyArg, instScope: *Scope, callFile: *Source.SourceFile, callSpan: Source.Span) -> *Types.Type {
     if !checkOpaqueArgs(c, args, callSpan)  return Types.tInvalid;
 
-    existing: *Types.Type;
-    instIdx: s64 = -1;
-    for inst, i: tmpl.Instances {
-        if polyArgsEqual(inst.Args, args) {
-            existing = inst.Type;
-            instIdx  = i;
-            break;
-        }
-    }
+    existing, instIdx := findPolyStructInstance(tmpl, args);
     if existing != null {
         if existing.Complete || isActiveType(c, existing) {
             addInstanceErrors(c, tmpl.Instances[instIdx].Errors);
@@ -678,8 +761,7 @@ instantiatePolyStruct :: (c: *Checker, tmpl: *PolyStructTemplate, args: [] PolyA
         t.File          = tmpl.File;
         t.Span          = tmpl.Span;
         recordTypeModule(c, t, tmpl.Module);
-        instIdx = tmpl.Instances.Count;
-        arrayAdd(*tmpl.Instances, PolyStructInstance.{ Args = args, Type = t });
+        instIdx = addPolyStructInstance(c, tmpl, args, t);
         if recursive  tmpl.RecursiveCount += 1;
         HM.set(c.PolyStructOrigins, t, PolyStructOrigin.{ Tmpl = tmpl, Args = args });
     }
@@ -1832,8 +1914,17 @@ polyInstanceSignature :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg
 
 // The instance of tmpl for args, or null. A draft finds its own instances too.
 findPolyInstance :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg) -> *ProcInfo {
-    for inst: tmpl.Instances {
-        if polyArgsEqual(inst.Args, args)  return inst.Info;
+    if tmpl.InstanceMap != null {
+        h := hashPolyArgs(args);
+        idx, ok := HM.get(tmpl.InstanceMap, h);
+        for ok && idx >= 0 {
+            if polyArgsEqual(tmpl.Instances[idx].Args, args)  return tmpl.Instances[idx].Info;
+            idx = tmpl.Instances[idx].Next;
+        }
+    } else {
+        for inst: tmpl.Instances {
+            if polyArgsEqual(inst.Args, args)  return inst.Info;
+        }
     }
     if c.Draft != null {
         for inst: c.Draft.Instances {
@@ -1948,7 +2039,7 @@ instantiatePolyProc :: (c: *Checker, tmpl: *PolyProcTemplate, args: [] PolyArg, 
         arrayAdd(*c.Draft.Instances, DraftInstance.{ Tmpl = tmpl, Args = args, Info = info });
         return info;
     }
-    arrayAdd(*tmpl.Instances, PolyProcInstance.{ Args = args, Info = info });
+    addPolyProcInstance(c, tmpl, args, info);
     if recursive  tmpl.RecursiveCount += 1;
     if info.IsMacro {
         info.BodyState = .Done;

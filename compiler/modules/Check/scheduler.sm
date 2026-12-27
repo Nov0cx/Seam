@@ -131,15 +131,28 @@ newTask :: (c: *Checker, kind: TaskKind) -> *Task {
     return t;
 }
 
+taskQueueCount :: (q: TaskQueue) -> s64 {
+    return q.Items.Count - q.Head;
+}
+
+taskQueueClear :: (q: *TaskQueue) {
+    q.Items.Count = 0;
+    q.Head = 0;
+}
+
+taskQueuePush :: (q: *TaskQueue, t: *Task) {
+    arrayAdd(*q.Items, t);
+}
+
 enqueueTask :: (c: *Checker, t: *Task) {
     assert(c.Draft == null, "a draft queues a task");
     if t.Done || t.InQueue  return;
     t.InQueue = true;
     t.Waiting = .{};
     if t.Kind == .ProcBody {
-        arrayAdd(*c.ReadyProcs, t);
+        taskQueuePush(*c.ReadyProcs, t);
     } else {
-        arrayAdd(*c.ReadyDecls, t);
+        taskQueuePush(*c.ReadyDecls, t);
     }
 }
 
@@ -170,6 +183,7 @@ enqueueStaticIf :: (c: *Checker, pif: PendingIf) -> *Task {
     t.StaticIf = pif;
     c.OpenProducers += 1;
     pif.Module.OpenProducers += 1;
+    c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
 }
@@ -179,6 +193,7 @@ enqueueBareImport :: (c: *Checker, imp: PendingImport) -> *Task {
     t.BareImport = imp;
     c.OpenProducers += 1;
     imp.Module.OpenProducers += 1;
+    c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
 }
@@ -188,6 +203,7 @@ enqueueInsert :: (c: *Checker, pi: PendingInsert) -> *Task {
     t.Insert = pi;
     c.OpenProducers += 1;
     pi.Module.OpenProducers += 1;
+    c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
 }
@@ -198,6 +214,7 @@ enqueueForward :: (c: *Checker, pf: PendingForward) -> *Task {
     c.OpenProducers += 1;
     pf.Module.OpenProducers += 1;
     pf.Module.OpenForwards += 1;
+    c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
 }
@@ -267,7 +284,22 @@ parkTask :: (c: *Checker, t: *Task, w: WaitInfo) {
             }
             arrayAdd(list, t);
         case .NameInScope, .ModuleMember;
-            arrayAdd(*c.NameWaiters, t);
+            list, ok := HM.get(c.NameWaiters, w.Name);
+            if !ok {
+                list = new([..] *Task, c.ScratchAlloc);
+                list.*.Allocator = c.ScratchAlloc;
+                HM.set(c.NameWaiters, w.Name, list);
+            }
+            arrayAdd(list, t);
+            if w.Kind == .ModuleMember && w.Module != null {
+                mlist, mok := HM.get(c.ModuleWaiters, w.Module);
+                if !mok {
+                    mlist = new([..] *Task, c.ScratchAlloc);
+                    mlist.*.Allocator = c.ScratchAlloc;
+                    HM.set(c.ModuleWaiters, w.Module, mlist);
+                }
+                arrayAdd(mlist, t);
+            }
         case .ProcBody;
             list, ok := HM.get(c.ProcWaiters, w.ProcInfo);
             if !ok {
@@ -312,23 +344,55 @@ wakeTypeWaiters :: (c: *Checker, ty: *Types.Type) {
     }
 }
 
-wakeNameWaiters :: (c: *Checker) {
-    if c.NameWaiters.Count == 0  return;
-    waiting := newArray(c.NameWaiters.Count, *Task, c.ScratchAlloc);
-    for t, i: c.NameWaiters  waiting[i] = t;
-    c.NameWaiters.Count = 0;
-    for t: waiting {
+wakeNameWaitersFor :: (c: *Checker, name: string) {
+    if c.Draft != null || HM.count(c.NameWaiters) == 0  return;
+    list, ok := HM.get(c.NameWaiters, name);
+    if !ok || list.*.Count == 0  return;
+    HM.remove(c.NameWaiters, name);
+    for t: list.* {
         if !t.Done && (t.Waiting.Kind == .NameInScope || t.Waiting.Kind == .ModuleMember) {
             enqueueTask(c, t);
         }
     }
 }
 
+wakeModuleWaiters :: (c: *Checker, mod: *Module) {
+    if c.Draft != null || HM.count(c.ModuleWaiters) == 0  return;
+    list, ok := HM.get(c.ModuleWaiters, mod);
+    if !ok || list.*.Count == 0  return;
+    HM.remove(c.ModuleWaiters, mod);
+    for t: list.* {
+        if !t.Done && t.Waiting.Kind == .ModuleMember && t.Waiting.Module == mod {
+            enqueueTask(c, t);
+        }
+    }
+}
+
+wakeNameWaiters :: (c: *Checker) {
+    if HM.count(c.NameWaiters) == 0  return;
+    slot := 0;
+    for true {
+        _, listPtr, ok := HM.nextEntry(c.NameWaiters, *slot);
+        if !ok  break;
+        for t: listPtr.*.* {
+            if !t.Done && (t.Waiting.Kind == .NameInScope || t.Waiting.Kind == .ModuleMember) {
+                enqueueTask(c, t);
+            }
+        }
+    }
+    HM.clear(c.NameWaiters);
+    HM.clear(c.ModuleWaiters);
+}
+
 finishProducer :: (c: *Checker, mod: *Module) {
     c.OpenProducers -= 1;
     mod.OpenProducers -= 1;
-    c.ProducersBlocked = false;
-    wakeNameWaiters(c);
+    if c.OpenProducers == 0 {
+        c.ProducersBlocked = false;
+        wakeNameWaiters(c);
+    } else if mod.OpenProducers == 0 {
+        wakeModuleWaiters(c, mod);
+    }
 }
 
 // Runs tasks until the check is complete or, with intercept, until an event.
@@ -374,12 +438,12 @@ stepTasks :: (s: *Session) -> StepEvent {
 
         // 3: Break declaration stalls before running procedure bodies.
         canAdd := c.Intercept && !c.StallExhausted;
-        if !canAdd && !((c.ReadyProcs.Count > 0 || !c.ContextQueued) && hasProducerWaitingForBody(c)) && hasWaitingDeclTask(c) && breakDeclStall(c) {
+        if !canAdd && !((taskQueueCount(c.ReadyProcs) > 0 || !c.ContextQueued) && hasProducerWaitingForBody(c)) && hasWaitingDeclTask(c) && breakDeclStall(c) {
             continue;
         }
 
         // 4: Run ready procedure body tasks.
-        if c.ReadyProcs.Count > 1 && c.Opts.ExplainCall.Count == 0 {
+        if taskQueueCount(c.ReadyProcs) > 1 && c.Opts.ExplainCall.Count == 0 {
             runProcBatch(c);
             continue;
         }
@@ -398,7 +462,7 @@ stepTasks :: (s: *Session) -> StepEvent {
             if c.Opts.CheckAllImplementations && !c.CheckAllAdded {
                 c.CheckAllAdded = true;
                 addCheckAllInstances(c);
-                if c.ReadyDecls.Count > 0 || c.ReadyProcs.Count > 0  continue;
+                if taskQueueCount(c.ReadyDecls) > 0 || taskQueueCount(c.ReadyProcs) > 0  continue;
             }
             return .Done;
         }
@@ -406,17 +470,23 @@ stepTasks :: (s: *Session) -> StepEvent {
     return .Done;
 }
 
-popFrontTask :: (q: *[..] *Task) -> *Task {
-    t := q.*[0];
-    for i: 1..<q.*.Count {
-        q.*[i - 1] = q.*[i];
+popFrontTask :: (q: *TaskQueue) -> *Task {
+    t := q.Items[q.Head];
+    q.Head += 1;
+    if q.Head == q.Items.Count {
+        q.Head = 0;
+        q.Items.Count = 0;
+    } else if q.Head >= 256 && q.Head * 2 >= q.Items.Count {
+        rem := q.Items.Count - q.Head;
+        for i: 0..<rem  q.Items[i] = q.Items[q.Head + i];
+        q.Items.Count = rem;
+        q.Head = 0;
     }
-    q.*.Count -= 1;
     return t;
 }
 
 runReadyDecl :: (c: *Checker) -> bool {
-    if c.ReadyDecls.Count > 0 {
+    if taskQueueCount(c.ReadyDecls) > 0 {
         t := popFrontTask(*c.ReadyDecls);
         t.InQueue = false;
         if !t.Done  runTask(c, t, finalPass = false);
@@ -430,7 +500,7 @@ runReadyDecl :: (c: *Checker) -> bool {
 }
 
 runReadyProc :: (c: *Checker) -> bool {
-    if c.ReadyProcs.Count == 0  return false;
+    if taskQueueCount(c.ReadyProcs) == 0  return false;
     t := popFrontTask(*c.ReadyProcs);
     t.InQueue = false;
     if !t.Done  runTask(c, t, finalPass = false);
@@ -843,6 +913,8 @@ runBareImportTask :: (c: *Checker, imp: PendingImport) {
             arrayAdd(*imp.Module.ExportScope.Imports, target);
             HM.set(imp.Module.ExportScope.ImportTrackers, target, tr);
         }
+        c.ProducersBlocked = false;
+        wakeNameWaiters(c);
     }
     finishProducer(c, imp.Module);
 }

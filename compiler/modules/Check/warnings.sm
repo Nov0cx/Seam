@@ -134,13 +134,23 @@ unwrapParens :: (n: *Ast.Node) -> *Ast.Node {
     return cur;
 }
 
+hasUpperAscii :: (s: string) -> bool {
+    for i: 0..<s.Count {
+        ch := s[i];
+        if ch >= #char "A" && ch <= #char "Z"  return true;
+    }
+    return false;
+}
+
 checkCaseCollision :: (c: *Checker, s: *Scope, e: *Entity, other: *Scope = null, sameFileOnly := false) {
     if c.Opts.NoWarnings || e == null || e.Implicit || e.Name.Count == 0 || e.Name == "_"  return;
     if e.Module != null && e.Module.Implicit  return;
-    lower := Strings.toLower(e.Name, c.OutAlloc);
+    hasUpper := hasUpperAscii(e.Name);
+    lower := ifx hasUpper then Strings.toLower(e.Name, TEMP) else e.Name;
     existing, hasExisting := HM.get(s.LowerEntities, lower);
     if !hasExisting {
-        HM.set(s.LowerEntities, lower, e);
+        stored := ifx hasUpper then Strings.clone(lower, c.OutAlloc) else e.Name;
+        HM.set(s.LowerEntities, stored, e);
     } else if existing.Name != e.Name {
         if emitWarningAt(c, .CaseCollision, e.File, e.Span, e.SuppressedWarnings,
                          "'%' differs only in casing from '%' in the same scope", e.Name, existing.Name) {
@@ -423,22 +433,107 @@ checkPrecedenceWarning :: (c: *Checker, v: *Ast.Binary) {
     checkPrecedenceChild(c, v, v.Right);
 }
 
-// Compares the condition of root with the later conditions of its chain. Each 'if' of the chain is a root.
+hashExprMix :: (h: u64, v: u64) -> u64 {
+    return (h ^ v) * 0x100000001b3;
+}
+
+hashExprString :: (h: u64, s: string) -> u64 {
+    r := hashExprMix(h, cast(u64) s.Count);
+    for i: 0..<s.Count  r = hashExprMix(r, cast(u64) s[i]);
+    return r;
+}
+
+hashExpr :: (c: *Checker, node: *Ast.Node) -> u64 {
+    n := unwrapParens(node);
+    if n == null  return 0;
+    h := hashExprMix(0xcbf29ce484222325, cast(u64) n.Kind);
+    if n.Kind == .Ident {
+        x := cast(*Ast.Ident) n;
+        ex, hx := outGet(c.Out.Uses, c.Base.Uses, x);
+        if hx && ex != null  return hashExprMix(h, cast(u64) ex);
+        return hashExprString(h, x.Name);
+    }
+    if n.Kind == .BasicLit {
+        x := cast(*Ast.BasicLit) n;
+        h = hashExprMix(h, cast(u64) x.TokKind);
+        return hashExprString(h, x.Text);
+    }
+    if n.Kind == .ImplicitSelector {
+        x := cast(*Ast.ImplicitSelector) n;
+        if x.Name != null  return hashExprString(h, x.Name.Name);
+        return h;
+    }
+    if n.Kind == .Selector {
+        x := cast(*Ast.Selector) n;
+        if x.Field != null && x.Field.Kind == .Ident  h = hashExprString(h, (cast(*Ast.Ident) x.Field).Name);
+        return hashExprMix(h, hashExpr(c, x.Expr));
+    }
+    if n.Kind == .Deref  return hashExprMix(h, hashExpr(c, (cast(*Ast.Deref) n).Expr));
+    if n.Kind == .Index {
+        x := cast(*Ast.Index) n;
+        h = hashExprMix(h, hashExpr(c, x.Expr));
+        return hashExprMix(h, hashExpr(c, x.Index));
+    }
+    if n.Kind == .Unary {
+        x := cast(*Ast.Unary) n;
+        h = hashExprMix(h, cast(u64) x.Op);
+        return hashExprMix(h, hashExpr(c, x.Expr));
+    }
+    if n.Kind == .Binary {
+        x := cast(*Ast.Binary) n;
+        h = hashExprMix(h, cast(u64) x.Op);
+        h = hashExprMix(h, hashExpr(c, x.Left));
+        return hashExprMix(h, hashExpr(c, x.Right));
+    }
+    if n.Kind == .Cast {
+        x := cast(*Ast.Cast) n;
+        tx, hx := nodeType(c, n);
+        if hx  h = hashExprMix(h, cast(u64) tx);
+        return hashExprMix(h, hashExpr(c, x.Expr));
+    }
+    return h;
+}
+
+// Checks all branches of an 'if / else if' chain once in linear time.
 checkIfChainWarnings :: (c: *Checker, root: *Ast.If) {
+    if warningSuppressed(c, .DuplicateBranch, c.SuppressedWarnings)  return;
     if root.IsStatic || root.ElseStmt == null  return;
     if root.Cond != null && root.Cond.Kind == .Switch  return;
-    if !isPureExpr(c, root.Cond)  return;
-    cur := root.ElseStmt;
+    if root.ElseStmt.Kind != .If  return;
+
+    seenNodes: [..] *Ast.Node;
+    seenNodes.Allocator = TEMP;
+    seenNext: [..] s64;
+    seenNext.Allocator = TEMP;
+    buckets := HM.create(u64, s64, 16, TEMP);
+
+    cur: *Ast.Node = *root.Base;
     for cur != null {
         if cur.Kind != .If  break;
-        nextIf := cast(*Ast.If) cur;
-        if nextIf.IsStatic  break;
-        if nextIf.Cond != null && nextIf.Cond.Kind == .Switch  break;
-        if sameExpr(c, root.Cond, nextIf.Cond) {
-            emitWarning(c, .DuplicateBranch, nextIf.Cond.Span, "duplicate condition in 'if' chain");
-            return;
+        curIf := cast(*Ast.If) cur;
+        if curIf.IsStatic  break;
+        if curIf.Cond != null && curIf.Cond.Kind == .Switch  break;
+        if isPureExpr(c, curIf.Cond) {
+            h := hashExpr(c, curIf.Cond);
+            dup := false;
+            idx, has := HM.get(buckets, h);
+            for has && idx >= 0 {
+                if sameExpr(c, seenNodes[idx], curIf.Cond) {
+                    emitWarning(c, .DuplicateBranch, curIf.Cond.Span, "duplicate condition in 'if' chain");
+                    dup = true;
+                    break;
+                }
+                idx = seenNext[idx];
+            }
+            if !dup {
+                newIdx := seenNodes.Count;
+                arrayAdd(*seenNodes, curIf.Cond);
+                prev, hasPrev := HM.get(buckets, h);
+                arrayAdd(*seenNext, ifx hasPrev then prev else -1);
+                HM.set(buckets, h, newIdx);
+            }
         }
-        cur = nextIf.ElseStmt;
+        cur = curIf.ElseStmt;
     }
 }
 
@@ -474,17 +569,28 @@ checkCastWarnings :: (c: *Checker, v: *Ast.Cast, x: Operand, t: *Types.Type) {
     }
 }
 
-locKeyOf :: (file: *Source.SourceFile, lo: u32) -> string {
-    return tprint("%:%", cast(u64) file, lo);
+LocSet :: *HM.Map(*Source.SourceFile, *HM.Map(u32, bool));
+
+locSetAdd :: (set: LocSet, file: *Source.SourceFile, lo: u32) {
+    inner, ok := HM.get(set, file);
+    if !ok {
+        inner = HM.create(u32, bool, 16, TEMP);
+        HM.set(set, file, inner);
+    }
+    HM.set(inner, lo, true);
 }
 
-checkProcLocalWarnings :: (c: *Checker, info: *ProcInfo, usedLocs: *HM.Map(string, bool), warnedLocs: *HM.Map(string, bool)) {
+locSetHas :: (set: LocSet, file: *Source.SourceFile, lo: u32) -> bool {
+    inner, ok := HM.get(set, file);
+    return ok && HM.contains(inner, lo);
+}
+
+checkProcLocalWarnings :: (c: *Checker, info: *ProcInfo, usedLocs: LocSet, warnedLocs: LocSet) {
     for e: info.Locals {
         if e == null || e.Implicit || e.Name == "_" || e.Used  continue;
         if e.Type == null || e.Type.Kind == .Invalid  continue;
-        key := locKeyOf(e.File, e.Span.Lo);
-        if HM.contains(usedLocs, key) || HM.contains(warnedLocs, key)  continue;
-        HM.set(warnedLocs, key, true);
+        if locSetHas(usedLocs, e.File, e.Span.Lo) || locSetHas(warnedLocs, e.File, e.Span.Lo)  continue;
+        locSetAdd(warnedLocs, e.File, e.Span.Lo);
         if e.Kind == .Var {
             if e.Written {
                 emitWarningAt(c, .UnusedVar, e.File, e.Span, e.SuppressedWarnings, "local variable '%' is assigned but never read", e.Name);
@@ -507,15 +613,15 @@ checkPostWarnings :: (c: *Checker) {
     c.Diags = c.OutDiags;
     defer c.Diags = savedDiags;
 
-    usedLocs   := HM.create(string, bool, 32, TEMP);
-    warnedLocs := HM.create(string, bool, 32, TEMP);
+    usedLocs   := HM.create(*Source.SourceFile, *HM.Map(u32, bool), 16, TEMP);
+    warnedLocs := HM.create(*Source.SourceFile, *HM.Map(u32, bool), 16, TEMP);
     for info: c.Out.Procs {
         if info.BodyState != .Done  continue;
         for e: info.Locals {
-            if e != null && e.Used  HM.set(usedLocs, locKeyOf(e.File, e.Span.Lo), true);
+            if e != null && e.Used  locSetAdd(usedLocs, e.File, e.Span.Lo);
         }
         for p: info.Params {
-            if p != null && p.Used  HM.set(usedLocs, locKeyOf(p.File, p.Span.Lo), true);
+            if p != null && p.Used  locSetAdd(usedLocs, p.File, p.Span.Lo);
         }
     }
 
@@ -530,23 +636,22 @@ checkPostWarnings :: (c: *Checker) {
         for p: info.Params {
             if p == null || p.Implicit || p.Name == "_" || p.Name.Count == 0 || p.Used  continue;
             if p.Type == null || p.Type.Kind == .Invalid  continue;
-            key := locKeyOf(p.File, p.Span.Lo);
-            if HM.contains(usedLocs, key) || HM.contains(warnedLocs, key)  continue;
-            HM.set(warnedLocs, key, true);
+            if locSetHas(usedLocs, p.File, p.Span.Lo) || locSetHas(warnedLocs, p.File, p.Span.Lo)  continue;
+            locSetAdd(warnedLocs, p.File, p.Span.Lo);
             emitWarningAt(c, .UnusedParam, p.File, p.Span, info.SuppressedWarnings | p.SuppressedWarnings, "unused parameter '%'", p.Name);
         }
     }
 
     // 2. Unused bare #import directives.
-    usedAt := HM.create(string, bool, 16, TEMP);
+    usedAt := HM.create(*Source.SourceFile, *HM.Map(u32, bool), 16, TEMP);
     for tr: c.TrackedImports {
-        if tr.Used  HM.set(usedAt, locKeyOf(tr.File, tr.Span.Lo), true);
+        if tr.Used  locSetAdd(usedAt, tr.File, tr.Span.Lo);
     }
     for e: c.AllTopDecls {
-        if e != null && e.Used && e.Kind == .Module  HM.set(usedAt, locKeyOf(e.File, e.Span.Lo), true);
+        if e != null && e.Used && e.Kind == .Module  locSetAdd(usedAt, e.File, e.Span.Lo);
     }
     for tr: c.TrackedImports {
-        if tr.Used || tr.Target == null || HM.contains(usedAt, locKeyOf(tr.File, tr.Span.Lo))  continue;
+        if tr.Used || tr.Target == null || locSetHas(usedAt, tr.File, tr.Span.Lo)  continue;
         if tr.Module != null && tr.Module.Implicit  continue;
         if tr.Target.HasAddContext  continue;
         emitWarningAt(c, .UnusedImport, tr.File, tr.Span, tr.Suppressed, "unused '#import'");
@@ -559,7 +664,7 @@ checkPostWarnings :: (c: *Checker) {
         // The code of a check-only impl whose #where is false is not checked.
         if e.Module != null && e.Module.CheckOnly != null && e.Module.CheckOnly.WhereFalse  continue;
         if e.Kind == .Module {
-            if (e.Mod != null && e.Mod.HasAddContext) || HM.contains(usedAt, locKeyOf(e.File, e.Span.Lo))  continue;
+            if (e.Mod != null && e.Mod.HasAddContext) || locSetHas(usedAt, e.File, e.Span.Lo)  continue;
             emitWarningAt(c, .UnusedImport, e.File, e.Span, e.SuppressedWarnings, "unused import '%'", e.Name);
             continue;
         }
