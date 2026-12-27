@@ -47,9 +47,9 @@ inspectList :: (text: string, list: *[..] $T) -> bool {
     // The title changes with the count, so it cannot be the key.
     treeNode(fprint("% (%)", text, list.*.Count), el = .{ Key = text }) {
         gone: s64 = -1;
-        keys := listKeys(list.*.Count);
+        st := listKeys(list.*);
         for i: 0..<list.*.Count {
-            uiKey(keys.*[i]) {
+            uiKey(st.Keys[i]) {
                 row(6, .{ Align = .Start }) {
                     column(4, .{ W = FILL }) {
                         inspectElement(*list.*.Data[i]);
@@ -61,32 +61,105 @@ inspectList :: (text: string, list: *[..] $T) -> bool {
         if button("+") {
             fresh: T;
             arrayAdd(list, fresh);
+            arrayAdd(*st.Keys, st.Next);
+            st.Next += 1;
+            arrayAdd(*st.Hashes, inspectElementHash(*list.*.Data[list.*.Count - 1]));
             context.UI.Changes += 1;
         }
         if gone >= 0 {
             removeAt(list, gone);
-            removeAt(keys, gone);
+            removeAt(*st.Keys, gone);
+            removeAt(*st.Hashes, gone);
             context.UI.Changes += 1;
         }
+        for i: 0..<list.*.Count  st.Hashes[i] = inspectElementHash(*list.*.Data[i]);
     }
     return context.UI.Changes != __before;
 }
 
-ListKeys :: struct { Keys: [..] u64; Next: u64; }
+ListKeys :: struct { Keys: [..] u64; Hashes: [..] u64; Next: u64; }
 
-freeListKeys :: (data: *void) { arrayFree(*(cast(*ListKeys) data).Keys); }
+freeListKeys :: (data: *void) {
+    st := cast(*ListKeys) data;
+    arrayFree(*st.Keys);
+    arrayFree(*st.Hashes);
+}
+
+inspectHashBytes :: (data: *u8, count: s64) -> u64 {
+    h: u64 = 14695981039346656037;
+    for i: 0..<count {
+        h ^= cast(u64) data[i];
+        h *= 1099511628211;
+    }
+    return h;
+}
+
+inspectElementHash :: (v: *$T) -> u64 {
+    #if T == string {
+        return inspectHashBytes(v.*.Data, v.*.Count);
+    } else {
+        return inspectHashBytes(cast(*u8) v, sizeOf(T));
+    }
+}
 
 // One key for each element of the list in the current node. The widgets of an element keep their
-// state when the user removes another element.
-listKeys :: (count: s64) -> *[..] u64 {
+// state when the user or program removes or inserts another element.
+listKeys :: (list: [..] $T) -> *ListKeys {
     st := nodeState(context.UI.Current, ListKeys, freeListKeys);
     st.Keys.Allocator = context.UI.Heap;
-    st.Keys.Count = min(st.Keys.Count, count);
-    for st.Keys.Count < count {
-        arrayAdd(*st.Keys, st.Next);
-        st.Next += 1;
+    st.Hashes.Allocator = context.UI.Heap;
+    count := list.Count;
+    if st.Keys.Count == count  return st;
+
+    if st.Keys.Count == 0 {
+        for i: 0..<count {
+            arrayAdd(*st.Keys, st.Next);
+            st.Next += 1;
+            arrayAdd(*st.Hashes, inspectElementHash(*list.Data[i]));
+        }
+        return st;
     }
-    return *st.Keys;
+
+    oldCount := st.Keys.Count;
+    used := newArray(oldCount, bool, context.UI.Frame);
+    newKeys := newArray(count, u64, context.UI.Frame);
+    newHashes := newArray(count, u64, context.UI.Frame);
+    cursor: s64 = 0;
+    for i: 0..<count {
+        h := inspectElementHash(*list.Data[i]);
+        newHashes[i] = h;
+        matched: s64 = -1;
+        // Prefer in-order match from cursor first so duplicates stay aligned.
+        for j: cursor..<oldCount {
+            if !used[j] && st.Hashes[j] == h {
+                matched = j;
+                cursor = j + 1;
+                break;
+            }
+        }
+        if matched < 0 {
+            for j: 0..<cursor {
+                if !used[j] && st.Hashes[j] == h {
+                    matched = j;
+                    break;
+                }
+            }
+        }
+        if matched >= 0 {
+            used[matched] = true;
+            newKeys[i] = st.Keys[matched];
+        } else {
+            newKeys[i] = st.Next;
+            st.Next += 1;
+        }
+    }
+    st.Keys.Count = 0;
+    st.Hashes.Count = 0;
+    for i: 0..<count {
+        arrayAdd(*st.Keys, newKeys[i]);
+        arrayAdd(*st.Hashes, newHashes[i]);
+    }
+    return st;
 }
 
 inspectSlice :: (text: string, list: [] $T) -> bool {
