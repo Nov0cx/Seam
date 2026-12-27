@@ -22,6 +22,10 @@ tokenize :: (file: *Source.SourceFile, diags: *Diag.Diagnostics, allocator := co
         tok := nextToken(*l);
         arrayAdd(*l.Tokens, tok);
         if #unlikely tok.Kind == .EOF  break;
+        if #unlikely l.ErrorCount >= MAX_LEX_ERRORS {
+            arrayAdd(*l.Tokens, Token.{ .EOF, cast(u32) l.Pos, cast(u32) l.Pos, "" });
+            break;
+        }
     }
     return l.Tokens;
 }
@@ -135,16 +139,25 @@ CH_PIPE      :: cast(u8) #char "|";
 CH_RBRACE    :: cast(u8) #char "}";
 CH_TILDE     :: cast(u8) #char "~";
 
+MAX_LEX_ERRORS :: 20;
+
 LexerState :: struct #no_copy {
-    File:   *Source.SourceFile;
-    Text:   string;
-    Pos:    s64;
-    Diags:  *Diag.Diagnostics;
-    Tokens: [..] Token;
+    File:       *Source.SourceFile;
+    Text:       string;
+    Pos:        s64;
+    Diags:      *Diag.Diagnostics;
+    Tokens:     [..] Token;
+    ErrorCount: s64;
 }
 
 lexError :: (l: *LexerState, lo: s64, hi: s64, format: string, args: ..Any) #cold {
-    Diag.error(l.Diags, l.File, .{ cast(u32) lo, cast(u32) hi }, format, ..args);
+    if l.ErrorCount >= MAX_LEX_ERRORS  return;
+    l.ErrorCount += 1;
+    span := Source.Span.{ cast(u32) lo, cast(u32) hi };
+    Diag.error(l.Diags, l.File, span, format, ..args);
+    if l.ErrorCount == MAX_LEX_ERRORS {
+        Diag.note(l.Diags, l.File, span, "too many lexer errors in this file; lexing stops here");
+    }
 }
 
 peek :: (l: *LexerState, offset: s64 = 0) -> u8 {
@@ -570,12 +583,31 @@ scanRawString :: (l: *LexerState, start: s64) -> Token {
         return .{ .RawString, cast(u32) start, cast(u32) l.Pos, "" };
     }
 
-    // The body starts on the next line.
-    for l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF {
+    // Only spaces, tabs, and an optional line comment may follow the delimiter before the line break.
+    for peek(l) == CH_SPACE || peek(l) == CH_TAB {
         l.Pos += 1;
     }
-    l.Pos += 1;
-    bodyStart := ifx l.Pos < l.Text.Count then l.Pos else l.Text.Count;
+    if peek(l) == CH_SLASH && peek(l, 1) == CH_SLASH {
+        for l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF {
+            l.Pos += 1;
+        }
+    } else if l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF && !(l.Text[l.Pos] == CH_CR && peek(l, 1) == CH_LF) {
+        badStart := l.Pos;
+        for l.Pos < l.Text.Count && l.Text[l.Pos] != CH_LF {
+            l.Pos += 1;
+        }
+        badEnd := l.Pos;
+        if badEnd > badStart && l.Text[badEnd - 1] == CH_CR  badEnd -= 1;
+        lexError(l, badStart, badEnd, "unexpected text after '#string %'", delim);
+    } else if l.Pos < l.Text.Count && l.Text[l.Pos] == CH_CR {
+        l.Pos += 1;
+    }
+
+    // The body starts on the next line.
+    if l.Pos < l.Text.Count && l.Text[l.Pos] == CH_LF {
+        l.Pos += 1;
+    }
+    bodyStart := l.Pos;
 
     lineStart := bodyStart;
     for lineStart < l.Text.Count {
