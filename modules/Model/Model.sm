@@ -83,8 +83,9 @@ LoadOptions :: struct {
     KeepPolygons:      bool;         // OBJ and FBX: do not split polygons into triangles (Topology.Polygons)
     ComputeNormals:    bool = true;  // for triangles without normals
     ComputeTangents:   bool;         // for triangles with UVs and without tangents
-    SkipImageFiles:    bool;         // do not read image files; Image.Path has their names
-    SkipAnimations:    bool;
+    SkipImageFiles:     bool;         // do not read image files; Image.Path has their names
+    SkipAnimations:     bool;
+    AllowExternalPaths: bool;         // allow reading files outside the directory of the model (default false)
     KeepAxesAndUnits:  bool;         // FBX: no root node for the conversion
     MaxInfluences:     s32 = 4;      // FBX: the most joints for each vertex, 1 to 16
     AnimationRate:     f32 = 30;     // FBX: samples for each second between the keys of curved animations
@@ -424,10 +425,10 @@ loadFile :: ($FS: FileSystem, path: string, options := LoadOptions.{}, allocator
     defer free(data.Data, data.Count, allocator);
 
     opts := options;
-    base := directoryOf(path);
+    beside := BesideContext.{ Base = directoryOf(path), AllowExternal = options.AllowExternalPaths };
     if opts.Reader == null {
         opts.Reader = readBeside(FS);
-        opts.ReaderUser = *base;
+        opts.ReaderUser = *beside;
     }
     format := detectFormat(data);
     if format == .Unknown && Str.endsWith(path, ".obj")  format = .OBJ;
@@ -540,20 +541,55 @@ directoryOf :: (path: string) -> string {
     return path[0..<slash + 1];
 }
 
-isAbsolute :: (path: string) -> bool {
-    return (path.Count > 0 && path[0] == #char "/") || (path.Count > 1 && path[1] == #char ":");
+BesideContext :: struct {
+    Base:          string;
+    AllowExternal: bool;
 }
 
-// A Reader for the files next to the model. user is a *string: the directory with its '/'.
+isUNCPath :: (path: string) -> bool {
+    return path.Count >= 2 &&
+           (path[0] == #char "/" || path[0] == #char "\\") &&
+           (path[1] == #char "/" || path[1] == #char "\\");
+}
+
+isAbsolute :: (path: string) -> bool {
+    return (path.Count > 0 && (path[0] == #char "/" || path[0] == #char "\\")) ||
+           (path.Count > 1 && path[1] == #char ":");
+}
+
+escapesBaseDir :: (path: string) -> bool {
+    depth: s64 = 0;
+    i: s64 = 0;
+    for i < path.Count {
+        for i < path.Count && (path[i] == #char "/" || path[i] == #char "\\")  i += 1;
+        start := i;
+        for i < path.Count && path[i] != #char "/" && path[i] != #char "\\"    i += 1;
+        seg := path[start..<i];
+        if seg.Count == 0 || seg == "."  continue;
+        if seg == ".." {
+            depth -= 1;
+            if depth < 0  return true;
+        } else {
+            depth += 1;
+        }
+    }
+    return false;
+}
+
+// A Reader for the files next to the model. user is a *BesideContext.
 readBeside :: ($FS: FileSystem) -> Reader {
     read :: (path: string, allocator: Allocator, user: *void) -> data: [] u8, ok: bool {
+        if isUNCPath(path)  return .{}, false;
+        ctx := cast(*BesideContext) user;
         if isAbsolute(path) {
+            if !ctx.AllowExternal  return .{}, false;
             data, err := FS.readEntireFile(path, allocator);
             return data, err == .None;
         }
+        if !ctx.AllowExternal && escapesBaseDir(path)  return .{}, false;
         mark := tempMark();
         defer tempRewind(mark);
-        data, err := FS.readEntireFile(tprint("%%", (cast(*string) user).*, path), allocator);
+        data, err := FS.readEntireFile(tprint("%%", ctx.Base, path), allocator);
         return data, err == .None;
     }
     return read;

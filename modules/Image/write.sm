@@ -52,6 +52,133 @@ finishExact :: (buf: *[..] u8, allocator: Allocator) -> [] u8, Error {
     return out, .None;
 }
 
+BitWriter :: struct {
+    Buf:  *[..] u8;
+    Bits: u64;
+    Cnt:  u32;
+}
+
+bwPut :: (w: *BitWriter, val: u64, n: u32) {
+    w.Bits |= val << w.Cnt;
+    w.Cnt += n;
+    for w.Cnt >= 8 {
+        arrayAdd(w.Buf, cast(u8) (w.Bits & 0xFF));
+        w.Bits >>= 8;
+        w.Cnt -= 8;
+    }
+}
+
+bwPutRev :: (w: *BitWriter, code: u32, n: u32) {
+    rev: u64 = 0;
+    c := code;
+    for 0..<n {
+        rev = (rev << 1) | cast(u64) (c & 1);
+        c >>= 1;
+    }
+    bwPut(w, rev, n);
+}
+
+bwFlush :: (w: *BitWriter) {
+    if w.Cnt > 0 {
+        arrayAdd(w.Buf, cast(u8) (w.Bits & 0xFF));
+        w.Bits = 0;
+        w.Cnt = 0;
+    }
+}
+
+bwEmitLitLen :: (w: *BitWriter, sym: u32) {
+    if sym <= 143 {
+        bwPutRev(w, 48 + sym, 8);
+    } else if sym <= 255 {
+        bwPutRev(w, 400 + (sym - 144), 9);
+    } else if sym <= 279 {
+        bwPutRev(w, sym - 256, 7);
+    } else {
+        bwPutRev(w, 192 + (sym - 280), 8);
+    }
+}
+
+DEFLATE_LEN_BASE  :: [29] u16.[ 3,4,5,6,7,8,9,10, 11,13,15,17, 19,23,27,31, 35,43,51,59, 67,83,99,115, 131,163,195,227, 258 ];
+DEFLATE_LEN_EXTRA :: [29] u8.[  0,0,0,0,0,0,0,0,   1,1,1,1,     2,2,2,2,     3,3,3,3,     4,4,4,4,       5,5,5,5,         0 ];
+DEFLATE_DIST_BASE  :: [30] u16.[ 1,2,3,4, 5,7, 9,13, 17,25, 33,49, 65,97, 129,193, 257,385, 513,769, 1025,1537, 2049,3073, 4097,6145, 8193,12289, 16385,24577 ];
+DEFLATE_DIST_EXTRA :: [30] u8.[  0,0,0,0, 1,1, 2,2,  3,3,   4,4,   5,5,   6,6,     7,7,     8,8,     9,9,       10,10,     11,11,     12,12,      13,13 ];
+
+deflateEmitMatch :: (w: *BitWriter, length: s64, dist: s64) {
+    lCode: u32 = 28;
+    for i: 0..<28 {
+        if length < cast(s64) DEFLATE_LEN_BASE[i + 1] {
+            lCode = cast(u32) i;
+            break;
+        }
+    }
+    bwEmitLitLen(w, 257 + lCode);
+    lExtra := cast(u32) DEFLATE_LEN_EXTRA[lCode];
+    if lExtra > 0  bwPut(w, cast(u64) (length - cast(s64) DEFLATE_LEN_BASE[lCode]), lExtra);
+
+    dCode: u32 = 29;
+    for i: 0..<29 {
+        if dist < cast(s64) DEFLATE_DIST_BASE[i + 1] {
+            dCode = cast(u32) i;
+            break;
+        }
+    }
+    bwPutRev(w, dCode, 5);
+    dExtra := cast(u32) DEFLATE_DIST_EXTRA[dCode];
+    if dExtra > 0  bwPut(w, cast(u64) (dist - cast(s64) DEFLATE_DIST_BASE[dCode]), dExtra);
+}
+
+deflateHash3 :: (data: *u8, p: s64) -> s64 {
+    h := (cast(u32) data[p] << 10) ^ (cast(u32) data[p + 1] << 5) ^ cast(u32) data[p + 2];
+    return cast(s64) ((h * 2654435761) >> 20) & 4095;
+}
+
+deflateFixed :: (buf: *[..] u8, src: [] u8) {
+    w := BitWriter.{ Buf = buf };
+    bwPut(*w, 1, 1); // BFINAL = 1
+    bwPut(*w, 1, 2); // BTYPE  = 01 (fixed Huffman)
+
+    head := newArray(4096, s32, HEAP);
+    defer if head.Data != null  free(head.Data, head.Count * sizeOf(s32), HEAP);
+    for i: 0..<4096  head[i] = -1;
+
+    n := src.Count;
+    pos: s64 = 0;
+    for pos < n {
+        bestLen: s64 = 0;
+        bestDist: s64 = 0;
+        if pos + 3 <= n {
+            h := deflateHash3(src.Data, pos);
+            cand := cast(s64) head[h];
+            head[h] = cast(s32) pos;
+            if cand >= 0 && pos - cand <= 32768 {
+                maxL := n - pos;
+                if maxL > 258  maxL = 258;
+                l: s64 = 0;
+                for l < maxL && src[cand + l] == src[pos + l]  l += 1;
+                if l >= 3 {
+                    bestLen = l;
+                    bestDist = pos - cand;
+                }
+            }
+        }
+        if bestLen >= 3 {
+            deflateEmitMatch(*w, bestLen, bestDist);
+            limit := pos + bestLen;
+            pos += 1;
+            for pos < limit && pos + 3 <= n {
+                head[deflateHash3(src.Data, pos)] = cast(s32) pos;
+                pos += 1;
+            }
+            pos = limit;
+        } else {
+            bwEmitLitLen(*w, cast(u32) src[pos]);
+            pos += 1;
+        }
+    }
+    bwEmitLitLen(*w, 256); // end of block
+    bwFlush(*w);
+}
+
 #scope_export
 
 encodePNG :: (width: s32, height: s32, channels: s32, data: [] u8, allocator := context.Allocator) -> [] u8, Error {
@@ -76,28 +203,14 @@ encodePNG :: (width: s32, height: s32, channels: s32, data: [] u8, allocator := 
         copyBytes(raw.Data + dstOff + 1, data.Data + y * rowBytes, rowBytes);
     }
 
-    // Wrap raw scanlines in zlib stored blocks (max 65535 bytes per block).
+    // Compress scanlines into a zlib stream (DEFLATE fixed Huffman + LZ77).
     zbuf: [..] u8;
     zbuf.Allocator = HEAP;
     defer arrayFree(*zbuf);
     arrayAdd(*zbuf, 0x78); // CMF: deflate, 32K window
     arrayAdd(*zbuf, 0x01); // FLG: no dict, check bits
 
-    pos: s64 = 0;
-    for pos < rawSize {
-        rem := rawSize - pos;
-        blk := ifx rem > 65535 then 65535 else rem;
-        isFinal: u8 = ifx pos + blk >= rawSize then 1 else 0;
-        arrayAdd(*zbuf, isFinal); // BTYPE=00 (stored)
-        len16 := cast(u16) blk;
-        writeU16LE(*zbuf, len16);
-        writeU16LE(*zbuf, len16 ^ 0xFFFF);
-        old := zbuf.Count;
-        arrayReserve(*zbuf, old + blk);
-        copyBytes(zbuf.Data + old, raw.Data + pos, blk);
-        zbuf.Count = old + blk;
-        pos += blk;
-    }
+    deflateFixed(*zbuf, raw);
     writeU32BE(*zbuf, adler32(raw));
 
     out: [..] u8;

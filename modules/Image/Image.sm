@@ -326,6 +326,48 @@ loadF32 :: (data: [] u8, desiredChannels: s32 = 0, options := LoadOptions.{}, al
         return img, .None;
     }
 
+    meta, merr := info(data);
+    if merr == .None && meta.BitDepth == 16 {
+        ldr16, lerr16 := load16(data, desiredChannels, .{
+            FlipVertically = false,
+            MaxWidth = options.MaxWidth,
+            MaxHeight = options.MaxHeight,
+        }, HEAP);
+        if lerr16 != .None  return .{}, lerr16;
+        defer freeImage(*ldr16);
+
+        pixels := cast(s64) ldr16.Width * cast(s64) ldr16.Height;
+        ch := cast(s64) ldr16.Channels;
+        out := newArray(pixels * ch, f32, allocator);
+        if out.Data == null && pixels * ch > 0  return .{}, .OutOfMemory;
+
+        hasAlpha := ch == 2 || ch == 4;
+        colorCh := ifx hasAlpha then ch - 1 else ch;
+        gamma := options.LDRToHDRGamma;
+        scale := options.LDRToHDRScale;
+        for p: 0..<pixels {
+            base := p * ch;
+            for c: 0..<colorCh {
+                v := cast(f32) ldr16.Data[base + c] / 65535.0;
+                out[base + c] = Math.pow(v, gamma) * scale;
+            }
+            if hasAlpha {
+                out[base + colorCh] = cast(f32) ldr16.Data[base + colorCh] / 65535.0;
+            }
+        }
+        img = .{
+            Width = ldr16.Width,
+            Height = ldr16.Height,
+            Channels = ldr16.Channels,
+            SourceChannels = ldr16.SourceChannels,
+            Format = ldr16.Format,
+            Data = out,
+            Allocator = allocator,
+        };
+        if options.FlipVertically  flipVertically(img.Data, img.Width, img.Height, img.Channels);
+        return img, .None;
+    }
+
     ldr, lerr := load(data, desiredChannels, .{
         FlipVertically = false,
         MaxWidth = options.MaxWidth,
