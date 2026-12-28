@@ -588,10 +588,11 @@ breakDeclStall :: (c: *Checker) -> bool {
     if earliest == null  return false;
     if unblockProducers(c)  return true;
 
-    if earliest.Waiting.Kind == .Entity {
-        cycleTask := findEntityCycle(c, earliest);
+    if earliest.Waiting.Kind == .Entity || earliest.Waiting.Kind == .TypeComplete {
+        cycleTask := findDeclCycle(c, earliest);
         if cycleTask != null {
-            reportEntityCycle(c, cycleTask);
+            if cycleTask.Waiting.Kind == .Entity  reportEntityCycle(c, cycleTask);
+            else                                  runTask(c, cycleTask, finalPass = true);
             return true;
         }
     }
@@ -602,10 +603,11 @@ breakDeclStall :: (c: *Checker) -> bool {
     }
 
     for t: waitingIn(*c.WaitingDecls) {
-        if t.Kind == .TopDecl && t.Waiting.Kind == .Entity {
-            cycleTask := findEntityCycle(c, t);
+        if t.Kind == .TopDecl && (t.Waiting.Kind == .Entity || t.Waiting.Kind == .TypeComplete) {
+            cycleTask := findDeclCycle(c, t);
             if cycleTask != null {
-                reportEntityCycle(c, cycleTask);
+                if cycleTask.Waiting.Kind == .Entity  reportEntityCycle(c, cycleTask);
+                else                                  runTask(c, cycleTask, finalPass = true);
                 return true;
             }
         }
@@ -684,12 +686,27 @@ endOfEntityWaits :: (c: *Checker, t: *Task) -> *Task {
     return null;
 }
 
-// Follows Entity wait edges starting at start to find the earliest task in a cycle, if any.
-findEntityCycle :: (c: *Checker, start: *Task) -> *Task {
+// The waiting task that cur directly depends on (through .Entity or .TypeComplete), or null.
+nextWaitTask :: (c: *Checker, cur: *Task) -> *Task {
+    if cur.Waiting.Kind == .Entity {
+        next, ok := HM.get(c.EntityTasks, cur.Waiting.Entity);
+        return ifx ok then next else null;
+    }
+    if cur.Waiting.Kind == .TypeComplete {
+        ty := cur.Waiting.Type;
+        for t: c.WaitingDecls {
+            if !t.Done && t.Kind == .TopDecl && t.Entity != null && t.Entity.Type == ty  return t;
+        }
+    }
+    return null;
+}
+
+// Follows Entity and TypeComplete wait edges starting at start to find the earliest task in a cycle, if any.
+findDeclCycle :: (c: *Checker, start: *Task) -> *Task {
     chain: [..] *Task;
     chain.Allocator = TEMP;
     cur := start;
-    for cur != null && !cur.Done && cur.Waiting.Kind == .Entity {
+    for cur != null && !cur.Done && (cur.Waiting.Kind == .Entity || cur.Waiting.Kind == .TypeComplete) {
         for prev, idx: chain {
             if prev == cur {
                 best := cur;
@@ -700,9 +717,7 @@ findEntityCycle :: (c: *Checker, start: *Task) -> *Task {
             }
         }
         arrayAdd(*chain, cur);
-        next, ok := HM.get(c.EntityTasks, cur.Waiting.Entity);
-        if !ok  break;
-        cur = next;
+        cur = nextWaitTask(c, cur);
     }
     return null;
 }
