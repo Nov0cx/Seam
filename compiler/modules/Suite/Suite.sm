@@ -26,6 +26,7 @@ Options :: struct {
     DefaultStdDirs: [] string;
     UpdateGolden:   bool;      // rewrite the .golden files of tests/error
     RequireGolden:  bool;      // a test of tests/error without a .golden file fails
+    RequireClang:   bool;      // fail when clang is not available
     FullPath:       (path: string, allocator: Allocator) -> string;
     Pool:           *Jobs.Pool; // worker threads of each test build; null: one thread
     PartProcs:      s64;        // the least number of procedures of a backend batch; 0: the default
@@ -62,12 +63,21 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
     s.Allocator = allocator;
     s.Failures.Allocator = allocator;
     root := ifx opts.Dir.Count > 0 then opts.Dir else "tests";
+    if !isDirectory(root) {
+        addFailure(*s, root, "io", aprint(allocator, "test directory '%' does not exist", root));
+        for f: s.Failures  print("FAIL [%] %: %\n", f.Kind, f.Path, f.Message);
+        return s;
+    }
 
     clang, clangErr := Link.findToolchain(opts.Clang, allocator);
     haveClang := clangErr.Count == 0;
     if !haveClang {
         s.ClangMissing = clangErr;
-        print("note: skipping the builds of executables (%)\n", clangErr);
+        if opts.RequireClang {
+            addFailure(*s, "clang", "toolchain", clangErr);
+        } else {
+            print("note: skipping the builds of executables (%)\n", clangErr);
+        }
     }
 
     tmpDir := aprint(allocator, "%/seam-suite-%-%", Link.tempDirectory(), Link.processId(), OSClock.wallClock());
@@ -77,8 +87,10 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
     }
     defer Link.removeTree(tmpDir);
 
+    foundAnyDir := false;
     runDir := Check.joinPath(root, "run", allocator);
     if isDirectory(runDir) {
+        foundAnyDir = true;
         for path, idx: collectSmFiles(runDir, allocator) {
             s.RunTotal += 1;
             if runOneProgram(*s, opts, path, idx, haveClang, clang, tmpDir)  s.RunPassed += 1;
@@ -87,6 +99,7 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
 
     buildDir := Check.joinPath(root, "build", allocator);
     if isDirectory(buildDir) {
+        foundAnyDir = true;
         for path, idx: collectSmFiles(buildDir, allocator) {
             s.BuildTotal += 1;
             if runOneBuild(*s, opts, path, idx, haveClang, clang, tmpDir)  s.BuildPassed += 1;
@@ -95,10 +108,14 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
 
     errDir := Check.joinPath(root, "error", allocator);
     if isDirectory(errDir) {
+        foundAnyDir = true;
         for path: collectSmFiles(errDir, allocator) {
             s.ErrorTotal += 1;
             if runOneError(*s, opts, errDir, path)  s.ErrorPassed += 1;
         }
+    }
+    if !foundAnyDir {
+        addFailure(*s, root, "io", aprint(allocator, "no test directories (run, build, error) found in '%'", root));
     }
 
     for f: s.Failures  print("FAIL [%] %: %\n", f.Kind, f.Path, f.Message);

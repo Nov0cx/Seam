@@ -311,7 +311,36 @@ emitCpuHasFeature :: (e: *Emitter, instr: LIR.Instr) {
     hasSse41  := bitMask64(e, ecx1, 19, 2);  // CpuFeature.SSE4_1 = 2
     hasAvxBit := buildICmp(e.B, INT_NE, buildBinOp(e.B, OP_AND, ecx1, constInt(e.TI32, (cast(u64) 1) << 28, 0), noName()), e.ConstI32Zero, noName());
     hasOsx    := buildICmp(e.B, INT_NE, buildBinOp(e.B, OP_AND, ecx1, constInt(e.TI32, (cast(u64) 1) << 27, 0), noName()), e.ConstI32Zero, noName());
-    canAvx    := buildBinOp(e.B, OP_AND, hasAvxBit, hasOsx, noName());
+
+    // Execute xgetbv(0) only when OSXSAVE (ECX[27]) is set; check XCR0[2:1] == 0b11 (XMM + YMM).
+    curBB  := getInsertBlock(e.B);
+    curFn  := getBasicBlockParent(curBB);
+    xgetBB := appendBasicBlockInContext(e.Ctx, curFn, noName());
+    contBB := appendBasicBlockInContext(e.Ctx, curFn, noName());
+    _ = buildCondBr(e.B, hasOsx, xgetBB, contBB);
+
+    positionBuilderAtEnd(e.B, xgetBB);
+    xgetRetElems := TypeRef.[ e.TI32, e.TI32 ];
+    xgetRetT   := structTypeInContext(e.Ctx, *xgetRetElems[0], 2, 0);
+    xgetParT   := TypeRef.[ e.TI32 ];
+    xgetFnT    := functionType(xgetRetT, *xgetParT[0], 1, 0);
+    xgetAsmStr :: "xgetbv";
+    xgetCons   :: "={eax},={edx},{ecx}";
+    xgetAsm    := getInlineAsm(xgetFnT, xgetAsmStr.Data, cast(u64) xgetAsmStr.Count, xgetCons.Data, cast(u64) xgetCons.Count, 0, 0, 0, 0);
+    xgetArgs   := ValueRef.[ e.ConstI32Zero ];
+    xgetRes    := buildCall2(e.B, xgetFnT, xgetAsm, *xgetArgs[0], 1, noName());
+    xcr0Lo     := buildExtractValue(e.B, xgetRes, 0, noName());
+    xcr0Mask   := buildBinOp(e.B, OP_AND, xcr0Lo, constInt(e.TI32, 6, 0), noName());
+    osYmm      := buildICmp(e.B, INT_EQ, xcr0Mask, constInt(e.TI32, 6, 0), noName());
+    _ = buildBr(e.B, contBB);
+
+    positionBuilderAtEnd(e.B, contBB);
+    osYmmPhi := buildPhi(e.B, e.TI1, noName());
+    phiVals  := ValueRef.[ constInt(e.TI1, 0, 0), osYmm ];
+    phiBBs   := BasicBlockRef.[ curBB, xgetBB ];
+    addIncoming(osYmmPhi, *phiVals[0], *phiBBs[0], 2);
+
+    canAvx := buildBinOp(e.B, OP_AND, hasAvxBit, osYmmPhi, noName());
 
     hasAvx    := buildSelect(e.B, canAvx, constInt(e.TI64, 4, 0), e.ConstI64Zero, noName()); // CpuFeature.AVX = 4
     avx2Bit   := buildICmp(e.B, INT_NE, buildBinOp(e.B, OP_AND, ebx7, constInt(e.TI32, (cast(u64) 1) << 5, 0), noName()), e.ConstI32Zero, noName());

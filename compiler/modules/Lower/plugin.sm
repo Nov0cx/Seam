@@ -3,6 +3,8 @@
 PluginRuntime :: struct {
     Info:         *Check.PluginInstance;
     HandleGlobal: IR.Global;
+    StateGlobal:  IR.Global; // 0 = unloaded, 1 = loaded (acquire/release)
+    LockGlobal:   IR.Global; // 0 = unlocked, 1 = locked (spinlock for automatic load)
     ProcGlobals:  *HM.Map(string, IR.Global);
     ConstGlobals: *HM.Map(string, IR.Global);
     LoadRef:      IR.ProcRef;
@@ -67,6 +69,14 @@ initPluginInstances :: (l: *Lowerer) {
             Name = aprint(l.M.Alloc, "__seam_plugin_%_handle", pi.Id),
             Type = voidPtrType(l),
         });
+        rt.StateGlobal = IR.addGlobal(l.M, .{
+            Name = aprint(l.M.Alloc, "__seam_plugin_%_state", pi.Id),
+            Type = Types.tS32,
+        });
+        rt.LockGlobal = IR.addGlobal(l.M, .{
+            Name = aprint(l.M.Alloc, "__seam_plugin_%_lock", pi.Id),
+            Type = Types.tS32,
+        });
         for pe: pi.Procs {
             g := IR.addGlobal(l.M, .{
                 Name = aprint(l.M.Alloc, "__seam_plugin_%_fn_%", pi.Id, pe.Name),
@@ -112,6 +122,7 @@ cStrData :: (l: *Lowerer, p: *IR.Proc, b: IR.BlockId, s: string) -> IR.Value {
 
 buildPluginUnload :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: PluginHelpers) {
     b := cast(IR.BlockId) 0;
+    _ = IR.emit(p, b, .{ Op = .AtomicStore, Type = Types.tS32, Order = .Release, Args = twoArgs(IR.valGlobal(rt.StateGlobal), IR.valS64(0)) });
     h := IR.emit(p, b, .{ Op = .Load, Type = voidPtrType(l), Args = oneArg(IR.valGlobal(rt.HandleGlobal)) });
     _ = IR.emit(p, b, .{ Op = .Call, Type = Types.tVoid, Args = twoArgs(IR.valProc(helpers.Close), IR.valReg(h)) });
     _ = IR.emit(p, b, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(rt.HandleGlobal), IR.valZero()) });
@@ -145,12 +156,16 @@ buildPluginLoad :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: Plugi
     cntReg  := IR.emit(p, b, .{ Op = .Extract, Type = Types.tS64, Index = 1, Args = oneArg(pathVal) });
     h := IR.emit(p, b, .{ Op = .Call, Type = voidPtrType(l), Args = .[ IR.valProc(helpers.Open), IR.valReg(dataReg), IR.valReg(cntReg) ] });
 
-    failB := IR.addBlock(p);
-    okB   := IR.addBlock(p);
+    failNullB := IR.addBlock(p);
+    failB     := IR.addBlock(p);
+    okB       := IR.addBlock(p);
     isNull := IR.emit(p, b, .{ Op = .Cmp, Cmp = .Eq, Type = voidPtrType(l), Args = twoArgs(IR.valReg(h), IR.valS64(0)) });
-    _ = IR.emit(p, b, .{ Op = .BrIf, Args = oneArg(IR.valReg(isNull)), ThenBlock = failB, ElseBlock = okB });
+    _ = IR.emit(p, b, .{ Op = .BrIf, Args = oneArg(IR.valReg(isNull)), ThenBlock = failNullB, ElseBlock = okB });
 
-    // Fail block: close if handle stored, return false.
+    _ = IR.emit(p, failNullB, .{ Op = .Ret, Args = oneArg(IR.valS64(0)) });
+
+    // Fail block: close the newly opened handle, clear partial globals, return false.
+    _ = IR.emit(p, failB, .{ Op = .Call, Type = Types.tVoid, Args = twoArgs(IR.valProc(helpers.Close), IR.valReg(h)) });
     failCleanupArgs: [..] IR.Value;
     failCleanupArgs.Allocator = TEMP;
     arrayAdd(*failCleanupArgs, IR.valProc(rt.UnloadRef));
@@ -161,9 +176,8 @@ buildPluginLoad :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: Plugi
     _ = IR.emit(p, failB, .{ Op = .Ret, Args = oneArg(IR.valS64(0)) });
 
     cur := okB;
-    _ = IR.emit(p, cur, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(rt.HandleGlobal), IR.valReg(h)) });
 
-    // Resolve each procedure symbol.
+    // Resolve each procedure symbol before publishing the loaded state.
     for pe: rt.Info.Procs {
         g, _ := HM.get(rt.ProcGlobals, pe.Name);
         symName := cStrData(l, p, cur, pe.Symbol);
@@ -189,19 +203,45 @@ buildPluginLoad :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: Plugi
         cur = nextB;
     }
 
+    _ = IR.emit(p, cur, .{ Op = .Store, Type = voidPtrType(l), Args = twoArgs(IR.valGlobal(rt.HandleGlobal), IR.valReg(h)) });
+    _ = IR.emit(p, cur, .{ Op = .AtomicStore, Type = Types.tS32, Order = .Release, Args = twoArgs(IR.valGlobal(rt.StateGlobal), IR.valS64(1)) });
     _ = IR.emit(p, cur, .{ Op = .Ret, Args = oneArg(IR.valS64(1)) });
 }
 
 buildPluginEnsure :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: PluginHelpers) {
     u8Ptr := Types.pointerTo(*l.Checked.Table, Types.tU8);
     b := cast(IR.BlockId) 0;
-    h := IR.emit(p, b, .{ Op = .Load, Type = voidPtrType(l), Args = oneArg(IR.valGlobal(rt.HandleGlobal)) });
-    doneB := IR.addBlock(p);
-    loadB := IR.addBlock(p);
-    loaded := IR.emit(p, b, .{ Op = .Cmp, Cmp = .Ne, Type = voidPtrType(l), Args = twoArgs(IR.valReg(h), IR.valS64(0)) });
-    _ = IR.emit(p, b, .{ Op = .BrIf, Args = oneArg(IR.valReg(loaded)), ThenBlock = doneB, ElseBlock = loadB });
+    st := IR.emit(p, b, .{ Op = .AtomicLoad, Type = Types.tS32, Order = .Acquire, Args = oneArg(IR.valGlobal(rt.StateGlobal)) });
+    doneB       := IR.addBlock(p);
+    spinB       := IR.addBlock(p);
+    waitB       := IR.addBlock(p);
+    lockedB     := IR.addBlock(p);
+    unlockDoneB := IR.addBlock(p);
+    loadB       := IR.addBlock(p);
+    trapB       := IR.addBlock(p);
+
+    loaded := IR.emit(p, b, .{ Op = .Cmp, Cmp = .Ne, Type = Types.tS32, Args = twoArgs(IR.valReg(st), IR.valS64(0)) });
+    _ = IR.emit(p, b, .{ Op = .BrIf, Args = oneArg(IR.valReg(loaded)), ThenBlock = doneB, ElseBlock = spinB });
 
     _ = IR.emit(p, doneB, .{ Op = .Ret });
+
+    // Acquire spinlock on LockGlobal.
+    prev := IR.emit(p, spinB, .{ Op = .AtomicRMW, Type = Types.tS32, Order = .Acquire, Index = cast(s64) IR.AtomicOp.Xchg, Args = twoArgs(IR.valGlobal(rt.LockGlobal), IR.valS64(1)) });
+    gotLock := IR.emit(p, spinB, .{ Op = .Cmp, Cmp = .Eq, Type = Types.tS32, Args = twoArgs(IR.valReg(prev), IR.valS64(0)) });
+    _ = IR.emit(p, spinB, .{ Op = .BrIf, Args = oneArg(IR.valReg(gotLock)), ThenBlock = lockedB, ElseBlock = waitB });
+
+    _ = IR.emit(p, waitB, .{ Op = .CpuRelax });
+    stWait := IR.emit(p, waitB, .{ Op = .AtomicLoad, Type = Types.tS32, Order = .Acquire, Args = oneArg(IR.valGlobal(rt.StateGlobal)) });
+    loadedWait := IR.emit(p, waitB, .{ Op = .Cmp, Cmp = .Ne, Type = Types.tS32, Args = twoArgs(IR.valReg(stWait), IR.valS64(0)) });
+    _ = IR.emit(p, waitB, .{ Op = .BrIf, Args = oneArg(IR.valReg(loadedWait)), ThenBlock = doneB, ElseBlock = spinB });
+
+    // Re-check StateGlobal while holding the lock.
+    stLocked := IR.emit(p, lockedB, .{ Op = .AtomicLoad, Type = Types.tS32, Order = .Acquire, Args = oneArg(IR.valGlobal(rt.StateGlobal)) });
+    alreadyLoaded := IR.emit(p, lockedB, .{ Op = .Cmp, Cmp = .Ne, Type = Types.tS32, Args = twoArgs(IR.valReg(stLocked), IR.valS64(0)) });
+    _ = IR.emit(p, lockedB, .{ Op = .BrIf, Args = oneArg(IR.valReg(alreadyLoaded)), ThenBlock = unlockDoneB, ElseBlock = loadB });
+
+    _ = IR.emit(p, unlockDoneB, .{ Op = .AtomicStore, Type = Types.tS32, Order = .Release, Args = twoArgs(IR.valGlobal(rt.LockGlobal), IR.valS64(0)) });
+    _ = IR.emit(p, unlockDoneB, .{ Op = .Br, ThenBlock = doneB });
 
     // Call loadPlugin(defaultPattern) with a local default context if needed.
     patRef := IR.addString(l.M, rt.Info.Pattern);
@@ -217,7 +257,7 @@ buildPluginEnsure :: (l: *Lowerer, p: *IR.Proc, rt: *PluginRuntime, helpers: Plu
         arrayAdd(*loadArgs, IR.valSlot(ctxSlot));
     }
     ok := IR.emit(p, loadB, .{ Op = .Call, Type = Types.tBool, Args = loadArgs });
-    trapB := IR.addBlock(p);
+    _ = IR.emit(p, loadB, .{ Op = .AtomicStore, Type = Types.tS32, Order = .Release, Args = twoArgs(IR.valGlobal(rt.LockGlobal), IR.valS64(0)) });
     _ = IR.emit(p, loadB, .{ Op = .BrIf, Args = oneArg(IR.valReg(ok)), ThenBlock = doneB, ElseBlock = trapB });
 
     msg := aprint(l.M.Alloc, "failed to load plugin '%'", rt.Info.Pattern);

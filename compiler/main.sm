@@ -155,6 +155,10 @@ runDriver :: () -> s32 {
     }
 
     if command == "version" || command == "-version" || command == "--version" {
+        if args.Count > 2 {
+            eprint("error: unexpected argument '%' for '%'\n", args[2], command);
+            return 2;
+        }
         print("seam % (%, %)\n", VERSION, Target.targetName(Target.hostTarget()), Backend.version(arenaAlloc));
         return 0;
     }
@@ -175,6 +179,10 @@ runDriver :: () -> s32 {
     }
 
     if command == "clean-cache" {
+        if args.Count > 2 {
+            eprint("error: unexpected argument '%' for 'clean-cache'\n", args[2]);
+            return 2;
+        }
         dir := Build.defaultCacheDirectory(arenaAlloc);
         Link.removeTree(dir);
         exists, _ := OSFS.exists(dir);
@@ -225,8 +233,8 @@ runDriver :: () -> s32 {
         checked := checkFiles(opts.Path, *diags, timer, arenaAlloc);
         if !checked  return 1;
     } else if command == "typecheck" || command == "expand" || command == "explain-call" || command == "ir" || command == "lir" {
-        pargs, ok := parseProgramArgs(command, args[2..<args.Count], command == "explain-call", arenaAlloc);
-        if !ok  return 2;
+        pargs, exitStatus := parseProgramArgs(command, args[2..<args.Count], command == "explain-call", arenaAlloc);
+        if exitStatus >= 0  return exitStatus;
         timer = startTimer(*timerStore, pargs.Timings);
         jobs = pargs.Jobs;
 
@@ -365,6 +373,7 @@ runTestSuite :: (args: [] string, allocator: Allocator) -> s32 {
         ModulePaths    = sa.ModulePaths,
         DefaultStdDirs = stdModuleDirs(allocator),
         RequireGolden  = true,
+        RequireClang   = true,
         UpdateGolden   = sa.UpdateGolden,
         FullPath       = absolutePath,
     }, allocator);
@@ -499,29 +508,29 @@ splitArgs :: (args: [] string) -> head: [] string, compileTime: [] string, progr
     return args[0..<end], compileTime, program;
 }
 
-// The arguments of 'build' and 'run'.
-parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> BuildArgs, bool {
+// The arguments of 'build' and 'run'. Returns exitStatus < 0 to continue, 0 for --help, 2 for CLI error.
+parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> BuildArgs, s32 {
     out: BuildArgs;
     head, compileTime, program := splitArgs(args);
     if program.Count > 0 || (args.Count > 0 && containsArg(args, "--")) {
         if command != "run" {
             eprint("error: unknown % flag '--'\n", command);
-            return out, false;
+            return out, 2;
         }
     }
     f: BuildFlags;
     res := cliParse(*f, head, allocator);
     if res.HelpRequested {
         eprint("%", cliUsage(BuildFlags, aprint(allocator, "seam %", command), allocator));
-        return out, false;
+        return out, 0;
     }
     if !res.Ok {
         eprint("error: %\n", res.Error);
-        return out, false;
+        return out, 2;
     }
     if res.Rest.Count > 0 {
         eprint("error: expected only one input file\n");
-        return out, false;
+        return out, 2;
     }
 
     out.Path             = f.Path;
@@ -538,13 +547,17 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
     out.TraceRun         = f.TraceRun;
     out.ProfileRun       = f.ProfileRun;
     jobs, jobsOk := resolveJobs(f.Jobs);
-    if !jobsOk  return out, false;
+    if !jobsOk  return out, 2;
     out.Jobs = jobs;
     out.PartProcs = f.PartProcs;
     out.CliArgs          = compileTime;
     out.ProgramArgs      = program;
     out.Target           = Target.hostTarget();
     if f.CPU.Count > 0 {
+        if !Target.isKnownCpu(out.Target.Architecture, f.CPU) {
+            eprint("error: unknown target CPU '%'\n", f.CPU);
+            return out, 2;
+        }
         out.Target.CPU      = f.CPU;
         out.Target.Features = Target.cpuBaselineFeatures(out.Target.Architecture, f.CPU);
     }
@@ -552,7 +565,7 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
         feats, disabled, featErr := Target.parseFeatureList(f.Features, out.Target.Features, allocator);
         if featErr.Count > 0 {
             eprint("error: %\n", featErr);
-            return out, false;
+            return out, 2;
         }
         out.Target.Features = feats;
         out.Target.DisabledFeatures = disabled;
@@ -568,23 +581,23 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
             out.OutputType = .StaticLibrary;
         } else {
             eprint("error: unknown build mode '%'; expected exe, dll or lib\n", mode);
-            return out, false;
+            return out, 2;
         }
     }
     if f.Sanitize.Count > 0 {
         if f.Sanitize != "thread" {
             eprint("error: -sanitize requires 'thread'\n");
-            return out, false;
+            return out, 2;
         }
         if !Target.hostTarget().SDK.Runtime.SupportsThreadSanitizer {
             eprint("error: the thread sanitizer needs Linux; clang does not support it on Windows\n");
-            return out, false;
+            return out, 2;
         }
         out.Sanitize = true;
     }
     if command == "run" && out.OutputType != .Executable {
         eprint("error: run builds only executables; use build for a library\n");
-        return out, false;
+        return out, 2;
     }
     if out.OutputPath.Count == 0 {
         base := Check.baseOf(out.Path);
@@ -601,7 +614,7 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
             out.OutputPath = aprint(allocator, "%/%", out.TempDir, name);
         }
     }
-    return out, true;
+    return out, -1;
 }
 
 // -jobs N: 0 (not given) is the number of hardware threads. More jobs than hardware threads
@@ -626,8 +639,8 @@ containsArg :: (args: [] string, value: string) -> bool {
 
 // 'build' and 'run': compile the program and write the output file. 'run' runs the executable.
 runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocator: Allocator) -> s32 {
-    b, ok := parseBuildArgs(command, args, allocator);
-    if !ok  return 2;
+    b, exitStatus := parseBuildArgs(command, args, allocator);
+    if exitStatus >= 0  return exitStatus;
     timerStore: Timing.Timer;
     timer := startTimer(*timerStore, b.Timings);
     file, loaded := loadTimed(b.Path, timer, allocator);
@@ -643,16 +656,18 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
     if b.Jobs > 1 && !poolOn  eprint("warning: cannot start all worker threads; continuing with % job(s)\n", Jobs.slots(*pool));
     defer Jobs.destroy(*pool);
 
+    compilerPath := executablePath(allocator);
     buildTimings: Build.Timings;
     bo := Build.Options.{
-        Target   = b.Target,
-        Pool     = ifx b.Jobs > 1 then *pool else null,
-        PartProcs = b.PartProcs,
-        Clang    = b.Clang,
-        KeepLL   = b.KeepLL,
-        NoCache  = b.NoCache,
-        Sanitize = b.Sanitize,
-        FullPath = absolutePath,
+        Target       = b.Target,
+        Pool         = ifx b.Jobs > 1 then *pool else null,
+        PartProcs    = b.PartProcs,
+        Clang        = b.Clang,
+        CompilerPath = compilerPath,
+        KeepLL       = b.KeepLL,
+        NoCache      = b.NoCache,
+        Sanitize     = b.Sanitize,
+        FullPath     = absolutePath,
     };
     #if DEBUG {
         bo.Verify = true;
@@ -669,7 +684,7 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
     Workspace.init(OSFS, *h, .{
         Pool             = ifx b.Jobs > 1 then *pool else null,
         RunCache         = runCache,
-        CompilerPath     = executablePath(allocator),
+        CompilerPath     = compilerPath,
         OutputPath       = b.OutputPath,
         OutputType       = b.OutputType,
         Release          = b.Release,
@@ -716,7 +731,12 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
             eprint("error: the program writes no executable to run (setBuildOptionsDc)\n");
             return 1;
         }
-        return Link.runExecutable(b.OutputPath, b.ProgramArgs);
+        code := Link.runExecutable(b.OutputPath, b.ProgramArgs);
+        if code < 0 {
+            eprint("error: cannot run '%'\n", b.OutputPath);
+            return 1;
+        }
+        return code;
     }
     #if !DEBUG {
         // One-shot build: let the OS reclaim memory and threads instead of tearing down arenas.
@@ -744,26 +764,26 @@ parsePathArgs :: (command: string, args: [] string, allocator: Allocator) -> Pat
     return opts, -1;
 }
 
-parseProgramArgs :: (command: string, args: [] string, needName: bool, allocator: Allocator) -> ProgramArgs, bool {
+parseProgramArgs :: (command: string, args: [] string, needName: bool, allocator: Allocator) -> ProgramArgs, s32 {
     out: ProgramArgs;
     head, compileTime, _ := splitArgs(args);
     f: ProgramFlags;
     res := cliParse(*f, head, allocator);
     if res.HelpRequested {
         eprint("%", cliUsage(ProgramFlags, aprint(allocator, "seam %", command), allocator));
-        return out, false;
+        return out, 0;
     }
     if !res.Ok {
         eprint("error: %\n", res.Error);
-        return out, false;
+        return out, 2;
     }
     if res.Rest.Count > 0 || (!needName && f.Name.Count > 0) {
         eprint("error: unexpected argument '%' for '%'\n", ifx res.Rest.Count > 0 then res.Rest[0] else f.Name, command);
-        return out, false;
+        return out, 2;
     }
     if needName && f.Name.Count == 0 {
         eprint("error: 'explain-call' requires a procedure name\n");
-        return out, false;
+        return out, 2;
     }
     out.Path             = f.Path;
     out.Name             = f.Name;
@@ -775,10 +795,10 @@ parseProgramArgs :: (command: string, args: [] string, needName: bool, allocator
     out.TraceRun         = f.TraceRun;
     out.ProfileRun       = f.ProfileRun;
     jobs, jobsOk := resolveJobs(f.Jobs);
-    if !jobsOk  return out, false;
+    if !jobsOk  return out, 2;
     out.Jobs             = jobs;
     out.CliArgs          = compileTime;
-    return out, true;
+    return out, -1;
 }
 
 // t started when on, or null.
@@ -948,18 +968,18 @@ appendMs :: (b: *StringBuilder, ns: s64) {
     builderAppend(b, text);
 }
 
-// The standard modules directories: modules/ next to the executable, one level above it, and
-// modules/ in the current directory.
+// The standard modules directories: modules/ in the current directory, then next to the
+// executable and one level above it.
 stdModuleDirs :: (allocator: Allocator) -> [] string {
     dirs: [..] string;
     dirs.Allocator = allocator;
+    arrayAdd(*dirs, "modules");
     exeDir := Check.dirOf(executablePath(allocator));
     if exeDir.Count > 0 {
         arrayAdd(*dirs, Check.joinPath(exeDir, "modules", allocator));
         parent := Check.dirOf(exeDir);
         if parent.Count > 0  arrayAdd(*dirs, Check.joinPath(parent, "modules", allocator));
     }
-    arrayAdd(*dirs, "modules");
     return dirs;
 }
 
