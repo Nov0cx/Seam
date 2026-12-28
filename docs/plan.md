@@ -644,7 +644,7 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
   - [ ] glTF: `KHR_draco_mesh_compression` (now the error `UnsupportedExtension`), `KHR_animation_pointer` (now a warning), decoding of KTX2, WebP and AVIF images (the `Image` module has no decoder for them)
   - [ ] FBX: versions before 6.0, geometry caches, NURBS curves and surfaces, lines, subdivision surfaces, dual quaternion skins (now linear), constraints, layered textures (now the first layer), animation of cameras, lights, visibility and materials
   - [ ] OBJ: free-form curves and surfaces (`curv`, `surf`), smoothing by edge
-  - [ ] Tangents that are equal to MikkTSpace
+  - [x] Tangents that are equal to MikkTSpace: `computeTangents` splits a vertex whose corners have different tangents (mirrored UVs). Equal to `mikktspace.c` bit by bit for 19.7 million corners of the glTF sample assets, the Draco test files and random triangles (mirrored UVs, degenerate triangles, more than two triangles at an edge). Test `tests/run/model_tangents.sm`
   - [ ] Writers for OBJ, glTF and GLB
 - [ ] Format parsers (`json`, `xml`)
   - [x] `JSON` (zlib): RFC 8259 parser and writer, JSON5 and JSON with comments, JSON Lines (`parseNext`), arena-backed tree, streaming `for JSON.events(text)` and `Writer`, JSON Pointer (RFC 6901), JSON Patch (RFC 6902), JSON Merge Patch (RFC 7396), canonical form (RFC 8785), and struct mapping with `encode`, `decode` and the notes `@json`, `@jsonRequired`, `@jsonSkip`. Floats are correctly rounded in both directions (`Strings.parseF64`, `formatF64`, `formatF32`). The 318 files of JSONTestSuite pass; test `tests/run/json.sm`, example `examples/14_modules/json.sm`

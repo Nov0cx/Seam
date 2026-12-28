@@ -1,0 +1,494 @@
+// Model: tangents.sm (zlib license, see LICENSE-ZLIB).
+//
+// Tangents that are equal to those of MikkTSpace (Morten S. Mikkelsen, "Simulation of Wrinkled Surfaces
+// Revisited"), which programs that bake normal maps use. The time is not quadratic for
+// degenerate triangles.
+
+// Tangents along U of the UV set, for triangles with normals. MikkTSpace gives a tangent to each corner of a
+// triangle: a vertex whose corners have different tangents (mirrored UVs) is split. The new vertices come after
+// the others and are in Indices. The arrays that change are new; the old ones are not freed.
+//
+// W is the opposite of the sign of MikkTSpace, because V goes down in a scene. A corner without a direction in
+// the UVs has the tangent (1, 0, 0), as in MikkTSpace. Where MikkTSpace gives the zero vector, the tangent is a
+// unit vector at right angles to the normal.
+computeTangents :: (p: *Primitive, allocator: Allocator, uvSet: s64 = 0) {
+    count := p.Positions.Count;
+    if p.Topology != .Triangles || p.Normals.Count != count || uvSet < 0 || uvSet >= p.UVs.Count  return;
+    scratch: Arena;
+    arenaInit(*scratch, 1 * MiB, context.Allocator);
+    defer arenaFree(*scratch);
+    temp := arenaAllocator(*scratch);
+
+    triangles := (ifx p.Indices.Count > 0 then p.Indices.Count else count) / 3;
+    corners := newArray(triangles * 3, Vec4, temp);
+    cornerTangents(p, p.UVs[uvSet], corners, temp);
+
+    // The first tangent of a vertex stays at its index. The others get new vertices, in a list for each vertex.
+    tangents: [..] Vec4;
+    tangents.Allocator = temp;
+    arrayReserve(*tangents, count);
+    next: [..] s32;    // the next vertex with the same source, or -1. -2: no tangent yet
+    next.Allocator = temp;
+    arrayReserve(*next, count);
+    for 0..<count {
+        arrayAdd(*tangents, .{});
+        arrayAdd(*next, -2);
+    }
+    sources: [..] u32;  // of the new vertices
+    sources.Allocator = temp;
+    indices := newArray(ifx p.Indices.Count > 0 then p.Indices.Count else 0, u32, temp);
+    for * indices  it.* = p.Indices[itIndex];
+    for c: 0..<triangles * 3 {
+        if corners[c].W == 0.0  continue;
+        v := cast(s64) cornerVertex(p, c);
+        t := corners[c];
+        if t.X == 0.0 && t.Y == 0.0 && t.Z == 0.0  t = perpendicular(p.Normals[v], t.W);
+        if next[v] == -2 {
+            tangents[v] = t;
+            next[v] = -1;
+            continue;
+        }
+        at := v;
+        for tangents[at] != t && next[at] >= 0  at = cast(s64) next[at];
+        if tangents[at] != t {
+            next[at] = cast(s32) tangents.Count;
+            at = tangents.Count;
+            arrayAdd(*tangents, t);
+            arrayAdd(*next, -1);
+            arrayAdd(*sources, cast(u32) v);
+        }
+        indices[c] = cast(u32) at;
+    }
+    for v: 0..<count  if next[v] == -2  tangents[v] = perpendicular(p.Normals[v], 1);  // not in a triangle
+
+    if sources.Count > 0 {
+        p.Indices = copyItems(indices, allocator);
+        p.Positions = withCopies(p.Positions, sources, allocator);
+        p.Normals = withCopies(p.Normals, sources, allocator);
+        p.UVs = setsWithCopies(p.UVs, sources, allocator);
+        p.Colors = setsWithCopies(p.Colors, sources, allocator);
+        p.Joints = setsWithCopies(p.Joints, sources, allocator);
+        p.Weights = setsWithCopies(p.Weights, sources, allocator);
+        p.Targets = copyItems(p.Targets, allocator);
+        for * p.Targets {
+            it.Positions = withCopies(it.Positions, sources, allocator);
+            it.Normals = withCopies(it.Normals, sources, allocator);
+            it.Tangents = withCopies(it.Tangents, sources, allocator);
+        }
+    }
+    p.Tangents = copyItems(tangents, allocator);
+}
+
+#scope_file
+
+cornerVertex :: (p: *Primitive, corner: s64) -> u32 #force_inline {
+    return ifx p.Indices.Count > 0 then p.Indices[corner] else cast(u32) corner;
+}
+
+perpendicular :: (n: Vec3, w: f32) -> Vec4 {
+    axis := ifx Math.abs(n.X) < 0.9 then Vec3.{1, 0, 0} else Vec3.{0, 1, 0};
+    t := safeNormalize(axis - n * Math.dot(n, axis));
+    return .{t.X, t.Y, t.Z, w};
+}
+
+// The items, then a copy of the item of each source. An empty array stays empty.
+withCopies :: (items: [] $T, sources: [] u32, allocator: Allocator) -> [] T {
+    if items.Count == 0  return items;
+    r := newArray(items.Count + sources.Count, T, allocator);
+    copyMemory(r.Data, items.Data, items.Count * sizeOf(T));
+    for sources  r[items.Count + itIndex] = items[it];
+    return r;
+}
+
+setsWithCopies :: (sets: [] [] $T, sources: [] u32, allocator: Allocator) -> [] [] T {
+    r := copyItems(sets, allocator);
+    for * r  it.* = withCopies(it.*, sources, allocator);
+    return r;
+}
+
+// The limit of MikkTSpace for a number that is not zero (FLT_MIN).
+SMALLEST :: 1.17549435e-38;
+
+notZero :: (x: f32) -> bool #force_inline { return Math.abs(x) > SMALLEST; }
+
+// Like MikkTSpace, with a multiplication by 1 / length. The results are equal bit by bit.
+normalizeOrKeep :: (v: Vec3) -> Vec3 {
+    if !notZero(v.X) && !notZero(v.Y) && !notZero(v.Z)  return v;
+    return v * (1 / Math.length(v));
+}
+
+// The part of v at right angles to n, as a unit vector.
+flatten :: (v: Vec3, n: Vec3) -> Vec3 #force_inline {
+    return normalizeOrKeep(v - n * Math.dot(n, v));
+}
+
+TangentTriangle :: struct {
+    S:           Vec3;  // the directions of U and V, unit vectors
+    T:           Vec3;
+    Neighbors:   [3] s32 = .[-1, -1, -1];  // at the edge from corner i to corner i + 1
+    Groups:      [3] s32 = .[-1, -1, -1];
+    Source:      s32;   // the triangle in the primitive
+    AnyGroup:    bool;  // without a direction in the UVs: takes the orientation of the first group
+    Preserves:   bool;  // the UVs are not mirrored
+}
+
+TangentGroup :: struct {
+    Vertex:    u32;
+    Preserves: bool;
+    First:     s64;  // into the corners by group
+    Count:     s64;
+}
+
+// Writes the tangent of each corner. The corners of a triangle with a wrong index get zero.
+cornerTangents :: (p: *Primitive, uvs: [] Vec2, out: [] Vec4, scratch: Allocator) {
+    count := p.Positions.Count;
+
+    // Equal vertices are one vertex. The sum changes -0 to 0.
+    welder: Welder;
+    welderInit(*welder, 8, count, scratch);
+    ids := newArray(count, u32, scratch);
+    for v: 0..<count {
+        a := p.Positions[v];
+        n := p.Normals[v];
+        uv := uvs[v];
+        key := f32.[a.X + 0.0, a.Y + 0.0, a.Z + 0.0, n.X + 0.0, n.Y + 0.0, n.Z + 0.0, uv.X + 0.0, uv.Y + 0.0];
+        ids[v] = weld(*welder, cast(*u32) key.Data);
+    }
+
+    triangleCount := out.Count / 3;
+    triangles: [..] TangentTriangle;
+    triangles.Allocator = scratch;
+    corners: [..] u32;  // the welded vertices of the triangles
+    corners.Allocator = scratch;
+    used: [..] u32;     // the corners of the primitive, without triangles that have a wrong index
+    used.Allocator = scratch;
+    degenerate: [..] s32;
+    degenerate.Allocator = scratch;
+    for t: 0..<triangleCount {
+        v := u32.[cornerVertex(p, t * 3), cornerVertex(p, t * 3 + 1), cornerVertex(p, t * 3 + 2)];
+        if cast(s64) v[0] >= count || cast(s64) v[1] >= count || cast(s64) v[2] >= count  continue;
+        for k: 0..<3 {
+            arrayAdd(*used, cast(u32) (t * 3 + k));
+            out[t * 3 + k] = .{1, 0, 0, 1};
+        }
+        a := p.Positions[v[0]];
+        b := p.Positions[v[1]];
+        c := p.Positions[v[2]];
+        id := u32.[ids[v[0]], ids[v[1]], ids[v[2]]];
+        if a == b || a == c || b == c || id[0] == id[1] || id[0] == id[2] || id[1] == id[2] {
+            arrayAdd(*degenerate, cast(s32) t);
+            continue;
+        }
+        for k: 0..<3  arrayAdd(*corners, id[k]);
+        arrayAdd(*triangles, triangleDirections(b - a, c - a, uvs[v[0]], uvs[v[1]], uvs[v[2]], cast(s32) t));
+    }
+
+    linkNeighbors(triangles, corners, vertexOrder(p, used, ids, welder.Count, scratch), scratch);
+    groups := buildGroups(triangles, corners, scratch);
+    byGroup := newArray(corners.Count, u32, scratch);
+    for t: 0..<triangles.Count {
+        for k: 0..<3 {
+            index := triangles[t].Groups[k];
+            if index < 0  continue;
+            group := *groups[index];
+            byGroup[group.First + group.Count] = cast(u32) (t * 3 + k);
+            group.Count += 1;
+        }
+    }
+    for * group: groups {
+        vertex := welder.Words.Data + cast(s64) group.Vertex * welder.Stride;
+        groupTangents(p, group, byGroup[group.First..<group.First + group.Count], triangles, cast(*Vec3) (vertex + 3), out, scratch);
+    }
+
+    // The corners of a degenerate triangle have the tangent of the first other triangle at the vertex.
+    if degenerate.Count == 0  return;
+    first := newArray(welder.Count, s32, scratch);
+    for * first  it.* = -1;
+    for id, c: corners  if first[id] < 0  first[id] = triangles[c / 3].Source * 3 + cast(s32) (c % 3);
+    for t: degenerate {
+        for k: 0..<3 {
+            corner := cast(s64) t * 3 + k;
+            from := first[ids[cornerVertex(p, corner)]];
+            if from >= 0  out[corner] = out[from];
+        }
+    }
+}
+
+triangleDirections :: (d1: Vec3, d2: Vec3, uv0: Vec2, uv1: Vec2, uv2: Vec2, source: s32) -> TangentTriangle {
+    r := TangentTriangle.{ Source = source, AnyGroup = true };
+    e1 := uv1 - uv0;
+    e2 := uv2 - uv0;
+    area := e1.X * e2.Y - e1.Y * e2.X;
+    r.Preserves = area > 0.0;
+    if !notZero(area)  return r;
+    s := d1 * e2.Y - d2 * e1.Y;
+    t := d1 * -e2.X + d2 * e1.X;
+    lengthS := Math.length(s);
+    lengthT := Math.length(t);
+    sign: f32 = ifx r.Preserves then 1.0 else -1.0;
+    if notZero(lengthS)  r.S = s * (sign / lengthS);
+    if notZero(lengthT)  r.T = t * (sign / lengthT);
+    r.AnyGroup = !notZero(lengthS / Math.abs(area)) || !notZero(lengthT / Math.abs(area));
+    return r;
+}
+
+// Two triangles are neighbors when they have one edge in opposite directions. With more than two triangles at an
+// edge, each triangle gets the first one that is free.
+//
+// mikktspace.c sorts the edges by their vertices, but does not sort the last run. So a few triangles at the last
+// vertex have no neighbor. For equal tangents, the order here is that of its quicksort. order has the number of
+// each vertex.
+linkNeighbors :: (triangles: [] TangentTriangle, corners: [] u32, order: [] u32, scratch: Allocator) {
+    edges := newArray(corners.Count, Edge, scratch);
+    for * e, c: edges {
+        a := order[corners[c]];
+        b := order[corners[c - c % 3 + (c + 1) % 3]];
+        e.Low = Math.min(a, b);
+        e.High = Math.max(a, b);
+        e.Corner = cast(u32) c;
+    }
+    sortEdges(edges, .Low, SORT_SEED);
+    start: s64 = 0;
+    for i: 1..<edges.Count {
+        if edges[i].Low == edges[start].Low  continue;
+        sortEdges(edges[start..<i], .High, SORT_SEED);
+        start = i;
+    }
+    start = 0;
+    for i: 1..<edges.Count {
+        if edges[i].Low == edges[start].Low && edges[i].High == edges[start].High  continue;
+        sortEdges(edges[start..<i], .Triangle, SORT_SEED);
+        start = i;
+    }
+    for * e, i: edges {
+        a := cast(s64) e.Corner;
+        if triangles[a / 3].Neighbors[a % 3] >= 0  continue;
+        for j: i + 1..<edges.Count {
+            if edges[j].Low != e.Low || edges[j].High != e.High  break;
+            b := cast(s64) edges[j].Corner;
+            if corners[a] == corners[b] || triangles[b / 3].Neighbors[b % 3] >= 0  continue;
+            triangles[a / 3].Neighbors[a % 3] = cast(s32) (b / 3);
+            triangles[b / 3].Neighbors[b % 3] = cast(s32) (a / 3);
+            break;
+        }
+    }
+}
+
+Edge :: struct {
+    Low:    u32;  // the numbers of the vertices
+    High:   u32;
+    Corner: u32;  // where the edge starts
+}
+
+EdgeKey :: enum u8 { Low; High; Triangle; }
+
+SORT_SEED: u32 : 39871946;
+
+keyOf :: (e: *Edge, key: EdgeKey) -> u32 #force_inline {
+    if key == .Low   return e.Low;
+    if key == .High  return e.High;
+    return e.Corner / 3;
+}
+
+sortEdges :: (edges: [] Edge, key: EdgeKey, seed: u32) {
+    if edges.Count < 2  return;
+    if edges.Count == 2 {
+        if keyOf(*edges[0], key) > keyOf(*edges[1], key)  swapItems(edges, 0, 1);
+        return;
+    }
+    turn := seed & 31;
+    nextSeed := seed + ((seed << turn) | (seed >> ((32 - turn) & 31))) + 3;
+    middle := keyOf(*edges[cast(s64) nextSeed % edges.Count], key);
+    left: s64 = 0;
+    right := edges.Count - 1;
+    for left <= right {
+        for keyOf(*edges[left], key) < middle   left += 1;
+        for keyOf(*edges[right], key) > middle  right -= 1;
+        if left <= right {
+            swapItems(edges, left, right);
+            left += 1;
+            right -= 1;
+        }
+    }
+    if right > 0                sortEdges(edges[0..<right + 1], key, nextSeed);
+    if left < edges.Count - 1   sortEdges(edges[left..<edges.Count], key, nextSeed);
+}
+
+swapItems :: (items: [] $T, a: s64, b: s64) #force_inline {
+    item := items[a];
+    items[a] = items[b];
+    items[b] = item;
+}
+
+// The number of each welded vertex: the corner that mikktspace.c keeps for it. It puts the corners in cells along
+// the longest axis, and splits each cell in halves until all positions are equal.
+vertexOrder :: (p: *Primitive, used: [] u32, ids: [] u32, vertexCount: s64, scratch: Allocator) -> [] u32 {
+    CELLS :: 2048;
+    order := newArray(vertexCount, u32, scratch);
+    for * order  it.* = 0xFFFF_FFFF;
+    if used.Count == 0  return order;
+    points := newArray(used.Count, CellPoint, scratch);
+    low := p.Positions[cornerVertex(p, cast(s64) used[0])];
+    high := low;
+    for c: used {
+        a := p.Positions[cornerVertex(p, cast(s64) c)];
+        low = .{Math.min(low.X, a.X), Math.min(low.Y, a.Y), Math.min(low.Z, a.Z)};
+        high = .{Math.max(high.X, a.X), Math.max(high.Y, a.Y), Math.max(high.Z, a.Z)};
+    }
+    axis := longestAxis(high - low);
+    from := axisOf(low, axis);
+    size := axisOf(high, axis) - from;
+    cellOf := newArray(used.Count, s32, scratch);
+    offsets := newArray(CELLS + 1, s64, scratch);
+    for c, i: used {
+        at := CELLS * ((axisOf(p.Positions[cornerVertex(p, cast(s64) c)], axis) - from) / size);
+        cellOf[i] = ifx !(at >= 0.0) then 0 else ifx at >= 2048.0 then cast(s32) (CELLS - 1) else cast(s32) at;
+        offsets[cellOf[i] + 1] += 1;
+    }
+    for i: 0..<CELLS  offsets[i + 1] += offsets[i];
+    fill := copyItems(offsets, scratch);
+    for c, i: used {
+        v := cornerVertex(p, cast(s64) c);
+        points[fill[cellOf[i]]] = .{ Position = p.Positions[v], Corner = c, ID = ids[v] };
+        fill[cellOf[i]] += 1;
+    }
+    for i: 0..<CELLS  orderPoints(points[offsets[i]..<offsets[i + 1]], order);
+    return order;
+}
+
+CellPoint :: struct {
+    Position: Vec3;
+    Corner:   u32;
+    ID:       u32;
+}
+
+axisOf :: (v: Vec3, axis: s64) -> f32 #force_inline {
+    return ifx axis == 0 then v.X else ifx axis == 1 then v.Y else v.Z;
+}
+
+longestAxis :: (size: Vec3) -> s64 {
+    if size.Y > size.X && size.Y > size.Z  return 1;
+    return ifx size.Z > size.X then 2 else 0;
+}
+
+orderPoints :: (points: [] CellPoint, order: [] u32) {
+    if points.Count == 0  return;
+    low := points[0].Position;
+    high := low;
+    for * points {
+        a := it.Position;
+        low = .{Math.min(low.X, a.X), Math.min(low.Y, a.Y), Math.min(low.Z, a.Z)};
+        high = .{Math.max(high.X, a.X), Math.max(high.Y, a.Y), Math.max(high.Z, a.Z)};
+    }
+    axis := longestAxis(high - low);
+    middle := 0.5 * (axisOf(high, axis) + axisOf(low, axis));
+    if !(middle < axisOf(high, axis) && middle > axisOf(low, axis)) {
+        for * points  if order[it.ID] == 0xFFFF_FFFF  order[it.ID] = it.Corner;
+        return;
+    }
+    left: s64 = 0;
+    right := points.Count - 1;
+    for left < right {
+        for left < right && axisOf(points[left].Position, axis) < middle       left += 1;
+        for left < right && !(axisOf(points[right].Position, axis) < middle)  right -= 1;
+        if left < right {
+            swapItems(points, left, right);
+            left += 1;
+            right -= 1;
+        }
+    }
+    if left == right && axisOf(points[left].Position, axis) < middle  left += 1;
+    if left == 0 || left == points.Count {  // not a number
+        for * points  if order[it.ID] == 0xFFFF_FFFF  order[it.ID] = it.Corner;
+        return;
+    }
+    orderPoints(points[0..<left], order);
+    orderPoints(points[left..<points.Count], order);
+}
+
+// A group has the triangles around a vertex that are connected by edges and have the same orientation.
+buildGroups :: (triangles: [] TangentTriangle, corners: [] u32, scratch: Allocator) -> [] TangentGroup {
+    groups: [..] TangentGroup;
+    groups.Allocator = scratch;
+    stack: [..] s32;
+    stack.Allocator = scratch;
+    first: s64 = 0;
+    for c: 0..<corners.Count {
+        start := *triangles[c / 3];
+        if start.AnyGroup || start.Groups[c % 3] >= 0  continue;
+        index := cast(s32) groups.Count;
+        group := TangentGroup.{ Vertex = corners[c], Preserves = start.Preserves, First = first };
+        arrayAdd(*stack, cast(s32) (c / 3));
+        // The order of the walk matters: a triangle without a direction takes the orientation of the first group.
+        for stack.Count > 0 {
+            stack.Count -= 1;
+            at := cast(s64) stack.Data[stack.Count];
+            t := *triangles[at];
+            k: s64 = 0;
+            for corners[at * 3 + k] != group.Vertex  k += 1;
+            if t.Groups[k] >= 0  continue;
+            if t.AnyGroup && t.Groups[0] < 0 && t.Groups[1] < 0 && t.Groups[2] < 0  t.Preserves = group.Preserves;
+            if t.Preserves != group.Preserves  continue;
+            t.Groups[k] = index;
+            first += 1;
+            left := t.Neighbors[k];
+            right := t.Neighbors[(k + 2) % 3];
+            if right >= 0  arrayAdd(*stack, right);
+            if left >= 0   arrayAdd(*stack, left);
+        }
+        arrayAdd(*groups, group);
+    }
+    return groups;
+}
+
+// The tangents of the corners of a group: the sum of the directions of its triangles, weighted with the angle
+// at the vertex. A triangle does not use the triangles with the opposite direction.
+groupTangents :: (p: *Primitive, group: *TangentGroup, members: [] u32, triangles: [] TangentTriangle, normal: *Vec3, out: [] Vec4, scratch: Allocator) {
+    n := normal.*;
+    w: f32 = ifx group.Preserves then -1.0 else 1.0;
+    Member :: struct {
+        S:     Vec3;
+        T:     Vec3;
+        Angle: f32;
+        Any:   bool;
+    }
+    // Most groups are small.
+    small: [16] Member;
+    list := ifx members.Count <= small.Count then small[0..<members.Count] else newArray(members.Count, Member, scratch);
+    for c, i: members {
+        t := *triangles[c / 3];
+        m := Member.{ S = flatten(t.S, n), T = flatten(t.T, n), Any = t.AnyGroup };
+        if !m.Any {
+            base := cast(s64) t.Source * 3;
+            k := cast(s64) c % 3;
+            at := p.Positions[cornerVertex(p, base + k)];
+            v1 := flatten(p.Positions[cornerVertex(p, base + (k + 2) % 3)] - at, n);
+            v2 := flatten(p.Positions[cornerVertex(p, base + (k + 1) % 3)] - at, n);
+            m.Angle = Math.acos(Math.clamp(Math.dot(v1, v2), cast(f32) -1.0, cast(f32) 1.0));
+        }
+        list[i] = m;
+    }
+
+    // When all directions are near the first one, no two are opposite and the corners have one tangent.
+    together := true;
+    for * list {
+        if !it.Any && (Math.dot(list[0].S, it.S) < 0.1 || Math.dot(list[0].T, it.T) < 0.1)  together = false;
+    }
+    if list[0].Any  together = false;
+    if together {
+        sum: Vec3;
+        for * list  if !it.Any  sum += it.S * it.Angle;
+        sum = normalizeOrKeep(sum);
+        for c: members  out[cast(s64) triangles[c / 3].Source * 3 + cast(s64) c % 3] = .{sum.X, sum.Y, sum.Z, w};
+        return;
+    }
+    for * a, i: list {
+        sum: Vec3;
+        for * b, j: list {
+            if !b.Any && (a.Any || i == j || (Math.dot(a.S, b.S) > -1.0 && Math.dot(a.T, b.T) > -1.0))  sum += b.S * b.Angle;
+        }
+        sum = normalizeOrKeep(sum);
+        c := cast(s64) members[i];
+        out[cast(s64) triangles[c / 3].Source * 3 + c % 3] = .{sum.X, sum.Y, sum.Z, w};
+    }
+}
