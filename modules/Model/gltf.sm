@@ -5,6 +5,7 @@
 
 SUPPORTED_EXTENSIONS :: string.[
     "KHR_lights_punctual", "KHR_mesh_quantization", "KHR_texture_transform", "KHR_node_visibility",
+    "KHR_animation_pointer", "KHR_draco_mesh_compression",
     "KHR_materials_anisotropy", "KHR_materials_clearcoat", "KHR_materials_dispersion", "KHR_materials_emissive_strength",
     "KHR_materials_ior", "KHR_materials_iridescence", "KHR_materials_pbrSpecularGlossiness", "KHR_materials_sheen",
     "KHR_materials_specular", "KHR_materials_transmission", "KHR_materials_unlit", "KHR_materials_variants",
@@ -48,7 +49,7 @@ loadGLTF :: (l: *Loader, text: string, binary: [] u8) -> bool {
         for SUPPORTED_EXTENSIONS  if it == name  known = true;
         if !known {
             warn(l, "the extension % is not supported", name);
-            return fail(l, .UnsupportedExtension, unsupportedMessage(name));
+            return fail(l, .UnsupportedExtension, "a required glTF extension is not supported");
         }
     }
     s := *l.Scene;
@@ -112,16 +113,11 @@ GLTF :: struct {
     Root:          *JSON.Value;
     Buffers:       [] [] u8;
     Views:         [] [] u8;  // the decoded data of compressed buffer views
+    Draco:         [] *DracoMesh;  // the meshes of buffer views with Draco data
     DataSize:      s64;       // the bytes of the text and of all buffers
     Bad:           bool;      // an index is outside its array
     ElementsCache: [] CachedElements;
     SliceCache:    *HashMap.Map(u64, CachedSlice);
-}
-
-// Error messages are constants, so only the common compressions have their own text.
-unsupportedMessage :: (name: string) -> string {
-    if name == "KHR_draco_mesh_compression"  return "KHR_draco_mesh_compression is not supported";
-    return "a required glTF extension is not supported";
 }
 
 littleU32 :: (d: [] u8, at: s64) -> u32 {
@@ -566,7 +562,9 @@ loadMaterials :: (g: *GLTF) {
         m.NormalMap = textureInfo(g, v, "normalTexture");
         m.OcclusionMap = textureInfo(g, v, "occlusionTexture");
         m.EmissiveMap = textureInfo(g, v, "emissiveTexture");
-        m.Emissive = vector3(v, "emissiveFactor", .{}) * number(extension(v, "KHR_materials_emissive_strength"), "emissiveStrength", 1);
+        m.EmissiveFactor = vector3(v, "emissiveFactor", .{});
+        m.EmissiveStrength = number(extension(v, "KHR_materials_emissive_strength"), "emissiveStrength", 1);
+        m.Emissive = m.EmissiveFactor * m.EmissiveStrength;
 
         if extension(v, "KHR_materials_unlit") != null  m.Shading = .Unlit;
         m.IOR = number(extension(v, "KHR_materials_ior"), "ior", 1.5);
@@ -581,8 +579,7 @@ loadMaterials :: (g: *GLTF) {
             m.SpecularMap = textureInfo(g, e, "specularGlossinessTexture");
             m.ShininessMap = m.SpecularMap;
             m.Metallic = 0;
-            m.Roughness = 1 - number(e, "glossinessFactor", 1);
-            m.Shininess = 2 / Math.max(m.Roughness * m.Roughness, cast(f32) 1.0e-4) - 2;
+            setGlossiness(m, number(e, "glossinessFactor", 1));
         }
         e = extension(v, "KHR_materials_specular");
         m.SpecularFactor = number(e, "specularFactor", 1);
@@ -680,14 +677,64 @@ attributeSets :: (g: *GLTF, attributes: *JSON.Value, prefix: string, count: s64,
     return true;
 }
 
+// The mesh of a primitive with Draco data. Its attributes become the elements of their accessors.
+dracoMesh :: (g: *GLTF, v: *JSON.Value, compression: *JSON.Value) -> *DracoMesh {
+    l := g.L;
+    views := list(g, "bufferViews").Count;
+    index := reference(g, compression, "bufferView", views);
+    if index < 0 {
+        fail(l, .InvalidData, "the Draco data of a primitive is not correct");
+        return null;
+    }
+    if g.Draco.Count == 0  g.Draco = newArray(views, *DracoMesh, l.Scratch);
+    if g.Draco[index] == null {
+        data, _, ok := bufferView(g, cast(s64) index);
+        error := "the Draco data of a primitive is not correct";
+        mesh: DracoMesh;
+        if ok  mesh, error = decodeDraco(data, l.Scratch);
+        if error.Count > 0 {
+            fail(l, .InvalidData, error);
+            return null;
+        }
+        g.Draco[index] = new(DracoMesh, l.Scratch);
+        g.Draco[index].* = mesh;
+    }
+    mesh := g.Draco[index];
+    accessors := list(g, "accessors");
+    if g.ElementsCache.Count == 0  g.ElementsCache = newArray(accessors.Count, CachedElements, l.Scratch);
+    attributes := JSON.get(v, "attributes");
+    for * member: JSON.members(JSON.get(compression, "attributes")) {
+        accessor := reference(g, attributes, member.Key, accessors.Count);
+        id, _ := JSON.asS64(*member.Value);
+        found: *DracoAttribute;
+        for * mesh.Attributes  if cast(s64) it.UniqueID == id  found = it;
+        if accessor < 0 || found == null || found.Type == 0 {
+            fail(l, .InvalidData, "an attribute of the Draco data is not correct");
+            return null;
+        }
+        g.ElementsCache[accessor] = .{ Has = true, Ok = true, E = .{
+            Data = found.Data.Data, Count = mesh.Points, Stride = componentSize(found.Type) * found.Components, Type = found.Type,
+            Components = found.Components, Normalized = JSON.getBool(*accessors[accessor], "normalized"),
+        } };
+    }
+    return mesh;
+}
+
 loadPrimitive :: (g: *GLTF, v: *JSON.Value, p: *Primitive, targetNames: [] JSON.Value) -> bool {
     l := g.L;
     materials := l.Scene.Materials.Count;
     p.Material = reference(g, v, "material", materials);
-    if extension(v, "KHR_draco_mesh_compression") != null  warn(l, "a primitive has Draco data; its data without compression is loaded");
     attributes := JSON.get(v, "attributes");
     if JSON.get(attributes, "POSITION") == null  return true;  // nothing to draw
-    accessor := reference(g, attributes, "POSITION", list(g, "accessors").Count);
+    accessors := list(g, "accessors");
+    accessor := reference(g, attributes, "POSITION", accessors.Count);
+    // The data without compression is for loaders without Draco. It has all bits.
+    draco: *DracoMesh;
+    compression := extension(v, "KHR_draco_mesh_compression");
+    if compression != null && accessor >= 0 && JSON.get(*accessors[accessor], "bufferView") == null {
+        draco = dracoMesh(g, v, compression);
+        if draco == null  return false;
+    }
     positions, ok := readVectors(g, accessor, Vec3, l.A);
     if !ok  return fail(l, .InvalidData, "the positions of a primitive are not correct");
     p.Positions = positions;
@@ -755,7 +802,10 @@ loadPrimitive :: (g: *GLTF, v: *JSON.Value, p: *Primitive, targetNames: [] JSON.
 
     // The indices as a list of points, lines or triangles.
     source: [] u32;
-    if JSON.get(v, "indices") != null {
+    if draco != null {
+        source = copyItems(draco.Indices, l.A);
+        for source  if cast(s64) it >= count  return fail(l, .InvalidData, "an index is larger than the number of vertices");
+    } else if JSON.get(v, "indices") != null {
         idxAcc := reference(g, v, "indices", list(g, "accessors").Count);
         idxKey := (cast(u64) idxAcc << 8) | 0x41;
         cachedFound := false;
@@ -788,7 +838,7 @@ loadPrimitive :: (g: *GLTF, v: *JSON.Value, p: *Primitive, targetNames: [] JSON.
         source = newArray(count, u32, l.A);
         for i: 0..<count  source[i] = cast(u32) i;
     }
-    mode := JSON.getS64(v, "mode", 4);
+    mode := ifx draco != null then cast(s64) 4 else JSON.getS64(v, "mode", 4);
     n := source.Count;
     p.Indices = source;
     if mode == {
@@ -1008,6 +1058,16 @@ checkSkinJoints :: (g: *GLTF) -> bool {
     return true;
 }
 
+// The target of a KHR_animation_pointer: a path of a node, or "pointer" with a property.
+pointerTarget :: (s: *Scene, pointer: string) -> node: s32, path: string, property: Property, ok: bool {
+    if Str.startsWith(pointer, "/nodes/") {
+        index, path, ok := indexAt(pointer, 7, s.Nodes.Count);
+        if ok && (path == "translation" || path == "rotation" || path == "scale" || path == "weights")  return cast(s32) index, path, .{}, true;
+    }
+    property, ok := propertyOf(s, pointer);
+    return -1, "pointer", property, ok;
+}
+
 loadAnimations :: (g: *GLTF) -> bool {
     l := g.L;
     if l.Options.SkipAnimations  return true;
@@ -1020,22 +1080,34 @@ loadAnimations :: (g: *GLTF) -> bool {
         samplers := JSON.elements(JSON.get(v, "samplers"));
         channels: [..] Channel;
         channels.Allocator = l.Scratch;
-        pointers := 0;
+        unknown := 0;
         for * JSON.elements(JSON.get(v, "channels")) {
             target := JSON.get(it, "target");
             sampler := reference(g, it, "sampler", samplers.Count);
             node := reference(g, target, "node", l.Scene.Nodes.Count);
             path := JSON.getString(target, "path");
-            if node < 0 || sampler < 0 {
-                if path == "pointer"  pointers += 1;
-                continue;
+            pointer := "";
+            property: Property;
+            if path == "pointer" {
+                pointer = JSON.getString(extension(target, "KHR_animation_pointer"), "pointer");
+                known: bool;
+                node, path, property, known = pointerTarget(*l.Scene, pointer);
+                if !known {
+                    unknown += 1;
+                    continue;
+                }
             }
+            if sampler < 0 || (node < 0 && path != "pointer")  continue;
             c := Channel.{ Node = node, Components = 3 };
             if path == {
                 case "translation";  c.Path = .Translation;
                 case "rotation";     c.Path = .Rotation; c.Components = 4;
                 case "scale";        c.Path = .Scale;
                 case "weights";      c.Path = .Weights; c.Components = 1;
+                case "pointer";
+                    c.Path = .Property;
+                    c.Pointer = Str.clone(pointer, l.A);
+                    c.Components = ifx Str.endsWith(pointer, "/weights") then cast(s32) 1 else cast(s32) property.Count;
                 case;                continue;
             }
             mode := JSON.getString(*samplers[sampler], "interpolation");
@@ -1055,12 +1127,13 @@ loadAnimations :: (g: *GLTF) -> bool {
             }
             keys := times.Count * (ifx c.Interpolation == .CubicSpline then 3 else 1);
             if keys == 0  continue;
-            if c.Path == .Weights  c.Components = cast(s32) (total / keys);
+            if c.Path == .Weights   c.Components = cast(s32) (total / keys);
+            if c.Path == .Property  c.Components = cast(s32) property.Count;
             if c.Components == 0 || total != keys * cast(s64) c.Components  return fail(l, .InvalidData, "an animation sampler has the wrong number of values");
             animation.Duration = Math.max(animation.Duration, times[times.Count - 1]);
             arrayAdd(*channels, c);
         }
-        if pointers > 0  warn(l, "% channels of KHR_animation_pointer are not loaded", pointers);
+        if unknown > 0  warn(l, "% channels of animation % have a target that is not in the scene", unknown, itIndex);
         animation.Channels = copyItems(channels, l.A);
     }
     return true;

@@ -1,0 +1,220 @@
+// Model: property.sm (zlib license, see LICENSE-ZLIB).
+//
+// KHR_animation_pointer: animations of materials, cameras, lights and the visibility of nodes.
+
+// Writes the values of the Property channels at time (seconds) to the scene. sampleAnimation gives the
+// other channels.
+animateProperties :: (scene: *Scene, animation: *Animation, time: f32) {
+    for * animation.Channels {
+        if it.Path != .Property  continue;
+        p, ok := propertyOf(scene, it.Pointer);
+        if !ok || cast(s64) it.Components != p.Count  continue;
+        if p.Kind == {
+            case .Plain;
+                values: [] f32;
+                values.Data = p.Data;
+                values.Count = p.Count;
+                sampleChannel(it, time, values);
+                if p.Copy != null  copyTransform(p.Map, p.Copy);
+            case .Emissive;
+                values: [] f32;
+                values.Data = p.Data;
+                values.Count = p.Count;
+                sampleChannel(it, time, values);
+                p.Material.Emissive = p.Material.EmissiveFactor * p.Material.EmissiveStrength;
+            case .Visible, .Glossiness;
+                value: [1] f32;
+                sampleChannel(it, time, value);
+                if p.Kind == .Visible  p.Node.Hidden = value[0] == 0.0;
+                else                   setGlossiness(p.Material, value[0]);
+        }
+    }
+}
+
+setGlossiness :: (m: *Material, glossiness: f32) {
+    m.Roughness = 1 - glossiness;
+    m.Shininess = 2 / Math.max(m.Roughness * m.Roughness, cast(f32) 1.0e-4) - 2;
+}
+
+PropertyKind :: enum u8 { Plain; Emissive; Glossiness; Visible; }
+
+Property :: struct {
+    Kind:     PropertyKind;
+    Data:     *f32;
+    Count:    s64;
+    Node:     *Node;
+    Material: *Material;
+    Map:      *TextureUse;
+    Copy:     *TextureUse;  // another use of the same texture in the scene
+}
+
+// The property of a JSON pointer. ok is false when the scene does not have it.
+propertyOf :: (s: *Scene, pointer: string) -> property: Property, ok: bool {
+    LIGHTS :: "/extensions/KHR_lights_punctual/lights/";
+    if Str.startsWith(pointer, "/materials/") {
+        index, path, ok := indexAt(pointer, 11, s.Materials.Count);
+        if !ok  return .{}, false;
+        p, found := materialProperty(*s.Materials[index], path);
+        return p, found;
+    }
+    if Str.startsWith(pointer, "/nodes/") {
+        index, path, ok := indexAt(pointer, 7, s.Nodes.Count);
+        if !ok  return .{}, false;
+        node := *s.Nodes[index];
+        if path == "extensions/KHR_node_visibility/visible"  return .{ Kind = .Visible, Count = 1, Node = node }, true;
+        p, found := weight(node.Weights, path);
+        return p, found;
+    }
+    if Str.startsWith(pointer, "/meshes/") {
+        index, path, ok := indexAt(pointer, 8, s.Meshes.Count);
+        if !ok  return .{}, false;
+        weights := s.Meshes[index].Weights;
+        if path == "weights" && weights.Count > 0  return .{ Data = weights.Data, Count = weights.Count }, true;
+        p, found := weight(weights, path);
+        return p, found;
+    }
+    if Str.startsWith(pointer, "/cameras/") {
+        index, path, ok := indexAt(pointer, 9, s.Cameras.Count);
+        if !ok  return .{}, false;
+        c := *s.Cameras[index];
+        kind := ifx c.Kind == .Perspective then "perspective/" else "orthographic/";
+        if !Str.startsWith(path, kind)  return .{}, false;
+        field: *f32;
+        if path[kind.Count..<path.Count] == {
+            case "yfov";         field = *c.YFov;
+            case "aspectRatio";  field = *c.AspectRatio;
+            case "xmag";         field = *c.XMag;
+            case "ymag";         field = *c.YMag;
+            case "znear";        field = *c.ZNear;
+            case "zfar";         field = *c.ZFar;
+        }
+        return .{ Data = field, Count = 1 }, field != null;
+    }
+    if Str.startsWith(pointer, LIGHTS) {
+        index, path, ok := indexAt(pointer, LIGHTS.Count, s.Lights.Count);
+        if !ok  return .{}, false;
+        light := *s.Lights[index];
+        if path == {
+            case "color";      return .{ Data = *light.Color.X, Count = 3 }, true;
+            case "intensity";  return .{ Data = *light.Intensity, Count = 1 }, true;
+            case "range";      return .{ Data = *light.Range, Count = 1 }, true;
+            case "spot/innerConeAngle";  return .{ Data = *light.InnerCone, Count = 1 }, light.Kind == .Spot;
+            case "spot/outerConeAngle";  return .{ Data = *light.OuterCone, Count = 1 }, light.Kind == .Spot;
+        }
+    }
+    return .{}, false;
+}
+
+// The index at the position, below count, and the path after it.
+indexAt :: (pointer: string, at: s64, count: s64) -> index: s64, path: string, ok: bool {
+    digits, path, _ := Str.cut(pointer[at..<pointer.Count], "/");
+    index, ok := Str.parseU64(digits);
+    if !ok || index >= cast(u64) count  return 0, "", false;
+    return cast(s64) index, path, true;
+}
+
+#scope_file
+
+TRANSFORM :: "/extensions/KHR_texture_transform/";
+
+copyTransform :: (from: *TextureUse, to: *TextureUse) {
+    to.Offset = from.Offset;
+    to.Rotation = from.Rotation;
+    to.UVScale = from.UVScale;
+}
+
+// weights/<index>
+weight :: (weights: [] f32, path: string) -> Property, bool {
+    if !Str.startsWith(path, "weights/")  return .{}, false;
+    index, _, ok := indexAt(path, 8, weights.Count);
+    if !ok  return .{}, false;
+    return .{ Data = *weights[index], Count = 1 }, true;
+}
+
+materialProperty :: (m: *Material, path: string) -> Property, bool {
+    p := Property.{ Material = m, Count = 1 };
+    mapPath, field, transform := Str.cut(path, TRANSFORM);
+    if transform {
+        map := mapOf(m, mapPath);
+        if map == null || map.Texture < 0  return .{}, false;
+        p.Map = map;
+        if map == *m.MetallicMap  p.Copy = *m.RoughnessMap;
+        if map == *m.SpecularMap  p.Copy = *m.ShininessMap;
+        if field == {
+            case "offset";    p.Data = *map.Offset.X; p.Count = 2;
+            case "scale";     p.Data = *map.UVScale.X; p.Count = 2;
+            case "rotation";  p.Data = *map.Rotation;
+        }
+        return p, p.Data != null;
+    }
+
+    unused := ifx m.Shading == .Phong then "pbrMetallicRoughness/" else "extensions/KHR_materials_pbrSpecularGlossiness/";
+    if Str.startsWith(path, unused)  return .{}, false;
+    if path == {
+        case "pbrMetallicRoughness/baseColorFactor", "extensions/KHR_materials_pbrSpecularGlossiness/diffuseFactor";
+            p.Data = *m.BaseColor.X;
+            p.Count = 4;
+        case "extensions/KHR_materials_pbrSpecularGlossiness/specularFactor";  p.Data = *m.Specular.X; p.Count = 3;
+        case "extensions/KHR_materials_pbrSpecularGlossiness/glossinessFactor";
+            p.Kind = .Glossiness;
+            return p, true;
+        case "pbrMetallicRoughness/metallicFactor";   p.Data = *m.Metallic;
+        case "pbrMetallicRoughness/roughnessFactor";  p.Data = *m.Roughness;
+        case "alphaCutoff";                           p.Data = *m.AlphaCutoff;
+        case "emissiveFactor";                        p.Data = *m.EmissiveFactor.X; p.Count = 3; p.Kind = .Emissive;
+        case "extensions/KHR_materials_emissive_strength/emissiveStrength";  p.Data = *m.EmissiveStrength; p.Kind = .Emissive;
+        case "normalTexture/scale";                   return ofMap(m, *m.NormalMap);
+        case "occlusionTexture/strength";             return ofMap(m, *m.OcclusionMap);
+        case "extensions/KHR_materials_clearcoat/clearcoatNormalTexture/scale";       return ofMap(m, *m.ClearcoatNormalMap);
+        case "extensions/KHR_materials_ior/ior";                                      p.Data = *m.IOR;
+        case "extensions/KHR_materials_dispersion/dispersion";                        p.Data = *m.Dispersion;
+        case "extensions/KHR_materials_specular/specularFactor";                      p.Data = *m.SpecularFactor;
+        case "extensions/KHR_materials_specular/specularColorFactor";                 p.Data = *m.SpecularTint.X; p.Count = 3;
+        case "extensions/KHR_materials_clearcoat/clearcoatFactor";                    p.Data = *m.Clearcoat;
+        case "extensions/KHR_materials_clearcoat/clearcoatRoughnessFactor";           p.Data = *m.ClearcoatRoughness;
+        case "extensions/KHR_materials_sheen/sheenColorFactor";                       p.Data = *m.Sheen.X; p.Count = 3;
+        case "extensions/KHR_materials_sheen/sheenRoughnessFactor";                   p.Data = *m.SheenRoughness;
+        case "extensions/KHR_materials_transmission/transmissionFactor";              p.Data = *m.Transmission;
+        case "extensions/KHR_materials_volume/thicknessFactor";                       p.Data = *m.Thickness;
+        case "extensions/KHR_materials_volume/attenuationColor";                      p.Data = *m.Attenuation.X; p.Count = 3;
+        case "extensions/KHR_materials_volume/attenuationDistance";                   p.Data = *m.AttenuationDistance;
+        case "extensions/KHR_materials_anisotropy/anisotropyStrength";                p.Data = *m.Anisotropy;
+        case "extensions/KHR_materials_anisotropy/anisotropyRotation";                p.Data = *m.AnisotropyRotation;
+        case "extensions/KHR_materials_iridescence/iridescenceFactor";                p.Data = *m.Iridescence;
+        case "extensions/KHR_materials_iridescence/iridescenceIor";                   p.Data = *m.IridescenceIOR;
+        case "extensions/KHR_materials_iridescence/iridescenceThicknessMinimum";      p.Data = *m.IridescenceThicknessMin;
+        case "extensions/KHR_materials_iridescence/iridescenceThicknessMaximum";      p.Data = *m.IridescenceThicknessMax;
+        case;  return .{}, false;
+    }
+    return p, true;
+}
+
+ofMap :: (m: *Material, map: *TextureUse) -> Property, bool {
+    return .{ Material = m, Data = *map.Strength, Count = 1 }, map.Texture >= 0;
+}
+
+mapOf :: (m: *Material, path: string) -> *TextureUse {
+    glossiness := m.Shading == .Phong;
+    if path == {
+        case "pbrMetallicRoughness/baseColorTexture";          return ifx glossiness then null else *m.BaseColorMap;
+        case "pbrMetallicRoughness/metallicRoughnessTexture";  return ifx glossiness then null else *m.MetallicMap;
+        case "extensions/KHR_materials_pbrSpecularGlossiness/diffuseTexture";             return ifx glossiness then *m.BaseColorMap else null;
+        case "extensions/KHR_materials_pbrSpecularGlossiness/specularGlossinessTexture";  return ifx glossiness then *m.SpecularMap else null;
+        case "normalTexture";     return *m.NormalMap;
+        case "occlusionTexture";  return *m.OcclusionMap;
+        case "emissiveTexture";   return *m.EmissiveMap;
+        case "extensions/KHR_materials_specular/specularTexture";                 return *m.SpecularFactorMap;
+        case "extensions/KHR_materials_specular/specularColorTexture";            return *m.SpecularTintMap;
+        case "extensions/KHR_materials_clearcoat/clearcoatTexture";               return *m.ClearcoatMap;
+        case "extensions/KHR_materials_clearcoat/clearcoatRoughnessTexture";      return *m.ClearcoatRoughnessMap;
+        case "extensions/KHR_materials_clearcoat/clearcoatNormalTexture";         return *m.ClearcoatNormalMap;
+        case "extensions/KHR_materials_sheen/sheenColorTexture";                  return *m.SheenMap;
+        case "extensions/KHR_materials_sheen/sheenRoughnessTexture";              return *m.SheenRoughnessMap;
+        case "extensions/KHR_materials_transmission/transmissionTexture";         return *m.TransmissionMap;
+        case "extensions/KHR_materials_volume/thicknessTexture";                  return *m.ThicknessMap;
+        case "extensions/KHR_materials_anisotropy/anisotropyTexture";             return *m.AnisotropyMap;
+        case "extensions/KHR_materials_iridescence/iridescenceTexture";           return *m.IridescenceMap;
+        case "extensions/KHR_materials_iridescence/iridescenceThicknessTexture";  return *m.IridescenceThicknessMap;
+    }
+    return null;
+}
