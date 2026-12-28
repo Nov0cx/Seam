@@ -605,8 +605,8 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
 - [x] `CBindings`: a program with generated bindings of `windows.h`, or of `time.h`, `pthread.h` and `sched.h`, and the standard modules. Test `tests/build/c_bindings_system.sm`
 - [x] An `#export` procedure with the name of a C symbol that the prelude declares stays an error (decided 2026-12-28); the message names the prelude and points at the `#export`. Test `checkExportOfPreludeSymbol`
 - [ ] After the next release: `Heap`, `Clock` and `Thread` do not need `*void` in place of `*Timespec` (`clock_gettime`, `nanosleep`). v0.4.4 has the rule only for the prelude, and the compiler also imports `Heap` directly, so its Linux build fails with v0.4.4
-- [ ] `CBindings`: bindings of all of `windows.h` do not compile: `M128A`, `IMAGE_DATA_DIRECTORY` and `IMAGE_SYMBOL` stay opaque but are fields of other structs, and the layout of 5 structs is wrong (for example `tagMONITORINFOEXA`, `tagMOUSEHOOKSTRUCTEX`). The test binds a part of the header
-- [ ] `FileSystem` on Windows: `makeDirectory` with a relative path fails when the working directory and the path together are too long (`tests/run/fs_os.sm` in a deep folder)
+- [x] `CBindings`: bindings of all of `windows.h` compile, and their layout asserts agree with clang. An array size that is not known does not drop the declarations after it, `offsetof` is a constant expression, and with MSVC `TypeName;` is an anonymous member. Test `tests/build/c_bindings_layout.sm`
+- [x] `FileSystem` on Windows: the length of the full path, not of the relative path, decides if a path gets the prefix for long paths. Test `tests/run/fs_os.sm`
 
 ### Phase 6: Advanced interfaces
 
