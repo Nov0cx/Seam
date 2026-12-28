@@ -190,12 +190,25 @@ quickSort :: (arr: [] $T, less: (T, T) -> bool) {
 mappingLess :: (a: CPMapping, b: CPMapping) -> bool { return a.Codepoint < b.Codepoint; }
 sortMappings :: (arr: [] CPMapping) { quickSort(arr, mappingLess); }
 
-kernKey :: (p: Font.KernPair) -> u32 #force_inline {
+OrderedKernPair :: struct {
+    Left:    u16;
+    Right:   u16;
+    Advance: s16;
+    Order:   u32;
+}
+
+orderedKernKey :: (p: OrderedKernPair) -> u32 #force_inline {
     return (cast(u32) p.Left << 16) | cast(u32) p.Right;
 }
 
-kernPairLess :: (a: Font.KernPair, b: Font.KernPair) -> bool { return kernKey(a) < kernKey(b); }
-sortKernPairs :: (arr: [] Font.KernPair) { quickSort(arr, kernPairLess); }
+orderedKernPairLess :: (a: OrderedKernPair, b: OrderedKernPair) -> bool {
+    ka := orderedKernKey(a);
+    kb := orderedKernKey(b);
+    if ka != kb  return ka < kb;
+    return a.Order < b.Order;
+}
+
+sortOrderedKernPairs :: (arr: [] OrderedKernPair) { quickSort(arr, orderedKernPairLess); }
 
 parseCmap :: (cmapTbl: [] u8, numGlyphs: u32, out: *[..] CPMapping) -> bool {
     if cmapTbl.Count < 4  return false;
@@ -248,13 +261,19 @@ parseCmap :: (cmapTbl: [] u8, numGlyphs: u32, out: *[..] CPMapping) -> bool {
             endChar   := beU32(cmapTbl, goff + 4);
             startGID  := beU32(cmapTbl, goff + 8);
             if endChar < startChar  continue;
+            if startChar > 0x10_FFFF  continue;
+            if endChar > 0x10_FFFF  endChar = 0x10_FFFF;
+            if startGID >= numGlyphs  continue;
+            maxCount := numGlyphs - startGID;
+            if endChar - startChar >= maxCount {
+                endChar = startChar + maxCount - 1;
+            }
             cp := startChar;
             for cp <= endChar {
                 gid := startGID + (cp - startChar);
                 if gid > 0 && gid < numGlyphs {
                     arrayAdd(out, .{ Codepoint = cp, Glyph = gid });
                 }
-                if cp == 0xFFFF_FFFF  break;
                 cp += 1;
             }
         }
@@ -692,7 +711,7 @@ parseKernTable :: (kernTbl: [] u8, numGlyphs: u32, out: *[..] Font.KernPair) {
                 right := beU16(kernTbl, pOff + 2);
                 val   := beS16(kernTbl, pOff + 4);
                 pOff += 6;
-                if val != 0 && cast(u32) left < numGlyphs && cast(u32) right < numGlyphs {
+                if cast(u32) left < numGlyphs && cast(u32) right < numGlyphs {
                     arrayAdd(out, .{ Left = left, Right = right, Advance = val });
                 }
             }
@@ -817,7 +836,7 @@ parseGPOSPairPos :: (gpos: [] u8, subOff: s64, numGlyphs: u32, out: *[..] Font.K
                 pvOff := psOff + 2 + j * recSize;
                 right := beU16(gpos, pvOff);
                 adv   := gposReadXAdvance(gpos, pvOff + 2, vf1);
-                if adv != 0 && cast(u32) right < numGlyphs {
+                if cast(u32) right < numGlyphs {
                     arrayAdd(out, .{ Left = left, Right = right, Advance = adv });
                 }
             }
@@ -850,9 +869,29 @@ parseGPOSPairPos :: (gpos: [] u8, subOff: s64, numGlyphs: u32, out: *[..] Font.K
             }
         }
 
+        // Class 0 in ClassDef2 consists of all glyphs not explicitly assigned to a class > 0.
+        needC2Class0 := false;
         for c1: 0..<c1Count {
             if c1Glyphs[c1].Count == 0  continue;
-            for c2: 1..<c2Count { // skip c2 == 0 (unassigned second glyphs)
+            cellOff := tableStart + (c1 * c2Count) * pairSize;
+            if gposReadXAdvance(gpos, cellOff, vf1) != 0 {
+                needC2Class0 = true;
+                break;
+            }
+        }
+        if needC2Class0 {
+            assigned2 := newArray(cast(s64) numGlyphs, bool, TEMP);
+            for c2: 1..<c2Count {
+                for g: c2Glyphs[c2]  assigned2[cast(s64) g] = true;
+            }
+            for g: 0..<cast(s64) numGlyphs {
+                if !assigned2[g]  arrayAdd(*c2Glyphs[0], cast(u16) g);
+            }
+        }
+
+        for c1: 0..<c1Count {
+            if c1Glyphs[c1].Count == 0  continue;
+            for c2: 0..<c2Count {
                 if c2Glyphs[c2].Count == 0  continue;
                 cellOff := tableStart + (c1 * c2Count + c2) * pairSize;
                 adv := gposReadXAdvance(gpos, cellOff, vf1);
@@ -1581,28 +1620,30 @@ convertTTF :: (data: [] u8, options := ConvertOptions.{}, allocator := context.A
     rawKern: [..] Font.KernPair;
     rawKern.Allocator = TEMP;
     if options.IncludeKerning {
+        // Parse GPOS first so OpenType subtables take precedence over legacy kern.
+        if gposTbl.Found  parseGPOSKerning(gposTbl.Data, numGlyphs, *rawKern);
         kernTbl := findTable(data, sfntOffset, TAG_KERN);
         if kernTbl.Found  parseKernTable(kernTbl.Data, numGlyphs, *rawKern);
-        if gposTbl.Found  parseGPOSKerning(gposTbl.Data, numGlyphs, *rawKern);
     }
 
-    remappedKern: [..] Font.KernPair;
+    remappedKern: [..] OrderedKernPair;
     remappedKern.Allocator = TEMP;
-    for p: rawKern {
+    for p, idx: rawKern {
         nl := oldToNew[cast(s64) p.Left];
         nr := oldToNew[cast(s64) p.Right];
         if nl >= 0 && nr >= 0 && nl <= 0xFFFF && nr <= 0xFFFF {
-            arrayAdd(*remappedKern, .{ Left = cast(u16) nl, Right = cast(u16) nr, Advance = p.Advance });
+            arrayAdd(*remappedKern, .{ Left = cast(u16) nl, Right = cast(u16) nr, Advance = p.Advance, Order = cast(u32) idx });
         }
     }
-    sortKernPairs(remappedKern);
+    sortOrderedKernPairs(remappedKern);
 
     finalKern: [..] Font.KernPair;
     finalKern.Allocator = TEMP;
     for i: 0..<remappedKern.Count {
         p := remappedKern[i];
-        if i > 0 && kernKey(p) == kernKey(remappedKern[i - 1])  continue;
-        arrayAdd(*finalKern, p);
+        if i > 0 && orderedKernKey(p) == orderedKernKey(remappedKern[i - 1])  continue;
+        if p.Advance == 0  continue;
+        arrayAdd(*finalKern, .{ Left = p.Left, Right = p.Right, Advance = p.Advance });
     }
 
     if finalKern.Count > 0  flags |= .HasKerning;

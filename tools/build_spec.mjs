@@ -37,11 +37,27 @@ if (!browser) {
     process.exit(1);
 }
 
-execFileSync(browser, [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-pdf-header-footer",
-    `--print-to-pdf=${pdfPath}`,
-    pathToFileURL(htmlPath).href
-], { stdio: "inherit" });
+const tmpPdfPath = `${pdfPath}.tmp`;
+try {
+    if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
+    execFileSync(browser, [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-pdf-header-footer",
+        `--print-to-pdf=${tmpPdfPath}`,
+        pathToFileURL(htmlPath).href
+    ], { stdio: "inherit" });
+} catch (err) {
+    if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
+    console.error(`error: failed to render PDF with ${browser}: ${err.message}`);
+    process.exit(1);
+}
+
+if (!fs.existsSync(tmpPdfPath) || fs.statSync(tmpPdfPath).size === 0) {
+    if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath);
+    console.error(`error: ${browser} did not write a non-empty PDF`);
+    process.exit(1);
+}
+
+fs.renameSync(tmpPdfPath, pdfPath);
 console.log(`wrote ${pdfPath}`);

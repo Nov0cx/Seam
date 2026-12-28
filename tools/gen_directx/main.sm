@@ -15,6 +15,10 @@ OSProc    :: #import "Process"(impl = "OS");
 #load "../gen_common.sm";
 
 main :: () {
+    if !runGenerator()  exitProcess(1);
+}
+
+runGenerator :: () -> bool {
     arena: Arena;
     arenaInit(*arena, 32 * 1024 * 1024);
     defer arenaFree(*arena);
@@ -28,31 +32,43 @@ main :: () {
     i: s64 = 1;
     for i < args.Count {
         arg := args[i];
-        if arg == "--sdk-include" && i + 1 < args.Count {
+        if arg == "--sdk-include" {
+            if i + 1 >= args.Count {
+                print("error: missing value for %\n", arg);
+                return false;
+            }
             sdkInclude = args[i + 1];
             i += 2;
-        } else if arg == "--out" && i + 1 < args.Count {
+        } else if arg == "--out" {
+            if i + 1 >= args.Count {
+                print("error: missing value for %\n", arg);
+                return false;
+            }
             outDir = args[i + 1];
             i += 2;
-        } else if arg == "--clang" && i + 1 < args.Count {
+        } else if arg == "--clang" {
+            if i + 1 >= args.Count {
+                print("error: missing value for %\n", arg);
+                return false;
+            }
             clangPath = args[i + 1];
             i += 2;
         } else {
-            i += 1;
+            print("error: unknown argument '%'\n", arg);
+            return false;
         }
     }
 
     _ = OSFS.makeDirectory(outDir);
 
-    // 1. Extract all MIDL_INTERFACE and DEFINE_GUID IIDs from the raw SDK headers into guids.sm.
-    if !generateGuids(sdkInclude, outDir, a) {
-        exitProcess(1);
-    }
+    // 1. Extract all MIDL_INTERFACE and DEFINE_GUID IIDs from the raw SDK headers in memory.
+    guidsText, guidCount, guidsOk := generateGuids(sdkInclude, a);
+    if !guidsOk  return false;
 
     // 2. Write a temporary umbrella C header and preprocess with clang -E.
     umbrellaPath := aprint(a, "%/_dx_umbrella.h", outDir);
     umbrellaSrc := "#define CINTERFACE\n#define COBJMACROS\n#define WIN32_LEAN_AND_MEAN\n#include <d3dcommon.h>\n#include <dxgi1_6.h>\n#include <d3d12.h>\n#include <d3d12sdklayers.h>\n#include <d3d11_4.h>\n#include <d3d11sdklayers.h>\n#include <d3dcompiler.h>\n";
-    if !writeGeneratedFile(umbrellaPath, umbrellaSrc)  exitProcess(1);
+    if !writeGeneratedFile(umbrellaPath, umbrellaSrc)  return false;
     defer _ = OSFS.remove(umbrellaPath);
 
     pOpts := CBindings.ParseOptions.{
@@ -86,7 +102,7 @@ main :: () {
     ppText, ppOk := CBindings.preprocessWithClangWith(OSProc, umbrellaPath, pOpts, a);
     if !ppOk {
         print("error: clang -E failed:\n%\n", ppText);
-        exitProcess(1);
+        return false;
     }
 
     unit := CBindings.parseSource(ppText, umbrellaPath, pOpts);
@@ -137,13 +153,17 @@ main :: () {
     };
 
     outCode := CBindings.emit(*unit, emitOpts, a);
+    guidsPath := aprint(a, "%/guids.sm", outDir);
+    if !writeGeneratedFile(guidsPath, guidsText)  return false;
     typesPath := aprint(a, "%/types.sm", outDir);
-    if !writeGeneratedFile(typesPath, outCode)  exitProcess(1);
+    if !writeGeneratedFile(typesPath, outCode)  return false;
 
+    print("Extracted % COM interface GUIDs into %.\n", guidCount, guidsPath);
     print("Generated DirectX bindings in %: % declarations (% diagnostics).\n", outDir, keptCount, unit.Diagnostics.Count);
+    return true;
 }
 
-generateGuids :: (sdkInclude: string, outDir: string, a: Allocator) -> bool {
+generateGuids :: (sdkInclude: string, a: Allocator) -> string, s64, bool {
     headers := string.[
         aprint(a, "%/um/d3dcommon.h", sdkInclude),
         aprint(a, "%/shared/dxgi.h", sdkInclude),
@@ -174,8 +194,8 @@ generateGuids :: (sdkInclude: string, outDir: string, a: Allocator) -> bool {
     for path: headers {
         bytes, err := OSFS.readEntireFile(path, a);
         if err != .None {
-            print("warning: could not read '%' (%)\n", path, err);
-            continue;
+            print("error: could not read '%' (%)\n", path, err);
+            return "", 0, false;
         }
         src := cast(string) bytes;
 
@@ -215,10 +235,11 @@ generateGuids :: (sdkInclude: string, outDir: string, a: Allocator) -> bool {
         guidCount += 1;
     }
 
-    guidsPath := aprint(a, "%/guids.sm", outDir);
-    if !writeGeneratedFile(guidsPath, builderStringView(*b))  return false;
-    print("Extracted % COM interface GUIDs into %.\n", guidCount, guidsPath);
-    return true;
+    if guidCount == 0 {
+        print("error: no COM interface GUIDs found in '%'\n", sdkInclude);
+        return "", 0, false;
+    }
+    return builderStringView(*b), guidCount, true;
 }
 
 appendGuidConst :: (b: *StringBuilder, name: string, uuid: string) -> bool {

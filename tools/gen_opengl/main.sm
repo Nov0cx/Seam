@@ -42,14 +42,23 @@ main :: () {
     i: s64 = 1;
     for i < args.Count {
         arg := args[i];
-        if arg == "--gl-xml" && i + 1 < args.Count {
+        if arg == "--gl-xml" {
+            if i + 1 >= args.Count {
+                print("error: missing value for %\n", arg);
+                exitProcess(1);
+            }
             glXmlPath = args[i + 1];
             i += 2;
-        } else if arg == "--out" && i + 1 < args.Count {
+        } else if arg == "--out" {
+            if i + 1 >= args.Count {
+                print("error: missing value for %\n", arg);
+                exitProcess(1);
+            }
             outDir = args[i + 1];
             i += 2;
         } else {
-            i += 1;
+            print("error: unknown argument '%'\n", arg);
+            exitProcess(1);
         }
     }
 
@@ -159,17 +168,41 @@ generateOpenGL :: (root: *XML.Node, outDir: string, a: Allocator) -> bool {
         }
     }
 
-    // 4. Emit constants.sm.
+    // 4. Validate and build constants.sm and commands.sm before writing output files.
     constBuf: StringBuilder;
     builderInit(*constBuf, 256 * 1024, a);
     builderAppend(*constBuf, "// OpenGL 4.6 + ARB/KHR/EXT constants, generated from Khronos gl.xml (zlib license, see LICENSE-ZLIB).\n\n");
 
     constCount: s64 = 0;
+    missingConsts: s64 = 0;
     for name: enumOrder {
         val, ok := HashMap.get(enumMap, name);
-        if !ok  continue;
+        if !ok {
+            print("error: required OpenGL constant '%' has no definition\n", name);
+            missingConsts += 1;
+            continue;
+        }
         formatToBuilder(*constBuf, "% :: %;\n", name, formatGLConstValue(val, a));
         constCount += 1;
+    }
+
+    validCmds: [..] *CmdDef;
+    validCmds.Allocator = a;
+    missingCmds: s64 = 0;
+
+    for name: cmdOrder {
+        cmd, ok := HashMap.get(cmdMap, name);
+        if !ok {
+            print("error: required OpenGL command '%' has no definition\n", name);
+            missingCmds += 1;
+            continue;
+        }
+        arrayAdd(*validCmds, cmd);
+    }
+
+    if missingConsts > 0 || missingCmds > 0 {
+        print("error: gl.xml is missing % required constants and % required commands\n", missingConsts, missingCmds);
+        return false;
     }
 
     constPath := aprint(a, "%/constants.sm", outDir);
@@ -179,15 +212,6 @@ generateOpenGL :: (root: *XML.Node, outDir: string, a: Allocator) -> bool {
     cmdBuf: StringBuilder;
     builderInit(*cmdBuf, 512 * 1024, a);
     builderAppend(*cmdBuf, "// OpenGL 4.6 + ARB/KHR/EXT command function pointers and loader, generated from Khronos gl.xml (zlib license, see LICENSE-ZLIB).\n\n");
-
-    validCmds: [..] *CmdDef;
-    validCmds.Allocator = a;
-
-    for name: cmdOrder {
-        cmd, ok := HashMap.get(cmdMap, name);
-        if !ok  continue;
-        arrayAdd(*validCmds, cmd);
-    }
 
     // Function pointer typedefs.
     for cmd: validCmds {

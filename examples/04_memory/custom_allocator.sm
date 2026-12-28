@@ -12,6 +12,7 @@
 Pool :: struct {
     Memory:    [] u8;
     BlockSize: s64;
+    Alignment: s64;
     FreeList:  *FreeBlock;
     Used:      s64;
 }
@@ -21,9 +22,15 @@ FreeBlock :: struct {
     Next: *FreeBlock;
 }
 
-poolInit :: (p: *Pool, blockSize: s64, count: s64, backing := context.Allocator) {
-    p.BlockSize = ifx blockSize > sizeOf(FreeBlock) then blockSize else sizeOf(FreeBlock);
-    p.Memory = newArray(p.BlockSize * count, u8, allocator = backing);
+poolInit :: (p: *Pool, blockSize: s64, count: s64, alignment: s64 = 16, backing := context.Allocator) {
+    align := ifx alignment > alignOf(FreeBlock) then alignment else alignOf(FreeBlock);
+    rawSize := ifx blockSize > sizeOf(FreeBlock) then blockSize else sizeOf(FreeBlock);
+    p.Alignment = align;
+    p.BlockSize = cast(s64) alignForward(cast(u64) rawSize, cast(u64) align);
+    totalBytes := p.BlockSize * count;
+    raw := cast(*u8) alloc(totalBytes, align, backing);
+    if raw == null  return;
+    p.Memory = raw[0..<totalBytes];
     for < i: 0..<count {
         block := cast(*FreeBlock) (p.Memory.Data + i * p.BlockSize);
         block.Next = p.FreeList;
@@ -35,17 +42,27 @@ poolAllocator :: (p: *Pool) -> Allocator {
     return .{poolProc, p};
 }
 
-poolProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void
-#no_warnings("unused_param") {
+poolProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
     p := cast(*Pool) data;
     if mode == {
         case .Allocate;
-            if size > p.BlockSize || p.FreeList == null  return null;
+            if size < 0 || size > p.BlockSize || alignment > p.Alignment || p.FreeList == null  return null;
             block := p.FreeList;
             p.FreeList = block.Next;
             p.Used += 1;
             zeroMemory(block, p.BlockSize);     // allocators give zeroed memory
             return block;
+        case .Resize;
+            if oldMemory == null  return poolProc(.Allocate, size, 0, null, alignment, data);
+            if size <= 0 {
+                poolProc(.Free, 0, oldSize, oldMemory, 0, data);
+                return null;
+            }
+            if size > p.BlockSize || alignment > p.Alignment  return null;
+            if size > oldSize {
+                zeroMemory(cast(*u8) oldMemory + oldSize, size - oldSize);
+            }
+            return oldMemory;
         case .Free;
             if oldMemory == null  return null;
             block := cast(*FreeBlock) oldMemory;
@@ -57,7 +74,7 @@ poolProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, ali
             // Caps returns the flags as a pointer value.
             return cast(*void) cast(u64) (AllocatorCaps.Free | .StableAddresses);
     }
-    return null;    // Resize, FreeAll, Mark and Rewind are not supported
+    return null;    // FreeAll, Mark and Rewind are not supported
 }
 
 Bullet :: struct {
@@ -74,6 +91,8 @@ main :: () {
         a := new(Bullet);
         b := new(Bullet);
         print("two bullets, % blocks in use, speed %\n", pool.Used, a.Speed);
+        resized := resize(b, sizeOf(Bullet), pool.BlockSize, pool.Alignment);
+        print("resized in place: %\n", resized == cast(*void) b);
         free(a);
         c := new(Bullet);                     // reuses the block of a
         print("reused the block: %, in use: %\n", c == a, pool.Used);

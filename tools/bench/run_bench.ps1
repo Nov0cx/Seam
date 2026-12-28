@@ -7,6 +7,7 @@ param(
     [int]$Warmup = 1,
     [int]$Jobs = 0,
     [string]$EditFile = "compiler/modules/Check/stmt.sm",
+    [switch]$AllowEdit,
     [string[]]$Only = @()
 )
 
@@ -33,8 +34,7 @@ function Invoke-Bench {
     for ($w = 0; $w -lt $Warmup; $w++) {
         $null = & $Compiler @Arguments 2>&1
         if ($LASTEXITCODE -ne 0) {
-            Write-Error "Benchmark '$Name' failed during warmup (exit $LASTEXITCODE)"
-            exit 1
+            throw "Benchmark '$Name' failed during warmup (exit $LASTEXITCODE)"
         }
     }
 
@@ -52,8 +52,7 @@ function Invoke-Bench {
         $sw.Stop()
         if ($LASTEXITCODE -ne 0) {
             Write-Host ($out -join "`n")
-            Write-Error "Benchmark '$Name' failed on run $($r+1) (exit $LASTEXITCODE)"
-            exit 1
+            throw "Benchmark '$Name' failed on run $($r+1) (exit $LASTEXITCODE)"
         }
         $wallMs = $sw.Elapsed.TotalMilliseconds
         $sums["wall"] += $wallMs
@@ -111,17 +110,53 @@ Write-Host "CPU: $cpu"
 Write-Host "Clang: $clangVer"
 Write-Host ""
 
-$stdlibLines = (Get-ChildItem -Path .\modules -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
-$buildExampleLines = (Get-ChildItem -Path .\examples\10_build -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
-$multi50Lines = (Get-ChildItem -Path .\build\bench\multi50 -Recurse -Include *.sm | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
-$multi100Lines = (Get-ChildItem -Path .\build\bench\multi100 -Recurse -Include *.sm | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
-$benchLines = (Get-Content .\build\bench\bench.sm).Count
-$runLines = (Get-Content .\tools\bench\run_heavy.sm).Count
-$runManyLines = (Get-Content .\build\bench\run_many.sm).Count
-$selfLines = (Get-ChildItem -Path .\compiler, .\modules -Recurse -Include *.sm,*.smi | ForEach-Object { (Get-Content $_).Count } | Measure-Object -Sum).Sum
+function Count-Lines {
+    param([string[]]$Paths, [string[]]$ExcludeSubdirs = @())
+    $total = 0
+    foreach ($p in $Paths) {
+        if (-not (Test-Path $p)) { continue }
+        $item = Get-Item $p
+        if ($item.PSIsContainer) {
+            $files = Get-ChildItem -Path $p -Recurse -File -Include *.sm,*.smi
+            foreach ($f in $files) {
+                $skip = $false
+                foreach ($ex in $ExcludeSubdirs) {
+                    if ($f.FullName -like "*\$ex\*") { $skip = $true; break }
+                }
+                if (-not $skip) { $total += (Get-Content $f.FullName).Count }
+            }
+        } else {
+            $total += (Get-Content $item.FullName).Count
+        }
+    }
+    return $total
+}
+
+$stdlibModules = @(
+    ".\tools\bench\stdlib_lib.sm",
+    ".\modules\Prelude", ".\modules\Core", ".\modules\Strings", ".\modules\Math",
+    ".\modules\Thread", ".\modules\SOA", ".\modules\Clock", ".\modules\Random",
+    ".\modules\FileSystem", ".\modules\Net", ".\modules\HashMap", ".\modules\OSMemory",
+    ".\modules\Heap"
+)
+$selfModules = @(
+    ".\compiler",
+    ".\modules\Prelude", ".\modules\Core", ".\modules\Strings", ".\modules\Compiler",
+    ".\modules\HashMap", ".\modules\FileSystem", ".\modules\Process", ".\modules\Thread",
+    ".\modules\OSMemory", ".\modules\Heap", ".\modules\Clock", ".\modules\Random",
+    ".\modules\Testing"
+)
+$stdlibLines = Count-Lines -Paths $stdlibModules
+$buildExampleLines = Count-Lines -Paths @(".\examples\10_build")
+$multi50Lines = Count-Lines -Paths @(".\build\bench\multi50")
+$multi100Lines = Count-Lines -Paths @(".\build\bench\multi100")
+$benchLines = Count-Lines -Paths @(".\build\bench\bench.sm")
+$runLines = Count-Lines -Paths @(".\tools\bench\run_heavy.sm")
+$runManyLines = Count-Lines -Paths @(".\build\bench\run_many.sm")
+$selfLines = Count-Lines -Paths $selfModules -ExcludeSubdirs @("tests")
 $selfArgs = @("build", "compiler/Build.sm", "-no-warnings", "-timings")
 $selfMeta = @("out=build/bench/self")
-$script:SeamFlags = if ($Jobs -gt 0) { @("-jobs", "$Jobs", "-no-cache") } else { @() }
+$script:SeamFlags = if ($Jobs -gt 0) { @("-jobs", "$Jobs", "-no-cache") } else { @("-no-cache") }
 
 $results = @()
 $results += Invoke-Bench -Name "stdlib-lib (-O0)"        -Lines $stdlibLines   -Arguments @("build", "tools/bench/stdlib_lib.sm", "-build-mode", "lib", "-o", "build/bench/seam_stdlib.lib", "-no-warnings", "-timings")
@@ -141,20 +176,28 @@ if ($Jobs -gt 0 -and ($Only.Count -eq 0 -or ($Only | Where-Object { "self (cache
     $null = & $Compiler clean-cache 2>&1
     $results += Invoke-Bench -Name "self (cache, no change)" -Lines $selfLines -Arguments $selfArgs -MetaArgs $selfMeta -Flags $cacheFlags
 
-    # Each run puts one more empty line at the start of $EditFile. The line numbers of its
-    # procedures change, so the object batch of the file is not in the cache.
-    $editPath = (Resolve-Path $EditFile).Path
-    $original = [System.IO.File]::ReadAllBytes($editPath)
-    $script:editLines = 0
-    $edit = {
-        $script:editLines += 1
-        $prefix = [System.Text.Encoding]::ASCII.GetBytes("`n" * $script:editLines)
-        [System.IO.File]::WriteAllBytes($editPath, [byte[]]($prefix + $original))
-    }
-    try {
-        $results += Invoke-Bench -Name "self (cache, 1 file)" -Lines $selfLines -Arguments $selfArgs -MetaArgs $selfMeta -Flags $cacheFlags -BeforeRun $edit
-    } finally {
-        [System.IO.File]::WriteAllBytes($editPath, $original)
+    if ($AllowEdit) {
+        # Each run puts one more empty line at the start of $EditFile. The line numbers of its
+        # procedures change, so the object batch of the file is not in the cache.
+        $dirty = & git status --porcelain -- $EditFile 2>$null
+        if ($dirty) {
+            throw "Refusing to edit '$EditFile': file has uncommitted git changes"
+        }
+        $editPath = (Resolve-Path $EditFile).Path
+        $original = [System.IO.File]::ReadAllBytes($editPath)
+        $script:editLines = 0
+        $edit = {
+            $script:editLines += 1
+            $prefix = [System.Text.Encoding]::ASCII.GetBytes("`n" * $script:editLines)
+            [System.IO.File]::WriteAllBytes($editPath, [byte[]]($prefix + $original))
+        }
+        try {
+            $results += Invoke-Bench -Name "self (cache, 1 file)" -Lines $selfLines -Arguments $selfArgs -MetaArgs $selfMeta -Flags $cacheFlags -BeforeRun $edit
+        } finally {
+            [System.IO.File]::WriteAllBytes($editPath, $original)
+        }
+    } else {
+        Write-Host "Skipping 'self (cache, 1 file)' (pass -AllowEdit to temporarily modify $EditFile)."
     }
 }
 

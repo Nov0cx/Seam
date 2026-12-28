@@ -68,7 +68,6 @@ try {
         Write-Output $done
         exit 0
     }
-    Set-Content -Path $stamp -Value $hash -NoNewline
 
     $out = & $seamExe build compiler/Build.sm -no-warnings - test out=build/stop-tests 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) {
@@ -84,6 +83,8 @@ try {
         Write-Output $resp
         exit 0
     }
+
+    Set-Content -Path $stamp -Value $hash -NoNewline
 } finally {
     Pop-Location
 }
