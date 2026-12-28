@@ -11,9 +11,15 @@ Process :: #import "Process"(impl = "OS");
 
 PINNED_LLVM_MAJOR :: 23;
 
-LIBC :: #system_library "libc";
-cGetenv :: (name: *u8) -> *u8 #foreign LIBC "getenv";
-cRename :: (from: *u8, to: *u8) -> s32 #foreign LIBC "rename";
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    GetEnvironmentVariableW :: (name: *u16, buffer: *u16, size: u32) -> u32 #foreign KERNEL32;
+    MoveFileW               :: (existingName: *u16, newName: *u16) -> s32 #foreign KERNEL32;
+} else {
+    LIBC :: #system_library "libc";
+    cGetenv :: (name: *u8) -> *u8 #foreign LIBC "getenv";
+    cRename :: (from: *u8, to: *u8) -> s32 #foreign LIBC "rename";
+}
 
 Options :: struct {
     Target:        Target.Target; // without an SDK: the host
@@ -44,12 +50,12 @@ link :: (objectPath: string, outputPath: string, libraries: [] Library, opts: Op
 tempDirectory :: () -> string {
     #if OS == .Windows {
         for name: string.[ "TEMP", "TMP" ] {
-            v := cstr(cGetenv(tempCString(name)));
+            v := getEnv(name, TEMP);
             if v.Count > 0  return v;
         }
         return ".";
     } else {
-        v := cstr(cGetenv(tempCString("TMPDIR")));
+        v := getEnv("TMPDIR", TEMP);
         if v.Count > 0  return v;
         return "/tmp";
     }
@@ -203,7 +209,13 @@ uniqueName :: (stem: string, ext: string, allocator: Allocator) -> string {
 
 // Moves a file to a path that does not exist. Returns false when the move failed.
 moveFile :: (from: string, to: string) -> bool {
-    return cRename(tempCString(from), tempCString(to)) == 0;
+    #if OS == .Windows {
+        mark := tempMark();
+        defer tempRewind(mark);
+        return MoveFileW(utf8ToWideTemp(from), utf8ToWideTemp(to)) != 0;
+    } else {
+        return cRename(tempCString(from), tempCString(to)) == 0;
+    }
 }
 
 // The link cache keeps the linker command that the clang driver runs for a set of driver arguments.
@@ -211,14 +223,14 @@ moveFile :: (from: string, to: string) -> bool {
 // output path without its extension, with a tab between them.
 LINK_CACHE_HEADER :: "seam link 2";
 
-// The output path without its extension in the driver arguments of makeLinkCache. No other argument has it.
+// Placeholders for the output stem in the driver arguments of makeLinkCache.
 LINK_OUTPUT_MARKER :: "seam-link-output-5c1e93d7";
 
 // The cache file of the driver arguments args, which end before the output path, without the inputs.
 // PATH is part of the key because it selects the clang.
 linkCachePath :: (args: [] string, inputs: [] string, outputPath: string, cacheDir: string) -> string {
     h := hashBytes(FNV_OFFSET, cast([] u8) LINK_CACHE_HEADER);
-    h = hashBytes(h, cast([] u8) cstr(cGetenv(tempCString("PATH"))));
+    h = hashBytes(h, cast([] u8) getEnv("PATH", TEMP));
     for a: args {
         if isInput(a, inputs)  continue;
         h = hashBytes(h, cast([] u8) a);
@@ -229,7 +241,7 @@ linkCachePath :: (args: [] string, inputs: [] string, outputPath: string, cacheD
 }
 
 // The linker command of the cache file for the inputs and the output path. False when the file does
-// not exist or the linker changed.
+// not exist or the linker or its toolchain paths changed.
 readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [] string, bool {
     none: [] string;
     data, err := OSFS.readEntireFile(cachePath, TEMP);
@@ -237,6 +249,8 @@ readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [
     stem := outputStem(outputPath);
     command: [..] string;
     command.Allocator = TEMP;
+    fixed: [..] string;
+    fixed.Allocator = TEMP;
     size: s64 = -1;
     for line, i: Strings.splitLines(cast(string) data) {
         if i == 0 {
@@ -244,7 +258,9 @@ readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [
         } else if i == 1 {
             size = parseSize(line);
         } else if line.Count > 0 && line[0] == 97 {
-            arrayAdd(*command, line[1..<line.Count]);
+            arg := line[1..<line.Count];
+            arrayAdd(*command, arg);
+            arrayAdd(*fixed, arg);
         } else if line == "i" {
             for inputs  arrayAdd(*command, it);
         } else if line.Count > 0 && line[0] == 111 {
@@ -255,7 +271,7 @@ readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [
             return none, false;
         }
     }
-    if command.Count == 0 || size < 0 || fileSize(command[0]) != size {
+    if command.Count == 0 || size < 0 || fileSize(command[0]) != size || !cachedPathsExist(fixed) {
         OSFS.remove(cachePath);
         return none, false;
     }
@@ -264,60 +280,58 @@ readLinkCache :: (cachePath: string, inputs: [] string, outputPath: string) -> [
 }
 
 // Runs the driver with -### and returns the linker command that it prints for args, which end with
-// outputPath. The driver gets LINK_OUTPUT_MARKER as the output, because the text of outputPath can also
-// be in other arguments. Writes the cache file when the command has the inputs in one run and has no
-// line breaks or tabs.
+// outputPath. The driver gets only the first input (so large input lists stay short) and
+// LINK_OUTPUT_MARKER for the output stem (so outputPath cannot match other arguments).
 makeLinkCache :: (cachePath: string, args: [] string, inputs: [] string, outputPath: string) -> [] string, bool {
     none: [] string;
     probe: [..] string;
     probe.Allocator = TEMP;
     arrayAdd(*probe, args[0]);
     arrayAdd(*probe, "-###");
-    for a: args[1..<args.Count - 1]  arrayAdd(*probe, a);
+    addedInput := false;
+    for a: args[1..<args.Count - 1] {
+        if isInput(a, inputs) {
+            if !addedInput {
+                arrayAdd(*probe, inputs[0]);
+                addedInput = true;
+            }
+            continue;
+        }
+        arrayAdd(*probe, a);
+    }
     stem := outputStem(outputPath);
     arrayAdd(*probe, aprint(TEMP, "%%", LINK_OUTPUT_MARKER, outputPath[stem.Count..<outputPath.Count]));
     code, output := runTool(probe, TEMP);
     if code != 0  return none, false;
     marked := lastCommand(output);
     if marked.Count == 0  return none, false;
-    command := newArray(marked.Count, string, TEMP);
+    command: [..] string;
+    command.Allocator = TEMP;
     hasOutput := false;
-    for a, k: marked {
+    hasInput  := false;
+    for a: marked {
+        if inputs.Count > 0 && a == inputs[0] {
+            for inputs  arrayAdd(*command, it);
+            hasInput = true;
+            continue;
+        }
         before, after, found := Strings.cut(a, LINK_OUTPUT_MARKER);
-        command[k] = ifx found then aprint(TEMP, "%%%", before, stem, after) else a;
+        arrayAdd(*command, ifx found then aprint(TEMP, "%%%", before, stem, after) else a);
         if found  hasOutput = true;
     }
-    if !hasOutput  return none, false;
+    if !hasOutput || (inputs.Count > 0 && !hasInput)  return none, false;
 
-    first := -1;
-    for k: 0..<command.Count - inputs.Count + 1 {
-        same := true;
-        for j: 0..<inputs.Count {
-            if command[k + j] != inputs[j] {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            first = k;
-            break;
-        }
-    }
     size := fileSize(command[0]);
-    if first < 0 || size < 0  return command, true;
+    if size < 0  return command, true;
 
     b: StringBuilder;
     builderInit(*b, 4096, TEMP);
     print(*b, "%\n%\n", LINK_CACHE_HEADER, size);
-    k := 0;
-    for k < command.Count {
-        if k == first {
+    for a: marked {
+        if inputs.Count > 0 && a == inputs[0] {
             builderAppend(*b, "i\n");
-            k += inputs.Count;
             continue;
         }
-        a := marked[k];
-        k += 1;
         if Strings.contains(a, cast(u8) 10) || Strings.contains(a, cast(u8) 13) || Strings.contains(a, cast(u8) 9)  return command, true;
         before, after, found := Strings.cut(a, LINK_OUTPUT_MARKER);
         if found  print(*b, "o%\t%\n", before, after);
@@ -390,12 +404,33 @@ targetOf :: (opts: Options) -> Target.Target {
     return Target.hostTarget();
 }
 
-// The text of a C string.
-cstr :: (p: *u8) -> string {
-    if p == null  return "";
-    n: s64 = 0;
-    for p[n] != 0  n += 1;
-    return cast(string) p[0..<n];
+// The value of the environment variable name, or "".
+getEnv :: (name: string, allocator: Allocator) -> string {
+    #if OS == .Windows {
+        mark := tempMark();
+        defer tempRewindUnlessTemp(mark, allocator);
+        wideName := utf8ToWideTemp(name);
+        needed := GetEnvironmentVariableW(wideName, null, 0);
+        if needed == 0  return "";
+        buf := newArray(cast(s64) needed, u16, TEMP);
+        got := GetEnvironmentVariableW(wideName, buf.Data, needed);
+        if got == 0 || got >= needed  return "";
+        return wideToUtf8(buf.Data, cast(s64) got, allocator);
+    } else {
+        v := cstr(cGetenv(tempCString(name)));
+        if v.Count == 0  return "";
+        return Strings.clone(v, allocator);
+    }
+}
+
+#if OS != .Windows {
+    // The text of a C string.
+    cstr :: (p: *u8) -> string {
+        if p == null  return "";
+        n: s64 = 0;
+        for p[n] != 0  n += 1;
+        return cast(string) p[0..<n];
+    }
 }
 
 // Runs a program with its arguments. Returns the exit code and the output (standard output and
@@ -404,6 +439,67 @@ runTool :: (args: [] string, allocator: Allocator) -> s32, string {
     r := Process.run(args, allocator);
     if !r.Started  return -1, "";
     return r.ExitCode, r.Output;
+}
+
+// Runs a linker or archiver. When the command line is long, writes args[1..] to a response file
+// and passes @file so OS command-line limits (32 KiB on Windows) do not fail large builds.
+runToolWithResponseFile :: (args: [] string, allocator: Allocator) -> s32, string {
+    total: s64 = 0;
+    for a: args  total += a.Count + 3;
+    if total <= 8000 || args.Count <= 2  return runTool(args, allocator);
+    rspPath := uniqueName("seam_rsp", ".rsp", TEMP);
+    b: StringBuilder;
+    builderInit(*b, total, TEMP);
+    gnuQuoting := usesGnuResponseFile(args[0]);
+    for a: args[1..<args.Count] {
+        appendResponseArg(*b, a, gnuQuoting);
+        builderAppendByte(*b, #char "\n");
+    }
+    if OSFS.writeEntireFile(rspPath, cast([] u8) builderStringView(*b)) != .None  return runTool(args, allocator);
+    defer OSFS.remove(rspPath);
+    return runTool(.[ args[0], aprint(TEMP, "@%", rspPath) ], allocator);
+}
+
+// Windows linkers and archivers (lld-link, link, llvm-lib, lib) use Windows command-line quoting
+// in response files; clang, ld and llvm-ar use GNU quoting.
+usesGnuResponseFile :: (tool: string) -> bool {
+    #if OS != .Windows {
+        _ = tool;
+        return true;
+    } else {
+        sep := lastSeparator(tool);
+        base := ifx sep >= 0 then tool[sep + 1..<tool.Count] else tool;
+        return Strings.startsWith(base, "clang") || Strings.startsWith(base, "llvm-ar");
+    }
+}
+
+appendResponseArg :: (b: *StringBuilder, arg: string, gnuQuoting: bool) {
+    builderAppendByte(b, #char "\"");
+    if gnuQuoting {
+        for i: 0..<arg.Count {
+            c := arg[i];
+            if c == #char "\\" || c == #char "\""  builderAppendByte(b, #char "\\");
+            builderAppendByte(b, c);
+        }
+    } else {
+        slashes: s64 = 0;
+        for i: 0..<arg.Count {
+            c := arg[i];
+            if c == #char "\\" {
+                slashes += 1;
+            } else if c == #char "\"" {
+                for 0..<slashes * 2 + 1  builderAppendByte(b, #char "\\");
+                builderAppendByte(b, #char "\"");
+                slashes = 0;
+            } else {
+                for 0..<slashes  builderAppendByte(b, #char "\\");
+                builderAppendByte(b, c);
+                slashes = 0;
+            }
+        }
+        for 0..<slashes * 2  builderAppendByte(b, #char "\\");
+    }
+    builderAppendByte(b, #char "\"");
 }
 
 failure :: (args: [] string, code: s32, output: string, allocator: Allocator) -> string {
@@ -470,7 +566,7 @@ makeStaticLibrary :: (clang: string, libPath: string, objects: [] string, opts: 
         arrayAdd(*args, libPath);
     }
     for o: objects  arrayAdd(*args, o);
-    code, output := runTool(args, TEMP);
+    code, output := runToolWithResponseFile(args, TEMP);
     if code != 0  return failure(args, code, output, allocator);
     return "";
 }
@@ -541,7 +637,12 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
     if opts.CacheDir.Count > 0 {
         cachePath = linkCachePath(args[0..<args.Count - 1], inputs, outputPath, opts.CacheDir);
         command, found := readLinkCache(cachePath, inputs, outputPath);
-        if found  return runLinker(command, allocator);
+        if found {
+            code, _ := runToolWithResponseFile(command, TEMP);
+            if code == 0  return "";
+            // A toolchain update can break a cached command; drop it and retry through clang.
+            OSFS.remove(cachePath);
+        }
     }
     clang, clangErr := findClang(opts, TEMP);
     if clangErr.Count > 0  return Strings.clone(clangErr, allocator);
@@ -554,9 +655,48 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
 }
 
 runLinker :: (args: [] string, allocator: Allocator) -> string {
-    code, output := runTool(args, TEMP);
+    code, output := runToolWithResponseFile(args, TEMP);
     if code != 0  return failure(args, code, output, allocator);
     return "";
+}
+
+// True when every toolchain file or library directory in the fixed cached arguments still exists.
+cachedPathsExist :: (fixed: [] string) -> bool {
+    i: s64 = 1; // index 0 is the linker, checked by fileSize
+    for i < fixed.Count {
+        a := fixed[i];
+        i += 1;
+        if a == "-L" {
+            if i < fixed.Count {
+                ok, _ := OSFS.exists(fixed[i]);
+                if !ok  return false;
+                i += 1;
+            }
+            continue;
+        }
+        if a.Count > 2 && Strings.startsWith(a, "-L") {
+            ok, _ := OSFS.exists(a[2..<a.Count]);
+            if !ok  return false;
+            continue;
+        }
+        if a.Count > 9 && (Strings.startsWith(a, "-libpath:") || Strings.startsWith(a, "/libpath:")) {
+            ok, _ := OSFS.exists(a[9..<a.Count]);
+            if !ok  return false;
+            continue;
+        }
+        #if OS == .Windows {
+            if a.Count >= 3 && a[1] == #char ":" && (a[2] == #char "\\" || a[2] == #char "/") {
+                ok, _ := OSFS.exists(a);
+                if !ok  return false;
+            }
+        } else {
+            if a.Count > 1 && a[0] == #char "/" {
+                ok, _ := OSFS.exists(a);
+                if !ok  return false;
+            }
+        }
+    }
+    return true;
 }
 
 isInput :: (a: string, inputs: [] string) -> bool {

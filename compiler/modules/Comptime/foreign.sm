@@ -92,16 +92,32 @@ findSymbol :: (state: *State, path: string, symbol: string) -> *void {
 
 // The value of the environment variable name.
 lookupEnv :: (name: string) -> string, bool {
-    value := getenv(tempCString(name));
-    if value == null  return "", false;
-    n: s64 = 0;
-    for value[n] != 0  n += 1;
-    return cast(string) value[0..<n], true;
+    #if OS == .Windows {
+        ERROR_ENVVAR_NOT_FOUND :: cast(u32) 203;
+        wideName := utf8ToWideTemp(name);
+        needed := GetEnvironmentVariableW(wideName, null, 0);
+        if needed == 0 {
+            if GetLastError() == ERROR_ENVVAR_NOT_FOUND  return "", false;
+            return "", true;
+        }
+        buf := newArray(cast(s64) needed, u16, TEMP);
+        got := GetEnvironmentVariableW(wideName, buf.Data, needed);
+        if got == 0 || got >= needed  return "", false;
+        return wideToUtf8(buf.Data, cast(s64) got, TEMP), true;
+    } else {
+        value := getenv(tempCString(name));
+        if value == null  return "", false;
+        n: s64 = 0;
+        for value[n] != 0  n += 1;
+        return cast(string) value[0..<n], true;
+    }
 }
 
 #if OS == .Windows {
     loadLibrary :: (path: string) -> *void {
-        return LoadLibraryA(tempCString(path));
+        mark := tempMark();
+        defer tempRewind(mark);
+        return LoadLibraryW(utf8ToWideTemp(path));
     }
 
     symbolAddress :: (lib: *void, symbol: string) -> *void {
@@ -129,17 +145,18 @@ lookupEnv :: (name: string) -> string, bool {
 
 #scope_file
 
-LIBC :: #system_library "libc";
-
-getenv :: (name: *u8) -> *u8 #foreign LIBC;
-
 #if OS == .Windows {
     KERNEL32 :: #system_library "kernel32";
 
-    LoadLibraryA   :: (name: *u8) -> *void #foreign KERNEL32;
-    GetProcAddress :: (lib: *void, name: *u8) -> *void #foreign KERNEL32;
-    FreeLibrary    :: (lib: *void) -> s32 #foreign KERNEL32;
+    GetEnvironmentVariableW :: (name: *u16, buffer: *u16, size: u32) -> u32 #foreign KERNEL32;
+    GetLastError            :: () -> u32 #foreign KERNEL32;
+    LoadLibraryW            :: (name: *u16) -> *void #foreign KERNEL32;
+    GetProcAddress          :: (lib: *void, name: *u8) -> *void #foreign KERNEL32;
+    FreeLibrary             :: (lib: *void) -> s32 #foreign KERNEL32;
 } else {
+    LIBC :: #system_library "libc";
+
+    getenv  :: (name: *u8) -> *u8 #foreign LIBC;
     dlopen  :: (path: *u8, flags: s32) -> *void #foreign LIBC;
     dlsym   :: (lib: *void, name: *u8) -> *void #foreign LIBC;
     dlclose :: (lib: *void) -> s32 #foreign LIBC;

@@ -967,8 +967,8 @@ stdModuleDirs :: (allocator: Allocator) -> [] string {
 #if OS == .Windows {
     KERNEL32 :: #system_library "kernel32";
 
-    GetFullPathNameA    :: (fileName: *u8, bufferLength: u32, buffer: *u8, filePart: **u8) -> u32 #foreign KERNEL32;
-    GetModuleFileNameA  :: (module: *void, fileName: *u8, size: u32) -> u32 #foreign KERNEL32;
+    GetFullPathNameW    :: (fileName: *u16, bufferLength: u32, buffer: *u16, filePart: **u16) -> u32 #foreign KERNEL32;
+    GetModuleFileNameW  :: (module: *void, fileName: *u16, size: u32) -> u32 #foreign KERNEL32;
     ExitProcess         :: (code: u32) #foreign KERNEL32;
 
     fastExit :: (code: s32) {
@@ -977,18 +977,30 @@ stdModuleDirs :: (allocator: Allocator) -> [] string {
 
     // The absolute form of path. path when the OS cannot give it.
     absolutePath :: (path: string, allocator: Allocator) -> string {
-        buf := newArray(4096, u8, TEMP);
-        n := GetFullPathNameA(tempCString(path), 4096, buf.Data, null);
-        if n == 0 || n >= 4096  return Strings.clone(path, allocator);
-        return Strings.clone(cast(string) buf[0..<cast(s64) n], allocator);
+        mark := tempMark();
+        defer tempRewindUnlessTemp(mark, allocator);
+        wide := utf8ToWideTemp(path);
+        needed := GetFullPathNameW(wide, 0, null, null);
+        if needed == 0  return Strings.clone(path, allocator);
+        buf := newArray(cast(s64) needed, u16, TEMP);
+        n := GetFullPathNameW(wide, needed, buf.Data, null);
+        if n == 0 || n >= needed  return Strings.clone(path, allocator);
+        return wideToUtf8(buf.Data, cast(s64) n, allocator);
     }
 
     // The path of the running executable, or "".
     executablePath :: (allocator: Allocator) -> string {
-        buf := newArray(4096, u8, TEMP);
-        n := GetModuleFileNameA(null, buf.Data, 4096);
-        if n == 0 || n >= 4096  return "";
-        return Strings.clone(cast(string) buf[0..<cast(s64) n], allocator);
+        mark := tempMark();
+        defer tempRewindUnlessTemp(mark, allocator);
+        cap: s64 = 1024;
+        for cap <= 32768 {
+            buf := newArray(cap, u16, TEMP);
+            n := GetModuleFileNameW(null, buf.Data, cast(u32) cap);
+            if n == 0  return "";
+            if cast(s64) n < cap  return wideToUtf8(buf.Data, cast(s64) n, allocator);
+            cap *= 2;
+        }
+        return "";
     }
 } else {
     LIBC :: #system_library "libc";
