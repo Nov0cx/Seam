@@ -515,7 +515,7 @@ All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that th
 
 **Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
 
-**Zero initialization.** A variable without a value is zero: a local `x: T;`, a global `g: T;`, the fields and elements that a compound literal does not give, and `#add_context` fields without a default. Struct field defaults are written after the zero. Every byte is zero, also the padding. A declaration in a loop is zero again on each iteration. There is no syntax for a variable without initialization.
+**Zero initialization.** A variable without a value is zero: a local `x: T;`, a global `g: T;`, the fields and elements that a compound literal does not give, a slice literal without elements (its `Data` is null), and `#add_context` fields without a default. Struct field defaults are written after the zero. Every byte is zero, also the padding. A declaration in a loop is zero again on each iteration. There is no syntax for a variable without initialization.
 
 **Array `.Count` and bounds checks.** On a fixed array `[N] T`, `a.Count` is a compile-time constant (`N`) when `a` has no side effects (such as a variable or struct field chain). When `a` can have side effects (such as a call, dereference or index), `a` is evaluated and `a.Count` returns `N` as `s64`. Indexing an array, slice or string checks `0 <= i && i < count` at runtime in debug builds and in the interpreter, and traps on failure. Release builds omit bounds checks. `#no_bounds_check` disables bounds checks for a procedure, block or statement also in debug builds and in the interpreter.
 
