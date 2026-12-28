@@ -2,7 +2,7 @@
 //
 // Wavefront OBJ and MTL. Each object (`o`, or `g` in a file without `o`) becomes a node with a mesh, with one
 // primitive for each material. Faces without normals get them from the smoothing groups (`s`); a file without
-// `s` is smooth. Free-form curves and surfaces are not loaded.
+// `s` is smooth. obj_curves.sm has the free-form curves and surfaces.
 
 loadOBJ :: (l: *Loader, text: string) -> bool {
     r := OBJ.{ L = l };
@@ -17,6 +17,10 @@ loadOBJ :: (l: *Loader, text: string) -> bool {
     r.Materials.Allocator = l.Scratch;
     r.Images.Allocator = l.Scratch;
     r.Textures.Allocator = l.Scratch;
+    r.Free.Parameters.Allocator = l.Scratch;
+    r.Free.Weights.Allocator = l.Scratch;
+    r.Free.Elements.Allocator = l.Scratch;
+    r.Free.Curves2.Allocator = l.Scratch;
     r.ObjectIndex = HashMap.create(string, s32, 16, l.Scratch);
     r.GroupIndex = HashMap.create(string, s32, 16, l.Scratch);
     r.MaterialIndex = HashMap.create(string, s32, 16, l.Scratch);
@@ -43,15 +47,13 @@ nextWord :: (s: *string) -> string {
     return t[start..<end];
 }
 
-#scope_file
-
-Corner :: struct {
+OBJCorner :: struct {
     Position: s32;
     UV:       s32 = -1;
     Normal:   s32 = -1;
 }
 
-Face :: struct {
+FaceLine :: struct {
     First:     s64;  // into Corners
     Count:     s64;
     Line:      s64;
@@ -69,8 +71,8 @@ OBJ :: struct {
     Colors:        [..] Vec3;    // empty, or one for each position
     UVs:           [..] Vec2;
     Normals:       [..] Vec3;
-    Corners:       [..] Corner;
-    Faces:         [..] Face;
+    Corners:       [..] OBJCorner;
+    Faces:         [..] FaceLine;
     Objects:       [..] string;
     Groups:        [..] string;
     ObjectIndex:   *HashMap.Map(string, s32);
@@ -86,7 +88,47 @@ OBJ :: struct {
     Smoothing:     u32;
     HasSmoothing:  bool;
     WarnedCurves:  bool;
+    Free:          FreeForm;
 }
+
+// Reads a number, or nothing when the next word is not a number.
+readNumber :: (s: *string) -> f64, bool {
+    rest := s.*;
+    word := nextWord(*rest);
+    v, used := Str.parseF64Prefix(word);
+    if used == 0 || used != word.Count  return 0, false;
+    s.* = rest;
+    return v, true;
+}
+
+// A 1-based index, or a negative index from the end of the list, to a 0-based index.
+resolveIndex :: (value: s64, count: s64) -> s32 {
+    if value > 0 && value <= 0x7FFF_FFFF  return cast(s32) (value - 1);
+    if value < 0 && count + value >= 0    return cast(s32) (count + value);
+    return -2;
+}
+
+// Position/UV/Normal, or a part of it.
+parseCorner :: (r: *OBJ, word: string) -> OBJCorner, bool {
+    a, tail, hasUV := Str.cut(word, "/");
+    b, c, hasNormal := Str.cut(tail, "/");
+    corner: OBJCorner;
+    value, ok := Str.parseS64(a);
+    corner.Position = resolveIndex(value, r.Positions.Count);
+    if hasUV && b.Count > 0 {
+        uv, okUV := Str.parseS64(b);
+        corner.UV = resolveIndex(uv, r.UVs.Count);
+        ok = ok && okUV && corner.UV != -2;
+    }
+    if hasNormal && c.Count > 0 {
+        normal, okNormal := Str.parseS64(c);
+        corner.Normal = resolveIndex(normal, r.Normals.Count);
+        ok = ok && okNormal && corner.Normal != -2;
+    }
+    return corner, ok && corner.Position >= 0;
+}
+
+#scope_file
 
 // The next line without its comment. A '\' at the end joins the next line.
 nextLine :: (rest: *string, line: *s64, scratch: Allocator) -> string {
@@ -129,16 +171,6 @@ cutLine :: (rest: *string, line: *s64) -> s: string, more: bool {
     return ifx more then s[0..<s.Count - 1] else s, more;
 }
 
-// Reads a number, or nothing when the next word is not a number.
-readNumber :: (s: *string) -> f64, bool {
-    rest := s.*;
-    word := nextWord(*rest);
-    v, used := Str.parseF64Prefix(word);
-    if used == 0 || used != word.Count  return 0, false;
-    s.* = rest;
-    return v, true;
-}
-
 // Reads up to out.Count numbers and returns how many there are.
 readFloats :: (s: *string, out: [] f32) -> s64 {
     n: s64 = 0;
@@ -160,7 +192,13 @@ objLine :: (r: *OBJ, line: string) -> bool {
         case "v";
             n := readFloats(*rest, v);
             if n < 3  return fail(r.L, .InvalidData, "a vertex needs 3 numbers", r.Line);
-            // x y z r g b, or x y z w r g b. A single w has no meaning for polygons.
+            // x y z r g b, or x y z w r g b. The weight w is for rational curves and surfaces.
+            if (n == 4 || n == 7) && (v[3] != 1.0 || r.Free.Weights.Count > 0) {
+                for r.Free.Weights.Count < r.Positions.Count  arrayAdd(*r.Free.Weights, 1);
+                arrayAdd(*r.Free.Weights, v[3]);
+            } else if r.Free.Weights.Count > 0 {
+                arrayAdd(*r.Free.Weights, 1);
+            }
             if n >= 6 {
                 for r.Colors.Count < r.Positions.Count  arrayAdd(*r.Colors, .{1, 1, 1});
                 c := ifx n == 6 then v[3..<6] else v[4..<7];
@@ -196,10 +234,9 @@ objLine :: (r: *OBJ, line: string) -> bool {
             // Some files name the library again for each object.
             names := Str.trimSpace(rest);
             if HashMap.set(r.Libraries, names, true)  loadMTL(r, names);
-        case "curv", "curv2", "surf", "cstype";
-            if !r.WarnedCurves  warn(r.L, "line %: curves and surfaces are not loaded", r.Line);
-            r.WarnedCurves = true;
-        case;  // vp, deg, parm, end, lod, ... have no effect on polygons
+        case;  // lod, mg, con, shadow_obj, ... have no effect on the geometry
+            ok, _ := freeFormLine(r, word, rest);
+            return ok;
     }
     return true;
 }
@@ -223,35 +260,14 @@ materialIndex :: (r: *OBJ, name: string) -> s32 {
     return index;
 }
 
-// A 1-based index, or a negative index from the end of the list, to a 0-based index.
-resolveIndex :: (value: s64, count: s64) -> s32 {
-    if value > 0 && value <= 0x7FFF_FFFF  return cast(s32) (value - 1);
-    if value < 0 && count + value >= 0    return cast(s32) (count + value);
-    return -2;
-}
-
 objFace :: (r: *OBJ, line: string, topology: Topology, least: s64) -> bool {
     rest := line;
     first := r.Corners.Count;
     for true {
         word := nextWord(*rest);
         if word.Count == 0  break;
-        a, tail, hasUV := Str.cut(word, "/");
-        b, c, hasNormal := Str.cut(tail, "/");
-        corner: Corner;
-        value, ok := Str.parseS64(a);
-        corner.Position = resolveIndex(value, r.Positions.Count);
-        if hasUV && b.Count > 0 {
-            uv, okUV := Str.parseS64(b);
-            corner.UV = resolveIndex(uv, r.UVs.Count);
-            ok = ok && okUV && corner.UV != -2;
-        }
-        if hasNormal && c.Count > 0 {
-            normal, okNormal := Str.parseS64(c);
-            corner.Normal = resolveIndex(normal, r.Normals.Count);
-            ok = ok && okNormal && corner.Normal != -2;
-        }
-        if !ok || corner.Position < 0  return fail(r.L, .InvalidData, "an index is not correct", r.Line);
+        corner, ok := parseCorner(r, word);
+        if !ok  return fail(r.L, .InvalidData, "an index is not correct", r.Line);
         arrayAdd(*r.Corners, corner);
     }
     count := r.Corners.Count - first;
@@ -324,6 +340,7 @@ buildOBJ :: (r: *OBJ) -> bool {
         }
     }
     if l.Options.ComputeNormals  addNormals(r);
+    if !tessellateOBJ(r)  return false;
 
     // Without `o`, the groups are the objects. Object 0 is for faces before the first name.
     byGroup := r.Objects.Count == 0;
@@ -436,6 +453,8 @@ buildPrimitive :: (r: *OBJ, p: *Primitive, topology: Topology, faces: [] s32) {
         } else if topology == .Points || keep {
             for corners  arrayAdd(*indices, it);
             if keep  arrayAdd(*sizes, cast(u32) corners.Count);
+        } else if corners.Count == 3 {
+            for corners  arrayAdd(*indices, it);
         } else {
             triangles.Count = 0;
             triangulate(points, *triangles, l.Scratch);
@@ -458,7 +477,7 @@ buildPrimitive :: (r: *OBJ, p: *Primitive, topology: Topology, faces: [] s32) {
         p.Colors[0] = newArray(n, Vec4, l.A);
     }
     for i: 0..<n {
-        c := cast(*Corner) (w.Words.Data + i * 3);
+        c := cast(*OBJCorner) (w.Words.Data + i * 3);
         p.Positions[i] = r.Positions[c.Position];
         if hasUV && c.UV >= 0          p.UVs[0][i] = r.UVs[c.UV];
         if hasNormal && c.Normal >= 0  p.Normals[i] = r.Normals[c.Normal];

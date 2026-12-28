@@ -1,0 +1,1083 @@
+// Model: obj_curves.sm (zlib license, see LICENSE-ZLIB).
+//
+// The free-form curves and surfaces of OBJ: the types bmatrix, bezier, bspline, cardinal and taylor, rational or
+// not. `curv` becomes lines. `surf` becomes triangles, without the parts that `trim` and `hole` cut away.
+//
+// A surface is split into cells, a grid in the parameters. A cell that a trim loop crosses is cut into slabs
+// between the ends of the segments. All cells of a surface share their vertices, so the triangles have no cracks.
+
+MAX_DEGREE :: 32;
+
+CurveType :: enum u8 { None; BMatrix; Bezier; BSpline; Cardinal; Taylor; }
+
+TechniqueKind :: enum u8 {
+    None;
+    Parameter;  // A * degree segments between two knots
+    Length;     // segments up to the length A
+    Curvature;  // a distance up to A, and an angle up to B degrees
+}
+
+Technique :: struct {
+    Kind: TechniqueKind;
+    A:    f64;
+    B:    f64;
+}
+
+// One parameter of a curve or surface.
+Axis :: struct {
+    Degree:    s64;
+    Step:      s64;
+    Matrix:    [] f64;  // for .BMatrix: (Degree + 1) rows, one for each control point
+    Knots:     [..] f64;
+    Low:       f64;     // the part that is used
+    High:      f64;
+    Technique: Technique;
+    Spans:     [] KnotSpan;
+    Points:    s64;     // the number of control points
+}
+
+KnotSpan :: struct {
+    Low:  f64;
+    High: f64;
+    Knot: s64;
+    First: s64;  // the first control point
+}
+
+ElementKind :: enum u8 { Curve; Curve2; Surface; }
+
+Element :: struct {
+    Kind:     ElementKind;
+    Type:     CurveType;
+    Rational: bool;
+    Line:     s64;
+    Object:   s32;
+    Group:    s32;
+    Material: s32;
+    Axes:     [2] Axis;
+    Points:   [..] OBJCorner;  // for Curve2, Position is an index into FreeForm.Parameters
+    Loops:    [..] TrimLoop;
+}
+
+TrimLoop :: struct {
+    Hole:  bool;
+    Parts: [..] TrimPart;
+}
+
+TrimPart :: struct {
+    Start: f64;
+    End:   f64;
+    Curve: s32;  // index into FreeForm.Curves2
+}
+
+// The state of the statements for curves and surfaces.
+FreeForm :: struct {
+    Type:         CurveType;
+    Rational:     bool;
+    Axes:         [2] Axis;   // Degree, Step and Matrix
+    CurveTech:    Technique;
+    SurfaceTechs: [2] Technique;
+    Parameters:   [..] Vec3d; // vp: the third number is the weight
+    Weights:      [..] f32;   // empty, or one for each vertex
+    Elements:     [..] *Element;
+    Curves2:      [..] *Element;
+    Current:      *Element;   // between curv, curv2 or surf and end
+}
+
+// Reads a statement that belongs to curves and surfaces. known is false for other statements.
+freeFormLine :: (r: *OBJ, word: string, line: string) -> ok: bool, known: bool {
+    f := *r.Free;
+    rest := line;
+    scratch := r.L.Scratch;
+    v: [3] f64;
+    if word == {
+        case "vp";
+            n := readDoubles(*rest, v);
+            if n == 0  return fail(r.L, .InvalidData, "a parameter vertex needs a number", r.Line), true;
+            arrayAdd(*f.Parameters, .{v[0], v[1], ifx n == 3 then v[2] else 1});
+        case "cstype";
+            type := nextWord(*rest);
+            f.Rational = type == "rat";
+            if f.Rational  type = nextWord(*rest);
+            if type == {
+                case "bmatrix";   f.Type = .BMatrix;
+                case "bezier";    f.Type = .Bezier;
+                case "bspline";   f.Type = .BSpline;
+                case "cardinal";  f.Type = .Cardinal;
+                case "taylor";    f.Type = .Taylor;
+                case;             f.Type = .None;
+            }
+        case "deg", "step";
+            for * f.Axes {
+                value, ok := Str.parseS64(nextWord(*rest));
+                number := ifx ok && value > 0 && value <= 0xFFFF then value else 0;
+                if word == "deg"  it.Degree = number;
+                else              it.Step = number;
+            }
+        case "bmat";
+            axis := axisIndex(*rest);
+            if axis < 0  return true, true;
+            values: [..] f64;
+            values.Allocator = scratch;
+            readAll(*rest, *values);
+            f.Axes[axis].Matrix = values;
+        case "ctech", "stech";
+            kind := nextWord(*rest);
+            n := readDoubles(*rest, v);
+            t := Technique.{ A = v[0], B = v[1] };
+            if kind == {
+                case "cparm", "cparma", "cparmb";  t.Kind = .Parameter;
+                case "cspace";                     t.Kind = .Length;
+                case "curv";                       t.Kind = .Curvature;
+                case;
+            }
+            if n == 0  t.Kind = .None;
+            if word == "ctech" {
+                f.CurveTech = t;
+            } else {
+                f.SurfaceTechs[0] = t;
+                f.SurfaceTechs[1] = t;
+                if kind == "cparma" && n > 1  f.SurfaceTechs[1].A = v[1];
+            }
+        case "curv", "curv2", "surf";  return beginElement(r, word, rest), true;
+        case "parm";
+            axis := axisIndex(*rest);
+            if f.Current != null && axis >= 0  readAll(*rest, *f.Current.Axes[axis].Knots);
+        case "trim", "hole";
+            if f.Current == null || f.Current.Kind != .Surface  return true, true;
+            loop := TrimLoop.{ Hole = word == "hole" };
+            loop.Parts.Allocator = scratch;
+            for readDoubles(*rest, v[0..<2]) == 2 {
+                value, ok := Str.parseS64(nextWord(*rest));
+                curve := resolveIndex(value, f.Curves2.Count);
+                if !ok || curve < 0 || curve >= f.Curves2.Count  return fail(r.L, .InvalidData, "an index is not correct", r.Line), true;
+                arrayAdd(*loop.Parts, .{v[0], v[1], curve});
+            }
+            arrayAdd(*f.Current.Loops, loop);
+        case "end";  f.Current = null;
+        case "bsp", "bzp", "cdc", "cdp";  // replaced by curv and surf in version 3 of the format
+            if !r.WarnedCurves  warn(r.L, "line %: the statement % is not loaded", r.Line, word);
+            r.WarnedCurves = true;
+        case;  return true, false;
+    }
+    return true, true;
+}
+
+// Adds the lines and the triangles of all curves and surfaces to the faces of r.
+tessellateOBJ :: (r: *OBJ) -> bool {
+    work: s64 = MAX_WORK;
+    for e: r.Free.Elements {
+        for * e.Points {
+            if it.Position >= r.Positions.Count || it.UV >= r.UVs.Count || it.Normal >= r.Normals.Count {
+                return fail(r.L, .InvalidData, "an index is larger than the number of vertices", e.Line);
+            }
+        }
+    }
+    // The new vertices come after those of the file.
+    for e: r.Free.Elements {
+        t := Tessellator.{ R = r, E = e, Work = *work };
+        problem := tessellate(*t);
+        if problem.Count > 0  warn(r.L, "line %: the curve or surface is not loaded: %", e.Line, problem);
+    }
+    return true;
+}
+
+#scope_file
+
+MAX_SEGMENTS :: 64;             // between two knots
+MAX_WORK     :: 1 << 30;        // about the number of multiplications for all curves and surfaces of a file
+TOO_LARGE    :: "it needs too many vertices";
+
+axisIndex :: (s: *string) -> s64 {
+    word := nextWord(s);
+    return ifx word == "u" then 0 else ifx word == "v" then 1 else -1;
+}
+
+readDoubles :: (s: *string, out: [] f64) -> s64 {
+    n: s64 = 0;
+    for n < out.Count {
+        v, ok := readNumber(s);
+        if !ok  break;
+        out[n] = v;
+        n += 1;
+    }
+    return n;
+}
+
+readAll :: (s: *string, out: *[..] f64) {
+    for true {
+        v, ok := readNumber(s);
+        if !ok  break;
+        arrayAdd(out, v);
+    }
+}
+
+beginElement :: (r: *OBJ, word: string, line: string) -> bool {
+    f := *r.Free;
+    rest := line;
+    scratch := r.L.Scratch;
+    e := new(Element, scratch);
+    e.* = .{ Type = f.Type, Rational = f.Rational, Line = r.Line, Object = r.Object, Group = r.Group, Material = r.Material };
+    e.Points.Allocator = scratch;
+    e.Loops.Allocator = scratch;
+    for * e.Axes {
+        it.* = .{ Degree = f.Axes[itIndex].Degree, Step = f.Axes[itIndex].Step, Matrix = f.Axes[itIndex].Matrix };
+        it.Knots.Allocator = scratch;
+        it.Technique = ifx word == "surf" then f.SurfaceTechs[itIndex] else f.CurveTech;
+    }
+    f.Current = e;
+    if word == "curv2" {
+        e.Kind = .Curve2;
+        arrayAdd(*f.Curves2, e);
+    } else {
+        e.Kind = ifx word == "surf" then .Surface else .Curve;
+        arrayAdd(*f.Elements, e);
+        axes := ifx word == "surf" then 2 else 1;
+        for i: 0..<axes {
+            range: [2] f64;
+            if readDoubles(*rest, range) < 2  return fail(r.L, .InvalidData, "a curve or surface needs the range of its parameters", r.Line);
+            e.Axes[i].Low = range[0];
+            e.Axes[i].High = range[1];
+        }
+    }
+    for true {
+        point := nextWord(*rest);
+        if point.Count == 0  break;
+        c: OBJCorner;
+        ok := false;
+        if e.Kind == .Curve2 {
+            value, good := Str.parseS64(point);
+            c.Position = resolveIndex(value, f.Parameters.Count);
+            ok = good && c.Position >= 0 && c.Position < f.Parameters.Count;
+        } else {
+            c, ok = parseCorner(r, point);
+        }
+        if !ok  return fail(r.L, .InvalidData, "an index is not correct", r.Line);
+        arrayAdd(*e.Points, c);
+    }
+    return true;
+}
+
+// Finds the spans and the number of control points of an axis. Returns a problem, or "".
+prepareAxis :: (e: *Element, a: *Axis, scratch: Allocator) -> string {
+    if e.Type == .None                              return "its type is not known";
+    if a.Degree < 1 || a.Degree > MAX_DEGREE        return "its degree is not correct";
+    if e.Type == .Cardinal && a.Degree != 3         return "a cardinal curve has the degree 3";
+    order := a.Degree + 1;
+    if e.Type == .BMatrix && (a.Step < 1 || a.Matrix.Count != order * order)  return "its basis matrix is not correct";
+    for i: 1..<a.Knots.Count  if a.Knots[i] < a.Knots[i - 1]  return "its parameters are not in order";
+
+    segments := a.Knots.Count - 1;
+    if e.Type == .BSpline {
+        a.Points = a.Knots.Count - order;
+        segments = a.Points - a.Degree;
+    }
+    if segments < 1  return "it has not enough parameters";
+    if e.Type == {
+        case .Bezier;    a.Points = a.Degree * segments + 1;
+        case .Cardinal;  a.Points = segments + 3;
+        case .Taylor;    a.Points = order * segments;
+        case .BMatrix;   a.Points = a.Step * (segments - 1) + order;
+        case;
+    }
+    spans: [..] KnotSpan;
+    spans.Allocator = scratch;
+    for i: 0..<segments {
+        s := KnotSpan.{ Knot = i, First = i };
+        if e.Type == {
+            case .Bezier;   s.First = a.Degree * i;
+            case .Taylor;   s.First = order * i;
+            case .BMatrix;  s.First = a.Step * i;
+            case .BSpline;  s.Knot = i + a.Degree;
+            case;
+        }
+        s.Low = a.Knots[s.Knot];
+        s.High = a.Knots[s.Knot + 1];
+        if s.Low < s.High  arrayAdd(*spans, s);
+    }
+    if spans.Count == 0  return "its parameters are all equal";
+    a.Spans = spans;
+    return "";
+}
+
+// The weight of each control point of a span at u, and the derivative of the weight.
+basisAt :: (type: CurveType, a: *Axis, span: s64, u: f64, values: *f64, slopes: *f64) {
+    s := *a.Spans[span];
+    width := s.High - s.Low;
+    t := (u - s.Low) / width;
+    n := a.Degree;
+    if type == {
+        case .Cardinal;
+            values[0] = t * (-1 + t * (2 - t)) / 2;
+            values[1] = (2 + t * t * (-5 + 3 * t)) / 2;
+            values[2] = t * (1 + t * (4 - 3 * t)) / 2;
+            values[3] = t * t * (t - 1) / 2;
+            slopes[0] = (-1 + t * (4 - 3 * t)) / 2 / width;
+            slopes[1] = t * (-10 + 9 * t) / 2 / width;
+            slopes[2] = (1 + t * (8 - 9 * t)) / 2 / width;
+            slopes[3] = t * (-2 + 3 * t) / 2 / width;
+        case .Taylor;
+            power: f64 = 1;
+            slopes[0] = 0;
+            for i: 0..=n {
+                values[i] = power;
+                if i < n  slopes[i + 1] = cast(f64) (i + 1) * power / width;
+                power *= t;
+            }
+        case .BMatrix;
+            for i: 0..=n {
+                value: f64 = 0;
+                slope: f64 = 0;
+                for j: 0..=n {
+                    slope = slope * t + value;
+                    value = value * t + a.Matrix[i * (n + 1) + n - j];
+                }
+                values[i] = value;
+                slopes[i] = slope / width;
+            }
+        case;
+            // Cox and de Boor. A Bezier span is a B-spline span with all knots at its ends.
+            lower: [MAX_DEGREE + 1] f64;
+            values[0] = 1;
+            for j: 1..=n {
+                if j == n  for i: 0..<n  lower[i] = values[i];
+                saved: f64 = 0;
+                for i: 0..<j {
+                    low, high := knotRange(type, a, s, i, j);
+                    part := values[i] / (high - low);
+                    values[i] = saved + (high - u) * part;
+                    saved = (u - low) * part;
+                }
+                values[j] = saved;
+            }
+            for i: 0..=n  slopes[i] = 0;
+            for i: 0..<n {
+                low, high := knotRange(type, a, s, i, n);
+                part := cast(f64) n * lower[i] / (high - low);
+                slopes[i] -= part;
+                slopes[i + 1] += part;
+            }
+    }
+}
+
+// The knots around function i of degree j - 1 in the span.
+knotRange :: (type: CurveType, a: *Axis, s: *KnotSpan, i: s64, j: s64) -> low: f64, high: f64 #force_inline {
+    if type == .Bezier  return s.Low, s.High;
+    return a.Knots[s.Knot + 1 + i - j], a.Knots[s.Knot + 1 + i];
+}
+
+Sample :: struct {
+    P:  Vec3d;
+    D:  [2] Vec3d;  // the derivatives
+    N:  Vec3d;      // from the normals of the control points
+    UV: Vec2d;      // V points up
+    C:  Vec3d;
+}
+
+// A part of an axis between two samples.
+Cell :: struct {
+    Low:  f64;
+    High: f64;
+    Span: s64;
+}
+
+// A segment of a trim loop, with A.Y <= B.Y.
+Segment :: struct {
+    A:    Vec2d;
+    B:    Vec2d;
+    Hole: bool;
+}
+
+Crossing :: struct {
+    X:       f64;
+    Segment: s64;
+}
+
+Tessellator :: struct {
+    R:         *OBJ;
+    E:         *Element;
+    Work:      *s64;
+    Full:      bool;        // the work is used up
+    HasUV:     bool;
+    HasNormal: bool;
+    Cells:     [2] [] Cell;
+    Welds:     Welder;      // the vertices, by their two parameters
+    Corners:   [..] OBJCorner;
+    Normals:   Welder;      // by parameters and spans
+    NormalAt:  [..] s32;
+    Segments:  [..] Segment;
+    HasTrim:   bool;
+    Crossings: [..] Crossing;
+    Pieces:    [..] Piece;
+    Outline:   [..] Vec2d;  // the points of the pieces
+    Lines:     [2] *HashMap.Map(u64, s32);  // the points on each line X = constant and Y = constant
+    Marks:     [..] [..] f64;
+}
+
+// A convex part of a cell.
+Piece :: struct {
+    First: s64;
+    Count: s64;
+    Cell:  [2] s32;
+}
+
+spend :: (t: *Tessellator, amount: s64) -> bool {
+    if t.Work.* < amount {
+        t.Full = true;
+        return false;
+    }
+    t.Work.* -= amount;
+    return true;
+}
+
+sampleCost :: (e: *Element) -> s64 {
+    n := (e.Axes[0].Degree + 1) * ifx e.Kind == .Surface then e.Axes[1].Degree + 1 else 1;
+    return 64 + n;
+}
+
+sampleAt :: (t: *Tessellator, span: [2] s64, u: [2] f64) -> Sample {
+    e := t.E;
+    r := t.R;
+    values: [2] [MAX_DEGREE + 1] f64;
+    slopes: [2] [MAX_DEGREE + 1] f64;
+    axes := ifx e.Kind == .Surface then 2 else 1;
+    values[1][0] = 1;
+    for i: 0..<axes  basisAt(e.Type, *e.Axes[i], span[i], u[i], values[i].Data, slopes[i].Data);
+
+    s: Sample;
+    total: f64 = 0;
+    totals: [2] f64;
+    rows := ifx axes == 2 then e.Axes[1].Degree + 1 else 1;
+    first := e.Axes[0].Spans[span[0]].First;
+    if axes == 2  first += e.Axes[1].Spans[span[1]].First * e.Axes[0].Points;
+    for j: 0..<rows {
+        for i: 0..=e.Axes[0].Degree {
+            c := *e.Points[first + i];
+            p: Vec3d;
+            weight: f64 = 1;
+            if e.Kind == .Curve2 {
+                q := r.Free.Parameters[c.Position];
+                p = .{q.X, q.Y, 0};
+                weight = q.Z;
+            } else {
+                q := r.Positions[c.Position];
+                p = .{cast(f64) q.X, cast(f64) q.Y, cast(f64) q.Z};
+                if r.Free.Weights.Count > 0  weight = cast(f64) r.Free.Weights[c.Position];
+            }
+            if !e.Rational  weight = 1;
+            b := values[0][i] * values[1][j] * weight;
+            d0 := slopes[0][i] * values[1][j] * weight;
+            d1 := values[0][i] * slopes[1][j] * weight;
+            total += b;
+            totals[0] += d0;
+            totals[1] += d1;
+            s.P += p * b;
+            s.D[0] += p * d0;
+            s.D[1] += p * d1;
+            if t.HasUV {
+                uv := r.UVs[c.UV];
+                s.UV += Vec2d.{cast(f64) uv.X, 1 - cast(f64) uv.Y} * b;
+            }
+            if t.HasNormal {
+                n := r.Normals[c.Normal];
+                s.N += Vec3d.{cast(f64) n.X, cast(f64) n.Y, cast(f64) n.Z} * b;
+            }
+            if r.Colors.Count > 0 && e.Kind != .Curve2 {
+                color := r.Colors[c.Position];
+                s.C += Vec3d.{cast(f64) color.X, cast(f64) color.Y, cast(f64) color.Z} * b;
+            }
+        }
+        first += e.Axes[0].Points;
+    }
+    if e.Rational && total != 0.0 {
+        s.P = s.P / total;
+        s.D[0] = (s.D[0] - s.P * totals[0]) / total;
+        s.D[1] = (s.D[1] - s.P * totals[1]) / total;
+        s.UV = s.UV / total;
+        s.N = s.N / total;
+        s.C = s.C / total;
+    }
+    return s;
+}
+
+tessellate :: (t: *Tessellator) -> string {
+    e := t.E;
+    r := t.R;
+    scratch := r.L.Scratch;
+    surface := e.Kind == .Surface;
+    problem := prepareElement(e, scratch);
+    if problem.Count > 0  return problem;
+    t.HasUV = surface;
+    t.HasNormal = surface;
+    for * e.Points {
+        if it.UV < 0      t.HasUV = false;
+        if it.Normal < 0  t.HasNormal = false;
+    }
+    axes := ifx surface then 2 else 1;
+    for i: 0..<axes {
+        problem = makeCells(t, i);
+        if problem.Count > 0  return problem;
+    }
+    if !surface {
+        points: [..] Vec3d;
+        points.Allocator = scratch;
+        if !sampleCurve(t, *points)  return TOO_LARGE;
+        first := r.Corners.Count;
+        for points  arrayAdd(*r.Corners, .{ Position = addPosition(r, it, .{1, 1, 1}) });
+        addFace(t, first, .Lines);
+        return "";
+    }
+
+    for * loop: e.Loops {
+        problem = addLoop(t, loop);
+        if problem.Count > 0  return problem;
+    }
+    if !spend(t, (t.Cells[0].Count + 1) * (t.Cells[1].Count + 1) * sampleCost(e))  return TOO_LARGE;
+    snapSegments(t);
+    t.Corners.Allocator = scratch;
+    t.NormalAt.Allocator = scratch;
+    t.Crossings.Allocator = scratch;
+    t.Pieces.Allocator = scratch;
+    t.Outline.Allocator = scratch;
+    t.Marks.Allocator = scratch;
+    welderInit(*t.Welds, 4, t.Cells[0].Count * t.Cells[1].Count, scratch);
+    welderInit(*t.Normals, 6, t.Cells[0].Count * t.Cells[1].Count, scratch);
+    if t.Segments.Count == 0 {
+        for * v, j: t.Cells[1] {
+            for * u, i: t.Cells[0]  emitPolygon(t, .[.{u.Low, v.Low}, .{u.High, v.Low}, .{u.High, v.High}, .{u.Low, v.High}], i, j);
+        }
+    } else {
+        for * t.Lines  it.* = HashMap.create(u64, s32, 64, scratch);
+        for j: 0..<t.Cells[1].Count  if !cutRow(t, j)  return TOO_LARGE;
+        if !spend(t, t.Outline.Count * sampleCost(e))   return TOO_LARGE;
+        emitPieces(t);
+    }
+    return "";
+}
+
+prepareElement :: (e: *Element, scratch: Allocator) -> string {
+    problem := prepareAxis(e, *e.Axes[0], scratch);
+    if problem.Count > 0  return problem;
+    count := e.Axes[0].Points;
+    if e.Kind == .Surface {
+        problem = prepareAxis(e, *e.Axes[1], scratch);
+        if problem.Count > 0  return problem;
+        // Both factors are smaller than the size of the file * 2^16.
+        if e.Axes[1].Points > e.Points.Count  return "its number of control points is not correct";
+        count *= e.Axes[1].Points;
+    }
+    return ifx count == e.Points.Count then "" else "its number of control points is not correct";
+}
+
+// Splits the used part of an axis into cells.
+makeCells :: (t: *Tessellator, axis: s64) -> string {
+    e := t.E;
+    a := *e.Axes[axis];
+    cells: [..] Cell;
+    cells.Allocator = t.R.L.Scratch;
+    for * s, span: a.Spans {
+        low := Math.max(s.Low, a.Low);
+        high := Math.min(s.High, a.High);
+        if low >= high  continue;
+        n := segmentCount(t, axis, span, low, high);
+        if t.Full  return TOO_LARGE;
+        from := low;
+        for i: 1..=n {
+            to := ifx i == n then high else low + (high - low) * cast(f64) i / cast(f64) n;
+            if to <= from  continue;
+            arrayAdd(*cells, .{from, to, span});
+            from = to;
+        }
+    }
+    t.Cells[axis] = cells;
+    return ifx cells.Count > 0 then "" else "the range of its parameters is empty";
+}
+
+segmentCount :: (t: *Tessellator, axis: s64, span: s64, low: f64, high: f64) -> s64 {
+    e := t.E;
+    a := *e.Axes[axis];
+    tech := a.Technique;
+    // The lengths of a technique are for the space of the scene.
+    if e.Kind == .Curve2 && tech.Kind != .Parameter  tech = .{};
+    if tech.Kind == .Parameter {
+        n := Math.ceil(tech.A * cast(f64) a.Degree);
+        return ifx n >= cast(f64) MAX_SEGMENTS then MAX_SEGMENTS else ifx n > 1.0 then cast(s64) n else 1;
+    }
+    if a.Degree == 1 && !e.Rational && e.Type != .BMatrix  return 1;
+    if tech.Kind == .None  return Math.clamp(cast(s64) t.R.L.Options.CurveSegments, cast(s64) 1, cast(s64) MAX_SEGMENTS);
+
+    // Up to 8 spans of the other axis, with 3 lines in each of them.
+    other := *e.Axes[1 - axis];
+    count := ifx e.Kind == .Surface then other.Spans.Count else 1;
+    stride := (count + 7) / 8;
+    lines := ifx e.Kind == .Surface then 3 else 1;
+    n: s64 = 1;
+    for n < MAX_SEGMENTS {
+        if !spend(t, (count / stride + 1) * lines * n * 5 * sampleCost(e))  return n;
+        good := true;
+        at: s64 = 0;
+        for at < count && good {
+            for line: 0..<lines {
+                spans: [2] s64;
+                u: [2] f64;
+                spans[axis] = span;
+                if e.Kind == .Surface {
+                    spans[1 - axis] = at;
+                    u[1 - axis] = Math.lerp(other.Spans[at].Low, other.Spans[at].High, cast(f64) line / 2);
+                }
+                if !fits(t, tech, axis, spans, u, low, high, n) {
+                    good = false;
+                    break;
+                }
+            }
+            at += stride;
+        }
+        if good  break;
+        n *= 2;
+    }
+    return n;
+}
+
+// True when n segments follow the curve along the axis as the technique needs it.
+fits :: (t: *Tessellator, tech: Technique, axis: s64, spans: [2] s64, at: [2] f64, low: f64, high: f64, n: s64) -> bool {
+    u := at;
+    u[axis] = low;
+    before := sampleAt(t, spans, u);
+    for i: 1..=n {
+        u[axis] = Math.lerp(low, high, cast(f64) i / cast(f64) n);
+        after := sampleAt(t, spans, u);
+        if tech.Kind == .Length {
+            if !(Math.length(after.P - before.P) <= tech.A)  return false;
+        } else {
+            lengths := Math.length(before.D[axis]) * Math.length(after.D[axis]);
+            if tech.B > 0.0 && lengths > 0.0 {
+                cosine := Math.clamp(Math.dot(before.D[axis], after.D[axis]) / lengths, -1.0, 1.0);
+                if Math.acos(cosine) * Math.RAD_TO_DEG > tech.B  return false;
+            }
+            for k: 1..=3 {
+                part := cast(f64) k / 4;
+                u[axis] = Math.lerp(low, high, (cast(f64) (i - 1) + part) / cast(f64) n);
+                middle := sampleAt(t, spans, u);
+                if !(distanceToLine(middle.P, before.P, after.P) <= tech.A)  return false;
+            }
+        }
+        before = after;
+    }
+    return true;
+}
+
+distanceToLine :: (p: Vec3d, a: Vec3d, b: Vec3d) -> f64 {
+    d := b - a;
+    square := Math.dot(d, d);
+    k := ifx square > 0.0 then Math.clamp(Math.dot(p - a, d) / square, 0.0, 1.0) else 0.0;
+    return Math.length(p - a - d * k);
+}
+
+// The points of a curve, for the cells of its axis.
+sampleCurve :: (t: *Tessellator, out: *[..] Vec3d) -> bool {
+    cells := t.Cells[0];
+    if !spend(t, (cells.Count + 1) * sampleCost(t.E))  return false;
+    arrayAdd(out, sampleAt(t, .[cells[0].Span, 0], .[cells[0].Low, 0]).P);
+    for * cells  arrayAdd(out, sampleAt(t, .[it.Span, 0], .[it.High, 0]).P);
+    return true;
+}
+
+addPosition :: (r: *OBJ, p: Vec3d, color: Vec3d) -> s32 {
+    arrayAdd(*r.Positions, .{cast(f32) p.X, cast(f32) p.Y, cast(f32) p.Z});
+    if r.Colors.Count > 0  arrayAdd(*r.Colors, .{cast(f32) color.X, cast(f32) color.Y, cast(f32) color.Z});
+    return cast(s32) (r.Positions.Count - 1);
+}
+
+addFace :: (t: *Tessellator, first: s64, topology: Topology) {
+    e := t.E;
+    arrayAdd(*t.R.Faces, .{
+        First = first, Count = t.R.Corners.Count - first, Line = e.Line, Topology = topology,
+        Object = e.Object, Group = e.Group, Material = e.Material,
+    });
+}
+
+// The vertex at (x, y). The position is that of the first cell that uses it. The normal is that of the spans of
+// the cell, so an edge between two spans can be sharp.
+vertexAt :: (t: *Tessellator, p: Vec2d, cellX: s64, cellY: s64) -> OBJCorner {
+    r := t.R;
+    VertexKey :: struct {
+        P:     Vec2d;
+        Spans: [2] s32;
+    }
+    key := VertexKey.{ P = .{p.X + 0.0, p.Y + 0.0}, Spans = .[cast(s32) t.Cells[0][cellX].Span, cast(s32) t.Cells[1][cellY].Span] };
+    slot := cast(s64) weld(*t.Normals, cast(*u32) *key);
+    index := cast(s64) weld(*t.Welds, cast(*u32) *key);
+    known := index < t.Corners.Count;
+    if slot < t.NormalAt.Count {
+        c := t.Corners[index];
+        c.Normal = t.NormalAt[slot];
+        return c;
+    }
+
+    spans := s64.[t.Cells[0][cellX].Span, t.Cells[1][cellY].Span];
+    s := sampleAt(t, spans, .[p.X, p.Y]);
+    c := OBJCorner.{ Position = -1 };
+    if known {
+        c = t.Corners[index];
+    } else {
+        c.Position = addPosition(r, s.P, s.C);
+        if t.HasUV {
+            c.UV = cast(s32) r.UVs.Count;
+            arrayAdd(*r.UVs, .{cast(f32) s.UV.X, cast(f32) (1 - s.UV.Y)});
+        }
+    }
+    normal := s.N;
+    if !t.HasNormal && r.L.Options.ComputeNormals {
+        normal = Math.cross(s.D[0], s.D[1]);
+        limit := Math.length(s.D[0]) * Math.length(s.D[1]) * 1.0e-9;
+        if !(Math.length(normal) > limit) {
+            // At a pole of the surface: the normal of a point near it.
+            u := f64.[p.X, p.Y];
+            for i: 0..<2 {
+                span := *t.E.Axes[i].Spans[spans[i]];
+                u[i] = Math.lerp(u[i], (span.Low + span.High) / 2, 1.0e-6);
+            }
+            s = sampleAt(t, spans, u);
+            normal = Math.cross(s.D[0], s.D[1]);
+        }
+    }
+    length := Math.length(normal);
+    if length > 0.0 {
+        normal = normal / length;
+        n := Vec3.{cast(f32) normal.X, cast(f32) normal.Y, cast(f32) normal.Z};
+        if !known || c.Normal < 0 || Math.dot(n, r.Normals[c.Normal]) < 0.99999 {
+            c.Normal = cast(s32) r.Normals.Count;
+            arrayAdd(*r.Normals, n);
+        }
+    }
+    if !known  arrayAdd(*t.Corners, c);
+    arrayAdd(*t.NormalAt, c.Normal);
+    return c;
+}
+
+// Adds a convex polygon as triangles.
+emitPolygon :: (t: *Tessellator, points: [] Vec2d, cellX: s64, cellY: s64) {
+    if points.Count == 3 {
+        emitTriangle(t, vertexAt(t, points[0], cellX, cellY), vertexAt(t, points[1], cellX, cellY), vertexAt(t, points[2], cellX, cellY));
+        return;
+    }
+    if points.Count == 4 {
+        a := vertexAt(t, points[0], cellX, cellY);
+        c := vertexAt(t, points[2], cellX, cellY);
+        emitTriangle(t, a, vertexAt(t, points[1], cellX, cellY), c);
+        emitTriangle(t, a, c, vertexAt(t, points[3], cellX, cellY));
+        return;
+    }
+    // More than 4 points: some are on one line, so the triangles start at a point inside.
+    center: Vec2d;
+    for points  center += it;
+    middle := vertexAt(t, center / cast(f64) points.Count, cellX, cellY);
+    before := vertexAt(t, points[points.Count - 1], cellX, cellY);
+    for points {
+        after := vertexAt(t, it, cellX, cellY);
+        emitTriangle(t, middle, before, after);
+        before = after;
+    }
+}
+
+emitTriangle :: (t: *Tessellator, a: OBJCorner, b: OBJCorner, c: OBJCorner) {
+    r := t.R;
+    p := r.Positions[a.Position];
+    q := r.Positions[b.Position];
+    s := r.Positions[c.Position];
+    if p == q || q == s || s == p  return;  // at a pole of the surface
+    first := r.Corners.Count;
+    arrayAdd(*r.Corners, a);
+    arrayAdd(*r.Corners, b);
+    arrayAdd(*r.Corners, c);
+    addFace(t, first, .Triangles);
+}
+
+// The segments of a trim loop.
+addLoop :: (t: *Tessellator, loop: *TrimLoop) -> string {
+    scratch := t.R.L.Scratch;
+    points: [..] Vec3d;
+    points.Allocator = scratch;
+    for * part: loop.Parts {
+        curve := t.R.Free.Curves2[part.Curve].*;
+        curve.Axes[0].Low = Math.min(part.Start, part.End);
+        curve.Axes[0].High = Math.max(part.Start, part.End);
+        inner := Tessellator.{ R = t.R, E = *curve, Work = t.Work };
+        problem := prepareElement(*curve, scratch);
+        if problem.Count == 0  problem = makeCells(*inner, 0);
+        if problem.Count > 0  return problem;
+        first := points.Count;
+        if !sampleCurve(*inner, *points)  return TOO_LARGE;
+        if part.Start > part.End {
+            low := first;
+            high := points.Count - 1;
+            for low < high {
+                swap := points[low];
+                points[low] = points[high];
+                points[high] = swap;
+                low += 1;
+                high -= 1;
+            }
+        }
+    }
+    if points.Count == 0  return "a trim loop has no curves";
+    t.Segments.Allocator = scratch;
+    if !loop.Hole  t.HasTrim = true;
+    before := points[points.Count - 1];
+    for p: points {
+        a := Vec2d.{before.X, before.Y};
+        b := Vec2d.{p.X, p.Y};
+        before = p;
+        if !(Math.isFinite(b.X) && Math.isFinite(b.Y))  return "a trim loop is not finite";
+        if a == b  continue;
+        arrayAdd(*t.Segments, ifx a.Y <= b.Y then Segment.{a, b, loop.Hole} else Segment.{b, a, loop.Hole});
+    }
+    return "";
+}
+
+// Gives points that differ only by rounding from each other, or from a side of a cell, the same X or Y. Without this
+// a cell has slabs without a height.
+snapSegments :: (t: *Tessellator) {
+    if t.Segments.Count == 0  return;
+    for axis: 0..<2 {
+        cells := t.Cells[axis];
+        edge := (cells[cells.Count - 1].High - cells[0].Low) * 1.0e-10;
+        values: [..] f64;
+        values.Allocator = t.R.L.Scratch;
+        for * t.Segments {
+            arrayAdd(*values, ifx axis == 0 then it.A.X else it.A.Y);
+            arrayAdd(*values, ifx axis == 0 then it.B.X else it.B.Y);
+        }
+        for * cells  arrayAdd(*values, it.Low);
+        arrayAdd(*values, cells[cells.Count - 1].High);
+        sortTimes(values);
+        n: s64 = 0;
+        for values {
+            if n > 0 && it - values[n - 1] <= edge  continue;
+            values[n] = it;
+            n += 1;
+        }
+        values.Count = n;
+        for * cells {
+            it.Low = snapped(values, it.Low);
+            it.High = snapped(values, it.High);
+        }
+        for * t.Segments {
+            if axis == 0 {
+                it.A.X = snapped(values, it.A.X);
+                it.B.X = snapped(values, it.B.X);
+            } else {
+                it.A.Y = snapped(values, it.A.Y);
+                it.B.Y = snapped(values, it.B.Y);
+            }
+        }
+    }
+}
+
+// The largest of the values that is not above v.
+snapped :: (values: [] f64, v: f64) -> f64 {
+    start: s64 = 0;
+    end := values.Count;
+    for start < end {
+        middle := (start + end) / 2;
+        if values[middle] <= v  start = middle + 1;
+        else                    end = middle;
+    }
+    return values[Math.max(start - 1, cast(s64) 0)];
+}
+
+// The X of a segment at y. The same for each cell that uses it.
+segmentX :: (s: *Segment, y: f64) -> f64 {
+    if y <= s.A.Y  return s.A.X;
+    if y >= s.B.Y  return s.B.X;
+    return s.A.X + (s.B.X - s.A.X) * ((y - s.A.Y) / (s.B.Y - s.A.Y));
+}
+
+// segmentX in a cell. A point at a side of the cell is on the side.
+clampedX :: (s: *Segment, y: f64, low: f64, high: f64) -> f64 {
+    x := segmentX(s, y);
+    edge := (high - low) * 1.0e-9;
+    if x < low + edge   return low;
+    if x > high - edge  return high;
+    return x;
+}
+
+// Splits the cells of row j into the pieces that the trim loops keep.
+cutRow :: (t: *Tessellator, j: s64) -> bool {
+    scratch := t.R.L.Scratch;
+    y0 := t.Cells[1][j].Low;
+    y1 := t.Cells[1][j].High;
+    row: [..] s64;  // the segments that touch the row
+    row.Allocator = scratch;
+    for * t.Segments  if it.A.Y <= y1 && it.B.Y >= y0  arrayAdd(*row, itIndex);
+    if !spend(t, t.Segments.Count + (row.Count + 1) * t.Cells[0].Count)  return false;
+
+    inside: [..] s64;  // the segments that touch the cell
+    inside.Allocator = scratch;
+    ys: [..] f64;
+    ys.Allocator = scratch;
+    for * cell, i: t.Cells[0] {
+        x0 := cell.Low;
+        x1 := cell.High;
+        inside.Count = 0;
+        for row {
+            s := *t.Segments[it];
+            a := ifx s.A.Y == s.B.Y then s.A.X else segmentX(s, y0);
+            b := ifx s.A.Y == s.B.Y then s.B.X else segmentX(s, y1);
+            if Math.min(a, b) <= x1 && Math.max(a, b) >= x0  arrayAdd(*inside, it);
+        }
+        if inside.Count == 0 {
+            kept := keeps(t, row, x0, (y0 + y1) / 2, .[false, false]);
+            if kept  addPiece(t, .[.{x0, y0}, .{x1, y0}, .{x1, y1}, .{x0, y1}], i, j);
+            continue;
+        }
+        ys.Count = 0;
+        arrayAdd(*ys, y0);
+        arrayAdd(*ys, y1);
+        for inside {
+            s := *t.Segments[it];
+            addBetween(*ys, s.A.Y, y0, y1);
+            addBetween(*ys, s.B.Y, y0, y1);
+            if s.A.Y == s.B.Y || s.A.X == s.B.X  continue;
+            sides := f64.[x0, x1];
+            for x: sides {
+                k := (x - s.A.X) / (s.B.X - s.A.X);
+                if k > 0.0 && k < 1.0  addBetween(*ys, s.A.Y + (s.B.Y - s.A.Y) * k, y0, y1);
+            }
+        }
+        sortTimes(ys);
+        if !spend(t, ys.Count * (row.Count + inside.Count + 8))  return false;
+        for k: 1..<ys.Count {
+            low := ys[k - 1];
+            high := ys[k];
+            if low >= high  continue;
+            cutSlab(t, row, low, high, i, j);
+        }
+    }
+    return true;
+}
+
+addBetween :: (ys: *[..] f64, y: f64, low: f64, high: f64) {
+    if y > low && y < high  arrayAdd(ys, y);
+}
+
+// True when the point is in a part of the surface that the loops keep. flips changes the result of the segments.
+keeps :: (t: *Tessellator, segments: [] s64, x: f64, y: f64, flips: [2] bool) -> bool {
+    odd := flips;
+    for segments {
+        s := *t.Segments[it];
+        if s.A.Y <= y && y < s.B.Y && segmentX(s, y) < x  odd[cast(s64) s.Hole] = !odd[cast(s64) s.Hole];
+    }
+    return (odd[0] || !t.HasTrim) && !odd[1];
+}
+
+// The part of a cell between two values of Y. No segment ends in it.
+cutSlab :: (t: *Tessellator, row: [] s64, low: f64, high: f64, i: s64, j: s64) {
+    x0 := t.Cells[0][i].Low;
+    x1 := t.Cells[0][i].High;
+    y := (low + high) / 2;
+    t.Crossings.Count = 0;
+    odd: [2] bool;
+    for row {
+        s := *t.Segments[it];
+        if !(s.A.Y <= y && y < s.B.Y)  continue;
+        x := segmentX(s, y);
+        if x < x0        odd[cast(s64) s.Hole] = !odd[cast(s64) s.Hole];
+        else if x <= x1  addCrossing(t, .{x, it});
+    }
+    leftLow := x0;
+    leftHigh := x0;
+    for c: 0..=t.Crossings.Count {
+        rightLow := x1;
+        rightHigh := x1;
+        kept := (odd[0] || !t.HasTrim) && !odd[1];
+        if c < t.Crossings.Count {
+            s := *t.Segments[t.Crossings[c].Segment];
+            rightLow = Math.max(clampedX(s, low, x0, x1), leftLow);
+            rightHigh = Math.max(clampedX(s, high, x0, x1), leftHigh);
+            odd[cast(s64) s.Hole] = !odd[cast(s64) s.Hole];
+        }
+        if kept  addPiece(t, .[.{leftLow, low}, .{rightLow, low}, .{rightHigh, high}, .{leftHigh, high}], i, j);
+        leftLow = rightLow;
+        leftHigh = rightHigh;
+    }
+}
+
+// Keeps the crossings in the order of X.
+addCrossing :: (t: *Tessellator, c: Crossing) {
+    arrayAdd(*t.Crossings, c);
+    items := t.Crossings.Data;
+    k := t.Crossings.Count - 1;
+    for k > 0 && items[k - 1].X > c.X {
+        items[k] = items[k - 1];
+        k -= 1;
+    }
+    items[k] = c;
+}
+
+// Stores a piece, and its points on the lines that other pieces can share.
+addPiece :: (t: *Tessellator, points: [4] Vec2d, i: s64, j: s64) {
+    piece := Piece.{ First = t.Outline.Count, Cell = .[cast(s32) i, cast(s32) j] };
+    for p, k: points {
+        if p == points[(k + 3) % 4]  continue;
+        arrayAdd(*t.Outline, p);
+        mark(t, 1, p.Y, p.X);
+        if p.X == t.Cells[0][i].Low || p.X == t.Cells[0][i].High  mark(t, 0, p.X, p.Y);
+    }
+    piece.Count = t.Outline.Count - piece.First;
+    if piece.Count >= 3  arrayAdd(*t.Pieces, piece);
+}
+
+mark :: (t: *Tessellator, axis: s64, line: f64, at: f64) {
+    key := Math.floatBits(line + 0.0);
+    index, found := HashMap.get(t.Lines[axis], key);
+    if !found {
+        index = cast(s32) t.Marks.Count;
+        list: [..] f64;
+        list.Allocator = t.R.L.Scratch;
+        arrayAdd(*t.Marks, list);
+        HashMap.set(t.Lines[axis], key, index);
+    }
+    arrayAdd(*t.Marks[index], at);
+}
+
+emitPieces :: (t: *Tessellator) {
+    for * t.Marks  sortTimes(it.*);
+    points: [..] Vec2d;
+    points.Allocator = t.R.L.Scratch;
+    for * piece: t.Pieces {
+        points.Count = 0;
+        for k: 0..<piece.Count {
+            a := t.Outline[piece.First + k];
+            b := t.Outline[piece.First + (k + 1) % piece.Count];
+            arrayAdd(*points, a);
+            if a.Y == b.Y       addMarks(t, *points, 1, a.Y, a.X, b.X);
+            else if a.X == b.X  addMarks(t, *points, 0, a.X, a.Y, b.Y);
+        }
+        emitPolygon(t, points, cast(s64) piece.Cell[0], cast(s64) piece.Cell[1]);
+    }
+}
+
+// Adds the points of other pieces between two points of a line.
+addMarks :: (t: *Tessellator, points: *[..] Vec2d, axis: s64, line: f64, from: f64, to: f64) {
+    index, found := HashMap.get(t.Lines[axis], Math.floatBits(line + 0.0));
+    if !found  return;
+    list: [] f64 = t.Marks[index];
+    low := Math.min(from, to);
+    high := Math.max(from, to);
+    start: s64 = 0;
+    end := list.Count;
+    for start < end {
+        middle := (start + end) / 2;
+        if list[middle] <= low  start = middle + 1;
+        else                    end = middle;
+    }
+    stop := start;
+    for stop < list.Count && list[stop] < high  stop += 1;
+    last := from;
+    for k: 0..<stop - start {
+        at := ifx from < to then list[start + k] else list[stop - 1 - k];
+        if at == last  continue;
+        last = at;
+        arrayAdd(points, ifx axis == 1 then Vec2d.{at, line} else Vec2d.{line, at});
+    }
+}

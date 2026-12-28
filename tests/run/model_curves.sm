@@ -1,0 +1,229 @@
+// suite: llvm-only
+// Model: free-form curves and surfaces of OBJ, and normals that are smooth across edges.
+#import "Core";
+#import "Math";
+Model :: #import "Model";
+
+// The quarter circles of a unit circle with the weights of a rational curve: `v x y z w`.
+SPHERE :: #string END
+v 0 0 -1 1
+v 0 0 -1 0.7071067811865476
+v 0 0 -1 1
+v 1 0 -1 0.7071067811865476
+v 1 1 -1 0.5
+v 0 1 -1 0.7071067811865476
+v 1 0 0 1
+v 1 1 0 0.7071067811865476
+v 0 1 0 1
+cstype rat bspline
+deg 2 2
+stech cparma 2 3
+surf 0 1 0 1 1 2 3 4 5 6 7 8 9
+parm u 0 0 0 1 1 1
+parm v 0 0 0 1 1 1
+end
+END;
+
+// The cubic (t, t^2, t^3) in four types, and a cardinal curve through points of a line.
+CURVES :: #string END
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+cstype taylor
+deg 3
+ctech cparm 1
+curv 0 1 1 2 3 4
+parm u 0 1
+end
+cstype bmatrix
+step 4
+bmat u 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1
+curv 0 1 -4 -3 -2 -1
+parm u 0 1
+end
+v 0 0 0
+v 0.3333333333333333 0 0
+v 0.6666666666666666 0.3333333333333333 0
+v 1 1 1
+cstype bezier
+curv 0 1 5 6 7 8
+parm u 0 1
+end
+cstype bspline
+curv 0 1 5 6 7 8
+parm u 0 0 0 0 1 1 1 1
+end
+v -1 0 0
+v 2 0 0
+v 3 0 0
+cstype cardinal
+curv 0.5 2 9 1 2 10 11
+parm u 0 1 2
+end
+END;
+
+// A plane with a diamond trim, and a hole in it that has its curve backward.
+TRIM :: #string END
+v 0 0 0
+v 2 0 0
+v 0 2 0
+v 2 2 0
+vt 0 0
+vt 1 0
+vt 0 1
+vt 1 1
+vp 0.5 0
+vp 1 0.5
+vp 0.5 1
+vp 0 0.5
+vp 0.4 0.4
+vp 0.6 0.4
+vp 0.6 0.6
+vp 0.4 0.6
+cstype bspline
+deg 1 1
+curv2 1 2 3 4 1
+parm u 0 0 1 2 3 4 4
+end
+curv2 5 6 7 8 5
+parm u 0 0 1 2 3 4 4
+end
+o plate
+usemtl metal
+surf 0 4 0 3 1/1 2/2 3/3 4/4
+parm u 0 0 4 4
+parm v 0 0 3 3
+end
+surf 0 1 0 1 1/1 2/2 3/3 4/4
+parm u 0 0 1 1
+parm v 0 0 1 1
+trim 0 4 1
+hole 4 2 2 2 0 2
+end
+END;
+
+// Two triangles that share an edge, and a third that has only a vertex with them.
+FANS :: #string END
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+v 0 -1 1
+v -1 0 1
+s 1
+f 1 2 3
+f 1 3 4
+f 1 5 6
+END;
+
+area :: (p: *Model.Primitive) -> f32 {
+    sum: f32 = 0;
+    for t: 0..<p.Indices.Count / 3 {
+        a := p.Positions[p.Indices[t * 3]];
+        b := p.Positions[p.Indices[t * 3 + 1]];
+        c := p.Positions[p.Indices[t * 3 + 2]];
+        sum += length(cross(b - a, c - a)) / 2;
+    }
+    return sum;
+}
+
+testSphere :: () {
+    scene, err := Model.load(cast([] u8) SPHERE);
+    defer Model.freeScene(*scene);
+    p := *scene.Meshes[0].Primitives[0];
+    worst: f32 = 0;
+    for p.Positions {
+        worst = max(worst, abs(length(it) - 1));
+        // The surface goes from u to v, so the normal points out.
+        worst = max(worst, length(p.Normals[itIndex] - it));
+    }
+    print("sphere % %: % triangles, exact %\n", err.Kind, scene.Warnings.Count, p.Indices.Count / 3, worst < 1.0e-5);
+}
+
+testCurves :: () {
+    scene, _ := Model.load(cast([] u8) CURVES);
+    defer Model.freeScene(*scene);
+    p := *scene.Meshes[0].Primitives[0];
+    print("curves % %:", p.Topology, scene.Warnings.Count);
+    for i: 0..<p.Indices.Count / 2 {
+        a := p.Positions[p.Indices[i * 2]];
+        b := p.Positions[p.Indices[i * 2 + 1]];
+        if i < 12  assert(abs(b.Y - b.X * b.X) < 1.0e-6 && abs(b.Z - b.X * b.X * b.X) < 1.0e-6);
+        if i % 3 == 0  print(" | %", a.X);
+        print(" %", round(b.X * 1000) / 1000);
+    }
+    print("\n");
+}
+
+testTrim :: () {
+    scene, err := Model.load(cast([] u8) TRIM);
+    defer Model.freeScene(*scene);
+    p := *scene.Meshes[0].Primitives[0];
+    flat := true;
+    for p.UVs[0] {
+        q := p.Positions[itIndex];
+        if abs(it.X - q.X / 2) > 1.0e-6 || abs(1 - it.Y - q.Y / 2) > 1.0e-6 || p.Normals[itIndex] != Model.Vec3.{0, 0, 1}  flat = false;
+    }
+    print("trim % %: %, material %, area %, flat %\n", err.Kind, scene.Warnings.Count, scene.Nodes[0].Name, scene.Materials[p.Material].Name, round(area(p) * 1000) / 1000, flat);
+}
+
+testNormals :: () {
+    scene, _ := Model.load(cast([] u8) FANS);
+    defer Model.freeScene(*scene);
+    p := *scene.Meshes[0].Primitives[0];
+    print("fans:");
+    for p.Positions  if it == VEC3_ZERO  print(" (%, %, %)", p.Normals[itIndex].X, p.Normals[itIndex].Y, p.Normals[itIndex].Z);
+    print("\n");
+}
+
+testBad :: () {
+    BAD :: string.[
+        "v 0 0 0\ncurv 0 1 1 1\nend\n",
+        "v 0 0 0\ncstype bezier\ndeg 2\ncurv 0 1 1 1\nparm u 0 1\nend\n",
+        "v 0 0 0\ncstype bezier\ndeg 1\ncurv 0 1 1 1\nparm u 1 0\nend\n",
+        "v 0 0 0\ncstype bezier\ndeg 1\ncurv 3 4 1 1\nparm u 0 1\nend\n",
+        "v 0 0 0\ncstype bspline\ndeg 40\ncurv 0 1 1 1\nend\n",
+        "v 0 0 0\ncstype bezier\ndeg 1\ncurv 0 1 1 7\nparm u 0 1\nend\n",
+        "v 0 0 0\ncstype bezier\ndeg 1 1\nsurf 0 1 0 1 1 1 1 1\ntrim 0 1 3\nend\n",
+        "v 0 0 0\nbzp 1 1 1 1\n",
+    ];
+    for BAD {
+        scene, err := Model.load(cast([] u8) it);
+        print("bad %: % %", itIndex, err.Kind, err.Message);
+        for scene.Warnings  print("%", it);
+        print("\n");
+        Model.freeScene(*scene);
+    }
+}
+
+main :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    ctx := context;
+    ctx.Allocator = trackingAllocator(*track);
+    push_context ctx {
+        testSphere();
+        testCurves();
+        testTrim();
+        testNormals();
+        testBad();
+    }
+    print("blocks %\n", track.Count);
+}
+
+/* expected
+sphere None 0: 44 triangles, exact true
+curves Lines 0: | 0 0.333 0.667 1 | 0 0.333 0.667 1 | 0 0.333 0.667 1 | 0 0.333 0.667 1 | 0.5 0.667 0.833 1 | 1 1.333 1.667 2
+trim None 0: plate, material metal, area 5.84, flat true
+fans: (0.707107, 0, 0.707107) (-0.57735, -0.57735, -0.57735)
+bad 0: None line 2: the curve or surface is not loaded: its type is not known
+bad 1: None line 4: the curve or surface is not loaded: its number of control points is not correct
+bad 2: None line 4: the curve or surface is not loaded: its parameters are not in order
+bad 3: None line 4: the curve or surface is not loaded: the range of its parameters is empty
+bad 4: None line 4: the curve or surface is not loaded: its degree is not correct
+bad 5: InvalidData an index is larger than the number of vertices
+bad 6: InvalidData an index is not correct
+bad 7: None line 2: the statement bzp is not loaded
+blocks 0
+*/

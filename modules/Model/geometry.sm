@@ -32,25 +32,60 @@ computeNormals :: (p: *Primitive, allocator: Allocator) {
 }
 
 // Normals for polygon corners. corners has the position index of each corner, sizes the number of corners of
-// each polygon, and groups its smoothing group: polygons of one group share normals, 0 is flat. Without groups
-// everything is smooth. Returns the different normals and the index of the normal of each corner.
+// each polygon, and groups its smoothing group. Two polygons of one group share the normals at the ends of an edge
+// that they share; 0 is flat. Without groups everything is smooth. Returns the different normals and the index of the normal of each corner.
 cornerNormals :: (positions: [] Vec3, corners: [] u32, sizes: [] u32, groups: [] u32, scratch: Allocator) -> normals: [] Vec3, indices: [] u32 {
+    // A smooth edge joins its corners: edge i of a polygon goes from corner i to the next corner. Polygons with the
+    // same direction at an edge have different sides up, so the edge joins only opposite directions.
+    joined := newArray(corners.Count, u32, scratch);
+    for * joined  it.* = cast(u32) itIndex;
+    edges: Welder;  // from, to and smoothing group
+    welderInit(*edges, 3, corners.Count, scratch);
+    starts: [..] [2] u32;  // the first polygon corner at both ends of each edge
+    starts.Allocator = scratch;
+    // The first pass stores the edges, the second pass joins them.
+    for pass: 0..<2 {
+        first: s64 = 0;
+        for size, polygon: sizes {
+            count := cast(s64) size;
+            group := ifx groups.Count > 0 then groups[polygon] else 1;
+            if group != 0 {
+                for i: 0..<count {
+                    a := cast(u32) (first + i);
+                    b := cast(u32) (first + (i + 1) % count);
+                    if pass == 0 {
+                        edge := u32.[corners[a], corners[b], group];
+                        index := weld(*edges, edge.Data);
+                        if cast(s64) index == starts.Count  arrayAdd(*starts, .[a, b]);
+                        continue;
+                    }
+                    key := u32.[corners[b], corners[a], group];
+                    index, found := findWelded(*edges, key.Data);
+                    if !found  continue;
+                    join(joined, a, starts[index][1]);
+                    join(joined, b, starts[index][0]);
+                }
+            }
+            first += count;
+        }
+    }
+
     indices := newArray(corners.Count, u32, scratch);
     normals: [..] Vec3;
     normals.Allocator = scratch;
-    w: Welder;  // position and smoothing group
-    welderInit(*w, 2, positions.Count, scratch);
+    slots := newArray(corners.Count, u32, scratch);  // the normal of each root + 1
     first: s64 = 0;
-    for size, polygon: sizes {
+    for size: sizes {
         count := cast(s64) size;
         points := corners[first..<first + count];
         n := safeNormalize(polygonNormal(positions, points));
-        group := ifx groups.Count > 0 then groups[polygon] else 1;
-        if group == 0  group = cast(u32) polygon | 0x8000_0000;
         for i: 0..<count {
-            key := u32.[points[i], group];
-            index := weld(*w, key.Data);
-            if cast(s64) index == normals.Count  arrayAdd(*normals, .{});
+            root := rootOf(joined, cast(u32) (first + i));
+            if slots[root] == 0 {
+                arrayAdd(*normals, .{});
+                slots[root] = cast(u32) normals.Count;
+            }
+            index := slots[root] - 1;
             p := positions[points[i]];
             u := safeNormalize(positions[points[(i + 1) % count]] - p);
             v := safeNormalize(positions[points[(i + count - 1) % count]] - p);
@@ -309,6 +344,12 @@ weld :: (w: *Welder, vertex: *u32) -> u32 {
     return cast(u32) (w.Count - 1);
 }
 
+// The index of a vertex that is known.
+findWelded :: (w: *Welder, vertex: *u32) -> u32, bool {
+    slot := w.Slots[findSlot(w, vertex)];
+    return ifx slot != 0 then slot - 1 else 0, slot != 0;
+}
+
 // Copies items of T at the word offset of each vertex.
 weldedColumn :: (w: *Welder, offset: s64, $T: Type, allocator: Allocator) -> [] T {
     r := newArray(w.Count, T, allocator);
@@ -316,7 +357,52 @@ weldedColumn :: (w: *Welder, offset: s64, $T: Type, allocator: Allocator) -> [] 
     return r;
 }
 
+// Heap sort.
+sortTimes :: (v: [] f64) {
+    n := v.Count;
+    start := n / 2;
+    for n > 1 {
+        if start > 0 {
+            start -= 1;
+        } else {
+            n -= 1;
+            last := v[n];
+            v[n] = v[0];
+            v[0] = last;
+        }
+        // Move the item down to its place.
+        at := start;
+        item := v[at];
+        for at * 2 + 1 < n {
+            larger := at * 2 + 1;
+            if larger + 1 < n && v[larger + 1] > v[larger]  larger += 1;
+            if v[larger] <= item  break;
+            v[at] = v[larger];
+            at = larger;
+        }
+        v[at] = item;
+    }
+}
+
 #scope_file
+
+// Joined sets: each corner has another corner of its set, and the root has itself.
+rootOf :: (joined: [] u32, corner: u32) -> u32 {
+    at := corner;
+    for joined[at] != at {
+        joined[at] = joined[joined[at]];
+        at = joined[at];
+    }
+    return at;
+}
+
+join :: (joined: [] u32, a: u32, b: u32) {
+    x := rootOf(joined, a);
+    y := rootOf(joined, b);
+    // The smaller root, so that the order of the normals is that of the corners.
+    if x < y  joined[y] = x;
+    else      joined[x] = y;
+}
 
 addTriangle :: (out: *[..] u32, a: u32, b: u32, c: u32) {
     arrayAdd(out, a);
