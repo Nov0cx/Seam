@@ -7,8 +7,16 @@
 decodeMeshopt :: (data: [] u8, count: s64, stride: s64, mode: string, filter: string, allocator: Allocator) -> [] u8, bool {
     if count < 0 || stride <= 0 || stride > 256 || count > 0x7FFF_FFFF  return .{}, false;
     if mode == "ATTRIBUTES" {
-        // Each block needs at least one byte for 4 bytes of the stride.
-        if stride % 4 != 0 || count > data.Count / (stride / 4) * blockCount(stride)  return .{}, false;
+        if stride % 4 != 0  return .{}, false;
+        if !validFilter(filter, stride)  return .{}, false;
+        if data.Count < 1 || (data[0] != 0xA0 && data[0] != 0xA1)  return .{}, false;
+        isV1 := data[0] == 0xA1;
+        tail := stride + (ifx isV1 then stride / 4 else 0);
+        tailSpace := Math.max(tail, ifx isV1 then 24 else 32);
+        if data.Count < 1 + tailSpace  return .{}, false;
+        bodyBytes := data.Count - 1 - tailSpace;
+        minBlockBytes := ifx isV1 then stride / 4 else stride;
+        if count > bodyBytes / minBlockBytes * blockCount(stride)  return .{}, false;
         out := newArray(count * stride, u8, allocator);
         if !decodeAttributes(data, count, stride, out)  return .{}, false;
         return out, applyFilter(out, count, stride, filter);
@@ -16,12 +24,14 @@ decodeMeshopt :: (data: [] u8, count: s64, stride: s64, mode: string, filter: st
     if stride != 2 && stride != 4        return .{}, false;
     if filter != "" && filter != "NONE"  return .{}, false;
     if mode == "TRIANGLES" {
-        if count % 3 != 0 || count / 3 > data.Count  return .{}, false;
+        if count % 3 != 0  return .{}, false;
+        triangles := count / 3;
+        if data.Count < 1 + triangles + 16 || data[0] != 0xE1  return .{}, false;
         out := newArray(count * stride, u8, allocator);
         return out, decodeTriangles(data, count, stride, out);
     }
     if mode == "INDICES" {
-        if count > data.Count  return .{}, false;
+        if data.Count < 5 || data[0] != 0xD1 || count > data.Count - 5  return .{}, false;
         out := newArray(count * stride, u8, allocator);
         return out, decodeIndices(data, count, stride, out);
     }
@@ -29,6 +39,15 @@ decodeMeshopt :: (data: [] u8, count: s64, stride: s64, mode: string, filter: st
 }
 
 #scope_file
+
+validFilter :: (filter: string, stride: s64) -> bool {
+    if filter == {
+        case "", "NONE", "EXPONENTIAL";  return true;
+        case "QUATERNION";               return stride == 8;
+        case "OCTAHEDRAL", "COLOR";      return stride == 4 || stride == 8;
+    }
+    return false;
+}
 
 // The most elements of a block of attributes.
 blockCount :: (stride: s64) -> s64 { return Math.min((8192 / stride) & ~15, 256); }

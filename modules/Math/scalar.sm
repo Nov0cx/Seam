@@ -11,6 +11,114 @@ intrinsicRound :: (x: $T) -> T #intrinsic;
 intrinsicFabs  :: (x: $T) -> T #intrinsic;
 intrinsicFma   :: (a: $T, b: T, c: T) -> T #intrinsic;
 
+TWO_OVER_PI_WORDS :: [38] u32.[
+    0xA2F9836E, 0x4E441529, 0xFC2757D1, 0xF534DDC0,
+    0xDB629599, 0x3C439041, 0xFE5163AB, 0xDEBBC561,
+    0xB7246E3A, 0x424DD2E0, 0x06492EEA, 0x09D1921C,
+    0xFE1DEB1C, 0xB129A73E, 0xE88235F5, 0x2EBB4484,
+    0xE99C7026, 0xB45F7E41, 0x3991D639, 0x835339F4,
+    0x9C845F8B, 0xBDF9283B, 0x1FF897FF, 0xDE05980F,
+    0xEF2F118B, 0x5A0A6D1F, 0x6D367ECF, 0x27CB09B7,
+    0x4F463F66, 0x9E5FEA2D, 0x7527BAC7, 0xEBE5F17B,
+    0x3D0739F7, 0x8A5292EA, 0x6BFB5FB1, 0x1F8D5D08,
+    0x56033046, 0xFC7B6BAB,
+];
+
+// Payne-Hanek range reduction of ax >= 524288.0 modulo PI/2 into [-PI/4, PI/4] and quadrant 0..3.
+reducePayneHanek :: (ax: f64) -> r: f64, q: s64 {
+    bits := floatBits(ax);
+    e := cast(s64) ((bits >> 52) & 0x7FF) - 1023;
+    m := (bits & 0x000F_FFFF_FFFF_FFFF) | (cast(u64) 1 << 52);
+    p := e - 52;
+    j0: s64 = ifx p > 2 then (p - 2) / 32 else 0;
+
+    prod: [9] u32;
+    mLo := m & 0xFFFF_FFFF;
+    mHi := m >> 32;
+    carry: u64 = 0;
+    for k: 0..<7 {
+        t := mLo * cast(u64) TWO_OVER_PI_WORDS[j0 + 6 - k] + carry;
+        prod[k] = cast(u32) (t & 0xFFFF_FFFF);
+        carry = t >> 32;
+    }
+    prod[7] = cast(u32) carry;
+
+    carry = 0;
+    for k: 0..<7 {
+        t := cast(u64) prod[k + 1] + mHi * cast(u64) TWO_OVER_PI_WORDS[j0 + 6 - k] + carry;
+        prod[k + 1] = cast(u32) (t & 0xFFFF_FFFF);
+        carry = t >> 32;
+    }
+    prod[8] = cast(u32) carry;
+
+    bp := 32 * (j0 + 7) - p;
+    b0 := (prod[bp >> 5] >> cast(u32) (bp & 31)) & 1;
+    b1 := (prod[(bp + 1) >> 5] >> cast(u32) ((bp + 1) & 31)) & 1;
+    q := cast(s64) (b0 | (b1 << 1));
+
+    bpWord := bp >> 5;
+    bpBit := cast(u32) (bp & 31);
+    if bpBit == 0 {
+        for i: bpWord..<9  prod[i] = 0;
+    } else {
+        prod[bpWord] &= (cast(u32) 1 << bpBit) - 1;
+        for i: bpWord + 1..<9  prod[i] = 0;
+    }
+
+    halfBit := (prod[(bp - 1) >> 5] >> cast(u32) ((bp - 1) & 31)) & 1;
+    neg := halfBit != 0;
+    if neg {
+        q = (q + 1) & 3;
+        c: u64 = 1;
+        for i: 0..<9 {
+            if i < bpWord {
+                t := cast(u64) (~prod[i]) + c;
+                prod[i] = cast(u32) (t & 0xFFFF_FFFF);
+                c = t >> 32;
+            } else if i == bpWord && bpBit > 0 {
+                mask := (cast(u32) 1 << bpBit) - 1;
+                t := cast(u64) ((~prod[i]) & mask) + c;
+                prod[i] = cast(u32) t & mask;
+                c = 0;
+            } else {
+                prod[i] = 0;
+            }
+        }
+    }
+
+    hiWord: s64 = 8;
+    for hiWord >= 0 && prod[hiWord] == 0  hiWord -= 1;
+    if hiWord < 0  return 0.0, q;
+
+    w := prod[hiWord];
+    hiBit: s64 = 31;
+    for hiBit > 0 && ((w >> cast(u32) hiBit) & 1) == 0  hiBit -= 1;
+    topBit := hiWord * 32 + hiBit;
+
+    w0 := cast(u64) prod[hiWord];
+    w1 := cast(u64) (ifx hiWord >= 1 then prod[hiWord - 1] else cast(u32) 0);
+    w2 := cast(u64) (ifx hiWord >= 2 then prod[hiWord - 2] else cast(u32) 0);
+    lshift := cast(u32) (31 - hiBit);
+    u := (w0 << (32 + lshift)) | (w1 << lshift);
+    if lshift > 0  u |= w2 >> (32 - lshift);
+
+    r := ldexp(cast(f64) u, topBit - 63 - bp) * HALF_PI;
+    if neg  r = -r;
+    return r, q;
+}
+
+powInt :: (base: f64, exp: u64) -> f64 {
+    res: f64 = 1.0;
+    b := base;
+    e := exp;
+    for e > 0 {
+        if (e & 1) != 0  res *= b;
+        e >>= 1;
+        if e > 0  b *= b;
+    }
+    return res;
+}
+
 #scope_export
 
 PI         :: 3.14159265358979323846264338327950288;
@@ -258,12 +366,21 @@ hypot :: (x: f32, y: f32) -> f32 {
 sinCos :: (x: f64) -> s: f64, c: f64 {
     if #unlikely !isFinite(x)  return nanF64(), nanF64();
 
-    // Cody-Waite range reduction to [-PI/4, PI/4].
-    HALF_PI_HI :: 1.57079632673412561417;
-    HALF_PI_LO :: 6.07710050650619224932e-11;
+    r: f64;
+    q: s64;
+    negX := x < 0.0;
+    ax := abs(x);
+    if ax < 524288.0 {
+        // Cody-Waite range reduction to [-PI/4, PI/4].
+        HALF_PI_HI :: 1.57079632673412561417;
+        HALF_PI_LO :: 6.07710050650619224932e-11;
 
-    qf := round(x * (2.0 / PI));
-    r := (x - qf * HALF_PI_HI) - qf * HALF_PI_LO;
+        qf := round(ax * (2.0 / PI));
+        r = (ax - qf * HALF_PI_HI) - qf * HALF_PI_LO;
+        q = cast(s64) qf & 3;
+    } else {
+        r, q = reducePayneHanek(ax);
+    }
 
     r2 := r * r;
     // sin(r) polynomial on [-PI/4, PI/4].
@@ -284,12 +401,14 @@ sinCos :: (x: f64) -> s: f64, c: f64 {
         + r2 * (1.0 / 479001600.0
         + r2 * (-1.0 / 87178291200.0)))))));
 
-    // Quadrant mod 4, safe for negative qf.
-    q := cast(s64) (qf - 4.0 * floor(qf * 0.25));
-    if q == 0  return  sp,  cp;
-    if q == 1  return  cp, -sp;
-    if q == 2  return -sp, -cp;
-    return -cp, sp;
+    s: f64;
+    c: f64;
+    if q == 0       { s =  sp; c =  cp; }
+    else if q == 1  { s =  cp; c = -sp; }
+    else if q == 2  { s = -sp; c = -cp; }
+    else            { s = -cp; c =  sp; }
+    if negX  s = -s;
+    return s, c;
 }
 
 sinCos :: (x: f32) -> s: f32, c: f32 {
@@ -488,6 +607,15 @@ pow :: (base: f64, exponent: f64) -> f64 {
     if base == 0.0 {
         if exponent > 0.0  return 0.0;
         return infF64();
+    }
+    if isFinite(exponent) {
+        t := trunc(exponent);
+        if t == exponent && abs(t) <= 2147483647.0 {
+            n := cast(s64) t;
+            if n > 0  return powInt(base, cast(u64) n);
+            p := powInt(base, cast(u64) (-n));
+            if isFinite(p) && p != 0.0  return 1.0 / p;
+        }
     }
     if base < 0.0 {
         t := trunc(exponent);

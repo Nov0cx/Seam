@@ -127,7 +127,7 @@ readFloats :: (s: *string, out: [] f32) -> s64 {
         before := s.*;
         word := nextWord(s);
         v, used := Str.parseF64Prefix(word);
-        if used == 0 {
+        if used == 0 || used != word.Count {
             s.* = before;
             break;
         }
@@ -249,26 +249,52 @@ objFace :: (r: *OBJ, line: string, topology: Topology, least: s64) -> bool {
     return true;
 }
 
-// Gives each face corner without a normal one from its smoothing group.
+// Gives each polygon face corner without a normal one from its smoothing group.
 addNormals :: (r: *OBJ) {
     l := r.L;
+    polyFaces: s64 = 0;
+    polyCorners: s64 = 0;
     missing := false;
-    positions := newArray(r.Corners.Count, u32, l.Scratch);
-    for * r.Corners {
-        positions[itIndex] = cast(u32) it.Position;
-        if it.Normal < 0  missing = true;
+    for * face: r.Faces {
+        if face.Topology != .Polygons  continue;
+        polyFaces += 1;
+        polyCorners += face.Count;
+        if !missing {
+            for * r.Corners[face.First..<face.First + face.Count] {
+                if it.Normal < 0 {
+                    missing = true;
+                    break;
+                }
+            }
+        }
     }
-    if !missing  return;
-    sizes := newArray(r.Faces.Count, u32, l.Scratch);
-    groups := newArray(ifx r.HasSmoothing then r.Faces.Count else 0, u32, l.Scratch);
-    for * r.Faces {
-        sizes[itIndex] = cast(u32) it.Count;
-        if r.HasSmoothing  groups[itIndex] = it.Smoothing;
+    if !missing || polyFaces == 0  return;
+    positions := newArray(polyCorners, u32, l.Scratch);
+    sizes := newArray(polyFaces, u32, l.Scratch);
+    groups := newArray(ifx r.HasSmoothing then polyFaces else 0, u32, l.Scratch);
+    fi: s64 = 0;
+    ci: s64 = 0;
+    for * face: r.Faces {
+        if face.Topology != .Polygons  continue;
+        sizes[fi] = cast(u32) face.Count;
+        if r.HasSmoothing  groups[fi] = face.Smoothing;
+        fi += 1;
+        for * r.Corners[face.First..<face.First + face.Count] {
+            positions[ci] = cast(u32) it.Position;
+            ci += 1;
+        }
     }
     normals, indices := cornerNormals(r.Positions, positions, sizes, groups, l.Scratch);
     base := cast(s32) r.Normals.Count;
     for normals  arrayAdd(*r.Normals, it);
-    for * r.Corners  if it.Normal < 0  it.Normal = base + cast(s32) indices[itIndex];
+    ci = 0;
+    for * face: r.Faces {
+        if face.Topology != .Polygons  continue;
+        for * r.Corners[face.First..<face.First + face.Count] {
+            if it.Normal < 0  it.Normal = base + cast(s32) indices[ci];
+            ci += 1;
+        }
+    }
 }
 
 buildOBJ :: (r: *OBJ) -> bool {
@@ -528,14 +554,18 @@ textureUse :: (r: *OBJ, line: string) -> TextureUse {
             break;
         }
         if word == {
-            case "-o";      readFloats(*rest, v); use.Offset = .{v[0], -v[1]};  // V points down in the scene
+            case "-o";
+                n := readFloats(*rest, v);
+                use.Offset = .{ifx n > 0 then v[0] else 0, ifx n > 1 then -v[1] else 0};  // V points down in the scene
             case "-s";
                 n := readFloats(*rest, v);
                 use.UVScale = .{ifx n > 0 then v[0] else 1, ifx n > 1 then v[1] else 1};
-            case "-t", "-mm", "-texres", "-boost";  readFloats(*rest, v);
-            case "-bm";     if readFloats(*rest, v[0..<1]) == 1  use.Strength = v[0];
-            case "-clamp";  clamp = nextWord(*rest) == "on";
-            case;           nextWord(*rest);  // -blendu, -blendv, -cc, -imfchan, -type
+            case "-t";               readFloats(*rest, v);
+            case "-mm";              readFloats(*rest, v[0..<2]);
+            case "-texres", "-boost"; readFloats(*rest, v[0..<1]);
+            case "-bm";              if readFloats(*rest, v[0..<1]) == 1  use.Strength = v[0];
+            case "-clamp";           clamp = nextWord(*rest) == "on";
+            case;                    nextWord(*rest);  // -blendu, -blendv, -cc, -imfchan, -type
         }
     }
     // The scale of OBJ starts at the bottom of the texture: v' = 1 - (1 - v) * scale + offset.

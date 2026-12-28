@@ -105,6 +105,46 @@ main :: () {
     fill := newArray(1 << 14, u8, TEMP);
     for * fill  it.* = 5;
     print("temp load % %\n", errTemp.Kind, sTemp.Meshes[0].Primitives[0].Indices.Count);
+
+    // glTF sparse accessor with signed BYTE index type (5120) must be rejected without reading past the buffer.
+    SPARSE_BAD :: "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":0,\"componentType\":5120},\"values\":{\"bufferView\":1}}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":1},{\"buffer\":0,\"byteOffset\":4,\"byteLength\":12}],\"buffers\":[{\"byteLength\":16,\"uri\":\"data:;base64,AAAAAAAAAAAAAAAAAAAAAA==\"}]}";
+    sSparse, errSparse := Model.load(cast([] u8) SPARSE_BAD);
+    print("sparse bad %\n", errSparse.Kind);
+    Model.freeScene(*sSparse);
+
+    // glTF skinned mesh with a joint index outside skin.joints must be rejected.
+    JOINT_BAD :: "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0,\"skin\":0},{}],\"skins\":[{\"joints\":[1]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":48}],\"buffers\":[{\"byteLength\":96,\"uri\":\"data:;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAA\"}]}";
+    sJoint, errJoint := Model.load(cast([] u8) JOINT_BAD);
+    print("joint bad %\n", errJoint.Kind);
+    Model.freeScene(*sJoint);
+
+    // OBJ lines must not alter polygon face normals.
+    OBJ_LINE_NORM :: "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nl 1 3 2\n";
+    sObj, errObj := Model.load(cast([] u8) OBJ_LINE_NORM, .{ ComputeNormals = true }, .OBJ);
+    normZ := sObj.Meshes[0].Primitives[0].Normals[0].Z;
+    print("obj line normal % %\n", errObj.Kind, normZ > 0.99);
+    Model.freeScene(*sObj);
+
+    // OBJ/MTL options: filenames starting with digits and -o with 1 arg after -s with 2 args.
+    OBJ_MTL :: "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl a\nf 1 2 3\n";
+    MTL_OPTS :: "newmtl a\nmap_Kd -s 2 3 -o 0.5 -mm 0 1 -texres 512 -boost 1 100_albedo.png\n";
+    mtlFile := (path: string, allocator: Allocator, user: *void) -> [] u8, bool {
+        if path == "m.mtl" {
+            out := newArray(MTL_OPTS.Count, u8, allocator);
+            copyMemory(out.Data, MTL_OPTS.Data, MTL_OPTS.Count);
+            return out, true;
+        }
+        return .{}, false;
+    };
+    sMtl, errMtl := Model.load(cast([] u8) OBJ_MTL, .{ Reader = mtlFile }, .OBJ);
+    tex := sMtl.Materials[0].BaseColorMap;
+    imgPath := ifx tex.Texture >= 0 then sMtl.Images[sMtl.Textures[tex.Texture].Image].Path else "";
+    print("mtl opts % % % %\n", errMtl.Kind, imgPath, tex.Offset.X == 0.5, tex.Offset.Y == -2.0);
+    Model.freeScene(*sMtl);
+
+    // Meshopt with invalid header and large count must reject before allocating.
+    MESHOPT_BAD_HDR :: "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteLength\":64,\"byteStride\":4,\"count\":1000000,\"mode\":\"ATTRIBUTES\"}}}],\"buffers\":[{\"byteLength\":64,\"uri\":\"data:;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"}]}";
+    measure("meshopt hdr", MESHOPT_BAD_HDR, 2048);
 }
 
 /* expected
@@ -118,4 +158,9 @@ equal links None : small true, warnings 0, channels 1
 chain 20000 1
 cycle 20000
 temp load None 3
+sparse bad InvalidData
+joint bad InvalidData
+obj line normal None true
+mtl opts None 100_albedo.png true true
+meshopt hdr InvalidData the positions of a primitive are not correct: small true, warnings 0
 */
