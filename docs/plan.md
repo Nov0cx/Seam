@@ -600,11 +600,13 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
 ### C interop: declarations of one C symbol
 
 - [x] The program can declare a C symbol of the prelude with another type; each caller uses the type of its own declaration (design document, "C symbols of the prelude"). Tests `tests/run/c_prelude_symbol.sm` and `tests/error/c_interop.sm`
-- [ ] The same rule for the other modules: two modules of one program (for example `Clock` or `Thread` and a generated binding) cannot declare one symbol with different struct types for the same C struct. Needs a decision of the user: a separate type for each module, or an error only when the C calling convention of the two types is different
-- [ ] A warning when the parameters or the result of two declarations of one symbol are passed in different ways, because one of them is then wrong
-- [ ] `CBindings`: a test that uses generated bindings of `time.h`, `pthread.h` and `windows.h` with the standard modules in one program
-- [ ] An `#export` procedure of the program with the name of a C symbol that the prelude declares is an error; decide if the program can replace it
-- [ ] After the next release: the prelude heap and `Clock` do not need `*void` in place of a struct (`clock_gettime`), because the released compiler then has the rule
+- [x] The same rule for the other modules: each module has its own types for a C symbol; two declarations in one module must agree (decided 2026-12-28, design document, "C symbols of modules"). Test `tests/run/c_module_symbol.sm`
+- [x] Warning `foreign_mismatch` when C passes a parameter or the result of two declarations of one symbol in different ways (`Types.compareCCalls`). Tests `tests/error/c_foreign_mismatch.sm` and `typesCompareCCalls`. It found the type of `pthread_key_t` in `Heap` (`u64` in place of `u32` on Linux)
+- [x] `CBindings`: a program with generated bindings of `windows.h`, or of `time.h`, `pthread.h` and `sched.h`, and the standard modules. Test `tests/build/c_bindings_system.sm`
+- [x] An `#export` procedure with the name of a C symbol that the prelude declares stays an error (decided 2026-12-28); the message names the prelude and points at the `#export`. Test `checkExportOfPreludeSymbol`
+- [ ] After the next release: `Heap`, `Clock` and `Thread` do not need `*void` in place of `*Timespec` (`clock_gettime`, `nanosleep`). v0.4.4 has the rule only for the prelude, and the compiler also imports `Heap` directly, so its Linux build fails with v0.4.4
+- [ ] `CBindings`: bindings of all of `windows.h` do not compile: `M128A`, `IMAGE_DATA_DIRECTORY` and `IMAGE_SYMBOL` stay opaque but are fields of other structs, and the layout of 5 structs is wrong (for example `tagMONITORINFOEXA`, `tagMOUSEHOOKSTRUCTEX`). The test binds a part of the header
+- [ ] `FileSystem` on Windows: `makeDirectory` with a relative path fails when the working directory and the path together are too long (`tests/run/fs_os.sm` in a deep folder)
 
 ### Phase 6: Advanced interfaces
 
