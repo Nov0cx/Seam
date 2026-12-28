@@ -15,7 +15,7 @@ EmitContext :: struct {
 emitProblem :: (ctx: *EmitContext, name: string, result: string, reason: string) {
     msg := tprint("'%' %: %", name, result, reason);
     unitAddDiag(ctx.Unit, ctx.Decl.SourceFile, ctx.Decl.Line, msg, false);
-    builderAppend(ctx.B, tprint("// CBindings: %\n", msg));
+    print(ctx.B, "// CBindings: %\n", msg);
 }
 
 // Writes the Seam declarations. A type that Seam cannot give the C layout is opaque, and a constant or a
@@ -65,9 +65,9 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     // Library directive.
     if !opts.DynamicLoader {
         if opts.Library.Count > 0 {
-            builderAppend(*b, tprint("% :: #library \"%\";\n\n", libConst, opts.Library));
+            print(*b, "% :: #library \"%\";\n\n", libConst, opts.Library);
         } else if opts.SystemLibrary.Count > 0 {
-            builderAppend(*b, tprint("% :: #system_library \"%\";\n\n", libConst, opts.SystemLibrary));
+            print(*b, "% :: #system_library \"%\";\n\n", libConst, opts.SystemLibrary);
         }
     }
 
@@ -102,7 +102,7 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     // 3b. Extern variables (Seam has no #foreign data variables; report them clearly).
     for decl: u.Decls {
         if decl.Skip || decl.Kind != .Var  continue;
-        builderAppend(*b, tprint("// extern C variable '%' (C symbol '%') skipped: #foreign variables are not supported\n", decl.Name, decl.CName));
+        print(*b, "// extern C variable '%' (C symbol '%') skipped: #foreign variables are not supported\n", decl.Name, decl.CName);
         unitAddDiag(u, decl.SourceFile, decl.Line, tprint("skipped extern variable '%' (C symbol '%'): #foreign variables are not supported", decl.Name, decl.CName), false);
     }
 
@@ -115,9 +115,7 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
         }
     }
 
-    res := builderToString(*b, allocator);
-    builderFree(*b);
-    return res;
+    return builderTakeString(*b);
 }
 
 collectImplicitOpaqueTags :: (ctx: *EmitContext, t: *CType, seen: *HMap.Map(string, bool), out: *[..] ImplicitTag) {
@@ -163,7 +161,7 @@ emitImplicitOpaqueTags :: (ctx: *EmitContext) {
     }
     for tag: tags {
         kw := ifx tag.Kind == .Union then "union" else "struct";
-        builderAppend(ctx.B, tprint("\n% :: % {}\n", sanitizeIdent(tag.Name), kw));
+        print(ctx.B, "\n% :: % {}\n", sanitizeIdent(tag.Name), kw);
     }
 }
 
@@ -174,11 +172,11 @@ emitConstant :: (ctx: *EmitContext, decl: *Decl) {
     }
     name := sanitizeIdent(decl.Name);
     if decl.ConstKind == .Int {
-        builderAppend(ctx.B, tprint("% :: %;\n", name, decl.IntValue));
+        print(ctx.B, "% :: %;\n", name, decl.IntValue);
     } else if decl.ConstKind == .UInt {
-        builderAppend(ctx.B, tprint("% :: %;\n", name, decl.UIntValue));
+        print(ctx.B, "% :: %;\n", name, decl.UIntValue);
     } else if decl.ConstKind == .Float || decl.ConstKind == .String || decl.ConstKind == .Expr {
-        builderAppend(ctx.B, tprint("% :: %;\n", name, decl.RawValue));
+        print(ctx.B, "% :: %;\n", name, decl.RawValue);
     }
 }
 
@@ -191,7 +189,7 @@ emitEnum :: (ctx: *EmitContext, decl: *Decl) {
     }
     isUnsigned := backing[0] == #char "u";
 
-    builderAppend(ctx.B, tprint("\n% :: % % {\n", name, kw, backing));
+    print(ctx.B, "\n% :: % % {\n", name, kw, backing);
     for item: decl.EnumItems {
         if item.Problem.Count > 0 {
             builderAppend(ctx.B, "    ");
@@ -201,23 +199,23 @@ emitEnum :: (ctx: *EmitContext, decl: *Decl) {
         mName := sanitizeEnumMember(item.Name);
         // The bits of the C value in the backing type.
         bits := makeCValue(cast(u64) item.Value, seamIntSize(backing), isUnsigned).Bits;
-        if isUnsigned  builderAppend(ctx.B, tprint("    % :: %;\n", mName, bits));
-        else           builderAppend(ctx.B, tprint("    % :: %;\n", mName, cast(s64) bits));
+        if isUnsigned  print(ctx.B, "    % :: %;\n", mName, bits);
+        else           print(ctx.B, "    % :: %;\n", mName, cast(s64) bits);
     }
     builderAppend(ctx.B, "}\n");
 }
 
 recordDirectives :: (isUnion: bool, packed: bool, pack: s64, alignAs: s64) -> string {
     b: StringBuilder;
-    builderInit(*b, 32, TEMP);
+    builderInit(*b, 0, TEMP);
     if !isUnion  builderAppend(*b, " #c_layout");
     if packed {
         builderAppend(*b, " #pack");
     } else if pack > 0 {
-        builderAppend(*b, tprint(" #pack(%)", pack));
+        print(*b, " #pack(%)", pack);
     }
     if alignAs > 0 {
-        builderAppend(*b, tprint(" #align(%)", alignAs));
+        print(*b, " #align(%)", alignAs);
     }
     return builderTakeString(*b);
 }
@@ -226,18 +224,18 @@ emitStructOrUnion :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
     kw := ifx decl.Kind == .Union then "union" else "struct";
     if decl.Opaque || decl.Fields.Count == 0 {
-        builderAppend(ctx.B, tprint("\n% :: % {}\n", name, kw));
+        print(ctx.B, "\n% :: % {}\n", name, kw);
         return;
     }
     problem := recordDeclProblem(*ctx.Layouts, decl);
     if problem.Count > 0 {
         builderAppend(ctx.B, "\n");
         emitProblem(ctx, decl.CName, "is opaque in Seam", problem);
-        builderAppend(ctx.B, tprint("% :: % {}\n", name, kw));
+        print(ctx.B, "% :: % {}\n", name, kw);
         return;
     }
     tag := recordDirectives(decl.Kind == .Union, decl.Packed, decl.Pack, decl.AlignAs);
-    builderAppend(ctx.B, tprint("\n% :: %% {\n", name, kw, tag));
+    print(ctx.B, "\n% :: %% {\n", name, kw, tag);
     padIdx: s64 = 0;
     emitFields(ctx, declRecord(decl), "    ", *padIdx);
     builderAppend(ctx.B, "}\n");
@@ -249,7 +247,7 @@ emitFields :: (ctx: *EmitContext, rec: RecordType, indent: string, padIdx: *s64)
         f := seamField.Field;
         t := f.Type;
         if f.Name.Count == 0 && !f.IsBitField && t.Kind != .Array {
-            builderAppend(ctx.B, tprint("%using _anon%: ", indent, padIdx.*));
+            print(ctx.B, "%using _anon%: ", indent, padIdx.*);
             padIdx.* += 1;
             if t.Kind == .Named {
                 emitType(ctx, t, indent);
@@ -257,9 +255,9 @@ emitFields :: (ctx: *EmitContext, rec: RecordType, indent: string, padIdx: *s64)
                 isUnion := t.Kind == .InlineUnion;
                 kw := ifx isUnion then "union" else "struct";
                 tag := recordDirectives(isUnion, t.Packed, t.Pack, t.AlignAs);
-                builderAppend(ctx.B, tprint("%% {\n", kw, tag));
+                print(ctx.B, "%% {\n", kw, tag);
                 emitFields(ctx, inlineRecord(t), tprint("%    ", indent), padIdx);
-                builderAppend(ctx.B, tprint("%}", indent));
+                print(ctx.B, "%}", indent);
             }
             builderAppend(ctx.B, ";\n");
             continue;
@@ -271,10 +269,10 @@ emitFields :: (ctx: *EmitContext, rec: RecordType, indent: string, padIdx: *s64)
         } else {
             fName = sanitizeIdent(fName);
         }
-        builderAppend(ctx.B, tprint("%%: ", indent, fName));
+        print(ctx.B, "%%: ", indent, fName);
         if f.IsBitField {
             emitBitFieldType(ctx, t);
-            builderAppend(ctx.B, tprint(" #bits %", f.BitWidth));
+            print(ctx.B, " #bits %", f.BitWidth);
         } else {
             emitType(ctx, t, indent);
         }
@@ -290,7 +288,7 @@ emitBitFieldType :: (ctx: *EmitContext, t: *CType) {
         emitType(ctx, t, "");
         return;
     }
-    builderAppend(ctx.B, tprint("%%", ifx unsigned then "u" else "s", size * 8));
+    print(ctx.B, "%%", ifx unsigned then "u" else "s", size * 8);
 }
 
 emitTypedef :: (ctx: *EmitContext, decl: *Decl) {
@@ -300,10 +298,10 @@ emitTypedef :: (ctx: *EmitContext, decl: *Decl) {
     if problem.Count > 0 && (decl.Type.Kind != .Named || decl.AlignAs > 0) {
         builderAppend(ctx.B, "\n");
         emitProblem(ctx, decl.CName, "is opaque in Seam", problem);
-        builderAppend(ctx.B, tprint("% :: struct {}\n", name));
+        print(ctx.B, "% :: struct {}\n", name);
         return;
     }
-    builderAppend(ctx.B, tprint("\n% :: ", name));
+    print(ctx.B, "\n% :: ", name);
     emitType(ctx, decl.Type, "");
     builderAppend(ctx.B, ";\n");
 }
@@ -319,16 +317,16 @@ hasProcProblem :: (ctx: *EmitContext, decl: *Decl) -> bool {
 emitForeignProc :: (ctx: *EmitContext, decl: *Decl) {
     if hasProcProblem(ctx, decl)  return;
     name := sanitizeIdent(decl.Name);
-    builderAppend(ctx.B, tprint("% :: (", name));
+    print(ctx.B, "% :: (", name);
     emitParamList(ctx, cast([] Param) decl.Params, decl.Variadic);
     builderAppendByte(ctx.B, #char ")");
     if decl.Type != null && decl.Type.Kind != .Void {
         builderAppend(ctx.B, " -> ");
         emitType(ctx, decl.Type, "");
     }
-    builderAppend(ctx.B, tprint(" #foreign %", ctx.LibConst));
+    print(ctx.B, " #foreign %", ctx.LibConst);
     if decl.CName.Count > 0 && decl.CName != name {
-        builderAppend(ctx.B, tprint(" \"%\"", decl.CName));
+        print(ctx.B, " \"%\"", decl.CName);
     }
     if decl.Variadic  builderAppend(ctx.B, " #c_variadic");
     builderAppend(ctx.B, ";\n");
@@ -341,11 +339,11 @@ emitDynamicProcTable :: (ctx: *EmitContext) {
         ctx.Decl = decl;
         name := sanitizeIdent(decl.Name);
         if decl.Variadic {
-            builderAppend(ctx.B, tprint("    %: *void; // variadic C proc (%)\n", name, decl.CName));
+            print(ctx.B, "    %: *void; // variadic C proc (%)\n", name, decl.CName);
             continue;
         }
         if hasProcProblem(ctx, decl)  continue;
-        builderAppend(ctx.B, tprint("    %: (", name));
+        print(ctx.B, "    %: (", name);
         emitParamList(ctx, cast([] Param) decl.Params, false);
         builderAppendByte(ctx.B, #char ")");
         if decl.Type != null && decl.Type.Kind != .Void {
@@ -372,25 +370,25 @@ emitParamList :: (ctx: *EmitContext, params: [] Param, variadic: bool) {
             for HMap.contains(used, pName)  pName = tprint("%_", pName);
             _ = HMap.set(used, pName, true);
         }
-        builderAppend(ctx.B, tprint("%: ", pName));
+        print(ctx.B, "%: ", pName);
         emitType(ctx, p.Type, "");
     }
     if variadic {
         if params.Count > 0  builderAppend(ctx.B, ", ");
         varName := "args";
         for HMap.contains(used, varName)  varName = tprint("%_", varName);
-        builderAppend(ctx.B, tprint("%: ..", varName));
+        print(ctx.B, "%: ..", varName);
     }
 }
 
 emitLayoutAsserts :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
-    builderAppend(ctx.B, tprint("#assert sizeOf(%) == %;\n", name, decl.Layout.Size));
-    builderAppend(ctx.B, tprint("#assert alignOf(%) == %;\n", name, decl.Layout.Align));
+    print(ctx.B, "#assert sizeOf(%) == %;\n", name, decl.Layout.Size);
+    print(ctx.B, "#assert alignOf(%) == %;\n", name, decl.Layout.Align);
     for f: decl.Fields {
         if f.IsBitField || !f.HasOffset || f.Name.Count == 0  continue;
         fName := sanitizeIdent(f.Name);
-        builderAppend(ctx.B, tprint("#assert offsetOf(%, %) == %;\n", name, fName, f.Offset));
+        print(ctx.B, "#assert offsetOf(%, %) == %;\n", name, fName, f.Offset);
     }
 }
 
@@ -442,7 +440,7 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
                 builderAppend(ctx.B, "void");
             } else {
                 // A flexible array member adds no bytes.
-                builderAppend(ctx.B, tprint("[%] ", ifx t.ArrayCount >= 0 then t.ArrayCount else 0));
+                print(ctx.B, "[%] ", ifx t.ArrayCount >= 0 then t.ArrayCount else 0);
                 emitType(ctx, t.Elem, indent);
             }
         case .Proc;
@@ -475,10 +473,10 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
             isUnion := t.Kind == .InlineUnion;
             kw := ifx isUnion then "union" else "struct";
             tag := recordDirectives(isUnion, t.Packed, t.Pack, t.AlignAs);
-            builderAppend(ctx.B, tprint("%% {\n", kw, tag));
+            print(ctx.B, "%% {\n", kw, tag);
             padIdx: s64 = 0;
             emitFields(ctx, inlineRecord(t), tprint("%    ", indent), *padIdx);
-            builderAppend(ctx.B, tprint("%}", indent));
+            print(ctx.B, "%}", indent);
         case .InlineEnum;
             builderAppend(ctx.B, enumBacking(ctx.Unit.Target, t.EnumItems, t.Packed, false));
     }
@@ -511,16 +509,14 @@ emitPlatformDispatcher :: (platforms: [] PlatformBinding, headerComment := "", a
         else if p.OS == .MacOS  osName = "MacOS";
 
         if itIndex == 0 {
-            builderAppend(*b, tprint("#if OS == .% {\n", osName));
+            print(*b, "#if OS == .% {\n", osName);
         } else {
-            builderAppend(*b, tprint("} else #if OS == .% {\n", osName));
+            print(*b, "} else #if OS == .% {\n", osName);
         }
-        builderAppend(*b, tprint("    #load \"%\";\n", p.FileName));
+        print(*b, "    #load \"%\";\n", p.FileName);
     }
     if platforms.Count > 0  builderAppend(*b, "}\n");
-    res := builderToString(*b, allocator);
-    builderFree(*b);
-    return res;
+    return builderTakeString(*b);
 }
 
 defaultLibConstName :: (path: string, allocator: Allocator) -> string {
@@ -533,14 +529,13 @@ defaultLibConstName :: (path: string, allocator: Allocator) -> string {
     if dot > 0  base = base[0..<dot];
 
     b: StringBuilder;
-    builderInit(*b, base.Count, allocator);
+    builderInit(*b, 0, allocator);
     for i: 0..<base.Count {
         c := base[i];
         if Str.isAlnum(c)  builderAppendByte(*b, Str.toUpper(c));
         else               builderAppendByte(*b, #char "_");
     }
-    res := builderToString(*b, allocator);
-    builderFree(*b);
+    res := builderTakeString(*b);
     return ifx res.Count > 0 then res else "C_LIB";
 }
 

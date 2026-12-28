@@ -20,7 +20,7 @@ TextInputState :: struct {
     EditTime: f64;
     EditKind: EditKind;
     Buffer:   [..] u8;      // of a field for a value
-    Source:   [..] u8;      // copy of the string value when editing started, to detect external writes
+    Source:   Str.SmallString; // copy of the string value when editing started, to detect external writes
     Editing:  bool;
 }
 
@@ -58,14 +58,12 @@ textInput :: (text: string, value: *string, placeholder: string = "", el: Elemen
     st: *TextInputState;
     if n != null  st = nodeState(n, TextInputState, freeTextInput);
     if st != null && st.Editing {
-        if value.* != cast(string) st.Source[0..<st.Source.Count] {
+        if value.* != Str.view(*st.Source) {
             // Program changed value while focused: sync buffer to the new value.
             st.Buffer.Allocator = context.UI.Heap;
             st.Buffer.Count = 0;
             insertBytes(*st.Buffer, 0, value.*);
-            st.Source.Allocator = context.UI.Heap;
-            st.Source.Count = 0;
-            insertBytes(*st.Source, 0, value.*);
+            Str.set(*st.Source, value.*, context.UI.Heap);
             st.Caret = st.Buffer.Count;
             st.Anchor = st.Caret;
             clearSteps(*st.Undo);
@@ -87,9 +85,7 @@ textInput :: (text: string, value: *string, placeholder: string = "", el: Elemen
         st.Buffer.Allocator = context.UI.Heap;
         st.Buffer.Count = 0;
         insertBytes(*st.Buffer, 0, cast(string) buf.*[0..<buf.*.Count]);
-        st.Source.Allocator = context.UI.Heap;
-        st.Source.Count = 0;
-        insertBytes(*st.Source, 0, value.*);
+        Str.set(*st.Source, value.*, context.UI.Heap);
     }
     if st.Editing && (done || !focused) {
         next := cast(string) st.Buffer[0..<st.Buffer.Count];
@@ -119,7 +115,7 @@ freeTextInput :: (data: *void) {
     arrayFree(*st.Undo);
     arrayFree(*st.Redo);
     arrayFree(*st.Buffer);
-    arrayFree(*st.Source);
+    Str.free(*st.Source);
 }
 
 textEditor :: (buf: *[..] u8, maxLen: s64, placeholder: string, multi: bool, accepted: *bool, el: Element, loc: SourceCodeLocation) -> bool {
@@ -286,27 +282,28 @@ removeSelection :: (st: *TextInputState, buf: *[..] u8) {
 
 // Inserts typed or pasted text without control characters, up to maxLen bytes.
 typeText :: (st: *TextInputState, buf: *[..] u8, text: string, maxLen: s64, multi: bool) -> bool {
-    clean: [..] u8;
-    clean.Allocator = context.UI.Frame;
+    clean: StringBuilder;
+    builderInit(*clean, 0, context.UI.Frame);
     for i: 0..<text.Count {
         c := text[i];
         if c == 10 || c == 13 || c == 9 {
-            if multi && c != 13       arrayAdd(*clean, c);
-            else if !multi && c != 13 arrayAdd(*clean, 32);
+            if multi && c != 13       builderAppendByte(*clean, c);
+            else if !multi && c != 13 builderAppendByte(*clean, 32);
         } else if c >= 32 && c != 127 {
-            arrayAdd(*clean, c);
+            builderAppendByte(*clean, c);
         }
     }
-    count := clean.Count;
+    view := builderStringView(*clean);
+    count := view.Count;
     if maxLen > 0 {
         count = min(count, maxLen - (buf.*.Count - abs(st.Caret - st.Anchor)));
         // Cut before a whole character.
-        for count > 0 && count < clean.Count && (clean[count] & 0xC0) == 0x80  count -= 1;
+        for count > 0 && count < view.Count && (view[count] & 0xC0) == 0x80  count -= 1;
     }
     if count <= 0  return false;
     beforeEdit(st, buf, .Insert);
     removeSelection(st, buf);
-    insertBytes(buf, st.Caret, cast(string) clean[0..<count]);
+    insertBytes(buf, st.Caret, view[0..<count]);
     st.Caret += count;
     st.Anchor = st.Caret;
     return true;
