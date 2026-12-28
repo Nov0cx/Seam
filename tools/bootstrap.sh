@@ -13,7 +13,7 @@ case "$(uname -s)-$(uname -m)" in
     *) echo "no Seam release for $(uname -s)-$(uname -m)"; exit 1 ;;
 esac
 
-rm -rf "$out" "$tmp"
+rm -rf "$tmp"
 mkdir -p "$tmp"
 gh release download "$tag" -p "$asset" -D "$tmp"
 case "$asset" in
@@ -21,6 +21,7 @@ case "$asset" in
     *.zip) if command -v unzip > /dev/null; then unzip -q "$tmp/$asset" -d "$tmp"; else 7z x -bso0 "$tmp/$asset" -o"$tmp"; fi ;;
     *)     tar -xzf "$tmp/$asset" -C "$tmp" ;;
 esac
+rm -rf "$out"
 mv "$tmp/${asset%%.*}" "$out"
 rm -rf "$tmp"
 echo "$out: Seam $tag"
