@@ -1,6 +1,17 @@
 // Wayland backend for Linux, loaded via dlopen("libwayland-client.so.0") and optional
 // dlopen("libxkbcommon.so.0") for layout-aware keymaps (zlib license, see LICENSE-ZLIB).
 
+WlShmSlot :: struct {
+    Fd:     s32;
+    Data:   *u8;
+    Size:   u64;
+    Pool:   *void;
+    Buffer: *void;
+    Width:  s32;
+    Height: s32;
+    Busy:   bool;
+}
+
 WaylandState :: struct {
     Display:     *void;
     Registry:    *void;
@@ -18,13 +29,7 @@ WaylandState :: struct {
     XkbContext:  *void;
     XkbKeymap:   *void;
     XkbState:    *void;
-    ShmFd:       s32;
-    ShmData:     *u8;
-    ShmSize:     u64;
-    ShmPool:     *void;
-    ShmBuffer:   *void;
-    ShmWidth:    s32;
-    ShmHeight:   s32;
+    ShmSlots:    [2] WlShmSlot;
 }
 
 wlOpen :: (w: *Window, desc: WindowDesc) -> bool {
@@ -34,7 +39,8 @@ wlOpen :: (w: *Window, desc: WindowDesc) -> bool {
     if dpy == null  return false;
 
     w.WL.Display = dpy;
-    w.WL.ShmFd = -1;
+    w.WL.ShmSlots[0].Fd = -1;
+    w.WL.ShmSlots[1].Fd = -1;
 
     if loadXkb() {
         w.WL.XkbContext = xkb.ContextNew(0);
@@ -125,7 +131,8 @@ wlClose :: (w: *Window) {
     if w.WL.Registry != null     wl.ProxyDestroy(w.WL.Registry);
     if w.WL.Display != null      wl.DisplayDisconnect(w.WL.Display);
     w.WL = WaylandState.{};
-    w.WL.ShmFd = -1;
+    w.WL.ShmSlots[0].Fd = -1;
+    w.WL.ShmSlots[1].Fd = -1;
 }
 
 wlPoll :: (w: *Window) {
@@ -188,8 +195,28 @@ wlPresentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool
     stride := width * 4;
     byteSize := cast(u64) stride * cast(u64) height;
 
-    if w.WL.ShmBuffer == null || w.WL.ShmWidth != width || w.WL.ShmHeight != height {
-        wlReleaseShm(w);
+    // Pick a free slot so we do not overwrite a buffer still held by the compositor.
+    slotIdx: s64 = -1;
+    for i: 0..<2 {
+        if !w.WL.ShmSlots[i].Busy {
+            slotIdx = i;
+            break;
+        }
+    }
+    if slotIdx < 0 {
+        wlPoll(w);
+        for i: 0..<2 {
+            if !w.WL.ShmSlots[i].Busy {
+                slotIdx = i;
+                break;
+            }
+        }
+    }
+    if slotIdx < 0  slotIdx = 0;
+
+    slot := *w.WL.ShmSlots[slotIdx];
+    if slot.Buffer == null || slot.Width != width || slot.Height != height {
+        wlReleaseShmSlot(slot);
         fd := memfd_create("seam-wl-shm\0".Data, MFD_CLOEXEC);
         if fd < 0  return false;
         if ftruncate(fd, cast(s64) byteSize) != 0 {
@@ -225,18 +252,20 @@ wlPresentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool
             cClose(fd);
             return false;
         }
-        w.WL.ShmFd = fd;
-        w.WL.ShmData = cast(*u8) mem;
-        w.WL.ShmSize = byteSize;
-        w.WL.ShmPool = pool;
-        w.WL.ShmBuffer = buf;
-        w.WL.ShmWidth = width;
-        w.WL.ShmHeight = height;
+        wl.ProxyAddListener(buf, *bufferListener, slot);
+        slot.Fd = fd;
+        slot.Data = cast(*u8) mem;
+        slot.Size = byteSize;
+        slot.Pool = pool;
+        slot.Buffer = buf;
+        slot.Width = width;
+        slot.Height = height;
     }
 
-    copyBytes(w.WL.ShmData, cast(*u8) pixels.Data, cast(s64) byteSize);
+    copyBytes(slot.Data, cast(*u8) pixels.Data, cast(s64) byteSize);
+    slot.Busy = true;
     // wl_surface_attach (opcode 1)
-    attachArgs := [3] WlArgument.{ .{ O = w.WL.ShmBuffer }, .{ I = 0 }, .{ I = 0 } };
+    attachArgs := [3] WlArgument.{ .{ O = slot.Buffer }, .{ I = 0 }, .{ I = 0 } };
     wl.ProxyMarshalArrayFlags(w.WL.Surface, 1, null, wl.ProxyGetVersion(w.WL.Surface), 0, attachArgs.Data);
     // wl_surface_damage (opcode 2)
     dmgArgs := [4] WlArgument.{ .{ I = 0 }, .{ I = 0 }, .{ I = width }, .{ I = height } };
@@ -249,18 +278,17 @@ wlPresentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> bool
 
 #scope_file
 
+wlReleaseShmSlot :: (slot: *WlShmSlot) {
+    if slot.Buffer != null  wl.ProxyDestroy(slot.Buffer);
+    if slot.Pool != null    wl.ProxyDestroy(slot.Pool);
+    if slot.Data != null    cMunmap(slot.Data, slot.Size);
+    if slot.Fd >= 0         cClose(slot.Fd);
+    slot.* = WlShmSlot.{ Fd = -1 };
+}
+
 wlReleaseShm :: (w: *Window) {
-    if w.WL.ShmBuffer != null  wl.ProxyDestroy(w.WL.ShmBuffer);
-    if w.WL.ShmPool != null    wl.ProxyDestroy(w.WL.ShmPool);
-    if w.WL.ShmData != null    cMunmap(w.WL.ShmData, w.WL.ShmSize);
-    if w.WL.ShmFd >= 0         cClose(w.WL.ShmFd);
-    w.WL.ShmBuffer = null;
-    w.WL.ShmPool = null;
-    w.WL.ShmData = null;
-    w.WL.ShmSize = 0;
-    w.WL.ShmFd = -1;
-    w.WL.ShmWidth = 0;
-    w.WL.ShmHeight = 0;
+    wlReleaseShmSlot(*w.WL.ShmSlots[0]);
+    wlReleaseShmSlot(*w.WL.ShmSlots[1]);
 }
 
 // Linux libc helpers for Wayland shm and keymap mmap
@@ -413,6 +441,11 @@ WlPointerListener :: struct #c_layout {
     Axis:   #type (data: *void, ptr: *void, time: u32, axis: u32, value: s32) #c_call;
 }
 
+WlBufferListener :: struct #c_layout {
+    Release: #type (data: *void, buf: *void) #c_call;
+}
+
+bufferListener   := WlBufferListener.{ Release = onWlBufferRelease };
 registryListener := WlRegistryListener.{ Global = onWlGlobal, GlobalRemove = onWlGlobalRemove };
 wmBaseListener   := XdgWmBaseListener.{ Ping = onXdgPing };
 surfaceListener  := XdgSurfaceListener.{ Configure = onXdgSurfaceConfigure };
@@ -517,6 +550,12 @@ onWlSeatName :: (data: *void, seat: *void, name: *u8) #c_call {
     _ = data; _ = seat; _ = name;
 }
 
+onWlBufferRelease :: (data: *void, buf: *void) #c_call {
+    _ = buf;
+    slot := cast(*WlShmSlot) data;
+    if slot != null  slot.Busy = false;
+}
+
 onWlKeymap :: (data: *void, kbd: *void, format: u32, fd: s32, size: u32) #c_call {
     _ = kbd;
     w := cast(*Window) data;
@@ -524,8 +563,14 @@ onWlKeymap :: (data: *void, kbd: *void, format: u32, fd: s32, size: u32) #c_call
     if format == 1 && w.WL.XkbContext != null && xkb.KeymapNewFromString != null && size > 0 {
         mem := cMmap(null, cast(u64) size, PROT_READ, MAP_PRIVATE, fd, 0);
         if cast(s64) cast(u64) mem != -1 {
-            if w.WL.XkbState != null  xkb.StateUnref(w.WL.XkbState);
-            if w.WL.XkbKeymap != null xkb.KeymapUnref(w.WL.XkbKeymap);
+            if w.WL.XkbState != null {
+                xkb.StateUnref(w.WL.XkbState);
+                w.WL.XkbState = null;
+            }
+            if w.WL.XkbKeymap != null {
+                xkb.KeymapUnref(w.WL.XkbKeymap);
+                w.WL.XkbKeymap = null;
+            }
             w.WL.XkbKeymap = xkb.KeymapNewFromString(w.WL.XkbContext, cast(*u8) mem, 1, 0);
             if w.WL.XkbKeymap != null  w.WL.XkbState = xkb.StateNew(w.WL.XkbKeymap);
             cMunmap(mem, cast(u64) size);
@@ -568,16 +613,28 @@ onWlKey :: (data: *void, kbd: *void, serial: u32, time: u32, key: u32, state: u3
         logicalChar: u32 = 0;
         textCp: u32 = 0;
 
-        if w.WL.XkbState != null && xkb.StateKeyGetOneSym != null {
-            ks = cast(u64) xkb.StateKeyGetOneSym(w.WL.XkbState, key + 8);
+        if w.WL.XkbState != null {
+            keycode := key + 8;
+            if w.WL.XkbKeymap != null && xkb.StateKeyGetLayout != null && xkb.KeymapKeyGetSymsByLevel != null {
+                layout := xkb.StateKeyGetLayout(w.WL.XkbState, keycode);
+                syms: *u32;
+                if xkb.KeymapKeyGetSymsByLevel(w.WL.XkbKeymap, keycode, layout, 0, *syms) > 0 && syms != null {
+                    ks = cast(u64) syms.*;
+                }
+            }
+            if ks == 0 && xkb.StateKeyGetOneSym != null {
+                ks = cast(u64) xkb.StateKeyGetOneSym(w.WL.XkbState, keycode);
+            }
             logicalChar = keysymToUnicode(ks);
-            if state == 1 && xkb.StateKeyGetUtf32 != null {
-                textCp = xkb.StateKeyGetUtf32(w.WL.XkbState, key + 8);
+            if (state == 1 || state == 2) && xkb.StateKeyGetUtf32 != null {
+                textCp = xkb.StateKeyGetUtf32(w.WL.XkbState, keycode);
             }
         }
 
         ev: Event;
-        ev.Kind = ifx state == 1 then .KeyDown else .KeyUp;
+        if state == 2       ev.Kind = .KeyRepeat;
+        else if state == 1  ev.Kind = .KeyDown;
+        else                ev.Kind = .KeyUp;
         ev.Key = .{
             Scancode = sc,
             Key = keysymToKey(ks),
@@ -586,7 +643,7 @@ onWlKey :: (data: *void, kbd: *void, serial: u32, time: u32, key: u32, state: u3
         };
         enqueue(w, ev);
 
-        if state == 1 && textCp >= 0x20 && textCp != 0x7F && (w.WL.Mods & (.Ctrl | .Alt | .Super)) == 0 {
+        if (state == 1 || state == 2) && textCp >= 0x20 && textCp != 0x7F && (w.WL.Mods & (.Ctrl | .Alt | .Super)) == 0 {
             tev: Event;
             tev.Kind = .TextInput;
             tev.Text = .{ Codepoint = textCp };
@@ -602,10 +659,11 @@ onWlMods :: (data: *void, kbd: *void, serial: u32, depressed: u32, latched: u32,
         xkb.StateUpdateMask(w.WL.XkbState, depressed, latched, locked, 0, 0, group);
         mods: ModFlags;
         if xkb.StateModNameIsActive != null {
-            if xkb.StateModNameIsActive(w.WL.XkbState, "Control\0".Data, 1) > 0  mods |= .Ctrl;
-            if xkb.StateModNameIsActive(w.WL.XkbState, "Shift\0".Data, 1) > 0    mods |= .Shift;
-            if xkb.StateModNameIsActive(w.WL.XkbState, "Mod1\0".Data, 1) > 0     mods |= .Alt;
-            if xkb.StateModNameIsActive(w.WL.XkbState, "Mod4\0".Data, 1) > 0     mods |= .Super;
+            // XKB_STATE_MODS_EFFECTIVE = 8
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Control\0".Data, 8) > 0  mods |= .Ctrl;
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Shift\0".Data, 8) > 0    mods |= .Shift;
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Mod1\0".Data, 8) > 0     mods |= .Alt;
+            if xkb.StateModNameIsActive(w.WL.XkbState, "Mod4\0".Data, 8) > 0     mods |= .Super;
         }
         w.WL.Mods = mods;
     }
@@ -680,13 +738,13 @@ onWlPtrAxis :: (data: *void, ptr: *void, time: u32, axis: u32, value: s32) #c_ca
     ctx: Context;
     push_context ctx {
         w := cast(*Window) data;
-        delta := -(cast(f32) value / 256.0) / 10.0;
+        raw := (cast(f32) value / 256.0) / 10.0;
         ev: Event;
         ev.Kind = .MouseWheel;
         if axis == 0 {
-            ev.MouseWheel = .{ DeltaX = 0, DeltaY = delta, Mods = w.WL.Mods };
+            ev.MouseWheel = .{ DeltaX = 0, DeltaY = -raw, Mods = w.WL.Mods };
         } else {
-            ev.MouseWheel = .{ DeltaX = delta, DeltaY = 0, Mods = w.WL.Mods };
+            ev.MouseWheel = .{ DeltaX = raw, DeltaY = 0, Mods = w.WL.Mods };
         }
         enqueue(w, ev);
     }
@@ -730,10 +788,12 @@ XkbProcs :: struct {
     StateNew:             #type (keymap: *void) -> *void #c_call;
     StateUnref:           #type (state: *void) #c_call;
     StateUpdateMask:      #type (state: *void, dep: u32, lat: u32, lock: u32, depL: u32, latL: u32, lockL: u32) -> u32 #c_call;
-    StateKeyGetOneSym:    #type (state: *void, key: u32) -> u32 #c_call;
-    StateKeyGetUtf32:     #type (state: *void, key: u32) -> u32 #c_call;
-    StateModNameIsActive: #type (state: *void, name: *u8, type: u32) -> s32 #c_call;
-    KeysymGetName:        #type (ks: u32, buf: *u8, size: u64) -> s32 #c_call;
+    StateKeyGetOneSym:        #type (state: *void, key: u32) -> u32 #c_call;
+    StateKeyGetUtf32:         #type (state: *void, key: u32) -> u32 #c_call;
+    StateKeyGetLayout:        #type (state: *void, key: u32) -> u32 #c_call;
+    KeymapKeyGetSymsByLevel:  #type (keymap: *void, key: u32, layout: u32, level: u32, symsOut: **u32) -> s32 #c_call;
+    StateModNameIsActive:     #type (state: *void, name: *u8, type: u32) -> s32 #c_call;
+    KeysymGetName:            #type (ks: u32, buf: *u8, size: u64) -> s32 #c_call;
 }
 
 wl:  WaylandProcs;
@@ -796,9 +856,11 @@ loadXkb :: () -> bool {
     loadSym(*xkb.StateNew,             h, "xkb_state_new");
     loadSym(*xkb.StateUnref,           h, "xkb_state_unref");
     loadSym(*xkb.StateUpdateMask,      h, "xkb_state_update_mask");
-    loadSym(*xkb.StateKeyGetOneSym,    h, "xkb_state_key_get_one_sym");
-    loadSym(*xkb.StateKeyGetUtf32,     h, "xkb_state_key_get_utf32");
-    loadSym(*xkb.StateModNameIsActive, h, "xkb_state_mod_name_is_active");
-    loadSym(*xkb.KeysymGetName,        h, "xkb_keysym_get_name");
+    loadSym(*xkb.StateKeyGetOneSym,       h, "xkb_state_key_get_one_sym");
+    loadSym(*xkb.StateKeyGetUtf32,        h, "xkb_state_key_get_utf32");
+    loadSym(*xkb.StateKeyGetLayout,       h, "xkb_state_key_get_layout");
+    loadSym(*xkb.KeymapKeyGetSymsByLevel, h, "xkb_keymap_key_get_syms_by_level");
+    loadSym(*xkb.StateModNameIsActive,    h, "xkb_state_mod_name_is_active");
+    loadSym(*xkb.KeysymGetName,           h, "xkb_keysym_get_name");
     return xkb.ContextNew != null;
 }

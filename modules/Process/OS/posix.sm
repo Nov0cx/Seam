@@ -13,27 +13,41 @@ run :: (args: [] string, allocator := context.Allocator) -> Result {
         mark := tempMark();
         defer if allocator.Proc != TEMP.Proc  tempRewind(mark);
         argv = makeArgv(args);
-        if cPipe(*out[0]) != 0 || cPipe(*failed[0]) != 0 {
+        if !makePipe(*out) {
             result.Output = failureText(args[0], allocator);
             return result;
         }
-        cFcntl(failed[1], F_SETFD, FD_CLOEXEC);
+        if !makePipe(*failed) {
+            cClose(out[0]);
+            cClose(out[1]);
+            result.Output = failureText(args[0], allocator);
+            return result;
+        }
         pid := cFork();
         if pid < 0 {
+            cClose(out[0]);
+            cClose(out[1]);
+            cClose(failed[0]);
+            cClose(failed[1]);
             result.Output = failureText(args[0], allocator);
             return result;
         }
         if pid == 0 {
             devNull := cOpen(argv[argv.Count - 1], O_RDONLY);
-            if devNull >= 0  cDup2(devNull, 0);
-            cDup2(out[1], 1);
-            cDup2(out[1], 2);
-            cClose(out[0]);
-            cClose(out[1]);
-            cClose(failed[0]);
+            if devNull >= 0 {
+                if devNull != 0 {
+                    dup2Retry(devNull, 0);
+                    cClose(devNull);
+                }
+            }
+            dup2Retry(out[1], 1);
+            dup2Retry(out[1], 2);
+            if out[0] > 2     cClose(out[0]);
+            if out[1] > 2     cClose(out[1]);
+            if failed[0] > 2  cClose(failed[0]);
             cExecvp(argv[0], argv.Data);
             byte: u8 = 1;
-            cWrite(failed[1], *byte, 1);
+            writeRetry(failed[1], *byte, 1);
             cExit(127);
         }
         child = pid;
@@ -45,16 +59,16 @@ run :: (args: [] string, allocator := context.Allocator) -> Result {
     bytes.Allocator = allocator;
     chunk: [4096] u8;
     for true {
-        n := cRead(out[0], *chunk[0], 4096);
+        n := readRetry(out[0], *chunk[0], 4096);
         if n <= 0  break;
         for i: 0..<n  arrayAdd(*bytes, chunk[i]);
     }
     cClose(out[0]);
     probe: u8;
-    execFailed := cRead(failed[0], *probe, 1) > 0;
+    execFailed := readRetry(failed[0], *probe, 1) > 0;
     cClose(failed[0]);
     status: s32;
-    cWaitpid(child, *status, 0);
+    waitpidRetry(child, *status, 0);
     if execFailed {
         arrayFree(*bytes);
         result.Output = failureText(args[0], allocator);
@@ -73,23 +87,26 @@ runInherited :: (args: [] string) -> s32, bool {
     mark := tempMark();
     defer tempRewind(mark);
     argv = makeArgv(args);
-    if cPipe(*failed[0]) != 0  return 0, false;
-    cFcntl(failed[1], F_SETFD, FD_CLOEXEC);
+    if !makePipe(*failed)  return 0, false;
     pid := cFork();
-    if pid < 0  return 0, false;
+    if pid < 0 {
+        cClose(failed[0]);
+        cClose(failed[1]);
+        return 0, false;
+    }
     if pid == 0 {
         cClose(failed[0]);
         cExecvp(argv[0], argv.Data);
         byte: u8 = 1;
-        cWrite(failed[1], *byte, 1);
+        writeRetry(failed[1], *byte, 1);
         cExit(127);
     }
     cClose(failed[1]);
     probe: u8;
-    execFailed := cRead(failed[0], *probe, 1) > 0;
+    execFailed := readRetry(failed[0], *probe, 1) > 0;
     cClose(failed[0]);
     status: s32;
-    cWaitpid(pid, *status, 0);
+    waitpidRetry(pid, *status, 0);
     if execFailed  return 0, false;
     return decodeStatus(status), true;
 }
@@ -114,7 +131,7 @@ currentId :: () -> s64 {
 } else {
     // Linux: the arguments are in /proc/self/cmdline, each with a 0 byte after it.
     arguments :: (allocator := context.Allocator) -> [] string {
-        fd := cOpen(tempCString("/proc/self/cmdline"), O_RDONLY);
+        fd := cOpen(tempCString("/proc/self/cmdline"), O_RDONLY | O_CLOEXEC);
         if fd < 0  return .[];
         defer cClose(fd);
 
@@ -122,7 +139,7 @@ currentId :: () -> s64 {
         raw.Allocator = allocator;
         chunk: [1024] u8;
         for true {
-            n := cRead(fd, *chunk[0], 1024);
+            n := readRetry(fd, *chunk[0], 1024);
             if n <= 0  break;
             for i: 0..<n  arrayAdd(*raw, chunk[i]);
         }
@@ -144,17 +161,26 @@ currentId :: () -> s64 {
 LIBC :: #system_library "libc";
 
 O_RDONLY   :: cast(s32) 0;
-F_SETFD    :: cast(s32) 2;
-FD_CLOEXEC :: cast(s32) 1;
+O_CLOEXEC  :: cast(s32) (#if OS == .MacOS then 0x1000000 else 0x80000);
+EINTR      :: cast(s32) 4;
 
-cPipe    :: (fds: *s32) -> s32 #foreign LIBC "pipe";
+#if OS == .MacOS {
+    F_SETFD    :: cast(s32) 2;
+    FD_CLOEXEC :: cast(s32) 1;
+    errnoLocation :: () -> *s32 #foreign LIBC "__error";
+    cPipe    :: (fds: *s32) -> s32 #foreign LIBC "pipe";
+    cFcntl   :: (fd: s32, command: s32, args: ..) -> s32 #foreign LIBC "fcntl" #c_variadic;
+} else {
+    errnoLocation :: () -> *s32 #foreign LIBC "__errno_location";
+    cPipe2 :: (fds: *s32, flags: s32) -> s32 #foreign LIBC "pipe2";
+}
+
 cFork    :: () -> s32 #foreign LIBC "fork";
 cDup2    :: (from: s32, to: s32) -> s32 #foreign LIBC "dup2";
 cClose   :: (fd: s32) -> s32 #foreign LIBC "close";
 cRead    :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "read";
 cWrite   :: (fd: s32, buf: *u8, count: u64) -> s64 #foreign LIBC "write";
 cOpen    :: (path: *u8, flags: s32, args: ..) -> s32 #foreign LIBC "open" #c_variadic;
-cFcntl   :: (fd: s32, command: s32, args: ..) -> s32 #foreign LIBC "fcntl" #c_variadic;
 cExecvp  :: (file: *u8, argv: **u8) -> s32 #foreign LIBC "execvp";
 cWaitpid :: (pid: s32, status: *s32, options: s32) -> s32 #foreign LIBC "waitpid";
 cExit    :: (code: s32) #foreign LIBC "_exit";
@@ -162,6 +188,49 @@ cGetpid  :: () -> s32 #foreign LIBC "getpid";
 #if OS == .MacOS {
     cNSGetArgc :: () -> *s32 #foreign LIBC "_NSGetArgc";
     cNSGetArgv :: () -> ***u8 #foreign LIBC "_NSGetArgv";
+}
+
+makePipe :: (fds: *[2] s32) -> bool {
+    #if OS == .MacOS {
+        if cPipe(fds.*.Data) != 0  return false;
+        cFcntl(fds.*[0], F_SETFD, FD_CLOEXEC);
+        cFcntl(fds.*[1], F_SETFD, FD_CLOEXEC);
+        return true;
+    } else {
+        return cPipe2(fds.*.Data, O_CLOEXEC) == 0;
+    }
+}
+
+readRetry :: (fd: s32, buf: *u8, count: u64) -> s64 {
+    for true {
+        n := cRead(fd, buf, count);
+        if n >= 0 || errnoLocation().* != EINTR  return n;
+    }
+    return -1;
+}
+
+writeRetry :: (fd: s32, buf: *u8, count: u64) -> s64 {
+    for true {
+        n := cWrite(fd, buf, count);
+        if n >= 0 || errnoLocation().* != EINTR  return n;
+    }
+    return -1;
+}
+
+dup2Retry :: (from: s32, to: s32) -> s32 {
+    for true {
+        r := cDup2(from, to);
+        if r >= 0 || errnoLocation().* != EINTR  return r;
+    }
+    return -1;
+}
+
+waitpidRetry :: (pid: s32, status: *s32, options: s32) -> s32 {
+    for true {
+        r := cWaitpid(pid, status, options);
+        if r >= 0 || errnoLocation().* != EINTR  return r;
+    }
+    return -1;
 }
 
 failureText :: (program: string, allocator: Allocator) -> string {

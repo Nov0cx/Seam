@@ -56,7 +56,8 @@ tcpConnect :: (to: Address, allocator := context.Allocator) -> *Socket, NetError
     link.Buffers[1].Allocator = HEAP;
     if listener.Pending.Allocator.Proc == null  listener.Pending.Allocator = HEAP;
     arrayAdd(*listener.Pending, link);
-    s := newSocket(.Stream, loopback(nextPort()), allocator);
+    port, _ := nextPort(.Stream);
+    s := newSocket(.Stream, loopback(port), allocator);
     s.Link = link;
     return s, .None;
 }
@@ -209,9 +210,17 @@ Datagram :: struct {
 bound: [..] *Socket;  // the listeners and datagram sockets
 lastPort: u16 = 49151;
 
-nextPort :: () -> u16 {
-    lastPort += 1;
-    return lastPort;
+EPHEMERAL_MIN : u16 : 49152;
+EPHEMERAL_MAX : u16 : 65535;
+EPHEMERAL_COUNT :: 16384;
+
+nextPort :: (kind: SocketKind) -> u16, bool {
+    for 0..<EPHEMERAL_COUNT {
+        if lastPort < EPHEMERAL_MIN || lastPort == EPHEMERAL_MAX  lastPort = EPHEMERAL_MIN;
+        else                                                      lastPort += 1;
+        if kind == .Stream || findBound(kind, lastPort) == null  return lastPort, true;
+    }
+    return 0, false;
 }
 
 loopback :: (port: u16) -> Address {
@@ -239,8 +248,13 @@ findBound :: (kind: SocketKind, port: u16) -> *Socket {
 
 bind :: (kind: SocketKind, at: Address, allocator: Allocator) -> *Socket, NetError {
     local := at;
-    if local.Port == 0  local.Port = nextPort();
-    else if findBound(kind, local.Port) != null  return null, .AddressInUse;
+    if local.Port == 0 {
+        port, ok := nextPort(kind);
+        if !ok  return null, .AddressInUse;
+        local.Port = port;
+    } else if findBound(kind, local.Port) != null {
+        return null, .AddressInUse;
+    }
     s := newSocket(kind, local, allocator);
     if bound.Allocator.Proc == null  bound.Allocator = HEAP;
     arrayAdd(*bound, s);

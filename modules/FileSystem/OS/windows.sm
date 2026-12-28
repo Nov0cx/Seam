@@ -18,7 +18,7 @@ open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File,
 
     // The rewind comes before the File is allocated: allocator can be TEMP.
     mark := tempMark();
-    wide := Core.utf8ToWideTemp(path);
+    wide := toWinPathTemp(path);
     attributes := GetFileAttributesW(wide);
     isDir := attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     handle: *void;
@@ -72,7 +72,7 @@ size :: (f: *File) -> s64 {
 exists :: (path: string) -> bool, isDirectory: bool {
     mark := tempMark();
     defer tempRewind(mark);
-    attributes := GetFileAttributesW(Core.utf8ToWideTemp(path));
+    attributes := GetFileAttributesW(toWinPathTemp(path));
     if attributes == INVALID_FILE_ATTRIBUTES  return false, false;
     return true, attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
 }
@@ -80,7 +80,7 @@ exists :: (path: string) -> bool, isDirectory: bool {
 remove :: (path: string) -> FsError {
     mark := tempMark();
     defer tempRewind(mark);
-    wide := Core.utf8ToWideTemp(path);
+    wide := toWinPathTemp(path);
     attributes := GetFileAttributesW(wide);
     if attributes == INVALID_FILE_ATTRIBUTES  return lastError();
     ok := ifx attributes & FILE_ATTRIBUTE_DIRECTORY != 0 then RemoveDirectoryW(wide) else DeleteFileW(wide);
@@ -91,21 +91,24 @@ remove :: (path: string) -> FsError {
 makeDirectory :: (path: string) -> FsError {
     mark := tempMark();
     defer tempRewind(mark);
-    if CreateDirectoryW(Core.utf8ToWideTemp(path), null) == 0  return lastError();
+    if CreateDirectoryW(toWinPathTemp(path), null) == 0  return lastError();
     return .None;
 }
 
 listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError {
     entries: [..] DirEntry;
     entries.Allocator = allocator;
+    if path.Count == 0  return entries, .NotFound;
     // The rewind comes before the entries are allocated: allocator can be TEMP.
     mark := tempMark();
-    pattern := newArray(path.Count + 2, u8, TEMP);
+    hasSep := path[path.Count - 1] == #char "/" || path[path.Count - 1] == #char "\\";
+    extra := ifx hasSep then 1 else 2;
+    pattern := newArray(path.Count + extra, u8, TEMP);
     for i: 0..<path.Count  pattern[i] = path[i];
-    pattern[path.Count] = #char "/";
-    pattern[path.Count + 1] = #char "*";
+    if !hasSep  pattern[path.Count] = #char "/";
+    pattern[path.Count + extra - 1] = #char "*";
     data: Win32FindData;
-    handle := FindFirstFileW(Core.utf8ToWideTemp(cast(string) pattern), *data);
+    handle := FindFirstFileW(toWinPathTemp(cast(string) pattern), *data);
     tempRewind(mark);
     if cast(s64) cast(u64) handle == -1 {
         e := lastError();
@@ -132,7 +135,7 @@ listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, 
 
 setModificationTime :: (path: string, time: s64) -> FsError {
     mark := tempMark();
-    handle := CreateFileW(Core.utf8ToWideTemp(path), FILE_WRITE_ATTRIBUTES, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
+    handle := CreateFileW(toWinPathTemp(path), FILE_WRITE_ATTRIBUTES, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
     tempRewind(mark);
     if cast(s64) cast(u64) handle == -1  return lastError();
     defer CloseHandle(handle);
@@ -186,6 +189,30 @@ Win32FindData :: struct #c_layout {
     AlternateFileName: [14] u16;
 }
 
+// Converts path to UTF-16 in TEMP, adding the \\?\ prefix for paths near or above MAX_PATH.
+toWinPathTemp :: (path: string) -> *u16 {
+    wide := Core.utf8ToWideTemp(path);
+    wideLen: s64 = 0;
+    for wide[wideLen] != 0  wideLen += 1;
+    if wideLen < 240  return wide;
+    if wideLen >= 4 && wide[0] == 92 && wide[1] == 92 && wide[2] == 63 && wide[3] == 92  return wide;
+
+    fullLen := GetFullPathNameW(wide, 0, null, null);
+    if fullLen == 0  return wide;
+    buf := newArray(cast(s64) fullLen + 8, u16, TEMP);
+    got := GetFullPathNameW(wide, fullLen, buf.Data + 8, null);
+    if got == 0 || got >= fullLen  return wide;
+    if got >= 4 && buf[8] == 92 && buf[9] == 92 && buf[10] == 63 && buf[11] == 92  return buf.Data + 8;
+    if got >= 2 && buf[8] == 92 && buf[9] == 92 {
+        // UNC path \\server\share -> \\?\UNC\server\share
+        buf[2] = 92; buf[3] = 92; buf[4] = 63; buf[5] = 92;
+        buf[6] = 85; buf[7] = 78; buf[8] = 67; buf[9] = 92;
+        return buf.Data + 2;
+    }
+    buf[4] = 92; buf[5] = 92; buf[6] = 63; buf[7] = 92;
+    return buf.Data + 4;
+}
+
 // A FILETIME (100-nanosecond intervals since 1601-01-01 UTC) in nanoseconds since 1970-01-01 UTC.
 fromFileTime :: (t: [2] u32) -> s64 {
     ticks := cast(s64) ((cast(u64) t[1] << 32) | cast(u64) t[0]);
@@ -208,6 +235,7 @@ lastError :: () -> FsError #cold {
 }
 
 GetLastError :: () -> u32 #foreign KERNEL32;
+GetFullPathNameW :: (path: *u16, length: u32, buffer: *u16, filePart: **u16) -> u32 #foreign KERNEL32;
 GetFileAttributesW :: (path: *u16) -> u32 #foreign KERNEL32;
 CreateFileW :: (path: *u16, access: u32, share: u32, security: *void, disposition: u32, flags: u32, template: *void) -> *void #foreign KERNEL32;
 CloseHandle :: (handle: *void) -> s32 #foreign KERNEL32;

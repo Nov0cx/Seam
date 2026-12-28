@@ -94,12 +94,17 @@ arguments :: (allocator := context.Allocator) -> [] string {
 KERNEL32 :: #system_library "kernel32";
 SHELL32  :: #system_library "shell32";
 
-CP_UTF8                :: cast(u32) 65001;
-GENERIC_READ           :: cast(u32) 0x8000_0000;
-FILE_SHARE_ALL         :: cast(u32) 7;
-OPEN_EXISTING          :: cast(u32) 3;
-HANDLE_FLAG_INHERIT    :: cast(u32) 1;
-STARTF_USESTDHANDLES   :: cast(u32) 0x100;
+CP_UTF8                           :: cast(u32) 65001;
+GENERIC_READ                      :: cast(u32) 0x8000_0000;
+FILE_SHARE_ALL                    :: cast(u32) 7;
+OPEN_EXISTING                     :: cast(u32) 3;
+HANDLE_FLAG_INHERIT               :: cast(u32) 1;
+STARTF_USESTDHANDLES              :: cast(u32) 0x100;
+EXTENDED_STARTUPINFO_PRESENT      :: cast(u32) 0x0008_0000;
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST :: cast(u64) 0x0002_0002;
+STD_INPUT_HANDLE                  :: cast(u32) 0xFFFF_FFF6;
+STD_OUTPUT_HANDLE                 :: cast(u32) 0xFFFF_FFF5;
+STD_ERROR_HANDLE                  :: cast(u32) 0xFFFF_FFF4;
 
 SecurityAttributes :: struct {
     Length:             u32;
@@ -128,6 +133,11 @@ StartupInfo :: struct {
     StdError:      *void;
 }
 
+StartupInfoEx :: struct #c_layout {
+    Startup:       StartupInfo;
+    AttributeList: *void;
+}
+
 ProcessInformation :: struct {
     Process:   *void;
     Thread:    *void;
@@ -138,6 +148,11 @@ ProcessInformation :: struct {
 CreateProcessW :: (application: *u16, commandLine: *u16, processSecurity: *void, threadSecurity: *void, inheritHandles: s32, flags: u32, environment: *void, directory: *u16, startup: *StartupInfo, info: *ProcessInformation) -> s32 #foreign KERNEL32;
 CreatePipe :: (readPipe: **void, writePipe: **void, security: *SecurityAttributes, size: u32) -> s32 #foreign KERNEL32;
 SetHandleInformation :: (handle: *void, mask: u32, flags: u32) -> s32 #foreign KERNEL32;
+GetHandleInformation :: (handle: *void, flags: *u32) -> s32 #foreign KERNEL32;
+GetStdHandle :: (stdHandle: u32) -> *void #foreign KERNEL32;
+InitializeProcThreadAttributeList :: (list: *void, count: u32, flags: u32, size: *u64) -> s32 #foreign KERNEL32;
+UpdateProcThreadAttribute :: (list: *void, flags: u32, attribute: u64, value: *void, size: u64, prev: *void, returnSize: *u64) -> s32 #foreign KERNEL32;
+DeleteProcThreadAttributeList :: (list: *void) #foreign KERNEL32;
 CreateFileW :: (path: *u16, access: u32, share: u32, security: *void, disposition: u32, flags: u32, template: *void) -> *void #foreign KERNEL32;
 CloseHandle :: (handle: *void) -> s32 #foreign KERNEL32;
 ReadFile :: (handle: *void, buffer: *u8, count: u32, done: *u32, overlapped: *void) -> s32 #foreign KERNEL32;
@@ -153,13 +168,58 @@ failureText :: (program: string, allocator: Allocator) -> string {
     return aprint(allocator, "cannot run '%'", program);
 }
 
+// True when program ends with .bat or .cmd (ASCII case-insensitive, ignoring trailing spaces/dots).
+isBatchFile :: (program: string) -> bool {
+    end := program.Count;
+    for end > 0 && (program[end - 1] == 32 || program[end - 1] == 46)  end -= 1;
+    if end < 4 || program[end - 4] != 46  return false;
+    c1 := program[end - 3] | 32;
+    c2 := program[end - 2] | 32;
+    c3 := program[end - 1] | 32;
+    return (c1 == #char "b" && c2 == #char "a" && c3 == #char "t") ||
+           (c1 == #char "c" && c2 == #char "m" && c3 == #char "d");
+}
+
+isCmdMeta :: (c: u8) -> bool {
+    return c == 32 || c == 9 || c == #char "&" || c == #char "|" ||
+           c == #char "<" || c == #char ">" || c == #char "(" || c == #char ")" ||
+           c == #char "^" || c == #char "!" || c == #char ";" || c == #char "," ||
+           c == #char "=";
+}
+
+hasUnsafeBatchChar :: (arg: string) -> bool {
+    for i: 0..<arg.Count {
+        c := arg[i];
+        if c == 0 || c == 10 || c == 13 || c == 34 || c == 37  return true;
+    }
+    return false;
+}
+
+// Replaces '/' with '\' in TEMP so CreateProcessW recognizes relative paths with separators.
+normalizeProgramTemp :: (program: string) -> string {
+    hasSlash := false;
+    for i: 0..<program.Count {
+        if program[i] == #char "/" {
+            hasSlash = true;
+            break;
+        }
+    }
+    if !hasSlash  return program;
+    out := newArray(program.Count, u8, TEMP);
+    for i: 0..<program.Count {
+        out[i] = ifx program[i] == #char "/" then #char "\\" else program[i];
+    }
+    return cast(string) out;
+}
+
 // One argument as the C runtime of Windows reads it: in quotes when it has a space, a tab or a
-// quote, with a backslash before each quote and before the closing quote.
-appendQuoted :: (b: *StringBuilder, arg: string) {
+// quote (or a cmd.exe metacharacter when forBatch is true), with a backslash before each quote
+// and before the closing quote.
+appendQuoted :: (b: *StringBuilder, arg: string, forBatch := false) {
     plain := arg.Count > 0;
     for i: 0..<arg.Count {
         c := arg[i];
-        if c == 32 || c == 9 || c == 34  plain = false;
+        if c == 32 || c == 9 || c == 34 || (forBatch && isCmdMeta(c))  plain = false;
     }
     if plain {
         builderAppend(b, arg);
@@ -192,22 +252,83 @@ appendQuoted :: (b: *StringBuilder, arg: string) {
     builderAppendByte(b, 34);
 }
 
+addInheritableHandle :: (handles: *[3] *void, count: *s64, h: *void) {
+    if h == null || cast(s64) cast(u64) h == -1  return;
+    flags: u32;
+    if GetHandleInformation(h, *flags) == 0 || (flags & HANDLE_FLAG_INHERIT) == 0  return;
+    for i: 0..<count.* {
+        if handles.*[i] == h  return;
+    }
+    handles.*[count.*] = h;
+    count.* += 1;
+}
+
 // Starts the program. With redirect, the three handles are its standard streams. The caller owns
 // the temp memory.
 start :: (args: [] string, input: *void, output: *void, error: *void, redirect: bool, info: *ProcessInformation) -> bool {
+    program := normalizeProgramTemp(args[0]);
+    batch := isBatchFile(program);
+    if batch {
+        if hasUnsafeBatchChar(program)  return false;
+        for i: 1..<args.Count {
+            if hasUnsafeBatchChar(args[i])  return false;
+        }
+    }
+
     b: StringBuilder;
     builderInit(*b, 256, TEMP);
-    for a, i: args {
-        if i > 0  builderAppendByte(*b, 32);
-        appendQuoted(*b, a);
+    appendQuoted(*b, program, batch);
+    for i: 1..<args.Count {
+        builderAppendByte(*b, 32);
+        appendQuoted(*b, args[i], batch);
     }
-    startup: StartupInfo;
-    startup.Size = cast(u32) sizeOf(StartupInfo);
+
+    startup: StartupInfoEx;
     if redirect {
-        startup.Flags     = STARTF_USESTDHANDLES;
-        startup.StdInput  = input;
-        startup.StdOutput = output;
-        startup.StdError  = error;
+        startup.Startup.Flags     = STARTF_USESTDHANDLES;
+        startup.Startup.StdInput  = input;
+        startup.Startup.StdOutput = output;
+        startup.Startup.StdError  = error;
     }
-    return CreateProcessW(null, utf8ToWideTemp(builderStringView(*b)), null, null, 1, 0, null, null, *startup, info) != 0;
+
+    handles: [3] *void;
+    handleCount: s64 = 0;
+    if redirect {
+        addInheritableHandle(*handles, *handleCount, input);
+        addInheritableHandle(*handles, *handleCount, output);
+        addInheritableHandle(*handles, *handleCount, error);
+    } else {
+        addInheritableHandle(*handles, *handleCount, GetStdHandle(STD_INPUT_HANDLE));
+        addInheritableHandle(*handles, *handleCount, GetStdHandle(STD_OUTPUT_HANDLE));
+        addInheritableHandle(*handles, *handleCount, GetStdHandle(STD_ERROR_HANDLE));
+    }
+
+    creationFlags: u32 = 0;
+    inheritHandles: s32 = 0;
+    hasAttrList := false;
+    if handleCount > 0 {
+        attrSize: u64 = 0;
+        InitializeProcThreadAttributeList(null, 1, 0, *attrSize);
+        if attrSize > 0 {
+            attrBuf := newArray(cast(s64) attrSize, u8, TEMP);
+            if InitializeProcThreadAttributeList(attrBuf.Data, 1, 0, *attrSize) != 0 {
+                if UpdateProcThreadAttribute(attrBuf.Data, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.Data, cast(u64) (handleCount * 8), null, null) != 0 {
+                    startup.Startup.Size = cast(u32) sizeOf(StartupInfoEx);
+                    startup.AttributeList = attrBuf.Data;
+                    creationFlags = EXTENDED_STARTUPINFO_PRESENT;
+                    inheritHandles = 1;
+                    hasAttrList = true;
+                } else {
+                    DeleteProcThreadAttributeList(attrBuf.Data);
+                }
+            }
+        }
+    }
+    if !hasAttrList {
+        startup.Startup.Size = cast(u32) sizeOf(StartupInfo);
+        if redirect  return false;
+    }
+    defer if hasAttrList  DeleteProcThreadAttributeList(startup.AttributeList);
+
+    return CreateProcessW(null, utf8ToWideTemp(builderStringView(*b)), null, null, inheritHandles, creationFlags, null, null, *startup.Startup, info) != 0;
 }

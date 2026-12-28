@@ -6,26 +6,24 @@ SUPPORTS_WIN32   :: true;
 SUPPORTS_X11     :: false;
 SUPPORTS_WAYLAND :: false;
 
-QUEUE_CAP :: 256;
-
 Window :: struct {
-    HInstance:      *void;
-    HWnd:           *void;
-    HDC:            *void;
-    Width:          s32;
-    Height:         s32;
-    Dpi:            f32;
-    Open:           bool;
-    HasMousePos:    bool;
-    LastMouseX:     s32;
-    LastMouseY:     s32;
-    HighSurrogate:  u16;
-    CurrentCursor:  Cursor;
-    HCursor:        *void;
-    Queue:          [QUEUE_CAP] Event;
-    QueueHead:      u32;
-    QueueTail:      u32;
-    Allocator:      Allocator;
+    HInstance:        *void;
+    HWnd:             *void;
+    HDC:              *void;
+    Width:            s32;
+    Height:           s32;
+    Dpi:              f32;
+    Open:             bool;
+    HasMousePos:      bool;
+    LastMouseX:       s32;
+    LastMouseY:       s32;
+    MouseButtonsDown: u8;
+    HighSurrogate:    u16;
+    CurrentCursor:    Cursor;
+    HCursor:          *void;
+    Queue:            [..] Event;
+    QueueHead:        s64;
+    Allocator:        Allocator;
 }
 
 open :: (desc: WindowDesc, allocator := context.Allocator) -> *Window, WindowError {
@@ -69,6 +67,7 @@ open :: (desc: WindowDesc, allocator := context.Allocator) -> *Window, WindowErr
     w.Open = true;
     w.CurrentCursor = .Default;
     w.HCursor = LoadCursorW(null, cast(*u16) IDC_ARROW);
+    w.Queue.Allocator = allocator;
     w.Allocator = allocator;
 
     mark := tempMark();
@@ -121,6 +120,7 @@ close :: (w: *Window) {
         w.HWnd = null;
         w.HDC = null;
     }
+    arrayFree(*w.Queue);
     free(w, sizeOf(Window), w.Allocator);
 }
 
@@ -128,7 +128,7 @@ pollEvent :: (w: *Window) -> Event, bool {
     empty: Event;
     if w == null  return empty, false;
 
-    if w.QueueHead == w.QueueTail  pumpMessages(w);
+    if w.QueueHead >= w.Queue.Count  pumpMessages(w);
     return popEvent(w);
 }
 
@@ -136,7 +136,7 @@ waitEvent :: (w: *Window) -> Event, bool {
     empty: Event;
     if w == null  return empty, false;
 
-    for w.QueueHead == w.QueueTail {
+    for w.QueueHead >= w.Queue.Count {
         if !w.Open  return empty, false;
         msg: WinMsg;
         res := GetMessageW(*msg, w.HWnd, 0, 0);
@@ -374,6 +374,7 @@ WM_MOUSEWHEEL   : u32 : 0x020A;
 WM_XBUTTONDOWN  : u32 : 0x020B;
 WM_XBUTTONUP    : u32 : 0x020C;
 WM_MOUSEHWHEEL  : u32 : 0x020E;
+WM_CAPTURECHANGED : u32 : 0x0215;
 
 HTCLIENT : s64 : 1;
 
@@ -525,17 +526,23 @@ registerWindowClass :: (hInstance: *void) -> bool {
 }
 
 enqueue :: (w: *Window, ev: Event) {
-    nextTail := (w.QueueTail + 1) & (QUEUE_CAP - 1);
-    if nextTail == w.QueueHead  return; // drop when full
-    w.Queue[w.QueueTail] = ev;
-    w.QueueTail = nextTail;
+    arrayAdd(*w.Queue, ev);
 }
 
 popEvent :: (w: *Window) -> Event, bool {
     empty: Event;
-    if w.QueueHead == w.QueueTail  return empty, false;
+    if w.QueueHead >= w.Queue.Count  return empty, false;
     ev := w.Queue[w.QueueHead];
-    w.QueueHead = (w.QueueHead + 1) & (QUEUE_CAP - 1);
+    w.QueueHead += 1;
+    if w.QueueHead == w.Queue.Count {
+        w.QueueHead = 0;
+        w.Queue.Count = 0;
+    } else if w.QueueHead >= 64 && w.QueueHead * 2 >= w.Queue.Count {
+        rem := w.Queue.Count - w.QueueHead;
+        for i: 0..<rem  w.Queue[i] = w.Queue[w.QueueHead + i];
+        w.Queue.Count = rem;
+        w.QueueHead = 0;
+    }
     return ev, true;
 }
 
@@ -633,16 +640,27 @@ handleWndProc :: (hwnd: *void, msg: u32, wParam: u64, lParam: s64) -> s64 {
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
 
-        case WM_KEYDOWN, WM_SYSKEYDOWN;
+        case WM_KEYDOWN;
             isRepeat := (lParam & (1 << 30)) != 0;
             ev := makeKeyEvent(ifx isRepeat then .KeyRepeat else .KeyDown, wParam, lParam);
             enqueue(w, ev);
             return 0;
 
-        case WM_KEYUP, WM_SYSKEYUP;
+        case WM_SYSKEYDOWN;
+            isRepeat := (lParam & (1 << 30)) != 0;
+            ev := makeKeyEvent(ifx isRepeat then .KeyRepeat else .KeyDown, wParam, lParam);
+            enqueue(w, ev);
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        case WM_KEYUP;
             ev := makeKeyEvent(.KeyUp, wParam, lParam);
             enqueue(w, ev);
             return 0;
+
+        case WM_SYSKEYUP;
+            ev := makeKeyEvent(.KeyUp, wParam, lParam);
+            enqueue(w, ev);
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         case WM_CHAR;
             code := cast(u32) (wParam & 0xFFFF);
@@ -718,12 +736,24 @@ handleWndProc :: (hwnd: *void, msg: u32, wParam: u64, lParam: s64) -> s64 {
             enqueue(w, ev);
             return 0;
 
+        case WM_CAPTURECHANGED;
+            w.MouseButtonsDown = 0;
+            return 0;
+
         case;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 pushMouseButton :: (w: *Window, kind: EventKind, button: MouseButton, lParam: s64) {
+    bit := cast(u8) (1 << cast(u8) button);
+    if kind == .MouseDown {
+        if w.MouseButtonsDown == 0  SetCapture(w.HWnd);
+        w.MouseButtonsDown |= bit;
+    } else if kind == .MouseUp {
+        w.MouseButtonsDown &= ~bit;
+        if w.MouseButtonsDown == 0  ReleaseCapture();
+    }
     ev: Event;
     ev.Kind = kind;
     ev.MouseButton = .{
@@ -931,6 +961,8 @@ GetDC             :: (hwnd: *void) -> *void #foreign USER32;
 ReleaseDC         :: (hwnd: *void, hdc: *void) -> s32 #foreign USER32;
 LoadCursorW       :: (inst: *void, name: *u16) -> *void #foreign USER32;
 win32SetCursor    :: (cursor: *void) -> *void #foreign USER32 "SetCursor";
+SetCapture        :: (hwnd: *void) -> *void #foreign USER32;
+ReleaseCapture    :: () -> s32 #foreign USER32;
 GetKeyState       :: (vk: s32) -> s16 #foreign USER32;
 MapVirtualKeyW    :: (code: u32, mapType: u32) -> u32 #foreign USER32;
 GetKeyNameTextW   :: (lParam: s32, buf: *u16, size: s32) -> s32 #foreign USER32;

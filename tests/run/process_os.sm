@@ -4,8 +4,12 @@
 
 #import "Core";
 Strings :: #import "Strings";
+#import "Thread";
 
 P :: #import "Process"(impl = "OS");
+#if OS == .Windows {
+    F :: #import "FileSystem"(impl = "OS");
+}
 
 command: [3] string;
 
@@ -52,6 +56,55 @@ main :: () {
     print("inherited missing %\n", started);
 
     print("id %\n", P.currentId() > 0);
+
+    // Concurrent runs do not inherit each other's pipe handles.
+    worker :: (data: *void) {
+        ok := cast(*bool) data;
+        #if OS == .Windows {
+            a := [3] string.[ "cmd", "/c", "echo parallel" ];
+        } else {
+            a := [3] string.[ "sh", "-c", "echo parallel" ];
+        }
+        res := P.run(a[0..<3]);
+        ok.* = res.Started && res.ExitCode == 0 && Strings.trimSpace(res.Output) == "parallel";
+        free(res.Output.Data, res.Output.Count);
+    }
+    ok1, ok2: bool;
+    t1, t2: Thread;
+    threadStart(*t1, worker, *ok1);
+    threadStart(*t2, worker, *ok2);
+    threadJoin(*t1);
+    threadJoin(*t2);
+    print("parallel % %\n", ok1, ok2);
+
+    #if OS == .Windows {
+        // Forward-slash relative path to .bat and safe argument handling (no command injection).
+        F.makeDirectory("build");
+        batPath :: "build/proc_test.bat";
+        F.writeEntireFile(batPath, xx "@echo off\r\necho ARG=%1\r\n");
+        defer F.remove(batPath);
+
+        batSafe := [2] string.[ batPath, "safe&echo_bad" ];
+        r = P.run(batSafe[0..<2], TEMP);
+        print("bat safe % % '%'\n", r.Started, r.ExitCode, Strings.trimSpace(r.Output));
+
+        batQuote := [2] string.[ batPath, "a\"&echo_bad" ];
+        r = P.run(batQuote[0..<2], TEMP);
+        print("bat quote %\n", r.Started);
+
+        batNewline := [2] string.[ batPath, "a\necho_bad" ];
+        r = P.run(batNewline[0..<2], TEMP);
+        print("bat newline %\n", r.Started);
+
+        batPercent := [2] string.[ batPath, "%OS%" ];
+        r = P.run(batPercent[0..<2], TEMP);
+        print("bat percent %\n", r.Started);
+    } else {
+        print("bat safe true 0 'ARG=\"safe&echo_bad\"'\n");
+        print("bat quote false\n");
+        print("bat newline false\n");
+        print("bat percent false\n");
+    }
 }
 
 /* expected
@@ -64,4 +117,9 @@ empty false
 inherited 5 true
 inherited missing false
 id true
+parallel true true
+bat safe true 0 'ARG="safe&echo_bad"'
+bat quote false
+bat newline false
+bat percent false
 */

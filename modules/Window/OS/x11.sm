@@ -55,8 +55,9 @@ x11Open :: (w: *Window, desc: WindowDesc) -> bool {
         if (desc.Flags & .Borderless) != 0 {
             motifAtom := x11.InternAtom(dpy, "_MOTIF_WM_HINTS\0".Data, 0);
             if motifAtom != 0 {
+                // XChangeProperty format 32 expects unsigned long (64-bit) elements on 64-bit platforms.
                 // flags = MWM_HINTS_DECORATIONS (2), decorations = 0.
-                hints := [5] u32.[ 2, 0, 0, 0, 0 ];
+                hints := [5] u64.[ 2, 0, 0, 0, 0 ];
                 x11.ChangeProperty(dpy, handle, motifAtom, motifAtom, 32, 0, cast(*u8) hints.Data, 5);
             }
         }
@@ -70,13 +71,16 @@ x11Open :: (w: *Window, desc: WindowDesc) -> bool {
             }
         }
         if (desc.Flags & .Resizable) == 0 {
+            // WM_NORMAL_HINTS wire format: 18 32-bit elements passed as unsigned long (u64) on 64-bit.
+            // [0]=flags, [1..4]=x,y,w,h, [5]=min_w, [6]=min_h, [7]=max_w, [8]=max_h.
             sizeHints: [18] u64;
             sizeHints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
             wVal := cast(u64) cast(u32) desc.Width;
             hVal := cast(u64) cast(u32) desc.Height;
-            // XSizeHints on 64-bit: flags(0), x/y(1), w/h(2), min_w/min_h(3), max_w/max_h(4)
-            sizeHints[3] = wVal | (hVal << 32);
-            sizeHints[4] = wVal | (hVal << 32);
+            sizeHints[5] = wVal;
+            sizeHints[6] = hVal;
+            sizeHints[7] = wVal;
+            sizeHints[8] = hVal;
             x11.ChangeProperty(dpy, handle, 40, 41, 32, 0, cast(*u8) sizeHints.Data, 18); // XA_WM_NORMAL_HINTS=40, XA_WM_SIZE_HINTS=41
         }
     }
@@ -105,7 +109,7 @@ x11Close :: (w: *Window) {
 
 x11Poll :: (w: *Window) {
     if w.X11.Display == null  return;
-    for w.QueueHead == w.QueueTail && x11.Pending(w.X11.Display) > 0 {
+    for w.QueueHead >= w.Queue.Count && x11.Pending(w.X11.Display) > 0 {
         xev: XEventBuf;
         x11.NextEvent(w.X11.Display, *xev);
         translateXEvent(w, *xev);
@@ -241,7 +245,7 @@ XC_XTERM             : u32 : 152;
 
 XEventBuf :: struct #c_layout {
     Type: s32;
-    Pad:  [188] u8;
+    Pad:  [23] s64;
 }
 
 XKeyEvent :: struct #c_layout {

@@ -12,8 +12,6 @@ SUPPORTS_WIN32   :: false;
 SUPPORTS_X11     :: true;
 SUPPORTS_WAYLAND :: true;
 
-QUEUE_CAP :: 256;
-
 LinuxBackend :: enum u8 {
     None;
     Wayland;
@@ -30,9 +28,8 @@ Window :: struct {
     LastMouseX:    s32;
     LastMouseY:    s32;
     CurrentCursor: Cursor;
-    Queue:         [QUEUE_CAP] Event;
-    QueueHead:     u32;
-    QueueTail:     u32;
+    Queue:         [..] Event;
+    QueueHead:     s64;
     X11:           X11State;
     WL:            WaylandState;
     Allocator:     Allocator;
@@ -47,6 +44,7 @@ open :: (desc: WindowDesc, allocator := context.Allocator) -> *Window, WindowErr
     w.Dpi = 1.0;
     w.Open = true;
     w.CurrentCursor = .Default;
+    w.Queue.Allocator = allocator;
     w.Allocator = allocator;
 
     // Prefer Wayland when WAYLAND_DISPLAY is set and libwayland-client connects.
@@ -71,13 +69,14 @@ close :: (w: *Window) {
     w.Open = false;
     if w.Backend == .Wayland  wlClose(w);
     else if w.Backend == .X11 x11Close(w);
+    arrayFree(*w.Queue);
     free(w, sizeOf(Window), w.Allocator);
 }
 
 pollEvent :: (w: *Window) -> Event, bool {
     empty: Event;
     if w == null  return empty, false;
-    if w.QueueHead == w.QueueTail {
+    if w.QueueHead >= w.Queue.Count {
         if w.Backend == .Wayland  wlPoll(w);
         else if w.Backend == .X11 x11Poll(w);
     }
@@ -87,7 +86,7 @@ pollEvent :: (w: *Window) -> Event, bool {
 waitEvent :: (w: *Window) -> Event, bool {
     empty: Event;
     if w == null  return empty, false;
-    for w.QueueHead == w.QueueTail {
+    for w.QueueHead >= w.Queue.Count {
         if !w.Open  return empty, false;
         ok := false;
         if w.Backend == .Wayland  ok = wlWait(w);
@@ -190,18 +189,24 @@ loadSym :: (dst: *$T, handle: *void, name: string) #force_inline {
 }
 
 enqueue :: (w: *Window, ev: Event) {
-    nextTail := (w.QueueTail + 1) & (QUEUE_CAP - 1);
-    if nextTail == w.QueueHead  return;
-    w.Queue[w.QueueTail] = ev;
-    w.QueueTail = nextTail;
+    arrayAdd(*w.Queue, ev);
 }
 
 #scope_file
 
 popEvent :: (w: *Window) -> Event, bool {
     empty: Event;
-    if w.QueueHead == w.QueueTail  return empty, false;
+    if w.QueueHead >= w.Queue.Count  return empty, false;
     ev := w.Queue[w.QueueHead];
-    w.QueueHead = (w.QueueHead + 1) & (QUEUE_CAP - 1);
+    w.QueueHead += 1;
+    if w.QueueHead == w.Queue.Count {
+        w.QueueHead = 0;
+        w.Queue.Count = 0;
+    } else if w.QueueHead >= 64 && w.QueueHead * 2 >= w.Queue.Count {
+        rem := w.Queue.Count - w.QueueHead;
+        for i: 0..<rem  w.Queue[i] = w.Queue[w.QueueHead + i];
+        w.Queue.Count = rem;
+        w.QueueHead = 0;
+    }
     return ev, true;
 }
