@@ -200,6 +200,10 @@ markNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     c := m.C;
     t, ok := HM.get(c.NodeTypes, original);
     if ok  HM.set(c.NodeTypes, clone, t);
+    if original.Kind != .Directive && HM.count(c.InsertExits) > 0 {
+        exits, hasExits := HM.get(c.InsertExits, original);
+        if hasExits  keepReplacement(c, original, clone, exits);
+    }
     if !isCallSiteNode(original)  return;
     site, hasSite := HM.get(c.CallSites, original);
     if m.Template.IsTree {
@@ -209,6 +213,13 @@ markNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
         site = .{ Mark = m.Mark, Home = m.Template.Home, Code = m.TemplateHandle };
     }
     HM.set(c.CallSites, clone, site);
+}
+
+// clone, a copy of the statement original of a replacement, keeps its targets and its file.
+keepReplacement :: (c: *Checker, original: *Ast.Node, clone: *Ast.Node, exits: ExitTargets) {
+    HM.set(c.InsertExits, clone, exits);
+    file, ok := outGet(c.Out.NodeFiles, c.Base.NodeFiles, original);
+    if ok  HM.set(c.Out.NodeFiles, clone, file);
 }
 
 // The type of a node of TypedCode, or null.
@@ -264,6 +275,8 @@ checkCode :: (c: *Checker, d: *Ast.Directive) -> Operand {
     if c.ProcInfo != null {
         isForBody, _ := HM.get(c.ForBodyQuotes, d);
         cvPtr.Exits    = .{ Return = c.ReturnExpansion, Loop = currentLoop(c), KeepLoop = isForBody, InProc = c.ReturnExpansion == null };
+        // An or_break in the body of a 'for' is for that 'for'.
+        if !isForBody  cvPtr.Exits.Break = c.BreakReplacement;
         cvPtr.HasExits = true;
         cvPtr.Proc     = c.ProcInfo;
     }
@@ -406,7 +419,7 @@ materialize :: (c: *Checker, h: CodeHandle, mark: s64 = 0) -> [] *Ast.Node, bool
         nodes[0] = Ast.cloneNode(t.Node, c.OutAlloc, *hook);
     }
     for n: nodes {
-        if n != null  HM.set(c.Out.NodeFiles, n, t.File);
+        if n != null && !HM.contains(c.InsertExits, n)  HM.set(c.Out.NodeFiles, n, t.File);
     }
     return nodes, t.IsBlock;
 }
@@ -691,7 +704,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
             checkError(c, d.Span, "'#insert(...)' is only allowed in a procedure body");
             return empty, false;
         }
-        replacements = HM.create(string, *Ast.Node, d.Args.Count, TEMP);
+        replacements = HM.create(string, *Ast.Node, d.Args.Count, c.ScratchAlloc);
         for arg: d.Args {
             id: *Ast.Ident;
             val: *Ast.Node;
@@ -723,6 +736,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
     nodes: [] *Ast.Node;
     exits    := currentExits(c);
     hasExits := false;
+    inherited: [] InsertReplacements;
 
     if x.Mode == .Const && Types.isCode(x.Type) {
         h := cast(CodeHandle) Types.s128ToS64(x.Value.IntVal);
@@ -732,6 +746,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
         if idx > 0 && idx <= c.Out.Codes.Count {
             q := c.Out.Codes[idx - 1];
             t := ifx cast(s64) q.Template != 0 then c.Out.Codes[cast(s64) q.Template - 1] else q;
+            inherited, _ = HM.get(c.BlockReplacements, t.Node);
             if t.HasExits {
                 exits    = t.Exits;
                 hasExits = true;
@@ -739,6 +754,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
                 // A backtick in it is for the place of the #insert.
                 if t.Proc != c.ProcInfo {
                     exits.Loop   = null;
+                    exits.Break  = null;
                     exits.InProc = false;
                 }
                 HM.set(c.Out.InsertOrigins, d, exits.Return);
@@ -768,7 +784,8 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
     if c.Diags.ErrorCount != errors  return empty, false;
 
     if replacements != null {
-        rewriteInsertStmts(c, nodes, replacements, 0);
+        r := InsertReplacements.{ Codes = replacements, File = c.File, Exits = currentExits(c) };
+        rewriteInsertStmts(c, nodes, *r, 0);
         code, hasBreak := HM.get(replacements, "break");
         if hasBreak {
             hasExits    = true;
@@ -776,6 +793,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
             exits.Break.* = .{ Code = code, File = c.File, Exits = currentExits(c) };
         }
     }
+    for * r: inherited  rewriteInsertStmts(c, nodes, r, r.InnerLoop);
     if hasExits  HM.set(c.InsertExits, *d.Base, exits);
     HM.set(c.Out.Inserts, d, nodes);
     return nodes, true;
@@ -812,6 +830,14 @@ checkInsertNesting :: (c: *Checker) -> bool {
     return false;
 }
 
+// The replacements of '#insert(name = code)'. They are code of the macro with the #insert.
+InsertReplacements :: struct {
+    Codes:     *HM.Map(string, *Ast.Node);
+    File:      *Source.SourceFile;
+    Exits:     ExitTargets; // of the #insert
+    InnerLoop: s64;         // the loops and defers of the inserted code around the block, in BlockReplacements
+}
+
 // A copy of the replacement rep of an #insert with the targets exits. It is code of the macro, also in
 // the inserted code of a caller.
 cloneInsertReplacement :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile, exits: ExitTargets) -> *Ast.Node {
@@ -846,64 +872,125 @@ cloneReplacementStmt :: (c: *Checker, rep: *Ast.Node, file: *Source.SourceFile) 
     return cast(*Ast.Node) st;
 }
 
-rewriteInsertStmts :: (c: *Checker, stmts: [] *Ast.Node, replacements: *HM.Map(string, *Ast.Node), innerLoop: s64) {
+rewriteInsertStmts :: (c: *Checker, stmts: [] *Ast.Node, r: *InsertReplacements, innerLoop: s64) {
     for stmt, i: stmts {
-        stmts[i] = rewriteInsertStmt(c, stmt, replacements, innerLoop);
+        stmts[i] = rewriteInsertStmt(c, stmt, r, innerLoop);
     }
 }
 
-rewriteInsertStmt :: (c: *Checker, n: *Ast.Node, replacements: *HM.Map(string, *Ast.Node), innerLoop: s64) -> *Ast.Node {
+rewriteInsertStmt :: (c: *Checker, n: *Ast.Node, r: *InsertReplacements, innerLoop: s64) -> *Ast.Node {
     if n == null  return null;
+    // The code of a replacement has no other replacements.
+    if HM.contains(c.InsertExits, n)  return n;
     if n.Kind == .Branch {
         v := cast(*Ast.Branch) n;
         if innerLoop == 0 {
             name := ifx v.BranchKind == .Break then "break" else "continue";
-            rep, ok := HM.get(replacements, name);
-            if ok  return cloneInsertReplacement(c, rep, c.File, currentExits(c));
+            rep, ok := HM.get(r.Codes, name);
+            if ok  return cloneInsertReplacement(c, rep, r.File, r.Exits);
         }
     } else if n.Kind == .ExprStmt {
         v := cast(*Ast.ExprStmt) n;
         if v.Expr != null && v.Expr.Kind == .Ident {
             id := cast(*Ast.Ident) v.Expr;
-            rep, ok := HM.get(replacements, id.Name);
-            if ok  return cloneInsertReplacement(c, rep, c.File, currentExits(c));
+            rep, ok := HM.get(r.Codes, id.Name);
+            if ok  return cloneInsertReplacement(c, rep, r.File, r.Exits);
         }
+        noteMacroBlocks(c, v.Expr, r, innerLoop);
+    } else if n.Kind == .Decl {
+        for x: (cast(*Ast.Decl) n).Values  noteMacroBlocks(c, x, r, innerLoop);
+    } else if n.Kind == .Assign {
+        v := cast(*Ast.Assign) n;
+        for x: v.Lhs  noteMacroBlocks(c, x, r, innerLoop);
+        for x: v.Rhs  noteMacroBlocks(c, x, r, innerLoop);
+    } else if n.Kind == .Return {
+        for x: (cast(*Ast.Return) n).Results  noteMacroBlocks(c, x, r, innerLoop);
     } else if n.Kind == .Block {
         v := cast(*Ast.Block) n;
-        rewriteInsertStmts(c, v.Stmts, replacements, innerLoop);
+        rewriteInsertStmts(c, v.Stmts, r, innerLoop);
     } else if n.Kind == .If {
         v := cast(*Ast.If) n;
         if v.Cond != null && v.Cond.Kind == .Switch {
             sw := cast(*Ast.Switch) v.Cond;
+            noteMacroBlocks(c, sw.Subject, r, innerLoop);
             for cc: sw.Cases {
-                rewriteInsertStmts(c, cc.Body, replacements, innerLoop);
+                rewriteInsertStmts(c, cc.Body, r, innerLoop);
             }
         } else {
-            v.Body     = rewriteInsertStmt(c, v.Body, replacements, innerLoop);
-            v.ElseStmt = rewriteInsertStmt(c, v.ElseStmt, replacements, innerLoop);
+            noteMacroBlocks(c, v.Cond, r, innerLoop);
+            v.Body     = rewriteInsertStmt(c, v.Body, r, innerLoop);
+            v.ElseStmt = rewriteInsertStmt(c, v.ElseStmt, r, innerLoop);
         }
     } else if n.Kind == .For {
         v := cast(*Ast.For) n;
-        v.Body = rewriteInsertStmt(c, v.Body, replacements, innerLoop + 1);
+        noteMacroBlocks(c, v.Iter, r, innerLoop);
+        v.Body = rewriteInsertStmt(c, v.Body, r, innerLoop + 1);
     } else if n.Kind == .Defer {
         v := cast(*Ast.Defer) n;
-        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, innerLoop + 1);
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, r, innerLoop + 1);
     } else if n.Kind == .PushContext {
         v := cast(*Ast.PushContext) n;
-        if v.Body != null  rewriteInsertStmts(c, v.Body.Stmts, replacements, innerLoop);
+        noteMacroBlocks(c, v.Expr, r, innerLoop);
+        if v.Body != null  rewriteInsertStmts(c, v.Body.Stmts, r, innerLoop);
     } else if n.Kind == .Directive {
         v := cast(*Ast.Directive) n;
         if v.Operand != null && (v.Name == "no_bounds_check" || v.Name == "no_warnings") {
-            v.Operand = rewriteInsertStmt(c, v.Operand, replacements, innerLoop);
+            v.Operand = rewriteInsertStmt(c, v.Operand, r, innerLoop);
         }
     } else if n.Kind == .BacktickStmt {
         v := cast(*Ast.BacktickStmt) n;
-        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, innerLoop);
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, r, innerLoop);
     } else if n.Kind == .Using {
         v := cast(*Ast.Using) n;
-        v.Stmt = rewriteInsertStmt(c, v.Stmt, replacements, innerLoop);
+        v.Stmt = rewriteInsertStmt(c, v.Stmt, r, innerLoop);
     }
     return n;
+}
+
+MacroBlockSearch :: struct {
+    C:            *Checker;
+    Replacements: InsertReplacements;
+}
+
+// Records r for the blocks that the expression n of inserted code gives to macros. insertCode applies
+// it after the replacements of the macro that inserts the block, so these come first.
+noteMacroBlocks :: (c: *Checker, n: *Ast.Node, r: *InsertReplacements, innerLoop: s64) {
+    if n == null || n.Kind == .Ident || n.Kind == .BasicLit  return;
+    search := MacroBlockSearch.{ C = c, Replacements = r.* };
+    search.Replacements.InnerLoop = innerLoop;
+    hook := Ast.CloneHook.{ Replace = noteMacroBlock, Data = cast(*void) *search };
+    _ = Ast.cloneNode(n, TEMP, *hook);
+}
+
+// The clone only visits the expression. It stops at blocks and procedures.
+noteMacroBlock :: (data: *void, n: *Ast.Node, inList: bool) -> [] *Ast.Node, bool {
+    _ = inList;
+    empty: [] *Ast.Node;
+    s := cast(*MacroBlockSearch) data;
+    block: *Ast.Block;
+    if n.Kind == .Call {
+        block = (cast(*Ast.Call) n).Trailing;
+    } else if n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        if d.Name == "code"  block = d.Block;
+    }
+    if block != null {
+        c     := s.C;
+        prev, _ := HM.get(c.BlockReplacements, *block.Base);
+        list  := newArray(prev.Count + 1, InsertReplacements, c.ScratchAlloc);
+        for r, i: prev  list[i] = r;
+        list[prev.Count] = s.Replacements;
+        HM.set(c.BlockReplacements, *block.Base, list);
+        return empty, false;
+    }
+    if n.Kind != .ProcLit && !isBlockStmt(n)  return empty, false;
+    out := newArray(1, *Ast.Node, TEMP);
+    out[0] = n;
+    return out, true;
+}
+
+isBlockStmt :: (n: *Ast.Node) -> bool {
+    return n.Kind >= .Block && n.Kind <= .BacktickStmt && n.Kind != .CaseClause;
 }
 
 // Parses the string of an #insert as a file of its own.
