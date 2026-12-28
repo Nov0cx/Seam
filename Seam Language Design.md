@@ -342,7 +342,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 | `ifx c then a else b` | `a` if `c` is true, else `b` |
 | `ifx a else b` | `a` if `a` is not zero, null or empty, else `b` |
 | `#type,distinct T` | A new type with the layout of `T`. No implicit conversion to or from `T` |
-| `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro. `break = code` also replaces the exit of `or_break`: on a failure of the operand `code` runs, and when `code` does not leave the body, the value of the operand is used |
+| `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro. `break = code` also replaces the exit of `or_break`: on a failure of the operand `code` runs, and when `code` does not leave the body, the value of the operand is used. The replacement also goes into the blocks that `body` gives to other macros; there, the replacements of these macros come first |
 | `f :: (...) #force_inline { }` | Every direct call to `f` is inlined, also in debug builds. `f` keeps procedure semantics: arguments are evaluated once and its names stay inside it, unlike an `#expand` macro. A recursive call or a call through a procedure pointer stays a normal call |
 | `#force_inline f(x)` | Inlines this one call, with the same rules. The procedure needs no directive |
 | `return #tail f(x);` | A guaranteed tail call: `f` uses the stack frame of the caller (see "Tail calls") |
@@ -359,7 +359,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 - the caller or `f` is `#cold`: LLVM does not make a correct `musttail` call with `coldcc`, which restores the argument registers after the arguments are set. A `#cold` procedure as a value has the default convention, so a call through a procedure value is allowed;
 - a `defer` of the caller is pending, or the call is inside `push_context`;
 - the results of `f` do not have the result types of the caller;
-- an argument points into the frame of the caller without a `*` in the code: a by-reference argument (a value larger than 16 bytes) that is not a global variable, a value through a pointer, or a by-reference parameter of the caller that the caller does not assign and of which it does not take the address; the default value of a by-reference parameter; a value converted to `Any`; a fixed array converted to a slice; a slice literal; a slice or `.Data` of a fixed array that is not a global variable or a value through a pointer; variadic arguments that are not a spread slice. The same rules are for the elements of a spread array, for the default value of a parameter, and for the parts of an `ifx` or a compound literal.
+- an argument points into the frame of the caller without a `*` in the code: a by-reference argument (a value larger than 16 bytes) that is not a global variable, a value through a pointer or relative pointer, a by-reference parameter of the caller that the caller does not assign and of which it does not take the address, or an `ifx` between two such values; the default value of a by-reference parameter; a value converted to `Any`; a fixed array converted to a slice; a slice literal; a slice or `.Data` of a fixed array that is not a global variable or a value through a pointer; variadic arguments that are not a spread slice. The same rules are for the elements of a spread array, for the default value of a parameter, and for the parts of an `ifx` or a compound literal.
 
 A pointer to a local variable of the caller is not valid in `f`, as in C.
 
@@ -1559,7 +1559,7 @@ case .InterfaceInstance;
 | --- | --- |
 | `seam build -trace-run` | For each `#run`: its location, why it ran (constant, `#assert`, global initializer, `#insert`, `#modify`, build metaprogram), its inputs and its untracked `#foreign` calls |
 | `seam build -profile-run` | Time and peak memory of each compile-time block |
-| `seam expand <file>` | Prints a human-readable diagnostic view of the program after `#insert`, macros, generated interfaces and `#forward` (not guaranteed to be re-parseable Seam). An `or_break` that a `break = code` of an `#insert` replaces has the code in a comment |
+| `seam expand <file>` | Prints a human-readable diagnostic view of the program after `#insert`, macros, generated interfaces and `#forward` (not guaranteed to be re-parseable Seam). An `or_break` that a `break = code` of an `#insert` replaces has the code in a comment. A macro call that is a value, or whose expansion has a `return`, a backtick statement or a `#caller_scope` parameter, stays a call with the expansion in a comment |
 | `seam explain-call <file> <name>` | For each call of `name`: the candidates, the inferred polymorph parameters, the result and message of each `#modify`, why a candidate was rejected and why the winner was selected |
 
 ```
@@ -1732,7 +1732,7 @@ A declaration in the output always has the layout and the value of C. `CBindings
    #implements Audio, "fmod";
    play :: (sound: *Sound, volume: f32) #foreign FMOD "fmod_shim_play";
    ```
-2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. A relative `header` path starts at the build directory (see "Build metaprogram"). Each generated entry point has `#c_call`, creates a default `Context` on entry, and calls the underlying Seam procedure. Parameters of type `Allocator` whose default is `context.Allocator` are omitted from the C entry point and receive the default context allocator, so resource interfaces work with `#export_instance` and `#plugin`. Opaque types become incomplete C types. Polymorphic and `#compile_time` procedures are skipped. Required constants are exported as read-only globals `<prefix><NAME>`. The header declares them with `SEAM_IMPORT`, which is `__declspec(dllimport)` on Windows; a program that links the static library defines `SEAM_STATIC`. C types, opaque pointers, `string` and `[] T` (as `{ Data, Count }` structs) are supported; multi-return procedures, `Any`, and non-`#c_call` procedure parameters are compile errors.
+2. **Exporting an instance.** `#export_instance Gfx, prefix = "gfx_", header = "out/gfx.h";` generates C entry points and a header. A relative `header` path starts at the build directory (see "Build metaprogram"). Each generated entry point has `#c_call`, creates a default `Context` on entry, and calls the underlying Seam procedure. Parameters of type `Allocator` whose default is `context.Allocator` are omitted from the C entry point and receive the default context allocator, so resource interfaces work with `#export_instance` and `#plugin`. Opaque types become incomplete C types. The header declares each struct before the first definition, so that types can point to each other. A parameter or result that is an array by value is a compile error, because C has none. Polymorphic and `#compile_time` procedures are skipped. Required constants are exported as read-only globals `<prefix><NAME>`. The header declares them with `SEAM_IMPORT`, which is `__declspec(dllimport)` on Windows; a program that links the static library defines `SEAM_STATIC`. C types, opaque pointers, `string` and `[] T` (as `{ Data, Count }` structs) are supported; multi-return procedures, `Any`, and non-`#c_call` procedure parameters are compile errors.
 3. **Plugin impls.** `#import "Gfx"(impl = #plugin "gfx_*.dll", prefix = "gfx_")` binds an interface to a C shared library loaded at runtime that exports the symbols from (2). Opaque types are pointer-only, so the program does not need the sizes of a plugin. A plugin auto-loads the first library matching the pattern on first use, and also provides `loadPlugin(path: string) -> bool` and `unloadPlugin()` on the instance. Required constants are read at runtime from the exported globals (not compile-time constants). `#optional` procedures resolve to nullable function pointers; `#exists(Gfx.opt)` is a runtime `bool` on a plugin instance. `#add_context` is disallowed in `#plugin` impls (both in impls exported by `#export_instance` and impls marked `#implements Iface, "Name" #plugin;`).
 
 ## Design review: points to tighten
@@ -1767,6 +1767,7 @@ Removed together with dynamic interfaces (2026-12-16).
 | --- | --- |
 | Constant | `NAME :: inner.NAME;` |
 | Opaque type | An alias of `inner`'s type |
+| Shared type that depends on the instance | The type of `inner`, when each interface parameter and member that the type names is the same in both instances: a parameter with the same value, or a member that `#forward` generates. Else the wrapper has its own type |
 | Required or default proc | `name :: inner.name;` |
 | Optional proc | `name :: inner.name;` only if `inner` has it, so the wrapper's optional procs mirror `inner`'s |
 
@@ -1852,7 +1853,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Impl access | Sealed; no access to impl-only fields or procs |
 | Multiple instances | Allowed, like loading a Jai module more than once |
 | Partial types | None. An interface has shared and opaque types. A resource is opaque: the create proc returns `*T` and takes `allocator := context.Allocator`; the impl keeps the allocator in the object; public data is read through interface procs |
-| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; wrapper declarations always win; `seam expand` shows the result |
+| `#forward` (review D) | Declaration-level forwarding only: generates constants, type aliases, required/default procs, and optional procs present in `inner`; a shared type that depends on the instance is the type of `inner` when all that it names is the same there; wrapper declarations always win; `seam expand` shows the result |
 | Signature repetition (review E) | Allow both full checked signatures and shorthand `name :: #signature { ... }` in impls; `seam fmt --expand-signatures` converts between them |
 | Impl initialization | No `#init` / `#deinit` hooks; impls initialize explicitly through interface procs |
 | Generics | Jai polymorphs and `#modify` |
@@ -1913,7 +1914,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#bits N` layout | Same as the C compiler of the target (MSVC on Windows, System V on Linux); only in `#c_layout` structs, only on integer fields |
 | Interpreter `#foreign` calls | `libffi`; symbols from dynamic libraries only (declared library, system library, C runtime); a Seam procedure value given to C in `#run` is an error |
 | `#run` state | A new interpreter for each `#run`; globals start at their initializers; no order between independent `#run`s |
-| `#run` results | Scalars and strings become constants; other values become read-only global data; pointed-to memory is copied by type and relocated; stack pointers, foreign memory, `*void`, `Any` and `[..] T` are errors |
+| `#run` results | Scalars and strings become constants; other values become read-only global data; pointed-to memory is copied by type and relocated; memory that relative pointers reach stays in one global with them, so that the distance is constant; a relative pointer to a global of the program, or from a global of `a, b := f();` to other memory, is an error; stack pointers, foreign memory, `*void`, `Any` and `[..] T` are errors |
 | Global initializers | A global whose initializer is not constant runs it as an implicit `#run` |
 | `#compile_time` uses | Only in `#run` code and in other `#compile_time` procs; never sent to the backend |
 | `#assert` | `#assert cond[, "message"];` with a `bool` condition, evaluated as an implicit `#run`; file scope and procedure bodies |

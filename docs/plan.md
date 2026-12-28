@@ -377,11 +377,11 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 - [x] Relative pointers keep their target when a value moves; an offset out of range traps in debug builds and `#run`
 - [x] `errdefer` in a macro body: the checker looks at the last result of the macro
 - [x] `seam expand` prints the replacement of `or_break`
-- [ ] Replacements of `#insert` reach the blocks that the body gives to other macros
-- [ ] `#run` results with relative pointers that are not null
+- [x] Replacements of `#insert` reach the blocks that the body gives to other macros
+- [x] `#run` results with relative pointers that are not null
 - [x] A float to integer cast out of range at runtime: traps in debug builds and `#run`, saturates in release builds (`llvm.fptosi.sat` / `llvm.fptoui.sat`)
-- [ ] `#tail` accepts all valid by-reference arguments: an element of a dynamic array (`list[0]`; now `(*list[0]).*` is necessary), a field through a relative pointer, an `ifx` between two valid places
-- [ ] An error in the initializer of a global `a, b := f();` is reported one time, not for each name
+- [x] `#tail` accepts all valid by-reference arguments: an element of a dynamic array (`list[0]`), a field through a relative pointer, an `ifx` between two valid places
+- [x] An error in the initializer of a global `a, b := f();` is reported one time, not for each name
 
 ### Open after the analysis fixes
 

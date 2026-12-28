@@ -460,7 +460,7 @@ withAllocator :: (a: Allocator, body: Code) #expand {
 - **Backtick escape:** `` `name `` resolves or declares `name` in the caller's scope. `` `defer `` registers a defer in the caller's scope. `` `return `` returns from the caller's procedure. `` `defer `` runs only when the macro reached it. A backtick statement outside a macro body is an error, also in a `Code` block that is written in a procedure.
 - **`#caller_scope`:** a parameter `c: #caller_scope` binds implicitly to the caller's lexical scope, exposes caller bindings via `c.name`, and can be forwarded explicitly to nested `#expand` macros.
 - **Trailing blocks:** when the last parameter of an `#expand` macro is `body: Code` or `body: TypedCode`, callers may pass a block directly after the call (`withAllocator(TEMP) { ... }` or `withTempMark { ... }`). A `(` or `[` on a line after the `}` starts the next statement.
-- **Statement substitution:** `#insert(name = code) body;` replaces occurrences of `name;` inside `body` with `code`. `#insert(break = break) body;` redirects `break` to the macro's loop. A replacement of `break` also applies to `or_break`.
+- **Statement substitution:** `#insert(name = code) body;` replaces occurrences of `name;` inside `body` with `code`. `#insert(break = break) body;` redirects `break` to the macro's loop. A replacement of `break` also applies to `or_break`. Replacements also go into the blocks that `body` gives to other macros.
 
 ## 14. Interfaces and Implementations
 
@@ -498,7 +498,7 @@ An implementation file starts with `#implements Interface, "ImplName";` (or `#im
 
 ### Advanced Interface Features (Phase 6)
 
-- **`#forward inner;`:** declaration-level wrapper forwarding for undeclared constants, opaque type aliases, required/default procs, and present optional procs.
+- **`#forward inner;`:** declaration-level wrapper forwarding for undeclared constants, opaque type aliases, required/default procs, and present optional procs. A shared type that depends on the instance is the type of `inner` when all parameters and members that it names are the same there.
 - **`#export_instance`:** generates `#c_call` C ABI entry points (creating a default `Context` on entry and omitting default `context.Allocator` parameters), exported required constants, and an optional C header.
 - **`#plugin`:** `#import "Iface"(impl = #plugin "pattern", prefix = "...")` binds an interface to a runtime shared library with auto-loading, `loadPlugin`, `unloadPlugin`, and runtime `#exists` for optional procs.
 
