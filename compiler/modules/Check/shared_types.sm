@@ -396,7 +396,8 @@ collectListNames :: (list: [] *Ast.Node, out: *NameList) {
 }
 
 // A shared type of an interface instance that is one per interface takes the type of the first
-// instance. True when e is resolved here or the task yields; false when resolveDeclEntity checks it.
+// instance. A shared type of a wrapper with '#forward' that is the same in the inner instance takes the
+// type of the inner instance. True when e is resolved here or the task yields; false when resolveDeclEntity checks it.
 resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
     if e.Module == null || e.Module.Iface == null  return false;
     s := e.Module.Iface;
@@ -418,7 +419,7 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
 
     sd, independent := HM.get(s.Independent, e.Name);
     if !independent || e.File != s.EntryFile || d.Span.Lo != sd.Span.Lo || d.Span.Hi != sd.Span.Hi {
-        return false;
+        return resolveForwardedType(c, e, val);
     }
     if sd.Unknown.Count > 0 {
         if s.UnknownDep == null {
@@ -431,7 +432,7 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
             if !ok  return true;
             HM.set(s.UnknownDep, e.Name, dep);
         }
-        if dep  return false;
+        if dep  return resolveForwardedType(c, e, val);
     }
 
     if s.SharedTypes == null {
@@ -453,18 +454,106 @@ resolveSharedType :: (c: *Checker, e: *Entity, d: *Ast.Decl) -> bool {
         }
     }
     if first == e  return false;
+    takeSharedType(c, e, first);
+    return true;
+}
+
+// e takes the type of first. The task can yield.
+takeSharedType :: (c: *Checker, e: *Entity, first: *Entity) {
     if first.State != .Resolved {
         if !c.FinalPass {
             yieldEntity(c, first);
         } else {
             e.Type = Types.tInvalid;
         }
-        return true;
+        return;
     }
     e.Kind       = first.Kind;
     e.Type       = first.Type;
     e.PolyStruct = first.PolyStruct;
+}
+
+// The shared type e with the value val depends on the instance. In a wrapper with '#forward' it is the
+// type of the inner instance when all names in it are the same there. True when e is resolved here or
+// the task yields.
+resolveForwardedType :: (c: *Checker, e: *Entity, val: *Ast.Node) -> bool {
+    impl := e.Module.ImplMod;
+    if impl == null || (impl.ForwardTarget == null && impl.OpenForwards == 0)  return false;
+    if impl.ForwardTarget == null {
+        if c.FinalPass  return false;
+        yieldModuleMember(c, impl, "");
+        return true;
+    }
+    inner := impl.ForwardTarget;
+    other, found := HM.get(inner.ExportScope.Entities, e.Name);
+    if !found || other.File != e.File || other.Span.Lo != e.Span.Lo || other.InStaticIf  return false;
+    visited := HM.create(string, bool, 8, TEMP);
+    HM.set(visited, e.Name, true);
+    same, ok := sameInInner(c, e, other, val, visited);
+    if !ok    return true;
+    if !same  return false;
+    takeSharedType(c, e, other);
     return true;
+}
+
+// True when each name in the value val of the wrapper member e means the same in the inner instance with
+// the member other. ok is false when the task yields.
+sameInInner :: (c: *Checker, e: *Entity, other: *Entity, val: *Ast.Node, visited: *HM.Map(string, bool)) -> bool, bool {
+    names := newNameList();
+    collectNames(val, *names);
+    if names.Inserts.Count > 0  return false, true;
+    inst := e.Module;
+    for n: names.Names {
+        if n == IMPL_PARAM  return false, true;
+        if HM.contains(visited, n)  continue;
+        HM.set(visited, n, true);
+        a := lookup(c, e.Scope, n).Entity;
+        b := lookup(c, other.Scope, n).Entity;
+        if a == b  continue;
+        if a == null || b == null || a.Kind == .OverloadSet  return false, true;
+        if a.Decl == null {
+            if !sameParam(a, b)  return false, true;
+            continue;
+        }
+        if a.Module != inst || a.InStaticIf || a.Index >= a.Decl.Values.Count || a.File != b.File || a.Span.Lo != b.Span.Lo  return false, true;
+        value := a.Decl.Values[a.Index];
+        if sharedValueKind(value) {
+            same, ok := sameInInner(c, a, b, value, visited);
+            if !ok || !same  return same, ok;
+            continue;
+        }
+        same, ok := isForwarded(c, inst.ImplMod, n);
+        if !ok || !same  return same, ok;
+    }
+    return true, true;
+}
+
+// The interface parameters a and b have the same value.
+sameParam :: (a: *Entity, b: *Entity) -> bool {
+    if a.Kind != b.Kind  return false;
+    if a.Kind == {
+        case .Const;   return a.Type == b.Type && constValueEqual(a.Value, b.Value);
+        case .Type;    return a.Type == b.Type;
+        case .Module;  return a.Mod == b.Mod;
+    }
+    return false;
+}
+
+// '#forward' made the declaration of the member name in impl. ok is false when the task yields.
+isForwarded :: (c: *Checker, impl: *Module, name: string) -> bool, bool {
+    e, found := HM.get(impl.ExportScope.Entities, name);
+    if !found {
+        if impl.OpenProducers > 0 && !c.FinalPass {
+            yieldModuleMember(c, impl, name);
+            return false, false;
+        }
+        return false, true;
+    }
+    if e.Decl == null  return false, true;
+    for d: impl.ForwardDecls {
+        if d == *e.Decl.Base  return true, true;
+    }
+    return false, true;
 }
 
 ensureIndependentDecls :: (c: *Checker, s: *InterfaceSchema) {

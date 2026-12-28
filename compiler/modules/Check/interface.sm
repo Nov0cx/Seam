@@ -1496,17 +1496,6 @@ runForwardTask :: (c: *Checker, pf: PendingForward) {
         return;
     }
 
-    // Wait for other producers in this wrapper (such as #insert and #if) so wrapper declarations always win.
-    if mod.OpenProducers > mod.OpenForwards && !c.FinalPass {
-        yieldModuleMember(c, mod, "");
-        return;
-    }
-    // Wait for generated declarations in the interface (.smi).
-    if inst.OpenProducers > 0 && !c.FinalPass {
-        yieldModuleMember(c, inst, "");
-        return;
-    }
-
     d := pf.Directive;
     if d.Operand == null {
         checkError(c, d.Span, "'#forward' needs an interface instance, such as '#forward inner;'");
@@ -1545,6 +1534,21 @@ runForwardTask :: (c: *Checker, pf: PendingForward) {
         }
         cur = ifx cur.ForwardTarget != null then cur.ForwardTarget.ImplMod else null;
     }
+    if mod.ForwardTarget != inner {
+        mod.ForwardTarget = inner;
+        wakeModuleWaiters(c, mod); // the shared types of the instance
+    }
+
+    // Wait for other producers in this wrapper (such as #insert and #if) so wrapper declarations always win.
+    if mod.OpenProducers > mod.OpenForwards && !c.FinalPass {
+        yieldModuleMember(c, mod, "");
+        return;
+    }
+    // Wait for generated declarations in the interface (.smi).
+    if inst.OpenProducers > 0 && !c.FinalPass {
+        yieldModuleMember(c, inst, "");
+        return;
+    }
     // Wait for inner's interface and impl producers to complete.
     if inner.OpenProducers > 0 && !c.FinalPass {
         yieldModuleMember(c, inner, "");
@@ -1567,8 +1571,6 @@ runForwardTask :: (c: *Checker, pf: PendingForward) {
         if fwd  arrayAdd(*toForward, me.Name);
     }
 
-    mod.ForwardTarget = inner;
-
     nodes: [..] *Ast.Node;
     nodes.Allocator = c.OutAlloc;
     for name: toForward {
@@ -1576,6 +1578,7 @@ runForwardTask :: (c: *Checker, pf: PendingForward) {
         arrayAdd(*nodes, *decl.Base);
     }
     slice := nodes[0..<nodes.Count];
+    mod.ForwardDecls = slice;
     HM.set(c.Out.Forwards, d, slice);
     arrayAdd(*c.Out.ForwardExpansions, ForwardExpansion.{
         ImplName  = mod.Name,
