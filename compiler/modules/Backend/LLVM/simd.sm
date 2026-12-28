@@ -1,16 +1,30 @@
 // LLVM emission of SIMD vector operations, runtime CPU feature detection and x86 intrinsics
 // (Apache 2.0 license, see LICENSE).
 
-vecTypeMangle :: (t: LIR.Type) -> string {
-    if t.Kind == .VecFloat  return tprint("v%f%", cast(s64) t.Lanes, cast(s64) t.Bits);
-    if t.Kind == .VecInt    return tprint("v%i%", cast(s64) t.Lanes, cast(s64) t.Bits);
-    if t.Kind == .Float     return tprint("f%", cast(s64) t.Bits);
-    return tprint("i%", cast(s64) t.Bits);
+writeVecTypeMangle :: (b: *StringBuilder, t: LIR.Type) {
+    if t.Kind == .VecFloat       formatToBuilder(b, "v%f%", cast(s64) t.Lanes, cast(s64) t.Bits);
+    else if t.Kind == .VecInt    formatToBuilder(b, "v%i%", cast(s64) t.Lanes, cast(s64) t.Bits);
+    else if t.Kind == .Float     formatToBuilder(b, "f%", cast(s64) t.Bits);
+    else                         formatToBuilder(b, "i%", cast(s64) t.Bits);
+}
+
+vecIntrinsicName :: (prefix: string, t: LIR.Type, suffix := "") -> Strings.FixedString(64) {
+    b: StringBuilder;
+    builderInit(*b, 0, TEMP);
+    builderAppend(*b, prefix);
+    writeVecTypeMangle(*b, t);
+    if suffix.Count > 0  builderAppend(*b, suffix);
+    out, _ := Strings.fromString(64, builderStringView(*b));
+    return out;
 }
 
 getOrDeclareIntrinsic :: (e: *Emitter, name: string, retT: TypeRef, params: [] TypeRef) -> ValueRef, TypeRef {
     ft := functionType(retT, ifx params.Count > 0 then params.Data else null, cast(u32) params.Count, 0);
-    cname := tempCString(name);
+    nb: StringBuilder;
+    builderInit(*nb, 0, TEMP);
+    builderAppend(*nb, name);
+    builderAppendByte(*nb, 0);
+    cname := builderStringView(*nb).Data;
     fn := getNamedFunction(e.Mod, cname);
     if fn == null  fn = addFunction(e.Mod, cname, ft);
     return fn, ft;
@@ -56,26 +70,25 @@ buildReduceMinMax :: (e: *Emitter, v: ValueRef, t: LIR.Type, isMin: bool, name: 
 emitVecMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {
     t  := instr.Type;
     lt := ty(e, t);
-    mangled := vecTypeMangle(t);
     base := "";
     if instr.Op == {
-        case .MathSqrt;  base = "llvm.sqrt";
-        case .MathFloor; base = "llvm.floor";
-        case .MathCeil;  base = "llvm.ceil";
-        case .MathTrunc; base = "llvm.trunc";
-        case .MathRound; base = "llvm.round";
-        case .MathAbs;   base = "llvm.fabs";
-        case .MathFma;   base = "llvm.fma";
+        case .MathSqrt;  base = "llvm.sqrt.";
+        case .MathFloor; base = "llvm.floor.";
+        case .MathCeil;  base = "llvm.ceil.";
+        case .MathTrunc; base = "llvm.trunc.";
+        case .MathRound; base = "llvm.round.";
+        case .MathAbs;   base = "llvm.fabs.";
+        case .MathFma;   base = "llvm.fma.";
     }
-    iname := tprint("%.%", base, mangled);
+    iname := vecIntrinsicName(base, t);
     name := rname(e, instr.Dst);
     if instr.Op == .MathFma {
-        fn, ft := getOrDeclareIntrinsic(e, iname, lt, .[ lt, lt, lt ]);
+        fn, ft := getOrDeclareIntrinsic(e, Strings.view(*iname), lt, .[ lt, lt, lt ]);
         args := ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t), value(e, instr.Args[2], t) ];
         setReg(e, instr, buildCall2(e.B, ft, fn, *args[0], 3, name));
         return;
     }
-    fn, ft := getOrDeclareIntrinsic(e, iname, lt, .[ lt ]);
+    fn, ft := getOrDeclareIntrinsic(e, Strings.view(*iname), lt, .[ lt ]);
     args := ValueRef.[ value(e, instr.Args[0], t) ];
     setReg(e, instr, buildCall2(e.B, ft, fn, *args[0], 1, name));
 }
@@ -158,8 +171,10 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
             ft   := instr.From;
             cond := maskToI1Vec(e, value(e, instr.Args[0], ft), ft);
             i1v  := vectorType(e.TI1, cast(u32) ft.Lanes);
-            iname := tprint("llvm.vector.reduce.%.v%i1", ifx instr.Op == .VecAny then "or" else "and", cast(s64) ft.Lanes);
-            fn, fnT := getOrDeclareIntrinsic(e, iname, e.TI1, .[ i1v ]);
+            ib: StringBuilder;
+            builderInit(*ib, 0, TEMP);
+            formatToBuilder(*ib, "llvm.vector.reduce.%.v%i1", ifx instr.Op == .VecAny then "or" else "and", cast(s64) ft.Lanes);
+            fn, fnT := getOrDeclareIntrinsic(e, builderStringView(*ib), e.TI1, .[ i1v ]);
             args := ValueRef.[ cond ];
             bit  := buildCall2(e.B, fnT, fn, *args[0], 1, noName());
             setReg(e, instr, buildCast(e.B, OP_ZEXT, bit, e.TI8, name));
@@ -182,29 +197,28 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
             rTy    := ty(e, t);
             rop    := instr.Offset & 0xFF;
             signed := (instr.Offset & 0x100) != 0;
-            mangled := vecTypeMangle(ft);
             if ft.Kind == .VecFloat && (rop == 0 || rop == 1) {
                 // The start value that changes no result: -0.0 or 1.0.
-                iname := tprint("llvm.vector.reduce.%.%", ifx rop == 0 then "fadd" else "fmul", mangled);
-                fn, fnT := getOrDeclareIntrinsic(e, iname, rTy, .[ rTy, vTy ]);
+                iname := vecIntrinsicName(ifx rop == 0 then "llvm.vector.reduce.fadd." else "llvm.vector.reduce.fmul.", ft);
+                fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), rTy, .[ rTy, vTy ]);
                 initVal := constReal(rTy, ifx rop == 0 then -0.0 else 1.0);
                 args := ValueRef.[ initVal, v ];
                 setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
             } else if ft.Kind == .VecFloat {
                 setReg(e, instr, buildReduceMinMax(e, v, ft, rop == 2, name));
             } else {
-                opStr := "add";
+                opStr := "llvm.vector.reduce.add.";
                 if rop == {
-                    case 0; opStr = "add";
-                    case 1; opStr = "mul";
-                    case 2; opStr = ifx signed then "smin" else "umin";
-                    case 3; opStr = ifx signed then "smax" else "umax";
-                    case 4; opStr = "and";
-                    case 5; opStr = "or";
-                    case 6; opStr = "xor";
+                    case 0; opStr = "llvm.vector.reduce.add.";
+                    case 1; opStr = "llvm.vector.reduce.mul.";
+                    case 2; opStr = ifx signed then "llvm.vector.reduce.smin." else "llvm.vector.reduce.umin.";
+                    case 3; opStr = ifx signed then "llvm.vector.reduce.smax." else "llvm.vector.reduce.umax.";
+                    case 4; opStr = "llvm.vector.reduce.and.";
+                    case 5; opStr = "llvm.vector.reduce.or.";
+                    case 6; opStr = "llvm.vector.reduce.xor.";
                 }
-                iname := tprint("llvm.vector.reduce.%.%", opStr, mangled);
-                fn, fnT := getOrDeclareIntrinsic(e, iname, rTy, .[ vTy ]);
+                iname := vecIntrinsicName(opStr, ft);
+                fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), rTy, .[ vTy ]);
                 args := ValueRef.[ v ];
                 setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 1, name));
             }
@@ -214,26 +228,26 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
 
         case .VecMinS, .VecMinU, .VecMaxS, .VecMaxU, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU;
             vTy := ty(e, t);
-            opStr := "smin";
+            opStr := "llvm.smin.";
             if instr.Op == {
-                case .VecMinS;    opStr = "smin";
-                case .VecMinU;    opStr = "umin";
-                case .VecMaxS;    opStr = "smax";
-                case .VecMaxU;    opStr = "umax";
-                case .VecAddSatS; opStr = "sadd.sat";
-                case .VecAddSatU; opStr = "uadd.sat";
-                case .VecSubSatS; opStr = "ssub.sat";
-                case .VecSubSatU; opStr = "usub.sat";
+                case .VecMinS;    opStr = "llvm.smin.";
+                case .VecMinU;    opStr = "llvm.umin.";
+                case .VecMaxS;    opStr = "llvm.smax.";
+                case .VecMaxU;    opStr = "llvm.umax.";
+                case .VecAddSatS; opStr = "llvm.sadd.sat.";
+                case .VecAddSatU; opStr = "llvm.uadd.sat.";
+                case .VecSubSatS; opStr = "llvm.ssub.sat.";
+                case .VecSubSatU; opStr = "llvm.usub.sat.";
             }
-            iname := tprint("llvm.%.%", opStr, vecTypeMangle(t));
-            fn, fnT := getOrDeclareIntrinsic(e, iname, vTy, .[ vTy, vTy ]);
+            iname := vecIntrinsicName(opStr, t);
+            fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), vTy, .[ vTy, vTy ]);
             args := ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t) ];
             setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
 
         case .VecAbsS;
             vTy := ty(e, t);
-            iname := tprint("llvm.abs.%", vecTypeMangle(t));
-            fn, fnT := getOrDeclareIntrinsic(e, iname, vTy, .[ vTy, e.TI1 ]);
+            iname := vecIntrinsicName("llvm.abs.", t);
+            fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), vTy, .[ vTy, e.TI1 ]);
             args := ValueRef.[ value(e, instr.Args[0], t), constInt(e.TI1, 0, 0) ];
             setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 2, name));
 
@@ -243,8 +257,8 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
             cond := maskToI1Vec(e, value(e, instr.Args[0], instr.From), instr.From);
             ptr  := value(e, instr.Args[1], LIR.PTR);
             fb   := value(e, instr.Args[2], t);
-            iname := tprint("llvm.masked.load.%.p0", vecTypeMangle(t));
-            fn, fnT := getOrDeclareIntrinsic(e, iname, vTy, .[ e.TPtr, i1v, vTy ]);
+            iname := vecIntrinsicName("llvm.masked.load.", t, ".p0");
+            fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), vTy, .[ e.TPtr, i1v, vTy ]);
             args := ValueRef.[ ptr, cond, fb ];
             setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
 
@@ -254,8 +268,8 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
             cond := maskToI1Vec(e, value(e, instr.Args[0], instr.From), instr.From);
             ptr  := value(e, instr.Args[1], LIR.PTR);
             val  := value(e, instr.Args[2], t);
-            iname := tprint("llvm.masked.store.%.p0", vecTypeMangle(t));
-            fn, fnT := getOrDeclareIntrinsic(e, iname, e.TVoid, .[ vTy, e.TPtr, i1v ]);
+            iname := vecIntrinsicName("llvm.masked.store.", t, ".p0");
+            fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), e.TVoid, .[ vTy, e.TPtr, i1v ]);
             args := ValueRef.[ val, ptr, cond ];
             _ := buildCall2(e.B, fnT, fn, *args[0], 3, noName());
 
@@ -427,15 +441,18 @@ emitX86Intrinsic :: (e: *Emitter, instr: LIR.Instr) {
         case .DivPs, .DivPd, .DivPs256, .DivPd256;
             setReg(e, instr, buildBinOp(e.B, OP_FDIV, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
         case .SqrtPs, .SqrtPd, .SqrtPs256, .SqrtPd256;
-            setReg(e, instr, callVec(e, tprint("llvm.sqrt.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.sqrt.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .MinPs, .MinPd, .MinPs256, .MinPd256;
             setReg(e, instr, buildSelectMinMax(e, value(e, instr.Args[0], t), value(e, instr.Args[1], t), true, name));
         case .MaxPs, .MaxPd, .MaxPs256, .MaxPd256;
             setReg(e, instr, buildSelectMinMax(e, value(e, instr.Args[0], t), value(e, instr.Args[1], t), false, name));
         case .FloorPs, .FloorPd, .FloorPs256;
-            setReg(e, instr, callVec(e, tprint("llvm.floor.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.floor.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .CeilPs, .CeilPd, .CeilPs256;
-            setReg(e, instr, callVec(e, tprint("llvm.ceil.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.ceil.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .RcpPs;
             setReg(e, instr, callVec(e, "llvm.x86.sse.rcp.ps", ty(e, t), t, instr.Args, name));
         case .RsqrtPs;
@@ -459,13 +476,17 @@ emitX86Intrinsic :: (e: *Emitter, instr: LIR.Instr) {
         case .MulloEpi16, .MulloEpi32, .MulloEpi16_256, .MulloEpi32_256;
             setReg(e, instr, buildBinOp(e.B, OP_MUL, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
         case .AddsEpi8, .AddsEpi16;
-            setReg(e, instr, callVec(e, tprint("llvm.sadd.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.sadd.sat.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .AddsEpu8, .AddsEpu16;
-            setReg(e, instr, callVec(e, tprint("llvm.uadd.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.uadd.sat.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .SubsEpi8, .SubsEpi16;
-            setReg(e, instr, callVec(e, tprint("llvm.ssub.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.ssub.sat.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .SubsEpu8, .SubsEpu16;
-            setReg(e, instr, callVec(e, tprint("llvm.usub.sat.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.usub.sat.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .AndSi128, .AndSi256;
             setReg(e, instr, buildBinOp(e.B, OP_AND, value(e, instr.Args[0], t), value(e, instr.Args[1], t), name));
         case .OrSi128, .OrSi256;
@@ -534,13 +555,17 @@ emitX86Intrinsic :: (e: *Emitter, instr: LIR.Instr) {
             args := ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t), constInt(e.TI8, cast(u64) imm, 0) ];
             setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
         case .MinEpi32, .MinEpi32_256;
-            setReg(e, instr, callVec(e, tprint("llvm.smin.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.smin.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .MaxEpi32, .MaxEpi32_256;
-            setReg(e, instr, callVec(e, tprint("llvm.smax.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.smax.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .MinEpu32;
-            setReg(e, instr, callVec(e, tprint("llvm.umin.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.umin.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .MaxEpu32;
-            setReg(e, instr, callVec(e, tprint("llvm.umax.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.umax.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .TestzSi128;
             v2i64 := vectorType(e.TI64, 2);
             a := buildCast(e.B, OP_BITCAST, value(e, instr.Args[0], ft), v2i64, noName());
@@ -553,17 +578,20 @@ emitX86Intrinsic :: (e: *Emitter, instr: LIR.Instr) {
         case .HaddPd256;
             setReg(e, instr, callVec(e, "llvm.x86.avx.hadd.pd.256", ty(e, t), t, instr.Args, name));
         case .FmaddPs, .FmaddPd, .FmaddPs256, .FmaddPd256;
-            setReg(e, instr, callVec(e, tprint("llvm.fma.%", vecTypeMangle(t)), ty(e, t), t, instr.Args, name));
+            iname := vecIntrinsicName("llvm.fma.", t);
+            setReg(e, instr, callVec(e, Strings.view(*iname), ty(e, t), t, instr.Args, name));
         case .FmsubPs, .FmsubPd, .FmsubPs256, .FmsubPd256;
             vTy := ty(e, t);
             nc  := buildFNeg(e.B, value(e, instr.Args[2], t), noName());
-            fn, fnT := getOrDeclareIntrinsic(e, tprint("llvm.fma.%", vecTypeMangle(t)), vTy, .[ vTy, vTy, vTy ]);
+            iname := vecIntrinsicName("llvm.fma.", t);
+            fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), vTy, .[ vTy, vTy, vTy ]);
             args := ValueRef.[ value(e, instr.Args[0], t), value(e, instr.Args[1], t), nc ];
             setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
         case .FnmaddPs, .FnmaddPs256;
             vTy := ty(e, t);
             na  := buildFNeg(e.B, value(e, instr.Args[0], t), noName());
-            fn, fnT := getOrDeclareIntrinsic(e, tprint("llvm.fma.%", vecTypeMangle(t)), vTy, .[ vTy, vTy, vTy ]);
+            iname := vecIntrinsicName("llvm.fma.", t);
+            fn, fnT := getOrDeclareIntrinsic(e, Strings.view(*iname), vTy, .[ vTy, vTy, vTy ]);
             args := ValueRef.[ na, value(e, instr.Args[1], t), value(e, instr.Args[2], t) ];
             setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], 3, name));
     }

@@ -57,6 +57,7 @@ Emitter :: struct {
     Plan:           *PartPlan; // null: the whole module; else one batch of its procedures
     Opts:           Options;
     Names:          bool;
+    NameBuf:        StringBuilder; // scratch buffer for rname/vname C-strings
     Alloc:          Allocator; // the data of the emitter
     Ctx:            ContextRef;
     Mod:            ModuleRef;
@@ -489,8 +490,14 @@ emitProc :: (e: *Emitter, p: *LIR.Proc, procIdx: s64) {
         for i: 0..<nparams {
             e.Regs[i] = getParam(e.Fn, cast(u32) i);
             if e.Names {
-                if i < p.ParamNames.Count  setName(e.Regs[i], p.ParamNames[i]);
-                else                       setName(e.Regs[i], tprint("v%", i));
+                if i < p.ParamNames.Count {
+                    setName(e.Regs[i], p.ParamNames[i]);
+                } else {
+                    nb: StringBuilder;
+                    builderInit(*nb, 0, TEMP);
+                    formatToBuilder(*nb, "v%", i);
+                    setName(e.Regs[i], builderStringView(*nb));
+                }
             }
         }
         if hasDebug {
@@ -705,10 +712,15 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
             setReg(e, instr, buildSelect(e.B, cond, value(e, instr.Args[1], t), value(e, instr.Args[2], t), name));
         case .FToS, .FToU;
             prefix := ifx instr.Op == .FToS then "llvm.fptosi.sat." else "llvm.fptoui.sat.";
-            iname  := tprint("%%.%", prefix, vecTypeMangle(t), vecTypeMangle(instr.From));
+            ib: StringBuilder;
+            builderInit(*ib, 0, TEMP);
+            builderAppend(*ib, prefix);
+            writeVecTypeMangle(*ib, t);
+            builderAppendByte(*ib, #char ".");
+            writeVecTypeMangle(*ib, instr.From);
             srcTy  := ty(e, instr.From);
             dstTy  := ty(e, t);
-            fn, fnT := getOrDeclareIntrinsic(e, iname, dstTy, .[ srcTy ]);
+            fn, fnT := getOrDeclareIntrinsic(e, builderStringView(*ib), dstTy, .[ srcTy ]);
             arg := value(e, instr.Args[0], instr.From);
             setReg(e, instr, buildCall2(e.B, fnT, fn, *arg, 1, name));
         case .Trunc, .Zext, .Sext, .FTrunc, .FExt, .SToF, .UToF, .PtrToInt, .IntToPtr, .Bitcast;
@@ -998,12 +1010,18 @@ branchWeights :: (e: *Emitter, thenWeight: u64, elseWeight: u64) -> ValueRef {
 // numbers them.
 rname :: (e: *Emitter, r: LIR.Reg) -> *u8 {
     if !e.Names  return noName();
-    return tempCString(tprint("v%", cast(s64) r));
+    builderReset(*e.NameBuf);
+    formatToBuilder(*e.NameBuf, "v%", cast(s64) r);
+    builderAppendByte(*e.NameBuf, 0);
+    return builderStringView(*e.NameBuf).Data;
 }
 
 vname :: (e: *Emitter, format: string, n: s64) -> *u8 {
     if !e.Names  return noName();
-    return tempCString(tprint(format, n));
+    builderReset(*e.NameBuf);
+    formatToBuilder(*e.NameBuf, format, n);
+    builderAppendByte(*e.NameBuf, 0);
+    return builderStringView(*e.NameBuf).Data;
 }
 
 // The registers of the number and the arguments of a Linux x86-64 system call.
@@ -1031,7 +1049,10 @@ emitSyscall :: (e: *Emitter, instr: LIR.Instr) {
         }
         commas += 1;
     }
-    constraints := tprint("%,~{rcx},~{r11},~{memory}", regs[0..<cut]);
+    cb: StringBuilder;
+    builderInit(*cb, 0, TEMP);
+    formatToBuilder(*cb, "%,~{rcx},~{r11},~{memory}", regs[0..<cut]);
+    constraints := builderStringView(*cb);
     code :: "syscall";
     ft := functionType(e.TI64, params.Data, cast(u32) n, 0);
     asm := getInlineAsm(ft, code.Data, cast(u64) code.Count, constraints.Data, cast(u64) constraints.Count, 1, 0, 0, 0);

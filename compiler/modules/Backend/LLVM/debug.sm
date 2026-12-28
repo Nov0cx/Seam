@@ -44,24 +44,34 @@ procSp :: (e: *Emitter, i: s64) -> MetadataRef {
     return sp;
 }
 
-// The key of an inlined subprogram: the file, the span, the symbol and the type. The procedures of two
-// instances of a module differ only in the type. The key lives as long as the emitter.
+// Writes the key of an inlined subprogram: the file, the span, the symbol and the type.
+// The procedures of two instances of a module differ only in the type.
+writeInlineKey :: (b: *StringBuilder, f: *Source.SourceFile, span: Source.Span, name: string, type: *Types.Type) {
+    formatToBuilder(b, "%:%:%:%:%", cast(u64) f, span.Lo, span.Hi, name, cast(u64) type);
+}
+
 inlineKey :: (e: *Emitter, f: *Source.SourceFile, span: Source.Span, name: string, type: *Types.Type) -> string {
-    return aprint(e.Alloc, "%:%:%:%:%", cast(u64) f, span.Lo, span.Hi, name, cast(u64) type);
+    b: StringBuilder;
+    builderInit(*b, 0, e.Alloc);
+    writeInlineKey(*b, f, span, name, type);
+    return builderTakeString(*b);
 }
 
 // The subprogram of an inlined callee: reuses the module procedure's subprogram when present.
 inlineSp :: (e: *Emitter, inl: *LIR.InlineInfo) -> MetadataRef {
     if inl.HasCallee  return procSp(e, cast(s64) inl.Callee);
     pf := ifx inl.File != null then inl.File else e.M.File;
-    key := inlineKey(e, pf, inl.Span, inl.Name, inl.Type);
-    sp, found := HM.get(e.InlineSps, key);
+    kb: StringBuilder;
+    builderInit(*kb, 0, TEMP);
+    writeInlineKey(*kb, pf, inl.Span, inl.Name, inl.Type);
+    keyView := builderStringView(*kb);
+    sp, found := HM.get(e.InlineSps, keyView);
     if found  return sp;
     file := fileMd(e, pf);
     line := cast(u32) Source.lineCol(pf, inl.Span.Lo).Line;
     name := ifx inl.DebugName.Count > 0 then inl.DebugName else inl.Name;
     made := diBuilderCreateFunction(e.Dib, file, name.Data, cast(u64) name.Count, inl.Name.Data, cast(u64) inl.Name.Count, file, line, diSubroutine(e, inl.Type), 1, 1, line, 0, ifx e.Opts.Release then cast(s32) 1 else cast(s32) 0);
-    HM.set(e.InlineSps, key, made);
+    HM.set(e.InlineSps, Strings.clone(keyView, e.Alloc), made);
     return made;
 }
 
@@ -344,15 +354,18 @@ diComposite :: (e: *Emitter, t: *Types.Type) -> MetadataRef {
     // The identifier is unique, also for types with the same name.
     prefix := ifx t.Kind == .Union then "union" else "struct";
     base   := ifx t.SymbolName.Count > 0 then t.SymbolName else (ifx t.Name.Count > 0 then t.Name else "anon");
-    key    := aprint(e.Alloc, "%.%", prefix, base);
-    unique := key;
-    n, used := HM.get(e.DiNames, key);
+    kb: StringBuilder;
+    builderInit(*kb, 0, TEMP);
+    formatToBuilder(*kb, "%.%", prefix, base);
+    keyView := builderStringView(*kb);
+    n, used := HM.get(e.DiNames, keyView);
     if used {
-        HM.set(e.DiNames, key, n + 1);
-        unique = aprint(e.Alloc, "%.%", key, n + 1);
+        HM.set(e.DiNames, keyView, n + 1);
+        formatToBuilder(*kb, ".%", n + 1);
     } else {
-        HM.set(e.DiNames, key, 0);
+        HM.set(e.DiNames, Strings.clone(keyView, e.Alloc), 0);
     }
+    unique := builderStringView(*kb);
     name       := t.Name;
     file, line := declFileLine(e, t.File, t.Span);
     bits       := cast(u64) t.Size * 8;
