@@ -136,8 +136,9 @@ prepareMacroArgs :: (c: *Checker, v: *Ast.Call, pt: *Ast.ProcType) -> [] *Ast.No
     args := newArray(v.Args.Count + extra, *Ast.Node, c.OutAlloc);
     for arg, i: v.Args  args[i] = arg;
 
+    next := 0; // the parameter of the next positional argument
     for arg, i: v.Args {
-        pi := i;
+        pi := next;
         value := arg;
         isNamed := arg.Kind == .FieldValue;
         fv: *Ast.FieldValue;
@@ -148,6 +149,9 @@ prepareMacroArgs :: (c: *Checker, v: *Ast.Call, pt: *Ast.ProcType) -> [] *Ast.No
                 pi = findParamIndex(pt.Params, (cast(*Ast.Ident) fv.Name).Name);
             }
             value = fv.Value;
+        } else {
+            pi   = skipCallerScopes(c, pt.Params, next, arg);
+            next = pi + 1;
         }
         if pi < 0 || pi >= pt.Params.Count || pt.Params[pi].Type == null || !isCodeParamSyntax(pt.Params[pi].Type) {
             continue;
@@ -173,8 +177,17 @@ prepareMacroArgs :: (c: *Checker, v: *Ast.Call, pt: *Ast.ProcType) -> [] *Ast.No
     return args, true;
 }
 
-// True when any #expand overload in members has a Code or TypedCode parameter at arg's position or name.
-isPossibleCodeArg :: (members: [] *Entity, arg: *Ast.Node, index: s64) -> bool {
+// The parameter of the positional argument arg, when next is the first parameter without an argument: an
+// argument that is not a caller scope goes past the #caller_scope parameters.
+skipCallerScopes :: (c: *Checker, params: [] *Ast.Field, next: s64, arg: *Ast.Node) -> s64 {
+    pi := next;
+    for pi < params.Count && isCallerScopeSyntax(params[pi].Type) && !isCallerScopeIdent(c, arg)  pi += 1;
+    return pi;
+}
+
+// True when any #expand overload in members has a Code or TypedCode parameter for the argument args[index].
+isPossibleCodeArg :: (c: *Checker, members: [] *Entity, args: [] *Ast.Node, index: s64) -> bool {
+    arg     := args[index];
     isNamed := arg.Kind == .FieldValue;
     name := "";
     if isNamed {
@@ -185,7 +198,14 @@ isPossibleCodeArg :: (members: [] *Entity, arg: *Ast.Node, index: s64) -> bool {
     for m: members {
         pt := memberProcType(m);
         if pt == null || !hasProcDirective(pt, "expand")  continue;
-        pi := ifx isNamed then findParamIndex(pt.Params, name) else index;
+        pi := ifx isNamed then findParamIndex(pt.Params, name) else 0;
+        if !isNamed {
+            for i: 0..=index {
+                if args[i].Kind == .FieldValue  continue;
+                pi = skipCallerScopes(c, pt.Params, pi, args[i]);
+                if i < index  pi += 1;
+            }
+        }
         if pi >= 0 && pi < pt.Params.Count && pt.Params[pi].Type != null && isCodeParamSyntax(pt.Params[pi].Type) {
             return true;
         }
