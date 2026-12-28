@@ -558,7 +558,8 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 | `Window` | Interface | Cross-platform OS windowing and input (`OS`, `Headless`) |
 | `Image` | Module | Decoders (PNG, JPEG, BMP, TGA, GIF, PNM, QOI, HDR, PSD, PIC) and encoders (PNG, BMP, TGA, QOI) |
 | `Model` | Module | 3D model loader for OBJ/MTL, glTF 2.0/GLB and FBX |
-| `JSON` | Module | RFC 8259 / JSON5 parser, writer, streaming events, Pointer/Patch/Merge Patch and struct reflection |
+| `JSON` | Module | RFC 8259 / JSON5 parser, writer, streaming events, Pointer/Patch/Merge Patch, JSONPath, JSON Schema and struct reflection |
+| `Regex` | Module | Regular expressions in linear time (ECMA-262 syntax): groups, Unicode categories, iteration and replacement |
 | `XML` | Module | XML 1.0 + Namespaces DOM and streaming parser and writer |
 | `INI` | Module | INI parser and writer |
 | `Font` | Module | Data-only `.smf` font format, shaping, HarfBuzz bridge, rasterizer and SDF generator |
