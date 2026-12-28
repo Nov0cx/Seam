@@ -19,9 +19,10 @@ WarningSet :: enum_flags u32 {
     RedundantCast;
     CLayoutUnion;
     CaseCollision;
+    ForeignMismatch;
 }
 
-ALL_WARNINGS :: cast(WarningSet) 0x3FFFF;
+ALL_WARNINGS :: cast(WarningSet) 0x7FFFF;
 
 // Tracks a bare '#import' directive so unused_import can report it after checking.
 TrackedImport :: struct {
@@ -56,6 +57,7 @@ warningTag :: (kind: WarningSet) -> string {
         case .RedundantCast;     return "redundant_cast";
         case .CLayoutUnion;      return "c_layout_union";
         case .CaseCollision;     return "case_collision";
+        case .ForeignMismatch;   return "foreign_mismatch";
         case;                    return "";
     }
 }
@@ -79,6 +81,7 @@ warningByName :: (name: string) -> WarningSet, bool {
     if name == "redundant_cast"     return .RedundantCast, true;
     if name == "c_layout_union"     return .CLayoutUnion, true;
     if name == "case_collision"     return .CaseCollision, true;
+    if name == "foreign_mismatch"   return .ForeignMismatch, true;
     return cast(WarningSet) 0, false;
 }
 
@@ -607,6 +610,64 @@ checkProcLocalWarnings :: (c: *Checker, info: *ProcInfo, usedLocs: LocSet, warne
     }
 }
 
+// How much a #foreign declaration is a reference for the others: one of a standard module, then one
+// of an imported module, then one of the program.
+foreignRank :: (info: *ProcInfo) -> s64 {
+    if info.Module == null || info.Module.IsRoot  return 0;
+    return ifx info.Module.Implicit || info.Module.Standard then 2 else 1;
+}
+
+// Compares the #foreign declarations of each C symbol with the first one of the highest rank.
+checkForeignMismatches :: (c: *Checker, warnedLocs: LocSet) {
+    win64 := c.Opts.TargetOS == cast(u8) Target.OperatingSystem.Windows;
+    maxVector := ifx (Target.expandCpuFeatures(c.Opts.TargetFeatures) & .AVX) != 0 then 32 else 16;
+    for info: c.Out.ForeignProcs {
+        if info.NextCSymbol == null  continue;
+        first, _ := HM.get(c.CSymbols, info.ForeignName);
+        if first != info  continue;
+        reference := first;
+        p := first;
+        for p != null {
+            if foreignRank(p) > foreignRank(reference)  reference = p;
+            p = p.NextCSymbol;
+        }
+        p = first;
+        for p != null {
+            if p.Type != reference.Type && !locSetHas(warnedLocs, p.File, p.Lit.Span.Lo) {
+                if warnForeignMismatch(c, p, reference, win64, maxVector)  locSetAdd(warnedLocs, p.File, p.Lit.Span.Lo);
+            }
+            p = p.NextCSymbol;
+        }
+    }
+}
+
+// Warns when C passes a parameter or the result of p in another way than the one of reference.
+warnForeignMismatch :: (c: *Checker, p: *ProcInfo, reference: *ProcInfo, win64: bool, maxVector: s64) -> bool {
+    a := p.Type;
+    b := reference.Type;
+    warned := false;
+    difference, index := Types.compareCCalls(a, b, win64, maxVector);
+    if difference == {
+        case .None;
+            return false;
+        case .ParamCount;
+            warned = emitWarningAt(c, .ForeignMismatch, p.File, p.Lit.Span, p.SuppressedWarnings,
+                                   "the number of parameters of C symbol '%' is % here and % in another declaration", p.ForeignName, a.Params.Count, b.Params.Count);
+        case .Param;
+            warned = emitWarningAt(c, .ForeignMismatch, p.File, p.Lit.Type.Params[index].Span, p.SuppressedWarnings,
+                                   "C passes parameter % of '%' in different ways: it is % here and % in another declaration", index + 1, p.ForeignName, typeName(a.Params[index]), typeName(b.Params[index]));
+        case .Result;
+            warned = emitWarningAt(c, .ForeignMismatch, p.File, p.Lit.Span, p.SuppressedWarnings,
+                                   "C returns the result of '%' in different ways: it is % here and % in another declaration", p.ForeignName, resultText(a), resultText(b));
+    }
+    if warned  Diag.note(c.Diags, reference.File, reference.Lit.Span, "the other declaration is here");
+    return warned;
+}
+
+resultText :: (t: *Types.Type) -> string {
+    return ifx t.Results.Count > 0 then typeName(t.Results[0]) else "void";
+}
+
 checkPostWarnings :: (c: *Checker) {
     if c.Opts.NoWarnings || c.OutDiags.ErrorCount > 0  return;
     savedDiags := c.Diags;
@@ -641,6 +702,8 @@ checkPostWarnings :: (c: *Checker) {
             emitWarningAt(c, .UnusedParam, p.File, p.Span, info.SuppressedWarnings | p.SuppressedWarnings, "unused parameter '%'", p.Name);
         }
     }
+
+    checkForeignMismatches(c, warnedLocs);
 
     // 2. Unused bare #import directives.
     usedAt := HM.create(*Source.SourceFile, *HM.Map(u32, bool), 16, TEMP);

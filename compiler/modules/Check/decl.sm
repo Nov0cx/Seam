@@ -1961,6 +1961,10 @@ checkExport :: (c: *Checker, info: *ProcInfo, d: *Ast.Directive, name: string) {
     }
     first, exists := HM.get(c.CSymbols, symbol);
     if exists {
+        if isPreludeForeign(first) {
+            reportPreludeExport(c, info, d.Span, first);
+            return;
+        }
         checkError(c, d.Span, "C symbol '%' is already declared", symbol);
         Diag.add(c.Diags, .Note, first.File, first.Lit.Span, "the first declaration is here");
         return;
@@ -1969,7 +1973,7 @@ checkExport :: (c: *Checker, info: *ProcInfo, d: *Ast.Directive, name: string) {
     info.ExportName = symbol;
 }
 
-// A #foreign declaration in the prelude does not limit the program, which cannot remove it.
+// True for a #foreign declaration in a module of the prelude.
 isPreludeForeign :: (info: *ProcInfo) -> bool {
     return info.ForeignName.Count > 0 && info.Module != null && info.Module.Implicit;
 }
@@ -2020,20 +2024,55 @@ registerForeignProc :: (c: *Checker, pt: *Ast.ProcType, name: string) -> *ProcIn
     info.Module      = c.Module;
     info.ForeignName = foreignName;
     info.BodyState   = .Done;
+    info.SuppressedWarnings = c.SuppressedWarnings;
     HM.set(c.Out.Lits, lit, info);
     arrayAdd(*c.Out.ForeignProcs, info);
 
     first, exists := HM.get(c.CSymbols, foreignName);
-    if !exists || (isPreludeForeign(first) && !isPreludeForeign(info)) {
+    if !exists {
         HM.set(c.CSymbols, foreignName, info);
-    } else if first.ExportName.Count > 0 {
+        return info;
+    }
+    if first.ExportName.Count > 0 {
+        if isPreludeForeign(info) {
+            span := first.Lit.Span;
+            for d: first.Lit.Type.Directives  if d.Name == "export"  span = d.Span;
+            reportPreludeExport(c, first, span, info);
+            return info;
+        }
         checkError(c, dir.Span, "C symbol '%' is already defined by an #export procedure", foreignName);
         Diag.add(c.Diags, .Note, first.File, first.Lit.Span, "the #export procedure is here");
-    } else if first.Type != procTy && isPreludeForeign(first) == isPreludeForeign(info) && !(first.File == info.File && first.Lit.Span.Lo == lit.Span.Lo && first.Lit.Span.Hi == lit.Span.Hi) {
-        checkError(c, dir.Span, "C symbol '%' is already declared with the type %", foreignName, typeName(first.Type));
-        Diag.add(c.Diags, .Note, first.File, first.Lit.Span, "the first declaration is here");
+        return info;
     }
+    // Each module has its own type for the symbol.
+    p := first;
+    for true {
+        if p.Module == info.Module {
+            if p.Type != procTy && !sameLitSpan(p, info) {
+                checkError(c, dir.Span, "C symbol '%' is already declared with the type %", foreignName, typeName(p.Type));
+                Diag.add(c.Diags, .Note, p.File, p.Lit.Span, "the first declaration is here");
+            }
+            return info;
+        }
+        if p.NextCSymbol == null  break;
+        p = p.NextCSymbol;
+    }
+    p.NextCSymbol = info;
     return info;
+}
+
+// The #export procedure exported has the C symbol of the prelude declaration foreign.
+reportPreludeExport :: (c: *Checker, exported: *ProcInfo, span: Source.Span, foreign: *ProcInfo) {
+    if dropsErrors(c) {
+        Diag.errorWithoutMessage(c.Diags, exported.File, span);
+        return;
+    }
+    Diag.error(c.Diags, exported.File, span, "C symbol '%' is used by the prelude, so the program cannot define it", foreign.ForeignName);
+    Diag.add(c.Diags, .Note, foreign.File, foreign.Lit.Span, "the declaration of the prelude is here");
+}
+
+sameLitSpan :: (a: *ProcInfo, b: *ProcInfo) -> bool {
+    return a.File == b.File && a.Lit.Span.Lo == b.Lit.Span.Lo && a.Lit.Span.Hi == b.Lit.Span.Hi;
 }
 
 checkProcType :: (c: *Checker, pt: *Ast.ProcType, isDef := false, isForeign := false, isCompiler := false) -> *Types.Type {
@@ -2413,7 +2452,7 @@ usingName :: (name: string, key: string, span: Source.Span) -> UsingName {
 
 // The scope key of a name that a 'using' brings in.
 usingKey :: (c: *Checker, name: string, site: UsingName) -> string {
-    return ifx site.Mark.Count > 0 then Strings.clone(tprint("%`%", name, site.Mark), c.OutAlloc) else "";
+    return ifx site.Mark.Count > 0 then aprint(c.OutAlloc, "%`%", name, site.Mark) else "";
 }
 
 // Brings fields of the variable or parameter 'param' into scope as FieldAlias entities. prefix is the path

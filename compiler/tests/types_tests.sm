@@ -413,6 +413,59 @@ typesPredicatesRangesAndFormatting :: () @test {
     }
 }
 
+typesCompareCCalls :: () @test {
+    withTempMark {
+        table: Types.Table;
+        Types.init(*table, TEMP);
+        AVX :: cast(s64) 32;
+        SSE :: cast(s64) 16;
+
+        pair := Types.newStruct(*table, "Pair");
+        Types.setFields(pair, .[ .{ Name = "A", Type = Types.tS64 }, .{ Name = "B", Type = Types.tS64 } ]);
+        floats := Types.newStruct(*table, "Floats");
+        Types.setFields(floats, .[ .{ Name = "X", Type = Types.tF32 }, .{ Name = "Y", Type = Types.tF32 } ]);
+        pointer := Types.pointerTo(*table, pair);
+
+        difference :: (table: *Types.Table, a: *Types.Type, b: *Types.Type, win64: bool, maxVector: s64) -> Types.CCallDifference {
+            pa := Types.procType(table, .[ Types.tS32, a ], .[ Types.tS32 ], cCall = true);
+            pb := Types.procType(table, .[ Types.tS32, b ], .[ Types.tS32 ], cCall = true);
+            d, index := Types.compareCCalls(pa, pb, win64, maxVector);
+            if d == .Param  expectEq(index, cast(s64) 1);
+            return d;
+        }
+
+        // A struct of 16 bytes: a pointer to a copy on Windows, two registers on System V.
+        expectEq(difference(*table, pair, pointer, true, SSE), .None);
+        expectEq(difference(*table, pair, pointer, false, SSE), .Param);
+        // Two f32: an integer register on Windows, a vector register on System V.
+        expectEq(difference(*table, floats, Types.tU64, true, SSE), .None);
+        expectEq(difference(*table, floats, Types.tU64, false, SSE), .Param);
+        expectEq(difference(*table, floats, Types.tF64, true, SSE), .Param);
+        expectEq(difference(*table, floats, Types.tF64, false, SSE), .None);
+        // The caller extends a small integer only on System V.
+        expectEq(difference(*table, Types.tS8, Types.tU8, true, SSE), .None);
+        expectEq(difference(*table, Types.tS8, Types.tU8, false, SSE), .Param);
+        expectEq(difference(*table, Types.tS32, Types.tU32, false, SSE), .None);
+
+        // A vector of 32 bytes is in a register only with AVX.
+        wide := Types.simdOf(*table, Types.tF32, 8);
+        box := Types.newStruct(*table, "Box");
+        Types.setFields(box, .[ .{ Name = "V", Type = wide } ]);
+        four := Types.newStruct(*table, "Four");
+        Types.setFields(four, .[ .{ Name = "A", Type = pair }, .{ Name = "B", Type = pair } ]);
+        expectEq(difference(*table, box, wide, false, AVX), .None);
+        expectEq(difference(*table, box, four, false, AVX), .Param);
+
+        // No result against one in a register and one in memory.
+        none   := Types.procType(*table, .[ Types.tS32 ], .[], cCall = true);
+        inReg  := Types.procType(*table, .[ Types.tS32 ], .[ pair ], cCall = true);
+        d1, _ := Types.compareCCalls(none, inReg, false, SSE);
+        d2, _ := Types.compareCCalls(none, inReg, true, SSE);
+        expectEq(d1, .None);
+        expectEq(d2, .Result);
+    }
+}
+
 typesABIParts :: () @test {
     withTempMark {
         table: Types.Table;

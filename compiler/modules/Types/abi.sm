@@ -42,7 +42,108 @@ partCounts :: (p: Parts) -> s64, s64 {
     return nInt, nSSE;
 }
 
+// The first difference between the C calls of two procedure types.
+CCallDifference :: enum u8 {
+    None;
+    ParamCount;
+    Param;  // with the index of the parameter
+    Result;
+}
+
+// Compares how C passes the parameters and the result of two #c_call procedure types on Windows x64
+// (win64) or System V x86-64. maxVector is the size of the widest vector register. The variadic
+// arguments are not compared, and a type without a result ignores a result in registers.
+compareCCalls :: (a: *Type, b: *Type, win64: bool, maxVector: s64) -> CCallDifference, s64 {
+    count := a.Params.Count;
+    if a.CVariadic || b.CVariadic {
+        if b.Params.Count < count  count = b.Params.Count;
+    } else if b.Params.Count != count {
+        return .ParamCount, 0;
+    }
+    for i: 0..<count {
+        if !samePassing(passingOf(a.Params[i], win64, maxVector, false), passingOf(b.Params[i], win64, maxVector, false))  return .Param, i;
+    }
+    ra, rb: Passing;
+    if a.Results.Count > 0  ra = passingOf(a.Results[0], win64, maxVector, true);
+    if b.Results.Count > 0  rb = passingOf(b.Results[0], win64, maxVector, true);
+    ignored := (a.Results.Count == 0 && !rb.Memory) || (b.Results.Count == 0 && !ra.Memory);
+    if !ignored && !samePassing(ra, rb)  return .Result, 0;
+    return .None, 0;
+}
+
 #scope_file
+
+// Where C passes one value: in memory, or its parts in registers.
+Passing :: struct {
+    Memory: bool;
+    Count:  s64;
+    Class:  [2] PartClass;
+    Size:   [2] s64;
+    Align:  s64; // Memory: the alignment of the copy
+    Signed: bool; // System V: the caller extends a small integer with its sign
+}
+
+samePassing :: (a: Passing, b: Passing) -> bool {
+    if a.Memory != b.Memory || a.Count != b.Count || a.Align != b.Align || a.Signed != b.Signed  return false;
+    for i: 0..<a.Count {
+        if a.Class[i] != b.Class[i] || a.Size[i] != b.Size[i]  return false;
+    }
+    return true;
+}
+
+onePart :: (partClass: PartClass, size: s64) -> Passing {
+    p := Passing.{ Count = 1 };
+    p.Class[0] = partClass;
+    p.Size[0]  = size;
+    return p;
+}
+
+inMemory :: (t: *Type) -> Passing {
+    p := onePart(.None, t.Size);
+    p.Memory = true;
+    p.Align  = ifx t.Align > 8 then t.Align else 8;
+    return p;
+}
+
+passingOf :: (t: *Type, win64: bool, maxVector: s64, isResult: bool) -> Passing {
+    u := underlying(t);
+    if t.Size == 0  return .{};
+    if win64 {
+        if u.Kind == .Float || (u.Kind == .Simd && (isResult || t.Size <= 8))  return onePart(.SSE, t.Size);
+        if t.Size == 1 || t.Size == 2 || t.Size == 4 || t.Size == 8  return onePart(.Integer, t.Size);
+        // By reference: a pointer to a copy, or to the memory of the result.
+        return ifx isResult then inMemory(t) else onePart(.Integer, 8);
+    }
+    if t.Size > 16 {
+        if t.Size <= maxVector && isWholeVector(t)  return onePart(.SSE, t.Size);
+        return inMemory(t);
+    }
+    parts := cPartsOf(t);
+    if parts.Class[1] == .SSEUp  return onePart(.SSE, t.Size);
+    p := Passing.{ Count = parts.Count };
+    for i: 0..<parts.Count {
+        p.Class[i] = parts.Class[i];
+        p.Size[i]  = parts.DataEnd[i];
+    }
+    if u.Kind == .Enum  u = u.Elem;
+    p.Signed = u.Kind == .Int && u.Size < 4 && u.Signed;
+    return p;
+}
+
+// True when a vector is the whole value of t: t or its only field, element or union member.
+isWholeVector :: (t: *Type) -> bool {
+    u := underlying(t);
+    if u.Kind == .Simd   return true;
+    if u.Kind == .Array  return u.Len == 1 && isWholeVector(u.Elem);
+    if u.Kind != .Struct && u.Kind != .Union  return false;
+    only: *Type;
+    for f: u.Fields {
+        if f.Type.Size == 0  continue;
+        if only != null      return false;
+        only = f.Type;
+    }
+    return only != null && only.Size == u.Size && isWholeVector(only);
+}
 
 makeParts :: (t: *Type, cVectors: bool) -> Parts {
     p: Parts;
