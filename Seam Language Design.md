@@ -1248,7 +1248,8 @@ TypeInfoPointer            :: struct { using Info: TypeInfo; PointerTo: *TypeInf
 TypeInfoRelativePointer    :: struct { using Info: TypeInfo; PointerTo: *TypeInfo; OffsetType: *TypeInfoInteger; }
 TypeInfoProcedure          :: struct { using Info: TypeInfo; ArgumentTypes: [] *TypeInfo; ReturnTypes: [] *TypeInfo;
                                        IsVariadic: bool; IsCCall: bool; IsCVariadic: bool; }
-TypeInfoStruct             :: struct { using Info: TypeInfo; Name: string; Members: [] TypeInfoStructMember; Notes: [] Note; }  // also UNION
+TypeInfoStruct             :: struct { using Info: TypeInfo; Name: string; Members: [] TypeInfoStructMember; Notes: [] Note;
+                                       Default: *void; }  // also UNION
 TypeInfoStructMember       :: struct { Name: string; Type: *TypeInfo; Offset: s64; BitOffset: s64; BitSize: s64;
                                        IsUsing: bool; Notes: [] Note; }
 TypeInfoEnum             :: struct { using Info: TypeInfo; Name: string; InternalType: *TypeInfoInteger;
@@ -1258,7 +1259,7 @@ TypeInfoDistinct           :: struct { using Info: TypeInfo; Name: string; BaseT
 TypeInfoSimd               :: struct { using Info: TypeInfo; ElementType: *TypeInfo; LaneCount: s64; }
 ```
 
-`Float`, `Bool`, `String`, `Void`, `Any` and `Type` use `TypeInfo` only. `BitSize` is 0 for a field that is not a bitfield.
+`Float`, `Bool`, `String`, `Void`, `Any` and `Type` use `TypeInfo` only. `BitSize` is 0 for a field that is not a bitfield. `TypeInfoStruct.Default` points to read-only memory with the value that a variable of the type starts with. It is null when that value is zero, and for the types of another workspace.
 
 **`Type` values.** `Type` is a value type, as in Jai. A value of type `Type` is the `*TypeInfo` of the type, so `cast(*TypeInfo) T` has no cost and gives the same pointer as `typeInfo(T)`. A type name used where a value is expected, such as `t: Type = s32;` or `T == f32`, gives a `Type` value. `Type` values can be stored in variables, fields and results, compared with `==` and `!=`, and cast to `*TypeInfo`. `cast(Type)` of a `*TypeInfo` gives the `Type` back. A comparison of two type names is a constant. Other operators are errors. A `#run` with a `Type` result gives a type: `Handle :: #run pickHandleType();`. A `$T: Type` parameter stays a compile-time type.
 
@@ -1897,6 +1898,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#no_copy` arrays as slices | `[N] T` converts to `[] T` without `move`: the slice is a view, not a copy (decided 2026-12-26) |
 | Opaque types in generic code | Code of a polymorphic procedure uses an opaque type by value only when the type is in its type arguments: with `$T = Buffer`, `*$T` gives access and `$P = *Buffer` does not, also when the impl makes the call (decided 2026-12-26) |
 | Reflection of opaque types | `typeInfo` shows the fields of an opaque type (decided 2026-12-26) |
+| Reflection of field defaults | `TypeInfoStruct.Default` points to the start value of the type; null when it is zero |
 | Maximum type size | 1152921504606846975 bytes (`0x0FFF_FFFF_FFFF_FFFF`): the size in bits fits in `s64`. A larger type is a compile error (decided 2026-12-26) |
 | Allocator parameter | A procedure that allocates takes `allocator := context.Allocator` as its last parameter (a default value, not an overload): one declaration and one interface member per procedure; callers pass `allocator = a` by name. Only a `loc := #caller_location` parameter can come after it |
 | Dynamic arrays | `[..] T` is `Data`, `Count`, `Allocated`, `Allocator` (40 bytes). It allocates only through its `Allocator`; an unset allocator becomes `context.Allocator` at the first growth. `arrayFree` keeps the allocator. Growth calls `growArray` of the `Memory` module, so `arrayAdd`, `arrayReserve` and `arrayFree` need a context |
