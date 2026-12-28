@@ -10,15 +10,26 @@ heapAllocate :: (size: s64, alignment: s64) -> *void {
 }
 
 // HeapReAlloc keeps the bytes from the start of the block; when the offset of the aligned memory
-// changes, the bytes move to the new offset.
+// changes, the bytes move to the new offset. If shrinking from a larger alignment would truncate
+// the old data before moving, copy into a fresh block instead.
 heapResize :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
     oldOffset := blockOffset(memory);
+    copySize := ifx oldSize < size then oldSize else size;
+    if oldOffset - alignment > size - copySize {
+        p := heapAllocate(size, alignment);
+        if p == null  return null;
+        if copySize > 0  RtlMoveMemory(p, memory, cast(u64) copySize);
+        heapFree(memory);
+        return p;
+    }
     block := HeapReAlloc(GetProcessHeap(), 0, cast(*u8) memory - oldOffset, cast(u64) (size + alignment));
     if block == null  return null;
-    p := alignInBlock(block, alignment);
-    offset := cast(s64) (cast(u64) p - cast(u64) block);
-    if offset != oldOffset  RtlMoveMemory(p, cast(*u8) block + oldOffset, cast(u64) (ifx oldSize < size then oldSize else size));
-    return p;
+    a := cast(u64) alignment;
+    p := (cast(u64) block + 8 + a - 1) & ~(a - 1);
+    offset := cast(s64) (p - cast(u64) block);
+    if offset != oldOffset && copySize > 0  RtlMoveMemory(cast(*void) p, cast(*u8) block + oldOffset, cast(u64) copySize);
+    (cast(*s64) (p - 8)).* = offset;
+    return cast(*void) p;
 }
 
 heapFree :: (memory: *void) {
