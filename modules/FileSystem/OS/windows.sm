@@ -152,6 +152,7 @@ Core :: #import "Core";
 KERNEL32 :: #system_library "kernel32";
 
 MAX_IO :: 0x4000_0000;
+LONG_PATH :: 240; // the limit of CreateDirectoryW is 248
 INVALID_FILE_ATTRIBUTES : u32 : 0xFFFF_FFFF;
 FILE_ATTRIBUTE_DIRECTORY : u32 : 0x10;
 FILE_ATTRIBUTE_NORMAL : u32 : 0x80;
@@ -189,16 +190,18 @@ Win32FindData :: struct #c_layout {
     AlternateFileName: [14] u16;
 }
 
-// Converts path to UTF-16 in TEMP, adding the \\?\ prefix for paths near or above MAX_PATH.
+// Converts path to UTF-16 in TEMP, adding the \\?\ prefix when the full path is near or above MAX_PATH.
+// The limit of a relative path includes the working directory.
 toWinPathTemp :: (path: string) -> *u16 {
     wide := Core.utf8ToWideTemp(path);
     wideLen: s64 = 0;
     for wide[wideLen] != 0  wideLen += 1;
-    if wideLen < 240  return wide;
+    isAbsolute := wideLen >= 3 && wide[1] == 58 && (wide[2] == 92 || wide[2] == 47);
+    if isAbsolute && wideLen < LONG_PATH  return wide;
     if wideLen >= 4 && wide[0] == 92 && wide[1] == 92 && wide[2] == 63 && wide[3] == 92  return wide;
 
     fullLen := GetFullPathNameW(wide, 0, null, null);
-    if fullLen == 0  return wide;
+    if fullLen == 0 || (wideLen < LONG_PATH && cast(s64) fullLen < LONG_PATH)  return wide;
     buf := newArray(cast(s64) fullLen + 8, u16, TEMP);
     got := GetFullPathNameW(wide, fullLen, buf.Data + 8, null);
     if got == 0 || got >= fullLen  return wide;
