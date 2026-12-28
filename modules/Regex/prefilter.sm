@@ -1,0 +1,145 @@
+// Regex: prefilter.sm (zlib license, see LICENSE-ZLIB).
+//
+// Finds the next position where a match can start, 16 bytes at a time.
+
+PrefilterKind :: enum u8 {
+    None;
+    Bytes;    // a match starts with one of at most 3 bytes
+    Literal;  // a match starts with a text of at least 2 bytes
+}
+
+LITERAL_MAX :: 32;
+
+Prefilter :: struct {
+    Kind:  PrefilterKind;
+    Count: s64;
+    Bytes: [LITERAL_MAX] u8;
+}
+
+makePrefilter :: (r: *Regex) {
+    p := *r.Prefilter;
+    code: s64 = 0;
+    for r.Code[code].Kind == .Save  code += 1;
+    r.Anchored = r.Code[code].Kind == .TextStart;
+
+    // The characters that each match starts with.
+    for true {
+        op := r.Code[code];
+        code += 1;
+        if op.Kind == .Save || op.Kind >= .TextStart  continue;
+        if op.Kind != .Char  break;
+        bytes, count, _ := Str.encode(cast(u32) op.A);
+        if p.Count + count > LITERAL_MAX  break;
+        for i: 0..<count  p.Bytes[p.Count + i] = bytes[i];
+        p.Count += count;
+    }
+    if p.Count >= 2 {
+        p.Kind = .Literal;
+        return;
+    }
+    p.Count = 0;
+    if r.Forward.Nodes.Count == 0  return;
+
+    // The bytes that the threads at the start take.
+    g := *r.Forward;
+    seen := newArray(g.Nodes.Count, bool);
+    defer free(seen.Data, seen.Count * sizeOf(bool));
+    stack: [..] s32;
+    defer arrayFree(*stack);
+    arrayAdd(*stack, 0);
+    has: [256] bool;
+    for stack.Count > 0 {
+        n := stack[stack.Count - 1];
+        stack.Count -= 1;
+        if seen[n]  continue;
+        seen[n] = true;
+        node := *g.Nodes[n];
+        if node.Kind == .Match  return;
+        for k: 0..<node.LinkCount  arrayAdd(*stack, g.Links[node.FirstLink + k]);
+        for k: 0..<node.EdgeCount {
+            edge := g.Edges[node.FirstEdge + k];
+            for b: cast(s64) edge.Low..<cast(s64) edge.High + 1  has[b] = true;
+        }
+    }
+    count: s64 = 0;
+    for b: 0..<256 {
+        if !has[b]  continue;
+        if count == 3  return;
+        p.Bytes[count] = cast(u8) b;
+        count += 1;
+    }
+    if count == 0  return;
+    for i: count..<3  p.Bytes[i] = p.Bytes[0];
+    p.Count = 3;
+    p.Kind = .Bytes;
+}
+
+// The first position from pos where a match can start, or -1.
+skipTo :: (r: *Regex, text: string, pos: s64) -> s64 #no_bounds_check {
+    if pos > text.Count                   return -1;
+    if r.Anchored                         return ifx pos == 0 then 0 else -1;
+    if r.Prefilter.Kind == .None          return pos;
+    if r.Prefilter.Kind == .Bytes         return findByte(*r.Prefilter, text, pos);
+    return findLiteral(*r.Prefilter, text, pos);
+}
+
+#scope_file
+
+Block :: #simd [16] u8;
+
+// The index of the lowest bit of mask, which has one of the bits 0 to 15.
+lowestLane :: (mask: u64) -> s64 {
+    n: s64 = 0;
+    m := mask;
+    if (m & 0xFF) == 0 { n = 8; m >>= 8; }
+    if (m & 0xF) == 0  { n += 4; m >>= 4; }
+    if (m & 3) == 0    { n += 2; m >>= 2; }
+    return ifx (m & 1) == 0 then n + 1 else n;
+}
+
+findByte :: (p: *Prefilter, text: string, from: s64) -> s64 #no_bounds_check {
+    a := Simd.splat(Block, p.Bytes[0]);
+    b := Simd.splat(Block, p.Bytes[1]);
+    c := Simd.splat(Block, p.Bytes[2]);
+    pos := from;
+    for pos + 16 <= text.Count {
+        v := Simd.loadUnaligned(Block, text.Data + pos);
+        mask := Simd.extractMask(v == a) | Simd.extractMask(v == b) | Simd.extractMask(v == c);
+        if mask != 0  return pos + lowestLane(mask);
+        pos += 16;
+    }
+    for pos < text.Count {
+        x := text[pos];
+        if x == p.Bytes[0] || x == p.Bytes[1] || x == p.Bytes[2]  return pos;
+        pos += 1;
+    }
+    return -1;
+}
+
+// Compares the first and the last byte of the text, then the bytes between them.
+findLiteral :: (p: *Prefilter, text: string, from: s64) -> s64 #no_bounds_check {
+    last := p.Count - 1;
+    a := Simd.splat(Block, p.Bytes[0]);
+    b := Simd.splat(Block, p.Bytes[last]);
+    pos := from;
+    for pos + last + 16 <= text.Count {
+        mask := Simd.extractMask(Simd.loadUnaligned(Block, text.Data + pos) == a) &
+                Simd.extractMask(Simd.loadUnaligned(Block, text.Data + pos + last) == b);
+        for mask != 0 {
+            at := pos + lowestLane(mask);
+            if hasLiteral(p, text, at)  return at;
+            mask &= mask - 1;
+        }
+        pos += 16;
+    }
+    for pos + last < text.Count {
+        if hasLiteral(p, text, pos)  return pos;
+        pos += 1;
+    }
+    return -1;
+}
+
+hasLiteral :: (p: *Prefilter, text: string, at: s64) -> bool #no_bounds_check {
+    for i: 0..<p.Count  if text[at + i] != p.Bytes[i]  return false;
+    return true;
+}

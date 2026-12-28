@@ -1,0 +1,331 @@
+// Regex: bytes.sm (zlib license, see LICENSE-ZLIB).
+//
+// The expression as a graph over the bytes of UTF-8, for the automaton. Node i is operation i of Regex.Code;
+// the nodes after them are the later bytes of characters. The reverse graph has the same nodes.
+
+ByteEdge :: struct {
+    Low:  u8;
+    High: u8;
+    To:   s32;
+}
+
+// Links are the nodes that follow without a byte, in the order of their priority.
+Node :: struct {
+    Kind:      OpKind;  // Match, an assertion, or Jump for each other node
+    LinkCount: s32;
+    FirstLink: s32;
+    FirstEdge: s32;
+    EdgeCount: s32;
+}
+
+Graph :: struct {
+    Nodes: [..] Node;  // empty: the expression is too large for the automaton
+    Links: [..] s32;
+    Edges: [..] ByteEdge;
+    Start: s32;
+}
+
+CodeRange :: struct {
+    Low:  u32;
+    High: u32;
+}
+
+compileBytes :: (r: *Regex) {
+    g := *r.Forward;
+    shared: [4] s32;
+    ranges: [..] CodeRange;
+    defer arrayFree(*ranges);
+    paths: [..] BytePath;
+    defer arrayFree(*paths);
+    for 0..<r.Code.Count  arrayAdd(*g.Nodes, Node.{ Kind = .Jump });
+    for op, i: r.Code {
+        next := cast(s32) i + 1;
+        if op.Kind == {
+            case .Char, .Class;
+                ranges.Count = 0;
+                paths.Count = 0;
+                if op.Kind == .Char  arrayAdd(*ranges, CodeRange.{ cast(u32) op.A, cast(u32) op.A });
+                else                 classRanges(r, op, *ranges);
+                for ranges  splitRange(*paths, it.Low, it.High);
+                for * shared  it.* = 0;
+                addPaths(g, cast(s32) i, paths[0..<paths.Count], 0, next, *shared);
+            case .Split;
+                addLinks(g, cast(s32) i, s32.[cast(s32) i + op.A, cast(s32) i + op.B]);
+            case .Jump;
+                addLinks(g, cast(s32) i, s32.[cast(s32) i + op.A]);
+            case;
+                if op.Kind != .Save  g.Nodes[i].Kind = op.Kind;
+                if op.Kind != .Match  addLinks(g, cast(s32) i, s32.[next]);
+        }
+        if op.Kind >= .TextStart  r.HasAssertions = true;
+        if g.Nodes.Count > NODE_MAX || g.Edges.Count > EDGE_MAX {
+            graphFree(g);
+            return;
+        }
+    }
+    makeReverse(r);
+    makeByteClasses(r);
+
+    // The search starts a new thread at each character, after the threads that are there.
+    loop := cast(s32) g.Nodes.Count;
+    arrayAdd(*g.Nodes, Node.{ Kind = .Jump });
+    addLinks(g, loop, s32.[loop + 2, loop + 1]);
+    arrayAdd(*g.Nodes, Node.{ Kind = .Jump, FirstEdge = cast(s32) g.Edges.Count, EdgeCount = 1 });
+    arrayAdd(*g.Edges, ByteEdge.{ 0, 255, loop });
+    arrayAdd(*g.Nodes, Node.{ Kind = .CharacterStart });
+    addLinks(g, loop + 2, s32.[0]);
+    g.Start = loop;
+}
+
+graphInit :: (g: *Graph, allocator: Allocator) {
+    g.Nodes.Allocator = allocator;
+    g.Links.Allocator = allocator;
+    g.Edges.Allocator = allocator;
+}
+
+graphFree :: (g: *Graph) {
+    arrayFree(*g.Nodes);
+    arrayFree(*g.Links);
+    arrayFree(*g.Edges);
+}
+
+graphClone :: (g: *Graph, allocator: Allocator) -> Graph {
+    c := Graph.{ Start = g.Start };
+    graphInit(*c, allocator);
+    arrayReserve(*c.Nodes, g.Nodes.Count);
+    arrayReserve(*c.Links, g.Links.Count);
+    arrayReserve(*c.Edges, g.Edges.Count);
+    for g.Nodes  arrayAdd(*c.Nodes, it);
+    for g.Links  arrayAdd(*c.Links, it);
+    for g.Edges  arrayAdd(*c.Edges, it);
+    return c;
+}
+
+#scope_file
+
+NODE_MAX :: 200_000;
+EDGE_MAX :: 1_000_000;
+
+// The bytes of a range of code points: byte i is from Low[i] to High[i].
+BytePath :: struct {
+    Low:   [4] u8;
+    High:  [4] u8;
+    Count: s64;
+}
+
+addLinks :: (g: *Graph, node: s32, to: [] s32) {
+    g.Nodes[node].FirstLink = cast(s32) g.Links.Count;
+    g.Nodes[node].LinkCount = cast(s32) to.Count;
+    for to  arrayAdd(*g.Links, it);
+}
+
+// Gives node the edges of paths from byte depth. paths are in the order of their code points, so two paths have
+// the same range at depth or ranges without a common byte.
+addPaths :: (g: *Graph, node: s32, paths: [] BytePath, depth: s64, next: s32, shared: *[4] s32) {
+    edges: [256] ByteEdge;
+    count: s64 = 0;
+    i: s64 = 0;
+    for i < paths.Count {
+        p := *paths[i];
+        end := i + 1;
+        for end < paths.Count && paths[end].Low[depth] == p.Low[depth] && paths[end].High[depth] == p.High[depth]  end += 1;
+        to := next;
+        left := p.Count - depth - 1;
+        if left > 0 {
+            full := end == i + 1;
+            for k: depth + 1..<p.Count  full = full && p.Low[k] == 0x80 && p.High[k] == 0xBF;
+            if full {
+                to = anyContinuation(g, left, next, shared);
+            } else {
+                to = cast(s32) g.Nodes.Count;
+                arrayAdd(*g.Nodes, Node.{ Kind = .Jump });
+                addPaths(g, to, paths[i..<end], depth + 1, next, shared);
+            }
+        }
+        edges[count] = .{ p.Low[depth], p.High[depth], to };
+        count += 1;
+        i = end;
+    }
+    g.Nodes[node].FirstEdge = cast(s32) g.Edges.Count;
+    g.Nodes[node].EdgeCount = cast(s32) count;
+    for k: 0..<count  arrayAdd(*g.Edges, edges[k]);
+}
+
+// A node that takes count bytes from 0x80 to 0xBF.
+anyContinuation :: (g: *Graph, count: s64, next: s32, shared: *[4] s32) -> s32 {
+    if shared.*[count] != 0  return shared.*[count];
+    to := ifx count == 1 then next else anyContinuation(g, count - 1, next, shared);
+    node := cast(s32) g.Nodes.Count;
+    arrayAdd(*g.Nodes, Node.{ Kind = .Jump, FirstEdge = cast(s32) g.Edges.Count, EdgeCount = 1 });
+    arrayAdd(*g.Edges, ByteEdge.{ 0x80, 0xBF, to });
+    shared.*[count] = node;
+    return node;
+}
+
+// Adds the paths of the code points from low to high. Surrogates have no UTF-8.
+splitRange :: (paths: *[..] BytePath, low: u32, high: u32) {
+    if low > high  return;
+    if low <= 0xDFFF && high >= 0xD800 {
+        if low < 0xD800   splitRange(paths, low, 0xD7FF);
+        if high > 0xDFFF  splitRange(paths, 0xE000, high);
+        return;
+    }
+    LIMITS :: u32.[0x7F, 0x7FF, 0xFFFF];
+    for LIMITS {
+        if low <= it && high > it {
+            splitRange(paths, low, it);
+            splitRange(paths, it + 1, high);
+            return;
+        }
+    }
+    size := Str.encodedSize(low);
+    for i: 1..<size {
+        mask := (cast(u32) 1 << cast(u32) (6 * i)) - 1;
+        if (low & ~mask) == (high & ~mask)  continue;
+        if (low & mask) != 0 {
+            splitRange(paths, low, low | mask);
+            splitRange(paths, (low | mask) + 1, high);
+            return;
+        }
+        if (high & mask) != mask {
+            splitRange(paths, low, (high & ~mask) - 1);
+            splitRange(paths, high & ~mask, high);
+            return;
+        }
+    }
+    p := BytePath.{ Count = size };
+    p.Low, _, _ = Str.encode(low);
+    p.High, _, _ = Str.encode(high);
+    arrayAdd(paths, p);
+}
+
+// The code points of a class: sorted, without a common part.
+classRanges :: (r: *Regex, op: Op, out: *[..] CodeRange) {
+    all: [..] CodeRange;
+    defer arrayFree(*all);
+    for i: cast(s64) op.A..<cast(s64) (op.A + op.B) {
+        item := r.Items[i];
+        if item.Categories == 0 {
+            if !item.Negated {
+                arrayAdd(*all, CodeRange.{ item.Low, item.High });
+            } else {
+                if item.Low > 0            arrayAdd(*all, CodeRange.{ 0, item.Low - 1 });
+                if item.High < 0x10FFFF    arrayAdd(*all, CodeRange.{ item.High + 1, 0x10FFFF });
+            }
+            continue;
+        }
+        for CATEGORY_RANGES {
+            if ((item.Categories >> (it & 31) & 1) != 0) == item.Negated  continue;
+            last: u32 = ifx itIndex + 1 < CATEGORY_RANGES.Count then (CATEGORY_RANGES[itIndex + 1] >> 5) - 1 else 0x10FFFF;
+            arrayAdd(*all, CodeRange.{ it >> 5, last });
+        }
+    }
+    sortRanges(all[0..<all.Count]);
+    n: s64 = 0;
+    for i: 0..<all.Count {
+        if n > 0 && all[i].Low <= all[n - 1].High + 1 {
+            if all[i].High > all[n - 1].High  all[n - 1].High = all[i].High;
+        } else {
+            all[n] = all[i];
+            n += 1;
+        }
+    }
+    if !op.Negated {
+        for i: 0..<n  arrayAdd(out, all[i]);
+        return;
+    }
+    low: u32 = 0;
+    for i: 0..<n {
+        if all[i].Low > low  arrayAdd(out, CodeRange.{ low, all[i].Low - 1 });
+        low = all[i].High + 1;
+    }
+    if low <= 0x10FFFF  arrayAdd(out, CodeRange.{ low, 0x10FFFF });
+}
+
+// Heap sort by Low.
+sortRanges :: (list: [] CodeRange) {
+    n := list.Count;
+    for < i: 0..<n / 2  siftDown(list, i, n);
+    for < end: 1..<n {
+        swap := list[0];
+        list[0] = list[end];
+        list[end] = swap;
+        siftDown(list, 0, end);
+    }
+}
+
+siftDown :: (list: [] CodeRange, start: s64, end: s64) {
+    i := start;
+    for true {
+        child := i * 2 + 1;
+        if child >= end  return;
+        if child + 1 < end && list[child + 1].Low > list[child].Low  child += 1;
+        if list[child].Low <= list[i].Low  return;
+        swap := list[i];
+        list[i] = list[child];
+        list[child] = swap;
+        i = child;
+    }
+}
+
+// The graph with all links and edges turned around. It starts at the match and matches at node 0.
+makeReverse :: (r: *Regex) {
+    from := *r.Forward;
+    to := *r.Backward;
+    for * from.Nodes  arrayAdd(*to.Nodes, Node.{ Kind = it.Kind });
+    for * node: from.Nodes {
+        for k: 0..<node.LinkCount  to.Nodes[from.Links[node.FirstLink + k]].LinkCount += 1;
+        for k: 0..<node.EdgeCount  to.Nodes[from.Edges[node.FirstEdge + k].To].EdgeCount += 1;
+    }
+    links: s32 = 0;
+    edges: s32 = 0;
+    for * to.Nodes {
+        it.FirstLink = links;
+        it.FirstEdge = edges;
+        links += it.LinkCount;
+        edges += it.EdgeCount;
+        it.LinkCount = 0;
+        it.EdgeCount = 0;
+    }
+    for 0..<links  arrayAdd(*to.Links, 0);
+    for 0..<edges  arrayAdd(*to.Edges, ByteEdge.{});
+    for * node, i: from.Nodes {
+        for k: 0..<node.LinkCount {
+            target := *to.Nodes[from.Links[node.FirstLink + k]];
+            to.Links[target.FirstLink + target.LinkCount] = cast(s32) i;
+            target.LinkCount += 1;
+        }
+        for k: 0..<node.EdgeCount {
+            edge := from.Edges[node.FirstEdge + k];
+            target := *to.Nodes[edge.To];
+            to.Edges[target.FirstEdge + target.EdgeCount] = .{ edge.Low, edge.High, cast(s32) i };
+            target.EdgeCount += 1;
+        }
+    }
+    // The last operation is the match, and the first is the start.
+    to.Start = cast(s32) r.Code.Count - 1;
+    to.Nodes[to.Start].Kind = .Jump;
+    to.Nodes[0].Kind = .Match;
+}
+
+// Bytes that no edge and no assertion tells apart have the same class.
+makeByteClasses :: (r: *Regex) {
+    starts: [257] bool;
+    for * r.Forward.Edges {
+        starts[it.Low] = true;
+        starts[cast(s64) it.High + 1] = true;
+    }
+    starts[0x80] = true;
+    starts[0xC0] = true;
+    if r.HasAssertions {
+        BOUNDS :: s64.[10, 11, 13, 14, 48, 58, 65, 91, 95, 96, 97, 123];
+        for BOUNDS  starts[it] = true;
+    }
+    class: s64 = 0;
+    for i: 0..<256 {
+        if i > 0 && starts[i]  class += 1;
+        r.ByteClass[i] = cast(u8) class;
+        r.ClassByte[class] = cast(u8) i;
+    }
+    r.ClassCount = class + 1;
+}

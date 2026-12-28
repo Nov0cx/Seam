@@ -1,0 +1,298 @@
+// Regex module: regular expressions in linear time (zlib license, see LICENSE-ZLIB).
+//
+//     Regex :: #import "Regex";
+//
+//     r, err := Regex.compile("(\\w+)@(\\w+)\\.com");
+//     if err.Message.Count > 0  return;
+//     defer Regex.freeRegex(*r);
+//
+//     Regex.isMatch(*r, "to: ann@seam.com");            // true
+//     m, found := Regex.find(*r, text);                 // text[m.Start..<m.End]
+//     for Regex.matches(*r, text)  print("%\n", text[it.Start..<it.End]);
+//
+//     groups: [3] Regex.Match;
+//     if Regex.captures(*r, text, groups)  print("%\n", Regex.slice(text, groups[1]));
+//
+// The syntax is that of ECMA-262 with the flag u: classes, \d \w \s, \p{Lu}, groups, named groups, greedy and
+// lazy quantifiers, ^ $ \b \B. A match is the one that a backtracking engine finds first. The time of a search
+// grows with the length of the text times the size of the expression, never exponentially. So there is no
+// lookahead, no lookbehind and no back reference: compile gives an error for them.
+//
+// A search goes through these steps, and uses the first that gives the result:
+// 1. The bytes that a match must start with skip text (prefilter.sm).
+// 2. A deterministic automaton over bytes, made during the search (dfa.sm). It finds the end of a match, and a
+//    second one that goes back finds its start.
+// 3. A simulation of all threads (threads.sm) finds the groups in the match. It also does the search when the
+//    automaton has too many states.
+//
+// Text that is not UTF-8 matches nothing. A group keeps its last match when a loop goes around it again.
+//
+// A Regex has a cache that a search writes: use one Regex per thread (cloneRegex).
+
+#import "Core";
+Str :: #import "Strings";
+Simd :: #import "Simd";
+
+#load "unicode_table.sm";
+#load "parse.sm";
+#load "bytes.sm";
+#load "threads.sm";
+#load "dfa.sm";
+#load "prefilter.sm";
+
+Syntax :: enum u8 {
+    ECMA;
+    IRegexp;  // RFC 9485: '^' and '$' are ordinary characters, and '.' matches U+2028 and U+2029
+}
+
+Options :: struct {
+    Syntax:     Syntax;
+    IgnoreCase: bool;  // ASCII letters
+    MultiLine:  bool;  // '^' and '$' also match at line ends
+    DotAll:     bool;  // '.' also matches line ends
+}
+
+// Message is empty when there is no error. Offset is in bytes.
+Error :: struct {
+    Message: string;
+    Offset:  s64;
+}
+
+// A range of bytes of the text. Start is -1 for a group without a match.
+Match :: struct {
+    Start: s64 = -1;
+    End:   s64 = -1;
+}
+
+Regex :: struct {
+    Options:       Options;
+    GroupCount:    s64;           // with group 0, the whole match
+    GroupNames:    [..] string;   // by group; empty for a group without a name
+    Code:          [..] Op;       // over code points, with the groups
+    Items:         [..] ClassItem;
+    Forward:       Graph;         // over bytes, for the automaton
+    Backward:      Graph;
+    ByteClass:     [256] u8;      // the class of each byte: the automaton has one transition for each class
+    ClassByte:     [256] u8;      // one byte of each class
+    ClassCount:    s64;
+    HasAssertions: bool;
+    Anchored:      bool;          // each match starts at the start of the text
+    Prefilter:     Prefilter;
+    Cache:         Cache;
+    Allocator:     Allocator;
+}
+
+compile :: (pattern: string, options := Options.{}, allocator := context.Allocator) -> regex: Regex, err: Error {
+    r := Regex.{ Options = options, Allocator = allocator };
+    r.GroupNames.Allocator = allocator;
+    r.Code.Allocator = allocator;
+    r.Items.Allocator = allocator;
+    graphInit(*r.Forward, allocator);
+    graphInit(*r.Backward, allocator);
+    err := parsePattern(*r, pattern);
+    if err.Message.Count > 0 {
+        freeRegex(*r);
+        return .{}, err;
+    }
+    compileBytes(*r);
+    makePrefilter(*r);
+    cacheInit(*r.Cache, allocator);
+    return r, .{};
+}
+
+freeRegex :: (r: *Regex) {
+    for r.GroupNames  if it.Count > 0  free(it.Data, it.Count, r.Allocator);
+    arrayFree(*r.GroupNames);
+    arrayFree(*r.Code);
+    arrayFree(*r.Items);
+    graphFree(*r.Forward);
+    graphFree(*r.Backward);
+    cacheFree(*r.Cache);
+    r.* = .{};
+}
+
+// A copy with its own cache, for another thread.
+cloneRegex :: (r: *Regex, allocator := context.Allocator) -> Regex {
+    c := Regex.{
+        Options = r.Options, GroupCount = r.GroupCount, ByteClass = r.ByteClass, ClassByte = r.ClassByte, ClassCount = r.ClassCount,
+        HasAssertions = r.HasAssertions, Anchored = r.Anchored, Prefilter = r.Prefilter, Allocator = allocator,
+        Forward = graphClone(*r.Forward, allocator), Backward = graphClone(*r.Backward, allocator),
+    };
+    c.GroupNames.Allocator = allocator;
+    c.Code.Allocator = allocator;
+    c.Items.Allocator = allocator;
+    for r.GroupNames  arrayAdd(*c.GroupNames, Str.clone(it, allocator));
+    for r.Code        arrayAdd(*c.Code, it);
+    for r.Items       arrayAdd(*c.Items, it);
+    cacheInit(*c.Cache, allocator);
+    return c;
+}
+
+// True when a part of text matches.
+isMatch :: (r: *Regex, text: string) -> bool {
+    start := skipTo(r, text, 0);
+    if start < 0  return false;
+    end, ok := dfaSearch(r, text, start, .Any);
+    if ok  return end >= 0;
+    return threadSearch(r, text, start, .{}, .Any);
+}
+
+// True when all of text matches.
+matchesAll :: (r: *Regex, text: string) -> bool {
+    end, ok := dfaSearch(r, text, 0, .Whole);
+    if ok  return end >= 0;
+    return threadSearch(r, text, 0, .{}, .Whole);
+}
+
+// The first match at or after from.
+find :: (r: *Regex, text: string, from: s64 = 0) -> match: Match, found: bool {
+    m: [1] Match;
+    found := captures(r, text, m, from);
+    return m[0], found;
+}
+
+// Writes the first match at or after from: groups[0] is the match, groups[i] is group i. groups can have fewer
+// elements than the expression has groups.
+captures :: (r: *Regex, text: string, groups: [] Match, from: s64 = 0) -> bool {
+    for * groups  it.* = .{};
+    start := skipTo(r, text, from);
+    if start < 0  return false;
+    end, ok := dfaSearch(r, text, start, .Leftmost);
+    if ok {
+        if end < 0  return false;
+        first := start;
+        if !r.Anchored  first, ok = dfaSearchBack(r, text, end, start);
+        if ok {
+            if groups.Count == 1 || r.GroupCount == 1 {
+                if groups.Count > 0  groups[0] = .{ first, end };
+                return true;
+            }
+            return threadSearch(r, text, first, groups, .Leftmost, anchored = true, stop = end);
+        }
+    }
+    return threadSearch(r, text, start, groups, .Leftmost);
+}
+
+// The index of the group with this name, or -1.
+groupIndex :: (r: *Regex, name: string) -> s64 {
+    for r.GroupNames  if it.Count > 0 && it == name  return itIndex;
+    return -1;
+}
+
+// The text of a match; empty for a group without a match.
+slice :: (text: string, m: Match) -> string {
+    return ifx m.Start < 0 then "" else text[m.Start..<m.End];
+}
+
+MatchIter :: struct {
+    Regex: *Regex;
+    Text:  string;
+    Pos:   s64;
+}
+
+// Iterates the matches of text that do not overlap.
+matches :: (r: *Regex, text: string) -> MatchIter {
+    return .{ Regex = r, Text = text };
+}
+
+matchNext :: (list: *MatchIter) -> match: Match, found: bool {
+    if list.Pos > list.Text.Count  return .{}, false;
+    m, found := find(list.Regex, list.Text, list.Pos);
+    if !found {
+        list.Pos = list.Text.Count + 1;
+        return m, false;
+    }
+    list.Pos = m.End;
+    if m.End == m.Start {
+        // After an empty match the search goes on at the next code point.
+        size: s64 = 1;
+        if m.End < list.Text.Count  _, size, _ = Str.decode(list.Text[m.End..<list.Text.Count]);
+        list.Pos += size;
+    }
+    return m, true;
+}
+
+forExpansion :: (list: MatchIter, body: Code, flags: ForFlags) #expand {
+    #assert (flags & .Pointer) == 0 && (flags & .Reverse) == 0, "Regex.matches supports only forward iteration by value";
+    iter := list;
+    index: s64 = 0;
+    for true {
+        m, found := matchNext(*iter);
+        if !found  break;
+        `it := m;
+        `itIndex := index;
+        index += 1;
+        #insert body;
+    }
+}
+
+// Replaces each match. In replacement, $0 to $99 are groups, $<name> is a named group and $$ is '$'.
+replaceAll :: (r: *Regex, text: string, replacement: string, allocator := context.Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, 0, allocator);
+    groups := newArray(r.GroupCount, Match);
+    defer free(groups.Data, groups.Count * sizeOf(Match));
+    iter := matches(r, text);
+    last: s64 = 0;
+    for iter.Pos <= text.Count {
+        from := iter.Pos;
+        m, found := matchNext(*iter);
+        if !found  break;
+        captures(r, text, groups, from);
+        builderAppend(*b, text[last..<m.Start]);
+        appendReplacement(*b, r, text, groups, replacement);
+        last = m.End;
+    }
+    builderAppend(*b, text[last..<text.Count]);
+    return builderTakeString(*b);
+}
+
+// Appends text with a '\' before each character that has a meaning in an expression.
+escape :: (b: *StringBuilder, text: string) {
+    for i: 0..<text.Count {
+        if Str.indexOf("^$\\.*+?()[]{}|/", text[i]) >= 0  builderAppendByte(b, #char "\\");
+        builderAppendByte(b, text[i]);
+    }
+}
+
+#scope_file
+
+appendReplacement :: (b: *StringBuilder, r: *Regex, text: string, groups: [] Match, replacement: string) {
+    i: s64 = 0;
+    for i < replacement.Count {
+        c := replacement[i];
+        i += 1;
+        if c != #char "$" || i >= replacement.Count {
+            builderAppendByte(b, c);
+            continue;
+        }
+        n := replacement[i];
+        if n == #char "$" {
+            builderAppendByte(b, n);
+            i += 1;
+            continue;
+        }
+        group: s64 = -1;
+        end := i;
+        if Str.isDigit(n) {
+            group = cast(s64) (n - 48);
+            end = i + 1;
+            if end < replacement.Count && Str.isDigit(replacement[end]) && group * 10 + cast(s64) (replacement[end] - 48) < groups.Count {
+                group = group * 10 + cast(s64) (replacement[end] - 48);
+                end += 1;
+            }
+        } else if n == #char "<" {
+            close := Str.indexOf(replacement[i..<replacement.Count], cast(u8) #char ">");
+            if close > 0 {
+                group = groupIndex(r, replacement[i + 1..<i + close]);
+                end = i + close + 1;
+            }
+        }
+        if group < 0 || group >= groups.Count {
+            builderAppendByte(b, c);
+            continue;
+        }
+        builderAppend(b, slice(text, groups[group]));
+        i = end;
+    }
+}

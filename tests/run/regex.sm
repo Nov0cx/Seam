@@ -1,0 +1,173 @@
+// Regex module: matches, groups, assertions, options, Unicode, iteration, replacement and errors.
+#import "Core";
+Regex :: #import "Regex";
+
+show :: (pattern: string, text: string, options := Regex.Options.{}) {
+    r, err := Regex.compile(pattern, options);
+    if err.Message.Count > 0 {
+        print("'%' % at %\n", pattern, err.Message, err.Offset);
+        return;
+    }
+    defer Regex.freeRegex(*r);
+    groups: [8] Regex.Match;
+    found := Regex.captures(*r, text, groups);
+    assert(found == Regex.isMatch(*r, text));
+    print("'%'", pattern);
+    if !found  print(" -");
+    else for i: 0..<r.GroupCount  print(" [%]", ifx groups[i].Start < 0 then "none" else Regex.slice(text, groups[i]));
+
+    // The thread simulation must give the same groups as the automaton.
+    r.Forward.Nodes.Count = 0;
+    again: [8] Regex.Match;
+    assert(Regex.captures(*r, text, again) == found);
+    for groups  assert(it.Start == again[itIndex].Start && it.End == again[itIndex].End);
+    print("\n");
+}
+
+testMatches :: () {
+    print("-- matches\n");
+    show("(\\w+)@(\\w+)\\.com", "to: ann@seam.com, bob@x.com");
+    show("a|ab", "xab");
+    show("(a|ab)(c|bcd)(d*)", "abcd");
+    show("a+?", "aaa");
+    show("(a)|(b)", "b");
+    show("(?<year>\\d{4})-(?<month>\\d\\d)", "on 2026-12-28");
+    show("x{2,3}", "x xxxx");
+    show("colou?r$", "the color");
+    show("^b", "ab");
+    show("\\bcat\\b", "concat cat");
+    show("\\Bcat", "cat concat");
+    show("\\B", "é€");
+    show("[^\\d\\s]+", "12 é😀x");
+    show("\\p{Lu}\\P{Lu}+", "abc Übung X");
+    show("[\\u{1F600}-\\u{1F64F}]", "a 😀");
+    show("a.c", "a\nc abc");
+    show("a.c", "a\nc abc", .{ DotAll = true });
+    show("^b$", "a\nb\nc", .{ MultiLine = true });
+    show("STRASSE|k[a-f]", "Kd", .{ IgnoreCase = true });
+    show("^a$", "x^a$", .{ Syntax = .IRegexp });
+    show("()*", "");
+    show("(?:a*)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac");
+    show("needle in", "hay hay hay hay hay hay needle needle in hay");
+    show("[^b]", "\xFFa");
+}
+
+testErrors :: () {
+    print("-- errors\n");
+    BAD :: string.["(a", "a)", "[a", "a**", "*a", "a{2,1}", "a{", "\\", "\\q", "[b-a]", "(?=a)", "(?<!a)", "(a)\\1", "\\p{Foo}", "\\p{L",
+                   "(?<n>a)(?<n>b)", "((a{1000}){1000}){1000}", "^*", "\\u{110000}", "]"];
+    for BAD  show(it, "");
+}
+
+main :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    ctx := context;
+    ctx.Allocator = trackingAllocator(*track);
+    push_context ctx {
+        testMatches();
+        testErrors();
+
+        print("-- iteration\n");
+        r, _ := Regex.compile("(\\w)(\\d*)");
+        TEXT :: "a1, b22 é c";
+        for Regex.matches(*r, TEXT)  print("% %, ", itIndex, Regex.slice(TEXT, it));
+        m, found := Regex.find(*r, TEXT, 3);
+        print("% % % %\n", m.Start, m.End, found, Regex.matchesAll(*r, "z99"));
+        replaced := Regex.replaceAll(*r, TEXT, "<$2$1$$$0$9>");
+        print("%\n", replaced);
+        free(replaced.Data, replaced.Count);
+
+        // A copy has its own cache.
+        copy := Regex.cloneRegex(*r);
+        Regex.freeRegex(*r);
+        print("% %\n", Regex.isMatch(*copy, "--7"), Regex.isMatch(*copy, "--"));
+        Regex.freeRegex(*copy);
+
+        empty, _ := Regex.compile("x*");
+        replaced = Regex.replaceAll(*empty, "aéxx", "-");
+        print("%\n", replaced);
+        free(replaced.Data, replaced.Count);
+        Regex.freeRegex(*empty);
+
+        b: StringBuilder;
+        Regex.escape(*b, "a.b*(c)");
+        escaped, _ := Regex.compile(builderStringView(*b));
+        print("% %\n", builderStringView(*b), Regex.matchesAll(*escaped, "a.b*(c)"));
+        Regex.freeRegex(*escaped);
+
+        // This expression has 2^15 states, so the memory of the automaton becomes full.
+        builderReset(*b);
+        x: u32 = 1;
+        for 0..<60_000 {
+            x = x * 1664525 + 1013904223;
+            builderAppendByte(*b, ifx (x >> 16 & 1) == 0 then #char "a" else #char "b");
+        }
+        builderAppend(*b, "abbbbbbbbbbbbbbbc");
+        large, _ := Regex.compile("(a|b)*a(a|b){15}c");
+        manyLetters := builderStringView(*b);
+        m, found = Regex.find(*large, manyLetters);
+        print("% %\n", found, m.End == manyLetters.Count);
+        Regex.freeRegex(*large);
+        builderFree(*b);
+    }
+    print("leaks %\n", track.Count);
+}
+
+/* expected
+-- matches
+'(\w+)@(\w+)\.com' [ann@seam.com] [ann] [seam]
+'a|ab' [a]
+'(a|ab)(c|bcd)(d*)' [abcd] [a] [bcd] []
+'a+?' [a]
+'(a)|(b)' [b] [none] [b]
+'(?<year>\d{4})-(?<month>\d\d)' [2026-12] [2026] [12]
+'x{2,3}' [xxx]
+'colou?r$' [color]
+'^b' -
+'\bcat\b' [cat]
+'\Bcat' [cat]
+'\B' []
+'[^\d\s]+' [é😀x]
+'\p{Lu}\P{Lu}+' [Übung ]
+'[\u{1F600}-\u{1F64F}]' [😀]
+'a.c' [abc]
+'a.c' [a
+c]
+'^b$' [b]
+'STRASSE|k[a-f]' [Kd]
+'^a$' [^a$]
+'()*' [] [none]
+'(?:a*)*b' -
+'needle in' [needle in]
+'[^b]' [a]
+-- errors
+'(a' '(' without ')' at 0
+'a)' ')' without '(' at 1
+'[a' '[' without ']' at 2
+'a**' the character needs a '\' before it at 2
+'*a' the character needs a '\' before it at 0
+'a{2,1}' the numbers in '{}' are not in order at 6
+'a{' expected a number in '{}' at 2
+'\' '\' at the end at 1
+'\q' the escape is not correct at 2
+'[b-a]' the range of the character class is not correct at 4
+'(?=a)' lookahead and lookbehind are not supported at 2
+'(?<!a)' lookahead and lookbehind are not supported at 2
+'(a)\1' the escape is not correct at 5
+'\p{Foo}' expected the name of a general category at 6
+'\p{L' expected the name of a general category at 4
+'(?<n>a)(?<n>b)' two groups have the same name at 12
+'((a{1000}){1000}){1000}' the regular expression is too large at 16
+'^*' an assertion cannot have a quantifier at 1
+'\u{110000}' the escape is not correct at 9
+']' the character needs a '\' before it at 0
+-- iteration
+0 a1, 1 b22, 2 c, 4 7 true true
+<1a$a1$9>, <22b$b22$9> é <c$c$9>
+true false
+-a-é--
+a\.b\*\(c\) true
+true true
+leaks 0
+*/

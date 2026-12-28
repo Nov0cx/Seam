@@ -1,0 +1,292 @@
+// Regex: dfa.sm (zlib license, see LICENSE-ZLIB).
+//
+// A deterministic automaton, made during the search. A state is the list of nodes that the threads are at. A
+// transition is computed at its first use, then it is one read of a table for each byte.
+//
+// An assertion such as $ needs the byte after the position, so the automaton is one byte late: the transition
+// for byte i says if there is a match that ends before byte i. The end of the text is a class of its own.
+
+SearchKind :: enum u8 {
+    Any;       // stops at the first position where the result is known
+    Leftmost;  // the match that starts first, with the priorities of the expression
+    Whole;     // a match from the start to the end of the text
+}
+
+DfaState :: struct {
+    First:   s32;  // into Pool
+    Count:   s32;
+    Next:    s32;  // the next state with the same hash, or 0
+    Context: u8;  // of the byte that the walk passed last
+}
+
+Dfa :: struct {
+    Table:  [..] s32;       // by state * stride + class
+    States: [..] DfaState;  // state 0 is not used
+    Pool:   [..] s32;
+    Index:  *HashMap.Map(u64, s32);
+    Starts: [8] s32;        // by context: the start state, or 0
+}
+
+Cache :: struct {
+    Forward:   Dfa;  // starts at each position
+    Anchored:  Dfa;  // starts at one position
+    Whole:     Dfa;
+    Backward:  Dfa;
+    Mark:      [..] u32;  // by node: the last closure that has it
+    Added:     [..] u32;  // by node: the last list that has it
+    Stamp:     u32;
+    Stack:     [..] s32;
+    List:      [..] s32;
+}
+
+cacheInit :: (c: *Cache, allocator: Allocator) {
+    dfaInit(*c.Forward, allocator);
+    dfaInit(*c.Anchored, allocator);
+    dfaInit(*c.Whole, allocator);
+    dfaInit(*c.Backward, allocator);
+    c.Mark.Allocator = allocator;
+    c.Added.Allocator = allocator;
+    c.Stack.Allocator = allocator;
+    c.List.Allocator = allocator;
+}
+
+cacheFree :: (c: *Cache) {
+    dfaFree(*c.Forward);
+    dfaFree(*c.Anchored);
+    dfaFree(*c.Whole);
+    dfaFree(*c.Backward);
+    arrayFree(*c.Mark);
+    arrayFree(*c.Added);
+    arrayFree(*c.Stack);
+    arrayFree(*c.List);
+}
+
+// The end of the match in text from start, or -1. ok is false when the automaton cannot do the search: the
+// expression is too large, or it makes too many states.
+dfaSearch :: (r: *Regex, text: string, start: s64, kind: SearchKind) -> end: s64, ok: bool #no_bounds_check {
+    if r.Forward.Nodes.Count == 0  return -1, false;
+    anchored := kind == .Whole || r.Anchored;
+    w := Walker.{
+        R = r, D = ifx kind == .Whole then *r.Cache.Whole else ifx anchored then *r.Cache.Anchored else *r.Cache.Forward, G = *r.Forward,
+        First = ifx anchored then cast(s32) 0 else r.Forward.Start, CutAtMatch = kind != .Whole,
+    };
+    state := startState(*w, contextOf(r, text, start - 1));
+    skips := !anchored && !r.HasAssertions && r.Prefilter.Kind != .None;
+    loop := ifx skips then state else cast(s32) -1;
+    last: s64 = -1;
+    pos := start;
+    n := text.Count;
+    for pos < n {
+        value := w.D.Table[state + cast(s32) r.ByteClass[text[pos]]];
+        if (value & 3) != 0 || value == 0 {
+            if value == 0 {
+                value = transition(*w, state, cast(s64) r.ByteClass[text[pos]], pos);
+                if w.Failed  return -1, false;
+                if skips  loop = startState(*w, 0);
+            }
+            if (value & MATCHED) != 0 && kind != .Whole {
+                last = pos;
+                if kind == .Any  return last, true;
+            }
+            if (value & DEAD) != 0  return last, true;
+        }
+        state = value >> 2;
+        pos += 1;
+        if state == loop {
+            pos = skipTo(r, text, pos);
+            if pos < 0  return last, true;
+        }
+    }
+    value := w.D.Table[state + cast(s32) r.ClassCount];
+    if value == 0  value = transition(*w, state, r.ClassCount, pos);
+    if w.Failed  return -1, false;
+    return ifx (value & MATCHED) != 0 then n else last, true;
+}
+
+// The first start of a match that ends at end, not before limit.
+dfaSearchBack :: (r: *Regex, text: string, end: s64, limit: s64) -> start: s64, ok: bool #no_bounds_check {
+    w := Walker.{ R = r, D = *r.Cache.Backward, G = *r.Backward, First = r.Backward.Start, Back = true };
+    state := startState(*w, contextOf(r, text, end));
+    last: s64 = -1;
+    pos := end;
+    for true {
+        class := ifx pos > 0 then cast(s64) r.ByteClass[text[pos - 1]] else r.ClassCount;
+        value := w.D.Table[state + cast(s32) class];
+        if value == 0 {
+            value = transition(*w, state, class, end - pos);
+            if w.Failed  return -1, false;
+        }
+        if (value & MATCHED) != 0              last = pos;
+        if (value & DEAD) != 0 || pos <= limit  break;
+        state = value >> 2;
+        pos -= 1;
+    }
+    return last, last >= 0;
+}
+
+#scope_file
+
+HashMap :: #import "HashMap"(impl = "SwissSWAR");
+
+// The low bits of a transition. The other bits are the state multiplied by the stride. 0: not computed.
+MATCHED :: 1;
+DEAD    :: 2;
+
+MEMORY_MAX :: 1024 * 1024;  // entries of Table and Pool
+
+Walker :: struct {
+    R:          *Regex;
+    D:          *Dfa;
+    G:          *Graph;
+    First:      s32;
+    CutAtMatch: bool;  // a match removes the threads after it
+    Back:       bool;
+    Failed:     bool;
+    LastReset:  s64;
+}
+
+dfaInit :: (d: *Dfa, allocator: Allocator) {
+    d.Table.Allocator = allocator;
+    d.States.Allocator = allocator;
+    d.Pool.Allocator = allocator;
+}
+
+dfaFree :: (d: *Dfa) {
+    arrayFree(*d.Table);
+    arrayFree(*d.States);
+    arrayFree(*d.Pool);
+    if d.Index != null  HashMap.destroy(d.Index);
+}
+
+dfaReset :: (d: *Dfa) {
+    d.Table.Count = 0;
+    d.States.Count = 0;
+    d.Pool.Count = 0;
+    for * d.Starts  it.* = 0;
+    if d.Index != null  HashMap.clear(d.Index);
+}
+
+// The context of the byte at pos. All positions are the same for an expression without assertions.
+contextOf :: (r: *Regex, text: string, pos: s64) -> u8 {
+    return ifx r.HasAssertions then contextAt(text, pos) else 0;
+}
+
+startState :: (w: *Walker, around: u8) -> s32 {
+    known := w.D.Starts[around];
+    if known != 0  return known;
+    w.R.Cache.List.Count = 0;
+    arrayAdd(*w.R.Cache.List, w.First);
+    state := stateOf(w, around);
+    w.D.Starts[around] = state;
+    return state;
+}
+
+// The state of the nodes in Cache.List, multiplied by the stride.
+stateOf :: (w: *Walker, around: u8) -> s32 {
+    d := w.D;
+    list := w.R.Cache.List[0..<w.R.Cache.List.Count];
+    stride := w.R.ClassCount + 1;
+    if d.States.Count == 0 {
+        arrayAdd(*d.States, DfaState.{});
+        for 0..<stride  arrayAdd(*d.Table, 0);
+        if d.Index == null  d.Index = HashMap.create(u64, s32, 64, w.R.Allocator);
+    }
+    hash: u64 = 0xCBF2_9CE4_8422_2325 ^ cast(u64) around;
+    for i: 0..<list.Count {
+        hash = (hash ^ cast(u64) list[i]) * 0x9E37_79B9_7F4A_7C15;
+        hash ^= hash >> 32;
+    }
+    first, _ := HashMap.get(d.Index, hash);
+    candidate := first;
+    for candidate != 0 {
+        s := d.States[candidate];
+        same := s.Context == around && cast(s64) s.Count == list.Count;
+        for i: 0..<list.Count {
+            if !same  break;
+            same = d.Pool[cast(s64) s.First + i] == list[i];
+        }
+        if same  return candidate * cast(s32) stride;
+        candidate = s.Next;
+    }
+    id := cast(s32) d.States.Count;
+    arrayAdd(*d.States, DfaState.{ First = cast(s32) d.Pool.Count, Count = cast(s32) list.Count, Next = first, Context = around });
+    for i: 0..<list.Count  arrayAdd(*d.Pool, list[i]);
+    for 0..<stride         arrayAdd(*d.Table, 0);
+    HashMap.set(d.Index, hash, id);
+    return id * cast(s32) stride;
+}
+
+nextStamp :: (w: *Walker) {
+    c := *w.R.Cache;
+    n := w.R.Forward.Nodes.Count;
+    if c.Mark.Count == 0 || c.Stamp == 0xFFFF_FFFF {
+        c.Mark.Count = 0;
+        c.Added.Count = 0;
+        for 0..<n {
+            arrayAdd(*c.Mark, 0);
+            arrayAdd(*c.Added, 0);
+        }
+        c.Stamp = 0;
+    }
+    c.Stamp += 1;
+}
+
+// Computes the transition of a state (multiplied by the stride) for a class of bytes. walked is the number of
+// bytes since the start of the search.
+transition :: (w: *Walker, state: s32, class: s64, walked: s64) -> s32 {
+    c := *w.R.Cache;
+    d := w.D;
+    stride := w.R.ClassCount + 1;
+    s := d.States[cast(s64) state / stride];
+    atEdge := class == w.R.ClassCount;
+    byte: u8 = ifx atEdge then 0 else w.R.ClassByte[class];
+    ahead: u8 = ifx atEdge then CONTEXT_EDGE else byteContext(byte);
+    before := ifx w.Back then ahead else s.Context;
+    after := ifx w.Back then s.Context else ahead;
+    if !w.Back && !atEdge && (byte & 0xC0) == 0x80  after |= CONTEXT_CONTINUATION;
+
+    nextStamp(w);
+    c.List.Count = 0;
+    matched := false;
+    for i: 0..<cast(s64) s.Count {
+        if matched && w.CutAtMatch  break;
+        c.Stack.Count = 0;
+        arrayAdd(*c.Stack, d.Pool[cast(s64) s.First + i]);
+        for c.Stack.Count > 0 {
+            n := c.Stack[c.Stack.Count - 1];
+            c.Stack.Count -= 1;
+            if c.Mark[n] == c.Stamp  continue;
+            c.Mark[n] = c.Stamp;
+            node := *w.G.Nodes[n];
+            if node.Kind != .Jump && node.Kind != .Match && !holds(node.Kind, before, after)  continue;
+            if node.Kind == .Match {
+                matched = true;
+                if w.CutAtMatch  break;
+            }
+            for k: 0..<node.EdgeCount {
+                edge := w.G.Edges[node.FirstEdge + k];
+                if atEdge || byte < edge.Low || byte > edge.High || c.Added[edge.To] == c.Stamp  continue;
+                c.Added[edge.To] = c.Stamp;
+                arrayAdd(*c.List, edge.To);
+            }
+            for < k: 0..<node.LinkCount  arrayAdd(*c.Stack, w.G.Links[node.FirstLink + k]);
+        }
+    }
+    value: s32 = ifx matched then MATCHED else 0;
+    if c.List.Count == 0 {
+        value |= DEAD;
+    } else {
+        around: u8 = ifx w.R.HasAssertions then ahead else 0;
+        if d.Table.Count + d.Pool.Count > MEMORY_MAX {
+            // The memory is full: start again with the state after this byte. When the states are used for
+            // only a few bytes each, the threads are faster.
+            if walked - w.LastReset < d.States.Count * 10  w.Failed = true;
+            w.LastReset = walked;
+            dfaReset(d);
+            return (stateOf(w, around) << 2) | value;
+        }
+        value |= stateOf(w, around) << 2;
+    }
+    d.Table[state + cast(s32) class] = value;
+    return value;
+}

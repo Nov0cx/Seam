@@ -1,0 +1,188 @@
+// Regex: threads.sm (zlib license, see LICENSE-ZLIB).
+//
+// Runs all threads of the expression at the same time, one code point after the other. A thread keeps the
+// positions of its groups.
+
+// True when an assertion is correct between two bytes with these contexts.
+holds :: (kind: OpKind, before: u8, after: u8) -> bool {
+    if kind == {
+        case .TextStart;       return (before & CONTEXT_EDGE) != 0;
+        case .TextEnd;         return (after & CONTEXT_EDGE) != 0;
+        case .LineStart;       return (before & (CONTEXT_EDGE | CONTEXT_NEWLINE)) != 0;
+        case .LineEnd;         return (after & (CONTEXT_EDGE | CONTEXT_NEWLINE)) != 0;
+        case .WordBoundary;    return (before & CONTEXT_WORD) != (after & CONTEXT_WORD);
+        case .NoWordBoundary;  return (before & CONTEXT_WORD) == (after & CONTEXT_WORD);
+        case .CharacterStart;  return (after & CONTEXT_CONTINUATION) == 0;
+        case;
+    }
+    return true;
+}
+
+// What is next to a position, on one side.
+CONTEXT_EDGE    :: 1;
+CONTEXT_NEWLINE :: 2;
+CONTEXT_WORD    :: 4;
+// The byte after the position is not the first one of its character.
+CONTEXT_CONTINUATION :: 8;
+
+byteContext :: (b: u8) -> u8 {
+    if b == 10 || b == 13         return CONTEXT_NEWLINE;
+    if Str.isAlnum(b) || b == 95  return CONTEXT_WORD;
+    return 0;
+}
+
+contextAt :: (text: string, pos: s64) -> u8 {
+    return ifx pos < 0 || pos >= text.Count then cast(u8) CONTEXT_EDGE else byteContext(text[pos]);
+}
+
+// Searches text from start. With anchored, a match starts at start. The search ends at stop, but the text after
+// it is there for the assertions. groups gets the match and its groups.
+threadSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: SearchKind, anchored := false, stop: s64 = -1) -> bool {
+    n := r.Code.Count;
+    limit := ifx stop < 0 then text.Count else stop;
+    slotCount := ifx kind == .Leftmost then (ifx groups.Count < r.GroupCount then groups.Count else r.GroupCount) * 2 else 0;
+    s := Simulation.{ R = r, SlotCount = slotCount };
+    ints := newArray(n * 3, s32);
+    defer free(ints.Data, ints.Count * sizeOf(s32));
+    slots := newArray((n * 2 + 1) * slotCount, s64);
+    defer free(slots.Data, slots.Count * sizeOf(s64));
+    defer arrayFree(*s.Stack);
+    s.Visited = ints.Data;
+    now := ThreadList.{ Code = ints.Data + n, Slots = slots.Data };
+    next := ThreadList.{ Code = ints.Data + 2 * n, Slots = slots.Data + n * slotCount };
+    s.Slots = slots.Data + 2 * n * slotCount;
+
+    once := anchored || kind == .Whole || r.Anchored;
+    found := false;
+    pos := start;
+    for true {
+        // The threads of now are at pos, before their assertions; follow puts them in next in their order.
+        s.Step += 1;
+        s.Pos = pos;
+        s.Before = contextAt(text, pos - 1);
+        s.After = contextAt(text, pos);
+        cp: u32 = NO_CHARACTER;
+        size: s64 = 0;
+        if pos < limit {
+            decoded, bytes, ok := Str.decode(text[pos..<text.Count]);
+            if ok  cp = decoded;
+            size = bytes;
+        }
+        next.Count = 0;
+        matched := false;
+        for i: 0..<now.Count + 1 {
+            code: s32 = 0;
+            if i < now.Count {
+                code = now.Code[i];
+                for k: 0..<slotCount  s.Slots[k] = now.Slots[i * slotCount + k];
+            } else {
+                // A new thread, with the lowest priority.
+                if found || (once && pos != start)  break;
+                for k: 0..<slotCount  s.Slots[k] = -1;
+            }
+            if follow(*s, *next, code, kind) {
+                matched = true;
+                if kind == .Leftmost  break;
+            }
+        }
+        if matched {
+            if kind == .Any || (kind == .Whole && pos == text.Count)  return true;
+            if kind == .Leftmost {
+                found = true;
+                for k: 0..<slotCount / 2  groups[k] = .{ s.Slots[k * 2], s.Slots[k * 2 + 1] };
+            }
+        }
+        if pos >= limit  break;
+
+        // Moves the threads that take the code point to now.
+        now.Count = 0;
+        for i: 0..<next.Count {
+            code := next.Code[i];
+            op := r.Code[code];
+            takes := ifx op.Kind == .Char then cast(u32) op.A == cp else cp != NO_CHARACTER && classHas(r, op, cp);
+            if !takes  continue;
+            now.Code[now.Count] = code + 1;
+            for k: 0..<slotCount  now.Slots[now.Count * slotCount + k] = next.Slots[i * slotCount + k];
+            now.Count += 1;
+        }
+        if now.Count == 0 && (found || once)  break;
+        pos += size;
+    }
+    return found;
+}
+
+#scope_file
+
+NO_CHARACTER :: 0xFFFF_FFFF;  // a byte that is not UTF-8. No character class has it
+
+ThreadList :: struct {
+    Code:  *s32;
+    Slots: *s64;  // SlotCount for each thread
+    Count: s64;
+}
+
+// Code is an operation to visit. For Code -1, Slot gets its old value back.
+Visit :: struct {
+    Code: s32;
+    Slot: s32;
+    Old:  s64;
+}
+
+Simulation :: struct {
+    R:         *Regex;
+    Visited:   *s32;    // by operation: the last step that reached it
+    Slots:     *s64;    // of the current thread
+    SlotCount: s64;
+    Stack:     [..] Visit;
+    Pos:       s64;
+    Step:      s32;
+    Before:    u8;
+    After:     u8;
+}
+
+// Adds the operations that take a character and that a thread at start reaches, in the order of their priority.
+// Returns true for a match. A Leftmost search then stops with the groups of the match in Slots.
+follow :: (s: *Simulation, list: *ThreadList, start: s32, kind: SearchKind) -> bool {
+    matched := false;
+    s.Stack.Count = 0;
+    arrayAdd(*s.Stack, Visit.{ Code = start });
+    for s.Stack.Count > 0 {
+        visit := s.Stack[s.Stack.Count - 1];
+        s.Stack.Count -= 1;
+        if visit.Code < 0 {
+            s.Slots[visit.Slot] = visit.Old;
+            continue;
+        }
+        code := visit.Code;
+        for s.Visited[code] != s.Step {
+            s.Visited[code] = s.Step;
+            op := s.R.Code[code];
+            if op.Kind == {
+                case .Match;
+                    if kind == .Leftmost  return true;
+                    matched = true;
+                    break;
+                case .Char, .Class;
+                    list.Code[list.Count] = code;
+                    for k: 0..<s.SlotCount  list.Slots[list.Count * s.SlotCount + k] = s.Slots[k];
+                    list.Count += 1;
+                    break;
+                case .Jump;
+                    code += op.A;
+                case .Split;
+                    arrayAdd(*s.Stack, Visit.{ Code = code + op.B });
+                    code += op.A;
+                case .Save;
+                    if cast(s64) op.A < s.SlotCount {
+                        arrayAdd(*s.Stack, Visit.{ Code = -1, Slot = op.A, Old = s.Slots[op.A] });
+                        s.Slots[op.A] = s.Pos;
+                    }
+                    code += 1;
+                case;
+                    if !holds(op.Kind, s.Before, s.After)  break;
+                    code += 1;
+            }
+        }
+    }
+    return matched;
+}
