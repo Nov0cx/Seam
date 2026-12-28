@@ -1,0 +1,117 @@
+// Generated bindings of the system headers (windows.h, or time.h, pthread.h and sched.h) in one
+// program with the standard modules that declare the same C symbols with their own types.
+#import "Core";
+#import "Compiler";
+OSFS :: #import "FileSystem"(impl = "OS");
+CB   :: #import "CBindings";
+
+CONSUMER :: #string END
+#import "Core";
+#load "%/system.sm";
+FS      :: #import "FileSystem"(impl = "OS");
+OSClock :: #import "Clock"(impl = "OS");
+Thread  :: #import "Thread";
+
+#if OS == .Windows {
+    bindingWorks :: () -> bool {
+        lock: _RTL_SRWLOCK;
+        AcquireSRWLockExclusive(*lock);
+        ReleaseSRWLockExclusive(*lock);
+        frequency: _LARGE_INTEGER;
+        return QueryPerformanceFrequency(*frequency) != 0 && frequency.QuadPart > 0;
+    }
+} else {
+    bindingWorks :: () -> bool {
+        lock: pthread_mutex_t;
+        if pthread_mutex_lock(*lock) != 0 || pthread_mutex_unlock(*lock) != 0  return false;
+        time: timespec;
+        return clock_gettime(1, *time) == 0 && time.tv_sec + time.tv_nsec > 0;
+    }
+}
+
+modulesWork :: () -> bool {
+    lock: Thread.Mutex;
+    Thread.mutexLock(*lock);
+    Thread.mutexUnlock(*lock);
+    OSClock.sleep(1);
+    exists, isDir := FS.exists(".");
+    return exists && isDir && OSClock.now() > 0;
+}
+
+RESULT :: #run bindingWorks();
+#assert RESULT;
+
+main :: () {
+    if !bindingWorks() || !modulesWork()  exitProcess(1);
+}
+END;
+
+#run build();
+
+build :: () #compile_time {
+    setBuildOptionsDc(.{ DoOutput = false });
+
+    workDir := compilerWorkingDirectory();
+    slashes := newArray(workDir.Count, u8, TEMP);
+    for i: 0..<workDir.Count  slashes[i] = ifx workDir[i] == #char "\\" then cast(u8) #char "/" else workDir[i];
+    dir := tprint("%/build/cb_system", cast(string) slashes);
+
+    #if OS == .Windows {
+        header  := "#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n";
+        library := "kernel32";
+        include := string.[
+            "_RTL_SRWLOCK", "_LARGE_INTEGER", "_FILETIME", "_OVERLAPPED", "_SECURITY_ATTRIBUTES", "_RTL_CONDITION_VARIABLE",
+            "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive", "SleepConditionVariableSRW", "CreateThread",
+            "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetSystemTimePreciseAsFileTime",
+            "CreateFileW", "ReadFile", "WriteFile", "SetFilePointerEx", "Sleep", "CloseHandle",
+            "GetProcessHeap", "HeapAlloc", "HeapFree",
+        ];
+    } else {
+        header  := "#include <time.h>\n#include <pthread.h>\n#include <sched.h>\n";
+        library := "libc";
+        include := string.["clock*", "nanosleep", "time", "timespec", "pthread_*", "sched_*", "__pthread_*", "__atomic_wide_counter"];
+    }
+
+    _ = OSFS.makeDirectory(tprint("%/build", cast(string) slashes));
+    _ = OSFS.makeDirectory(dir);
+    headerPath := tprint("%/system.h", dir);
+    assert(OSFS.writeEntireFile(headerPath, cast([] u8) header) == .None, "cannot write system.h");
+    ok := CB.generateBindings(.{
+        Header   = headerPath,
+        OutDir   = dir,
+        BaseName = "system",
+        Parse    = .{ PreprocessWithClang = true, CaptureMacroConsts = false },
+        Include  = include,
+        Exclude  = string.["*unwind*"],
+        Emit     = .{ SystemLibrary = library },
+    });
+    print("generated: %\n", ok);
+
+    w := compilerCreateWorkspace("cb_system_consumer");
+    options := getBuildOptions(w);
+    options.OutputType = .NoOutput;
+    setBuildOptions(options, w);
+    compilerBeginIntercept(w);
+    addBuildString(tprint(CONSUMER, dir), w);
+    failed := false;
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null  break;
+        if msg.Kind == .Complete {
+            failed = (cast(*MessageComplete) msg).Failed;
+            break;
+        }
+    }
+    compilerEndIntercept(w);
+    print("consumer failed: %\n", failed);
+
+    _ = OSFS.remove(headerPath);
+    _ = OSFS.remove(tprint("%/system.sm", dir));
+    _ = OSFS.remove(tprint("%/%", dir, CB.platformFileName("system", CB.HOST_TARGET.OS, TEMP)));
+    _ = OSFS.remove(dir);
+}
+
+/* expected
+generated: true
+consumer failed: false
+*/
