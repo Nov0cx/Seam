@@ -253,6 +253,12 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
             e.CY   = readF32LE(data, o + 16);
             e.X1   = readF32LE(data, o + 20);
             e.Y1   = readF32LE(data, o + 24);
+            if !Math.isFinite(e.X0) || !Math.isFinite(e.Y0) ||
+               !Math.isFinite(e.CX) || !Math.isFinite(e.CY) ||
+               !Math.isFinite(e.X1) || !Math.isFinite(e.Y1) {
+                freeFont(*font);
+                return .{}, .CorruptData;
+            }
             font.Edges[i] = e;
         }
     }
@@ -282,15 +288,19 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
     if singleSubCount > 0 {
         font.SingleSubs = newArray(singleSubCount, SingleSub, allocator);
         if font.SingleSubs.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u64 = 0;
         for i: 0..<singleSubCount {
             o := offSingleSubs + i * SINGLE_SUB_BYTES;
             tag  := readU32LE(data, o);
             from := readU16LE(data, o + 4);
             to   := readU16LE(data, o + 6);
-            if cast(s64) from >= glyphCount || cast(s64) to >= glyphCount {
+            key  := (cast(u64) tag << 16) | cast(u64) from;
+            if (i > 0 && key <= prevKey) ||
+               cast(s64) from >= glyphCount || cast(s64) to >= glyphCount {
                 freeFont(*font);
                 return .{}, .CorruptData;
             }
+            prevKey = key;
             font.SingleSubs[i] = .{ FeatureTag = tag, From = from, To = to };
         }
     }
@@ -299,6 +309,8 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
     if ligSubCount > 0 {
         font.LigatureSubs = newArray(ligSubCount, LigatureSub, allocator);
         if font.LigatureSubs.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u64 = 0;
+        prevCompCount: u16 = 0;
         for i: 0..<ligSubCount {
             o := offLigSubs + i * LIG_SUB_BYTES;
             tag        := readU32LE(data, o);
@@ -306,11 +318,15 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
             compCount  := readU16LE(data, o + 6);
             firstExtra := readU32LE(data, o + 8);
             ligGlyph   := readU16LE(data, o + 12);
-            if compCount < 2 || cast(s64) firstComp >= glyphCount || cast(s64) ligGlyph >= glyphCount ||
+            key        := (cast(u64) tag << 16) | cast(u64) firstComp;
+            if (i > 0 && (key < prevKey || (key == prevKey && compCount > prevCompCount))) ||
+               compCount < 2 || cast(s64) firstComp >= glyphCount || cast(s64) ligGlyph >= glyphCount ||
                cast(u64) firstExtra + cast(u64) (compCount - 1) > cast(u64) ligCompCount {
                 freeFont(*font);
                 return .{}, .CorruptData;
             }
+            prevKey       = key;
+            prevCompCount = compCount;
             font.LigatureSubs[i] = .{
                 FeatureTag     = tag,
                 FirstComponent = firstComp,
@@ -335,17 +351,21 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
     if multSubCount > 0 {
         font.MultipleSubs = newArray(multSubCount, MultipleSub, allocator);
         if font.MultipleSubs.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u64 = 0;
         for i: 0..<multSubCount {
             o := offMultSubs + i * MULT_SUB_BYTES;
             tag      := readU32LE(data, o);
             from     := readU16LE(data, o + 4);
             repCount := readU16LE(data, o + 6);
             firstRep := readU32LE(data, o + 8);
-            if repCount == 0 || cast(s64) from >= glyphCount ||
+            key      := (cast(u64) tag << 16) | cast(u64) from;
+            if (i > 0 && key <= prevKey) ||
+               repCount == 0 || cast(s64) from >= glyphCount ||
                cast(u64) firstRep + cast(u64) repCount > cast(u64) multRepCount {
                 freeFont(*font);
                 return .{}, .CorruptData;
             }
+            prevKey = key;
             font.MultipleSubs[i] = .{
                 FeatureTag       = tag,
                 From             = from,
@@ -369,41 +389,57 @@ load :: (data: [] u8, allocator := context.Allocator) -> Font, Error {
     if markBaseMarkCount > 0 {
         font.MarkBaseMarks = newArray(markBaseMarkCount, AnchorEntry, allocator);
         if font.MarkBaseMarks.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u32 = 0;
         for i: 0..<markBaseMarkCount {
             o := offMarkBaseMarks + i * ANCHOR_BYTES;
-            g := readU16LE(data, o);
-            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
-            font.MarkBaseMarks[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+            g   := readU16LE(data, o);
+            cls := readU16LE(data, o + 2);
+            key := (cast(u32) g << 16) | cast(u32) cls;
+            if (i > 0 && key <= prevKey) || cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            prevKey = key;
+            font.MarkBaseMarks[i] = .{ Glyph = g, Class = cls, X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
         }
     }
     if markBaseBaseCount > 0 {
         font.MarkBaseBases = newArray(markBaseBaseCount, AnchorEntry, allocator);
         if font.MarkBaseBases.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u32 = 0;
         for i: 0..<markBaseBaseCount {
             o := offMarkBaseBases + i * ANCHOR_BYTES;
-            g := readU16LE(data, o);
-            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
-            font.MarkBaseBases[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+            g   := readU16LE(data, o);
+            cls := readU16LE(data, o + 2);
+            key := (cast(u32) g << 16) | cast(u32) cls;
+            if (i > 0 && key <= prevKey) || cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            prevKey = key;
+            font.MarkBaseBases[i] = .{ Glyph = g, Class = cls, X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
         }
     }
     if markMarkMarkCount > 0 {
         font.MarkMarkMarks = newArray(markMarkMarkCount, AnchorEntry, allocator);
         if font.MarkMarkMarks.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u32 = 0;
         for i: 0..<markMarkMarkCount {
             o := offMarkMarkMarks + i * ANCHOR_BYTES;
-            g := readU16LE(data, o);
-            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
-            font.MarkMarkMarks[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+            g   := readU16LE(data, o);
+            cls := readU16LE(data, o + 2);
+            key := (cast(u32) g << 16) | cast(u32) cls;
+            if (i > 0 && key <= prevKey) || cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            prevKey = key;
+            font.MarkMarkMarks[i] = .{ Glyph = g, Class = cls, X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
         }
     }
     if markMarkBaseCount > 0 {
         font.MarkMarkBases = newArray(markMarkBaseCount, AnchorEntry, allocator);
         if font.MarkMarkBases.Data == null { freeFont(*font); return .{}, .OutOfMemory; }
+        prevKey: u32 = 0;
         for i: 0..<markMarkBaseCount {
             o := offMarkMarkBases + i * ANCHOR_BYTES;
-            g := readU16LE(data, o);
-            if cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
-            font.MarkMarkBases[i] = .{ Glyph = g, Class = readU16LE(data, o + 2), X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
+            g   := readU16LE(data, o);
+            cls := readU16LE(data, o + 2);
+            key := (cast(u32) g << 16) | cast(u32) cls;
+            if (i > 0 && key <= prevKey) || cast(s64) g >= glyphCount { freeFont(*font); return .{}, .CorruptData; }
+            prevKey = key;
+            font.MarkMarkBases[i] = .{ Glyph = g, Class = cls, X = readS16LE(data, o + 4), Y = readS16LE(data, o + 6) };
         }
     }
 
