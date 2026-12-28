@@ -172,7 +172,8 @@ rollback :: (l: *Lowerer, cp: Checkpoint) {
     forgetAbove(l.IfaceInfos, cp.Counts.Globals);
     forgetAbove(l.InstanceInfos, cp.Counts.Globals);
     forgetAbove(l.RunRoots, cp.Counts.Globals);
-    // The blocks of a result: index 0 is not used. One that has globals made them after cp.
+    forgetAbove(l.RunTargets, cp.Counts.Globals);
+    // The blocks of a result after its root. One that has globals made them after cp.
     slot: s64 = 0;
     stale: [..] *Check.RunData;
     stale.Allocator = TEMP;
@@ -561,6 +562,7 @@ Lowerer :: struct {
     // The globals of #run data results: the constant, and blocks 1.. that all roots share.
     RunRoots:        *HM.Map(*Check.RunData, IR.Global);
     RunBlocks:       *HM.Map(*Check.RunData, [] IR.Global);
+    RunTargets:      *HM.Map(*Check.RunData, IR.Global); // the first global of data with HasTargets
 }
 
 makeLowerer :: (m: *IR.Module, checked: *Check.CheckedFile, opts: Options) -> Lowerer {
@@ -588,6 +590,7 @@ makeLowerer :: (m: *IR.Module, checked: *Check.CheckedFile, opts: Options) -> Lo
     l.UsedNames     = HM.create(string, s64, 64, a);
     l.RunRoots      = HM.create(*Check.RunData, IR.Global, 4, a);
     l.RunBlocks     = HM.create(*Check.RunData, [] IR.Global, 4, a);
+    l.RunTargets    = HM.create(*Check.RunData, IR.Global, 4, a);
     initProcState(*l);
     return l;
 }
@@ -724,24 +727,31 @@ runDataGlobal :: (l: *Lowerer, data: *Check.RunData) -> IR.Global {
     defer unlockShared(l);
     g, ok := HM.get(l.RunRoots, data);
     if ok  return g;
-    g = IR.addGlobal(l.M, .{ Name = "run_data", ReadOnly = true, Type = data.Blocks[0].Type });
+    g = IR.addGlobal(l.M, .{ Name = "run_data", ReadOnly = !data.HasTargets, Type = data.Blocks[0].Type });
     HM.set(l.RunRoots, data, g);
     setRunRoot(l, data, g);
     return g;
 }
 
-// Sets the data of g to block 0 of data. The other blocks are globals that all roots share.
+// Sets the data of g to block 0 of data. The other blocks are globals that all roots share. Their
+// pointers to block 0 are to its first root.
 setRunRoot :: (l: *Lowerer, data: *Check.RunData, g: IR.Global) {
-    d := runConstData(l, data.Blocks[0], runBlockGlobals(l, data));
+    if data.HasTargets && !HM.contains(l.RunTargets, data)  HM.set(l.RunTargets, data, g);
+    blocks  := runBlockGlobals(l, data);
+    globals := newArray(blocks.Count, IR.Global, TEMP);
+    for b, i: blocks  globals[i] = b;
+    globals[0] = g;
+    d := runConstData(l, data.Blocks[0], globals);
     l.M.Globals[cast(s64) g].Data = d;
 }
 
-// The globals of blocks 1.. of data. Index 0 is not used.
+// The globals of blocks 1.. of data. Index 0 is the first root of data with HasTargets.
 runBlockGlobals :: (l: *Lowerer, data: *Check.RunData) -> [] IR.Global {
     if data.Source != null  return runBlockGlobals(l, data.Source);
     existing, ok := HM.get(l.RunBlocks, data);
     if ok  return existing;
     globals := newArray(data.Blocks.Count, IR.Global, l.Sh.Alloc);
+    globals[0], _ = HM.get(l.RunTargets, data);
     for i: 1..<data.Blocks.Count {
         globals[i] = IR.addGlobal(l.M, .{ Name = "run_data", Type = data.Blocks[i].Type });
     }
@@ -764,7 +774,6 @@ runConstData :: (l: *Lowerer, b: Check.RunBlock, globals: [] IR.Global) -> *IR.C
         addend := r.Addend;
         if r.Kind == {
             case .Block;
-                assert(r.Block > 0);
                 target = IR.valGlobal(globals[r.Block]);
             case .Global;
                 target = IR.valGlobal(globalRef(l, r.Global));
@@ -864,7 +873,8 @@ globalRef :: (l: *Lowerer, orig: *Check.Entity) -> IR.Global {
         gname = aprint(l.M.Alloc, "%.%", sanitizeSymbol(e.Module.Name), e.Name);
     }
     // Registered before the initializer, which can use the address of the global.
-    g := IR.addGlobal(l.M, .{ Name = gname, ReadOnly = e.Aggregate, Type = e.Type, ThreadLocal = e.ThreadLocal, File = e.File, Span = e.Span });
+    gtype := ifx e.Run != null && e.Run.Data != null && e.Run.Data.HasTargets then e.Run.Data.Blocks[0].Type else e.Type;
+    g := IR.addGlobal(l.M, .{ Name = gname, ReadOnly = e.Aggregate, Type = gtype, ThreadLocal = e.ThreadLocal, File = e.File, Span = e.Span });
     HM.set(l.Globals, e, g);
 
     if e.Run != null {

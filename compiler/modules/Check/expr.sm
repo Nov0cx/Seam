@@ -688,7 +688,7 @@ checkBinary :: (c: *Checker, bin: *Ast.Binary, expected: *Types.Type) -> Operand
             return .{ Mode = .Value, Type = l.Type };
         }
         if lu.Kind == .RelativePtr {
-            if l.Mode != .Var {
+            if !isInMemory(c, l, bin.Left) {
                 checkError(c, bin.Left.Span, "a relative pointer must be in memory to resolve its address");
                 return invalidOp();
             }
@@ -934,7 +934,7 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
     rec := t;
     if rec.Kind == .Pointer || rec.Kind == .RelativePtr {
         deref = true;
-        if rec.Kind == .RelativePtr && x.Mode != .Var {
+        if rec.Kind == .RelativePtr && !isInMemory(c, x, sel.Expr) {
             checkError(c, sel.Expr.Span, "a relative pointer must be in memory to resolve its address");
             return invalidOp();
         }
@@ -981,6 +981,35 @@ checkImplicitSelector :: (c: *Checker, sel: *Ast.ImplicitSelector, expected: *Ty
     return invalidOp();
 }
 
+// The value x of n has an address: it is a variable or a part of the data of a #run constant.
+isInMemory :: (c: *Checker, x: Operand, n: *Ast.Node) -> bool {
+    if x.Mode == .Var  return true;
+    p := n;
+    for p != null {
+        if p.Kind == {
+            case .Paren;
+                p = (cast(*Ast.Paren) p).Expr;
+            case .Ident;
+                e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) p);
+                return ok && isRunConstant(e);
+            case .Selector;
+                e, isMod := outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) p);
+                if isMod  return isRunConstant(e);
+                p = (cast(*Ast.Selector) p).Expr;
+            case .Index;
+                if outContains(c.Out.OperatorCalls, c.Base.OperatorCalls, p)  return false;
+                p = (cast(*Ast.Index) p).Expr;
+            case;
+                return runDataOf(c.Out, p, c.Base) != null;
+        }
+    }
+    return false;
+}
+
+isRunConstant :: (e: *Entity) -> bool {
+    return e != null && e.Kind == .Const && e.Run != null && e.Run.Data != null;
+}
+
 checkDeref :: (c: *Checker, d: *Ast.Deref) -> Operand {
     x := checkExpr(c, d.Expr, null);
     if c.Yielded || !useAsValue(c, *x, d.Expr) || isBad(x)  return invalidOp();
@@ -989,7 +1018,7 @@ checkDeref :: (c: *Checker, d: *Ast.Deref) -> Operand {
         checkError(c, d.Expr.Span, "cannot dereference a value of type %", typeName(x.Type));
         return invalidOp();
     }
-    if u.Kind == .RelativePtr && x.Mode != .Var {
+    if u.Kind == .RelativePtr && !isInMemory(c, x, d.Expr) {
         checkError(c, d.Expr.Span, "a relative pointer must be in memory to resolve its address");
         return invalidOp();
     }
