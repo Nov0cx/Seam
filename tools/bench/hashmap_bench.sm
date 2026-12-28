@@ -1,0 +1,380 @@
+// HashMap benchmark: compares SwissSIMD, SwissSWAR, BackwardShift and Dense
+// across insert, hit, miss, churn, sparse iteration, string getOrPut, struct keys,
+// large values and small pre-sized maps (zlib license, see LICENSE-ZLIB).
+//
+// Build and run:
+//   seam build tools/bench/hashmap_bench.sm -release -o build/bench/hashmap_bench.exe
+//   build/bench/hashmap_bench.exe
+
+Core  :: #import "Core";
+Clock :: #import "Clock"(impl = "OS");
+Strings :: #import "Strings";
+
+HashMap  :: #interface "HashMap";
+HM_Simd  :: #import "HashMap"(impl = "SwissSIMD");
+HM_Swar  :: #import "HashMap"(impl = "SwissSWAR");
+HM_Back  :: #import "HashMap"(impl = "BackwardShift");
+HM_Dense :: #import "HashMap"(impl = "Dense");
+
+CellKey :: struct {
+    X:     s32;
+    Y:     s32;
+    Layer: u8;
+}
+
+LargeVal :: struct {
+    Data: [16] s64;
+}
+
+sink: s64 = 0;
+
+splitmix64 :: (state: *u64) -> u64 #force_inline {
+    state.* += 0x9E37_79B9_7F4A_7C15;
+    z := state.*;
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+nowMs :: () -> f64 {
+    return cast(f64) Clock.now() / 1_000_000.0;
+}
+
+Result :: struct {
+    Name:   string;
+    Simd:   f64;
+    Swar:   f64;
+    Back:   f64;
+    Dense:  f64;
+}
+
+printRow :: (r: Result) {
+    Core.print("| % | % | % | % | % |\n",
+        r.Name,
+        formatMs(r.Simd),
+        formatMs(r.Swar),
+        formatMs(r.Back),
+        formatMs(r.Dense));
+}
+
+formatMs :: (ms: f64) -> string {
+    tenths := cast(s64) (ms * 10.0 + 0.5);
+    return Core.tprint("%.%", tenths / 10, tenths % 10);
+}
+
+benchIntInsert :: ($HM: HashMap, keys: [] s64) -> f64 {
+    t0 := nowMs();
+    for 0..<3 {
+        m := HM.create(s64, s64);
+        for k: keys  HM.set(m, k, k ^ 0x5555);
+        sink += HM.count(m);
+        HM.destroy(m);
+    }
+    return (nowMs() - t0) / 3.0;
+}
+
+benchIntHit :: ($HM: HashMap, keys: [] s64, queries: [] s64) -> f64 {
+    m := HM.create(s64, s64, keys.Count);
+    defer HM.destroy(m);
+    for k: keys  HM.set(m, k, k + 1);
+
+    t0 := nowMs();
+    acc: s64 = 0;
+    for q: queries {
+        p := HM.getPtr(m, q);
+        if p != null  acc += p.*;
+    }
+    dt := nowMs() - t0;
+    sink += acc;
+    return dt;
+}
+
+benchIntMiss :: ($HM: HashMap, keys: [] s64, misses: [] s64) -> f64 {
+    m := HM.create(s64, s64, keys.Count);
+    defer HM.destroy(m);
+    for k: keys  HM.set(m, k, k + 1);
+
+    t0 := nowMs();
+    acc: s64 = 0;
+    for q: misses {
+        p := HM.getPtr(m, q);
+        if p != null  acc += p.*;
+    }
+    dt := nowMs() - t0;
+    sink += acc;
+    return dt;
+}
+
+benchIntChurn :: ($HM: HashMap, n: s64, ops: s64) -> f64 {
+    m := HM.create(s64, s64, n);
+    defer HM.destroy(m);
+    for i: 0..<n  HM.set(m, i, i);
+
+    nextKey := n;
+    delKey: s64 = 0;
+    t0 := nowMs();
+    for 0..<ops {
+        HM.remove(m, delKey);
+        HM.set(m, nextKey, nextKey);
+        delKey += 1;
+        nextKey += 1;
+    }
+    dt := nowMs() - t0;
+    sink += HM.count(m);
+    return dt;
+}
+
+benchSparseIter :: ($HM: HashMap, n: s64, rounds: s64) -> f64 {
+    m := HM.create(s64, s64, n);
+    defer HM.destroy(m);
+    for i: 0..<n  HM.set(m, i, i);
+    for i: 0..<n  if i % 10 != 0  HM.remove(m, i);
+
+    t0 := nowMs();
+    acc: s64 = 0;
+    for 0..<rounds {
+        slot: s64 = 0;
+        for true {
+            k, vp, ok := HM.nextEntry(m, *slot);
+            if !ok  break;
+            acc += k + vp.*;
+        }
+    }
+    dt := nowMs() - t0;
+    sink += acc;
+    return dt;
+}
+
+benchStrGetOrPut :: ($HM: HashMap, words: [] string, stream: [] s64) -> f64 {
+    t0 := nowMs();
+    m := HM.create(string, s64, words.Count);
+    for idx: stream {
+        p, _ := HM.getOrPut(m, words[idx]);
+        p.* += 1;
+    }
+    dt := nowMs() - t0;
+    sink += HM.count(m);
+    HM.destroy(m);
+    return dt;
+}
+
+benchStrHit :: ($HM: HashMap, words: [] string, stream: [] s64) -> f64 {
+    m := HM.create(string, s64, words.Count);
+    defer HM.destroy(m);
+    for w, i: words  HM.set(m, w, i);
+
+    t0 := nowMs();
+    acc: s64 = 0;
+    for idx: stream {
+        p := HM.getPtr(m, words[idx]);
+        if p != null  acc += p.*;
+    }
+    dt := nowMs() - t0;
+    sink += acc;
+    return dt;
+}
+
+benchStructHit :: ($HM: HashMap, keys: [] CellKey, queries: [] CellKey) -> f64 {
+    m := HM.create(CellKey, s64, keys.Count);
+    defer HM.destroy(m);
+    for k, i: keys  HM.set(m, k, i);
+
+    t0 := nowMs();
+    acc: s64 = 0;
+    for q: queries {
+        p := HM.getPtr(m, q);
+        if p != null  acc += p.*;
+    }
+    dt := nowMs() - t0;
+    sink += acc;
+    return dt;
+}
+
+benchLargeValIter :: ($HM: HashMap, n: s64, rounds: s64) -> f64 {
+    m := HM.create(s64, LargeVal, n);
+    defer HM.destroy(m);
+    for i: 0..<n {
+        v: LargeVal;
+        v.Data[0] = i;
+        v.Data[15] = i * 3;
+        HM.set(m, i, v);
+    }
+
+    t0 := nowMs();
+    acc: s64 = 0;
+    for 0..<rounds {
+        slot: s64 = 0;
+        for true {
+            k, vp, ok := HM.nextEntry(m, *slot);
+            if !ok  break;
+            acc += k + vp.Data[0] + vp.Data[15];
+        }
+    }
+    dt := nowMs() - t0;
+    sink += acc;
+    return dt;
+}
+
+benchSmallMaps :: ($HM: HashMap, count: s64) -> f64 {
+    t0 := nowMs();
+    acc: s64 = 0;
+    for i: 0..<count {
+        m := HM.create(s64, s64, 8);
+        HM.set(m, i + 1, 10);
+        HM.set(m, i + 2, 20);
+        HM.set(m, i + 3, 30);
+        HM.set(m, i + 4, 40);
+        HM.set(m, i + 5, 50);
+        HM.set(m, i + 6, 60);
+        p := HM.getPtr(m, i + 4);
+        if p != null  acc += p.*;
+        HM.destroy(m);
+    }
+    dt := nowMs() - t0;
+    sink += acc;
+    return dt;
+}
+
+main :: () {
+    rng: u64 = 0x1234_5678_9ABC_DEF0;
+
+    // 200,000 integer keys + 2,000,000 hit/miss queries.
+    N_INT :: 200_000;
+    N_Q   :: 2_000_000;
+    intKeys: [..] s64;
+    arrayReserve(*intKeys, N_INT);
+    defer arrayFree(*intKeys);
+    for 0..<N_INT  arrayAdd(*intKeys, cast(s64) (splitmix64(*rng) & 0x3FFF_FFFF_FFFF_FFFF));
+
+    hitQueries: [..] s64;
+    arrayReserve(*hitQueries, N_Q);
+    defer arrayFree(*hitQueries);
+    missQueries: [..] s64;
+    arrayReserve(*missQueries, N_Q);
+    defer arrayFree(*missQueries);
+    for 0..<N_Q {
+        arrayAdd(*hitQueries, intKeys[cast(s64) (splitmix64(*rng) % cast(u64) N_INT)]);
+        arrayAdd(*missQueries, cast(s64) (splitmix64(*rng) | 0x4000_0000_0000_0000));
+    }
+
+    // 10,000 string keys + 500,000 stream indices.
+    N_STR :: 10_000;
+    N_STR_OPS :: 500_000;
+    words: [..] string;
+    arrayReserve(*words, N_STR);
+    defer {
+        for w: words  free(w.Data, w.Count);
+        arrayFree(*words);
+    }
+    for i: 0..<N_STR {
+        s := Core.tprint("ident_%_%", i, splitmix64(*rng) & 0xFFFF);
+        arrayAdd(*words, Strings.clone(s));
+    }
+    strStream: [..] s64;
+    arrayReserve(*strStream, N_STR_OPS);
+    defer arrayFree(*strStream);
+    for 0..<N_STR_OPS  arrayAdd(*strStream, cast(s64) (splitmix64(*rng) % cast(u64) N_STR));
+
+    // 50,000 struct keys + 1,000,000 queries.
+    N_STRUCT :: 50_000;
+    N_STRUCT_Q :: 1_000_000;
+    structKeys: [..] CellKey;
+    arrayReserve(*structKeys, N_STRUCT);
+    defer arrayFree(*structKeys);
+    for i: 0..<N_STRUCT {
+        arrayAdd(*structKeys, CellKey.{
+            X     = cast(s32) (i % 500),
+            Y     = cast(s32) (i / 500),
+            Layer = cast(u8) (i & 7),
+        });
+    }
+    structQueries: [..] CellKey;
+    arrayReserve(*structQueries, N_STRUCT_Q);
+    defer arrayFree(*structQueries);
+    for 0..<N_STRUCT_Q  arrayAdd(*structQueries, structKeys[cast(s64) (splitmix64(*rng) % cast(u64) N_STRUCT)]);
+
+    Core.print("| Workload | SwissSIMD (ms) | SwissSWAR (ms) | BackwardShift (ms) | Dense (ms) |\n");
+    Core.print("| --- | ---: | ---: | ---: | ---: |\n");
+
+    printRow(Result.{
+        Name  = "int-insert (200k)",
+        Simd  = benchIntInsert(HM_Simd, intKeys),
+        Swar  = benchIntInsert(HM_Swar, intKeys),
+        Back  = benchIntInsert(HM_Back, intKeys),
+        Dense = benchIntInsert(HM_Dense, intKeys),
+    });
+
+    printRow(Result.{
+        Name  = "int-hit (2M)",
+        Simd  = benchIntHit(HM_Simd, intKeys, hitQueries),
+        Swar  = benchIntHit(HM_Swar, intKeys, hitQueries),
+        Back  = benchIntHit(HM_Back, intKeys, hitQueries),
+        Dense = benchIntHit(HM_Dense, intKeys, hitQueries),
+    });
+
+    printRow(Result.{
+        Name  = "int-miss (2M)",
+        Simd  = benchIntMiss(HM_Simd, intKeys, missQueries),
+        Swar  = benchIntMiss(HM_Swar, intKeys, missQueries),
+        Back  = benchIntMiss(HM_Back, intKeys, missQueries),
+        Dense = benchIntMiss(HM_Dense, intKeys, missQueries),
+    });
+
+    printRow(Result.{
+        Name  = "int-churn (16k, 1M ops)",
+        Simd  = benchIntChurn(HM_Simd, 16_384, 1_000_000),
+        Swar  = benchIntChurn(HM_Swar, 16_384, 1_000_000),
+        Back  = benchIntChurn(HM_Back, 16_384, 1_000_000),
+        Dense = benchIntChurn(HM_Dense, 16_384, 1_000_000),
+    });
+
+    printRow(Result.{
+        Name  = "sparse-iter (10k/100k x100)",
+        Simd  = benchSparseIter(HM_Simd, 100_000, 100),
+        Swar  = benchSparseIter(HM_Swar, 100_000, 100),
+        Back  = benchSparseIter(HM_Back, 100_000, 100),
+        Dense = benchSparseIter(HM_Dense, 100_000, 100),
+    });
+
+    printRow(Result.{
+        Name  = "str-getOrPut (500k)",
+        Simd  = benchStrGetOrPut(HM_Simd, words, strStream),
+        Swar  = benchStrGetOrPut(HM_Swar, words, strStream),
+        Back  = benchStrGetOrPut(HM_Back, words, strStream),
+        Dense = benchStrGetOrPut(HM_Dense, words, strStream),
+    });
+
+    printRow(Result.{
+        Name  = "str-hit (500k)",
+        Simd  = benchStrHit(HM_Simd, words, strStream),
+        Swar  = benchStrHit(HM_Swar, words, strStream),
+        Back  = benchStrHit(HM_Back, words, strStream),
+        Dense = benchStrHit(HM_Dense, words, strStream),
+    });
+
+    printRow(Result.{
+        Name  = "struct-hit (1M)",
+        Simd  = benchStructHit(HM_Simd, structKeys, structQueries),
+        Swar  = benchStructHit(HM_Swar, structKeys, structQueries),
+        Back  = benchStructHit(HM_Back, structKeys, structQueries),
+        Dense = benchStructHit(HM_Dense, structKeys, structQueries),
+    });
+
+    printRow(Result.{
+        Name  = "large-val-iter (10k x500)",
+        Simd  = benchLargeValIter(HM_Simd, 10_000, 500),
+        Swar  = benchLargeValIter(HM_Swar, 10_000, 500),
+        Back  = benchLargeValIter(HM_Back, 10_000, 500),
+        Dense = benchLargeValIter(HM_Dense, 10_000, 500),
+    });
+
+    printRow(Result.{
+        Name  = "small-maps (100k x 6)",
+        Simd  = benchSmallMaps(HM_Simd, 100_000),
+        Swar  = benchSmallMaps(HM_Swar, 100_000),
+        Back  = benchSmallMaps(HM_Back, 100_000),
+        Dense = benchSmallMaps(HM_Dense, 100_000),
+    });
+
+    Core.print("\n(sink=%)\n", sink);
+}

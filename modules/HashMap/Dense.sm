@@ -1,0 +1,455 @@
+// HashMap (Dense): 16-byte SIMD SwissTable index over dense Keys/Values arrays
+// (O(1) cache-linear iteration, compact storage for large keys/values; swap-remove on delete)
+// (zlib license, see LICENSE-ZLIB).
+
+#implements HashMap, "Dense";
+
+Simd :: #import "Simd";
+
+Map :: struct ($K: Type, $V: Type) {
+    Buffer:        *void;
+    BufferSize:    s64;
+    SelfAllocSize: s64;
+    Ctrl:          *s8;
+    Indices:       *u32;
+    Hashes:        *u64;
+    Keys:          *K;
+    Values:        *V;
+    Count:         s64;
+    Deleted:       s64;
+    Capacity:      s64;
+    DataCap:       s64;
+    Allocator:     Allocator;
+    BufferOwned:   bool;
+}
+
+create :: ($K: Type, $V: Type, capacity: s64 = 0, allocator := context.Allocator) -> *Map(K, V) {
+    if capacity > 0 {
+        needed := (capacity * 8 + 6) / 7;
+        cap := nextPow2(needed);
+        dataCap := (cap * 7) / 8;
+        maxAlign, idxOff, hashOff, keysOff, valsOff, tableBytes := computeLayout(K, V, cap, dataCap);
+        hdrSize := alignUp(sizeOf(Map(K, V)), maxAlign);
+        totalBytes := tableSize(cap, sizeOf(K) + sizeOf(V) + 13, hdrSize + tableBytes);
+        mem := alloc(totalBytes, maxAlign, allocator);
+        if #unlikely mem == null  hashMapOutOfMemory();
+        base := cast(*u8) mem;
+        m := cast(*Map(K, V)) mem;
+        m.SelfAllocSize = totalBytes;
+        m.Allocator     = allocator;
+        m.BufferOwned   = false;
+        initTable(m, base + hdrSize, tableBytes, cap, dataCap, idxOff, hashOff, keysOff, valsOff);
+        return m;
+    }
+    m := new(Map(K, V), allocator);
+    if #unlikely m == null  hashMapOutOfMemory();
+    m.SelfAllocSize = sizeOf(Map(K, V));
+    m.Allocator     = allocator;
+    m.BufferOwned   = false;
+    return m;
+}
+
+destroy :: (m: *Map($K, $V)) {
+    if m == null  return;
+    alloc := m.Allocator;
+    if m.BufferOwned && m.Buffer != null && alloc.Proc != null {
+        free(m.Buffer, m.BufferSize, alloc);
+    }
+    if alloc.Proc != null {
+        free(m, m.SelfAllocSize, alloc);
+    }
+}
+
+count :: (m: *Map($K, $V)) -> s64 {
+    return m.Count;
+}
+
+capacity :: (m: *Map($K, $V)) -> s64 {
+    return m.Capacity;
+}
+
+clear :: (m: *Map($K, $V)) {
+    if m.Capacity > 0 {
+        words := cast(*u64) m.Ctrl;
+        wordCount := m.Capacity >> 3;
+        for i: 0..<wordCount {
+            words[i] = CTRL_EMPTY_WORD;
+        }
+    }
+    m.Count = 0;
+    m.Deleted = 0;
+}
+
+reserve :: (m: *Map($K, $V), minCapacity: s64) {
+    if minCapacity <= 0  return;
+    needed := (minCapacity * 8 + 6) / 7;
+    if needed <= m.Capacity  return;
+    rehash(m, nextPow2(needed));
+}
+
+set :: (m: *Map($K, $V), key: K, value: V) -> bool {
+    if #unlikely m.Capacity == 0  rehash(m, 16);
+
+    h := hashKey(key);
+    h2 := cast(s8) (h >> 57);
+    tagVec := Simd.splat(SBytes16, h2);
+    emptyVec := Simd.splat(SBytes16, CTRL_EMPTY);
+    mask := cast(u64) (m.Capacity - 1);
+    group := cast(s64) (h & mask) & ~15;
+    step: s64 = 0;
+    firstAvail: s64 = -1;
+
+    for true {
+        ctrl := Simd.loadUnaligned(SBytes16, m.Ctrl + group);
+
+        matches := Simd.extractMask(ctrl == tagVec);
+        for matches != 0 {
+            lane := firstLane16(matches);
+            matches &= matches - 1;
+            slot := group + lane;
+            denseIdx := cast(s64) m.Indices[slot];
+            if keysEqual(m.Keys[denseIdx], key) {
+                m.Values[denseIdx] = value;
+                return false;
+            }
+        }
+
+        if firstAvail < 0 {
+            avail := Simd.extractMask(ctrl < 0);
+            if avail != 0  firstAvail = group + firstLane16(avail);
+        }
+
+        empty := Simd.extractMask(ctrl == emptyVec);
+        if empty != 0 {
+            target := ifx firstAvail >= 0 then firstAvail else group + firstLane16(empty);
+            if m.Ctrl[target] == CTRL_DELETED {
+                m.Deleted -= 1;
+            } else if #unlikely (m.Count + m.Deleted + 1) * 8 > m.Capacity * 7 {
+                newCap := ifx m.Count * 2 < m.Capacity then m.Capacity else m.Capacity * 2;
+                rehash(m, newCap);
+                denseIdx := insertNewDense(m, h, h2, key);
+                m.Values[denseIdx] = value;
+                return true;
+            }
+            denseIdx := m.Count;
+            m.Ctrl[target]     = h2;
+            m.Indices[target]  = cast(u32) denseIdx;
+            m.Hashes[denseIdx] = h;
+            m.Keys[denseIdx]   = key;
+            m.Values[denseIdx] = value;
+            m.Count = denseIdx + 1;
+            return true;
+        }
+
+        step += 16;
+        group = cast(s64) ((cast(u64) (group + step)) & mask);
+    }
+    return false;
+}
+
+getOrPut :: (m: *Map($K, $V), key: K) -> *V, bool {
+    if #unlikely m.Capacity == 0  rehash(m, 16);
+
+    h := hashKey(key);
+    h2 := cast(s8) (h >> 57);
+    tagVec := Simd.splat(SBytes16, h2);
+    emptyVec := Simd.splat(SBytes16, CTRL_EMPTY);
+    mask := cast(u64) (m.Capacity - 1);
+    group := cast(s64) (h & mask) & ~15;
+    step: s64 = 0;
+    firstAvail: s64 = -1;
+
+    for true {
+        ctrl := Simd.loadUnaligned(SBytes16, m.Ctrl + group);
+
+        matches := Simd.extractMask(ctrl == tagVec);
+        for matches != 0 {
+            lane := firstLane16(matches);
+            matches &= matches - 1;
+            slot := group + lane;
+            denseIdx := cast(s64) m.Indices[slot];
+            if keysEqual(m.Keys[denseIdx], key) {
+                return m.Values + denseIdx, false;
+            }
+        }
+
+        if firstAvail < 0 {
+            avail := Simd.extractMask(ctrl < 0);
+            if avail != 0  firstAvail = group + firstLane16(avail);
+        }
+
+        empty := Simd.extractMask(ctrl == emptyVec);
+        if empty != 0 {
+            target := ifx firstAvail >= 0 then firstAvail else group + firstLane16(empty);
+            if m.Ctrl[target] == CTRL_DELETED {
+                m.Deleted -= 1;
+            } else if #unlikely (m.Count + m.Deleted + 1) * 8 > m.Capacity * 7 {
+                newCap := ifx m.Count * 2 < m.Capacity then m.Capacity else m.Capacity * 2;
+                rehash(m, newCap);
+                denseIdx := insertNewDense(m, h, h2, key);
+                zero: V;
+                m.Values[denseIdx] = zero;
+                return m.Values + denseIdx, true;
+            }
+            denseIdx := m.Count;
+            m.Ctrl[target]     = h2;
+            m.Indices[target]  = cast(u32) denseIdx;
+            m.Hashes[denseIdx] = h;
+            m.Keys[denseIdx]   = key;
+            zero: V;
+            m.Values[denseIdx] = zero;
+            m.Count = denseIdx + 1;
+            return m.Values + denseIdx, true;
+        }
+
+        step += 16;
+        group = cast(s64) ((cast(u64) (group + step)) & mask);
+    }
+    return null, false;
+}
+
+getPtr :: (m: *Map($K, $V), key: K) -> *V {
+    if m.Count == 0 || m.Capacity == 0  return null;
+
+    h := hashKey(key);
+    h2 := cast(s8) (h >> 57);
+    tagVec := Simd.splat(SBytes16, h2);
+    emptyVec := Simd.splat(SBytes16, CTRL_EMPTY);
+    mask := cast(u64) (m.Capacity - 1);
+    group := cast(s64) (h & mask) & ~15;
+    step: s64 = 0;
+
+    for true {
+        ctrl := Simd.loadUnaligned(SBytes16, m.Ctrl + group);
+
+        matches := Simd.extractMask(ctrl == tagVec);
+        for matches != 0 {
+            lane := firstLane16(matches);
+            matches &= matches - 1;
+            slot := group + lane;
+            denseIdx := cast(s64) m.Indices[slot];
+            if keysEqual(m.Keys[denseIdx], key) {
+                return m.Values + denseIdx;
+            }
+        }
+
+        if Simd.extractMask(ctrl == emptyVec) != 0  return null;
+
+        step += 16;
+        group = cast(s64) ((cast(u64) (group + step)) & mask);
+    }
+    return null;
+}
+
+remove :: (m: *Map($K, $V), key: K) -> bool {
+    if m.Count == 0 || m.Capacity == 0  return false;
+
+    h := hashKey(key);
+    h2 := cast(s8) (h >> 57);
+    tagVec := Simd.splat(SBytes16, h2);
+    emptyVec := Simd.splat(SBytes16, CTRL_EMPTY);
+    mask := cast(u64) (m.Capacity - 1);
+    group := cast(s64) (h & mask) & ~15;
+    step: s64 = 0;
+
+    for true {
+        ctrl := Simd.loadUnaligned(SBytes16, m.Ctrl + group);
+
+        matches := Simd.extractMask(ctrl == tagVec);
+        for matches != 0 {
+            lane := firstLane16(matches);
+            matches &= matches - 1;
+            slot := group + lane;
+            denseIdx := cast(s64) m.Indices[slot];
+            if keysEqual(m.Keys[denseIdx], key) {
+                if Simd.extractMask(ctrl == emptyVec) != 0 {
+                    m.Ctrl[slot] = CTRL_EMPTY;
+                } else {
+                    m.Ctrl[slot] = CTRL_DELETED;
+                    m.Deleted += 1;
+                }
+
+                last := m.Count - 1;
+                if denseIdx != last {
+                    lastHash := m.Hashes[last];
+                    m.Hashes[denseIdx] = lastHash;
+                    m.Keys[denseIdx]   = m.Keys[last];
+                    m.Values[denseIdx] = m.Values[last];
+                    updateIndexSlot(m, lastHash, cast(u32) last, cast(u32) denseIdx);
+                }
+                m.Count = last;
+                return true;
+            }
+        }
+
+        if Simd.extractMask(ctrl == emptyVec) != 0  return false;
+
+        step += 16;
+        group = cast(s64) ((cast(u64) (group + step)) & mask);
+    }
+    return false;
+}
+
+nextEntry :: (m: *Map($K, $V), slot: *s64) -> K, *V, bool {
+    i := slot.*;
+    if i < m.Count {
+        slot.* = i + 1;
+        return m.Keys[i], m.Values + i, true;
+    }
+    slot.* = m.Count;
+    zeroKey: K;
+    return zeroKey, null, false;
+}
+
+#scope_file
+#no_warnings("unused_private");
+#load "internal/hash_common.sm";
+
+SBytes16        :: #simd [16] s8;
+CTRL_EMPTY      :: cast(s8) -128;
+CTRL_DELETED    :: cast(s8) -2;
+CTRL_EMPTY_WORD :: cast(u64) 0x8080_8080_8080_8080;
+
+DE_BRUIJN_32 :: u8.[
+    0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8,
+    31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9,
+];
+
+firstLane16 :: (mask: u64) -> s64 #force_inline {
+    low := cast(u32) (mask & (~mask + 1));
+    return cast(s64) DE_BRUIJN_32[(low * 0x077C_B531) >> 27];
+}
+
+computeLayout :: ($K: Type, $V: Type, cap: s64, dataCap: s64) -> s64, s64, s64, s64, s64, s64 #force_inline {
+    kAlign := alignOf(K);
+    vAlign := alignOf(V);
+    maxAlign: s64 = 16;
+    if kAlign > maxAlign  maxAlign = kAlign;
+    if vAlign > maxAlign  maxAlign = vAlign;
+
+    idxOff  := alignUp(cap, 4);
+    hashOff := alignUp(idxOff + cap * 4, 8);
+    keysOff := alignUp(hashOff + dataCap * 8, kAlign);
+    valsOff := alignUp(keysOff + dataCap * sizeOf(K), vAlign);
+    totalBytes := valsOff + dataCap * sizeOf(V);
+    return maxAlign, idxOff, hashOff, keysOff, valsOff, totalBytes;
+}
+
+initTable :: (m: *Map($K, $V), base: *u8, totalBytes: s64, cap: s64, dataCap: s64,
+              idxOff: s64, hashOff: s64, keysOff: s64, valsOff: s64) #force_inline {
+    m.Buffer     = base;
+    m.BufferSize = totalBytes;
+    m.Ctrl       = cast(*s8) base;
+    m.Indices    = cast(*u32) (base + idxOff);
+    m.Hashes     = cast(*u64) (base + hashOff);
+    m.Keys       = cast(*K) (base + keysOff);
+    m.Values     = cast(*V) (base + valsOff);
+    m.Capacity   = cap;
+    m.DataCap    = dataCap;
+    m.Count      = 0;
+    m.Deleted    = 0;
+
+    words := cast(*u64) m.Ctrl;
+    wordCount := cap >> 3;
+    for i: 0..<wordCount {
+        words[i] = CTRL_EMPTY_WORD;
+    }
+}
+
+updateIndexSlot :: (m: *Map($K, $V), h: u64, oldDense: u32, newDense: u32) #force_inline {
+    h2 := cast(s8) (h >> 57);
+    tagVec := Simd.splat(SBytes16, h2);
+    mask := cast(u64) (m.Capacity - 1);
+    group := cast(s64) (h & mask) & ~15;
+    step: s64 = 0;
+    for true {
+        ctrl := Simd.loadUnaligned(SBytes16, m.Ctrl + group);
+        matches := Simd.extractMask(ctrl == tagVec);
+        for matches != 0 {
+            lane := firstLane16(matches);
+            matches &= matches - 1;
+            slot := group + lane;
+            if m.Indices[slot] == oldDense {
+                m.Indices[slot] = newDense;
+                return;
+            }
+        }
+        step += 16;
+        group = cast(s64) ((cast(u64) (group + step)) & mask);
+    }
+}
+
+insertNewDense :: (m: *Map($K, $V), h: u64, h2: s8, key: K) -> s64 {
+    emptyVec := Simd.splat(SBytes16, CTRL_EMPTY);
+    mask := cast(u64) (m.Capacity - 1);
+    group := cast(s64) (h & mask) & ~15;
+    step: s64 = 0;
+    for true {
+        ctrl := Simd.loadUnaligned(SBytes16, m.Ctrl + group);
+        empty := Simd.extractMask(ctrl == emptyVec);
+        if empty != 0 {
+            target := group + firstLane16(empty);
+            denseIdx := m.Count;
+            m.Ctrl[target]     = h2;
+            m.Indices[target]  = cast(u32) denseIdx;
+            m.Hashes[denseIdx] = h;
+            m.Keys[denseIdx]   = key;
+            m.Count = denseIdx + 1;
+            return denseIdx;
+        }
+        step += 16;
+        group = cast(s64) ((cast(u64) (group + step)) & mask);
+    }
+    return 0;
+}
+
+rehash :: (m: *Map($K, $V), newCap: s64) #cold {
+    if m.Allocator.Proc == null  m.Allocator = context.Allocator;
+
+    oldBuf     := m.Buffer;
+    oldBufSize := m.BufferSize;
+    oldOwned   := m.BufferOwned;
+    oldHashes  := m.Hashes;
+    oldKeys    := m.Keys;
+    oldValues  := m.Values;
+    oldCount   := m.Count;
+
+    dataCap := (newCap * 7) / 8;
+    maxAlign, idxOff, hashOff, keysOff, valsOff, rawBytes := computeLayout(K, V, newCap, dataCap);
+    totalBytes := tableSize(newCap, sizeOf(K) + sizeOf(V) + 13, rawBytes);
+
+    buf := alloc(totalBytes, maxAlign, m.Allocator);
+    if #unlikely buf == null  hashMapOutOfMemory();
+    initTable(m, cast(*u8) buf, totalBytes, newCap, dataCap, idxOff, hashOff, keysOff, valsOff);
+    m.BufferOwned = true;
+
+    if oldCount > 0 {
+        copyBytes(m.Hashes, oldHashes, oldCount * 8);
+        if sizeOf(K) > 0  copyBytes(m.Keys, oldKeys, oldCount * sizeOf(K));
+        if sizeOf(V) > 0  copyBytes(m.Values, oldValues, oldCount * sizeOf(V));
+        m.Count = oldCount;
+
+        emptyVec := Simd.splat(SBytes16, CTRL_EMPTY);
+        mask := cast(u64) (newCap - 1);
+        for i: 0..<oldCount {
+            h := m.Hashes[i];
+            h2 := cast(s8) (h >> 57);
+            group := cast(s64) (h & mask) & ~15;
+            step: s64 = 0;
+            for true {
+                ctrl := Simd.loadUnaligned(SBytes16, m.Ctrl + group);
+                empty := Simd.extractMask(ctrl == emptyVec);
+                if empty != 0 {
+                    target := group + firstLane16(empty);
+                    m.Ctrl[target]    = h2;
+                    m.Indices[target] = cast(u32) i;
+                    break;
+                }
+                step += 16;
+                group = cast(s64) ((cast(u64) (group + step)) & mask);
+            }
+        }
+    }
+
+    if oldOwned && oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
+}

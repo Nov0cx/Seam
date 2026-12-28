@@ -4,32 +4,51 @@
 #implements HashMap, "BackwardShift";
 
 Map :: struct ($K: Type, $V: Type) {
-    Buffer:     *void;
-    BufferSize: s64;
-    Ctrl:       *u8;
-    Keys:       *K;
-    Values:     *V;
-    Count:      s64;
-    Capacity:   s64;
-    Allocator:  Allocator;
+    Buffer:        *void;
+    BufferSize:    s64;
+    SelfAllocSize: s64;
+    Ctrl:          *u8;
+    Keys:          *K;
+    Values:        *V;
+    Count:         s64;
+    Capacity:      s64;
+    Allocator:     Allocator;
+    BufferOwned:   bool;
 }
 
 create :: ($K: Type, $V: Type, capacity: s64 = 0, allocator := context.Allocator) -> *Map(K, V) {
+    if capacity > 0 {
+        needed := (capacity * 10 + 6) / 7;
+        cap := nextPow2(needed);
+        maxAlign, keysOff, valsOff, tableBytes := computeLayout(K, V, cap);
+        hdrSize := alignUp(sizeOf(Map(K, V)), maxAlign);
+        totalBytes := tableSize(cap, sizeOf(K) + sizeOf(V), hdrSize + tableBytes);
+        mem := alloc(totalBytes, maxAlign, allocator);
+        if #unlikely mem == null  hashMapOutOfMemory();
+        base := cast(*u8) mem;
+        m := cast(*Map(K, V)) mem;
+        m.SelfAllocSize = totalBytes;
+        m.Allocator     = allocator;
+        m.BufferOwned   = false;
+        initTable(m, base + hdrSize, tableBytes, cap, keysOff, valsOff);
+        return m;
+    }
     m := new(Map(K, V), allocator);
     if #unlikely m == null  hashMapOutOfMemory();
-    m.Allocator = allocator;
-    if capacity > 0  reserve(m, capacity);
+    m.SelfAllocSize = sizeOf(Map(K, V));
+    m.Allocator     = allocator;
+    m.BufferOwned   = false;
     return m;
 }
 
 destroy :: (m: *Map($K, $V)) {
     if m == null  return;
     alloc := m.Allocator;
-    if m.Buffer != null && alloc.Proc != null {
+    if m.BufferOwned && m.Buffer != null && alloc.Proc != null {
         free(m.Buffer, m.BufferSize, alloc);
     }
     if alloc.Proc != null {
-        free(m, sizeOf(Map(K, V)), alloc);
+        free(m, m.SelfAllocSize, alloc);
     }
 }
 
@@ -60,7 +79,7 @@ reserve :: (m: *Map($K, $V), minCapacity: s64) {
 }
 
 set :: (m: *Map($K, $V), key: K, value: V) -> bool {
-    if m.Capacity == 0  rehash(m, 16);
+    if #unlikely m.Capacity == 0  rehash(m, 16);
 
     h := hashKey(key);
     tag := cast(u8) (0x80 | (h >> 57));
@@ -70,7 +89,7 @@ set :: (m: *Map($K, $V), key: K, value: V) -> bool {
     for true {
         c := m.Ctrl[idx];
         if c == 0 {
-            if (m.Count + 1) * 10 > m.Capacity * 7 {
+            if #unlikely (m.Count + 1) * 10 > m.Capacity * 7 {
                 rehash(m, m.Capacity * 2);
                 mask = cast(u64) (m.Capacity - 1);
                 idx = cast(s64) (h & mask);
@@ -82,13 +101,45 @@ set :: (m: *Map($K, $V), key: K, value: V) -> bool {
             m.Count += 1;
             return true;
         }
-        if c == tag && m.Keys[idx] == key {
+        if c == tag && keysEqual(m.Keys[idx], key) {
             m.Values[idx] = value;
             return false;
         }
         idx = cast(s64) ((cast(u64) idx + 1) & mask);
     }
     return false;
+}
+
+getOrPut :: (m: *Map($K, $V), key: K) -> *V, bool {
+    if #unlikely m.Capacity == 0  rehash(m, 16);
+
+    h := hashKey(key);
+    tag := cast(u8) (0x80 | (h >> 57));
+    mask := cast(u64) (m.Capacity - 1);
+    idx := cast(s64) (h & mask);
+
+    for true {
+        c := m.Ctrl[idx];
+        if c == 0 {
+            if #unlikely (m.Count + 1) * 10 > m.Capacity * 7 {
+                rehash(m, m.Capacity * 2);
+                mask = cast(u64) (m.Capacity - 1);
+                idx = cast(s64) (h & mask);
+                for m.Ctrl[idx] != 0  idx = cast(s64) ((cast(u64) idx + 1) & mask);
+            }
+            m.Ctrl[idx] = tag;
+            m.Keys[idx] = key;
+            zero: V;
+            m.Values[idx] = zero;
+            m.Count += 1;
+            return m.Values + idx, true;
+        }
+        if c == tag && keysEqual(m.Keys[idx], key) {
+            return m.Values + idx, false;
+        }
+        idx = cast(s64) ((cast(u64) idx + 1) & mask);
+    }
+    return null, false;
 }
 
 getPtr :: (m: *Map($K, $V), key: K) -> *V {
@@ -102,7 +153,7 @@ getPtr :: (m: *Map($K, $V), key: K) -> *V {
     for true {
         c := m.Ctrl[idx];
         if c == 0  return null;
-        if c == tag && m.Keys[idx] == key {
+        if c == tag && keysEqual(m.Keys[idx], key) {
             return m.Values + idx;
         }
         idx = cast(s64) ((cast(u64) idx + 1) & mask);
@@ -121,7 +172,7 @@ remove :: (m: *Map($K, $V), key: K) -> bool {
     for true {
         c := m.Ctrl[idx];
         if c == 0  return false;
-        if c == tag && m.Keys[idx] == key {
+        if c == tag && keysEqual(m.Keys[idx], key) {
             hole := idx;
             next := cast(s64) ((cast(u64) hole + 1) & mask);
             for m.Ctrl[next] != 0 {
@@ -147,12 +198,23 @@ remove :: (m: *Map($K, $V), key: K) -> bool {
 
 nextEntry :: (m: *Map($K, $V), slot: *s64) -> K, *V, bool {
     i := slot.*;
-    for i < m.Capacity {
-        if m.Ctrl[i] != 0 {
-            slot.* = i + 1;
-            return m.Keys[i], m.Values + i, true;
+    if i < m.Capacity {
+        group := i & ~7;
+        skip := cast(u64) (i & 7);
+        for group < m.Capacity {
+            word := (cast(*u64) (m.Ctrl + group)).*;
+            occupied := word & 0x8080_8080_8080_8080;
+            if skip != 0 {
+                occupied &= ~((cast(u64) 1 << (skip * 8)) - 1);
+                skip = 0;
+            }
+            if occupied != 0 {
+                idx := group + firstLane(occupied);
+                slot.* = idx + 1;
+                return m.Keys[idx], m.Values + idx, true;
+            }
+            group += 8;
         }
-        i += 1;
     }
     slot.* = m.Capacity;
     zeroKey: K;
@@ -163,37 +225,53 @@ nextEntry :: (m: *Map($K, $V), slot: *s64) -> K, *V, bool {
 #no_warnings("unused_private");
 #load "internal/hash_common.sm";
 
-rehash :: (m: *Map($K, $V), newCap: s64) {
-    if m.Allocator.Proc == null  m.Allocator = context.Allocator;
+firstLane :: (mask: u64) -> s64 #force_inline {
+    low := mask & (0 - mask);
+    return cast(s64) (((low >> 7) * 0x0001_0203_0405_0607) >> 56);
+}
 
-    oldBuf     := m.Buffer;
-    oldBufSize := m.BufferSize;
-    oldCtrl    := m.Ctrl;
-    oldKeys    := m.Keys;
-    oldValues  := m.Values;
-    oldCap     := m.Capacity;
-
+computeLayout :: ($K: Type, $V: Type, cap: s64) -> s64, s64, s64, s64 #force_inline {
     kAlign := alignOf(K);
     vAlign := alignOf(V);
     maxAlign: s64 = 8;
     if kAlign > maxAlign  maxAlign = kAlign;
     if vAlign > maxAlign  maxAlign = vAlign;
 
-    keysOff := alignUp(newCap, kAlign);
-    valsOff := alignUp(keysOff + newCap * sizeOf(K), vAlign);
-    totalBytes := tableSize(newCap, sizeOf(K) + sizeOf(V), valsOff + newCap * sizeOf(V));
+    keysOff := alignUp(cap, kAlign);
+    valsOff := alignUp(keysOff + cap * sizeOf(K), vAlign);
+    totalBytes := valsOff + cap * sizeOf(V);
+    return maxAlign, keysOff, valsOff, totalBytes;
+}
 
-    // alloc returns zeroed memory, so Ctrl is already all 0 (empty).
-    buf := alloc(totalBytes, maxAlign, m.Allocator);
-    if #unlikely buf == null  hashMapOutOfMemory();
-    base := cast(*u8) buf;
-    m.Buffer     = buf;
+initTable :: (m: *Map($K, $V), base: *u8, totalBytes: s64, cap: s64, keysOff: s64, valsOff: s64) #force_inline {
+    m.Buffer     = base;
     m.BufferSize = totalBytes;
     m.Ctrl       = base;
     m.Keys       = cast(*K) (base + keysOff);
     m.Values     = cast(*V) (base + valsOff);
-    m.Capacity   = newCap;
+    m.Capacity   = cap;
     m.Count      = 0;
+}
+
+rehash :: (m: *Map($K, $V), newCap: s64) #cold {
+    if m.Allocator.Proc == null  m.Allocator = context.Allocator;
+
+    oldBuf     := m.Buffer;
+    oldBufSize := m.BufferSize;
+    oldOwned   := m.BufferOwned;
+    oldCtrl    := m.Ctrl;
+    oldKeys    := m.Keys;
+    oldValues  := m.Values;
+    oldCap     := m.Capacity;
+
+    maxAlign, keysOff, valsOff, rawBytes := computeLayout(K, V, newCap);
+    totalBytes := tableSize(newCap, sizeOf(K) + sizeOf(V), rawBytes);
+
+    // alloc returns zeroed memory, so Ctrl is already all 0 (empty).
+    buf := alloc(totalBytes, maxAlign, m.Allocator);
+    if #unlikely buf == null  hashMapOutOfMemory();
+    initTable(m, cast(*u8) buf, totalBytes, newCap, keysOff, valsOff);
+    m.BufferOwned = true;
 
     mask := cast(u64) (newCap - 1);
     for i: 0..<oldCap {
@@ -211,5 +289,5 @@ rehash :: (m: *Map($K, $V), newCap: s64) {
         m.Count += 1;
     }
 
-    if oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
+    if oldOwned && oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
 }

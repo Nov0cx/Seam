@@ -1,4 +1,5 @@
-// Shared hashing: wyhash for strings/bytes and direct mix for integer keys
+// Shared hashing and equality: wyhash for strings/bytes, direct mix for scalars,
+// and compile-time generated hashing/equality for structs and fixed arrays
 // (zlib license, see LICENSE-ZLIB).
 
 Core :: #import "Core";
@@ -56,8 +57,10 @@ mixU64 :: (x: u64) -> u64 #force_inline {
     return h;
 }
 
-// @Incomplete: struct keys need `==` and a hash for structs. Structs have no `==`, so the impls
-// cannot compare them, and the byte hash below also hashes padding.
+hashCombine :: (h: u64, v: u64) -> u64 #force_inline {
+    return mixU64(h ^ (v + 0x9E37_79B9_7F4A_7C15));
+}
+
 hashKey :: (key: $K) -> u64 #force_inline {
     #if K == string {
         return wyhash(key.Data, key.Count);
@@ -72,34 +75,15 @@ hashKey :: (key: $K) -> u64 #force_inline {
         v := ifx key == 0.0 then cast(f32) 0.0 else key;
         return mixU64(cast(u64) (cast(*u32) *v).*);
     } else {
-        ti := typeInfo(K);
-        for ti.Type == .Distinct {
-            ti = (cast(*TypeInfoDistinct) ti).BaseType;
-        }
-        if ti.Type == .String {
-            s := (cast(*string) *key).*;
-            return wyhash(s.Data, s.Count);
-        }
-        if ti.Type == .Float {
-            if sizeOf(K) == 8 {
-                v := (cast(*f64) *key).*;
-                if v == 0.0  v = 0.0;
-                return mixU64((cast(*u64) *v).*);
-            }
-            if sizeOf(K) == 4 {
-                v := (cast(*f32) *key).*;
-                if v == 0.0  v = 0.0;
-                return mixU64(cast(u64) (cast(*u32) *v).*);
-            }
-        }
-        if ti.Type == .Integer || ti.Type == .Enum || ti.Type == .Pointer || ti.Type == .Bool {
-            sz := sizeOf(K);
-            if sz == 8  return mixU64((cast(*u64) *key).*);
-            if sz == 4  return mixU64(cast(u64) (cast(*u32) *key).*);
-            if sz == 2  return mixU64(cast(u64) (cast(*u16) *key).*);
-            if sz == 1  return mixU64(cast(u64) (cast(*u8) *key).*);
-        }
-        return wyhash(cast(*u8) *key, sizeOf(K));
+        #insert #run generateHashKey(K);
+    }
+}
+
+keysEqual :: (a: $K, b: K) -> bool #force_inline {
+    #if K == string || K == s64 || K == u64 || K == s32 || K == u32 || K == s16 || K == u16 || K == s8 || K == u8 || K == bool || K == f64 || K == f32 {
+        return a == b;
+    } else {
+        #insert #run generateKeysEqual(K);
     }
 }
 
@@ -121,6 +105,80 @@ nextPow2 :: (n: s64) -> s64 {
 
 #scope_file
 #no_warnings("unused_private");
+
+addText :: (b: *[..] u8, s: string) #compile_time {
+    for i: 0..<s.Count  arrayAdd(b, s[i]);
+}
+
+generateHashKey :: (K: Type) -> string #compile_time {
+    ti := cast(*TypeInfo) K;
+    for ti.Type == .Distinct {
+        ti = (cast(*TypeInfoDistinct) ti).BaseType;
+    }
+    if ti.Type == .String {
+        return "s := (cast(*string) *key).*;\nreturn wyhash(s.Data, s.Count);\n";
+    }
+    if ti.Type == .Float {
+        if ti.RuntimeSize == 8 {
+            return "v := (cast(*f64) *key).*;\nif v == 0.0  v = 0.0;\nreturn mixU64((cast(*u64) *v).*);\n";
+        }
+        return "v := (cast(*f32) *key).*;\nif v == 0.0  v = 0.0;\nreturn mixU64(cast(u64) (cast(*u32) *v).*);\n";
+    }
+    if ti.Type == .Integer || ti.Type == .Enum || ti.Type == .Pointer || ti.Type == .Bool {
+        if ti.RuntimeSize == 8  return "return mixU64((cast(*u64) *key).*);\n";
+        if ti.RuntimeSize == 4  return "return mixU64(cast(u64) (cast(*u32) *key).*);\n";
+        if ti.RuntimeSize == 2  return "return mixU64(cast(u64) (cast(*u16) *key).*);\n";
+        if ti.RuntimeSize == 1  return "return mixU64(cast(u64) (cast(*u8) *key).*);\n";
+    }
+    if ti.Type == .Struct {
+        st := cast(*TypeInfoStruct) ti;
+        b: [..] u8;
+        addText(*b, "h: u64 = 0x9E37_79B9_7F4A_7C15;\n");
+        for st.Members {
+            if it.Name.Count == 0 || it.Type == null || it.Type.RuntimeSize == 0  continue;
+            addText(*b, "h = hashCombine(h, hashKey(key.");
+            addText(*b, it.Name);
+            addText(*b, "));\n");
+        }
+        addText(*b, "return h;\n");
+        return cast(string) b;
+    }
+    if ti.Type == .Array {
+        arr := cast(*TypeInfoArray) ti;
+        if arr.ArrayCount >= 0 {
+            return "h: u64 = 0x9E37_79B9_7F4A_7C15;\nfor i: 0..<key.Count { h = hashCombine(h, hashKey(key[i])); }\nreturn h;\n";
+        }
+    }
+    return "return wyhash(cast(*u8) *key, sizeOf(K));\n";
+}
+
+generateKeysEqual :: (K: Type) -> string #compile_time {
+    ti := cast(*TypeInfo) K;
+    for ti.Type == .Distinct {
+        ti = (cast(*TypeInfoDistinct) ti).BaseType;
+    }
+    if ti.Type == .Struct {
+        st := cast(*TypeInfoStruct) ti;
+        b: [..] u8;
+        for st.Members {
+            if it.Name.Count == 0 || it.Type == null || it.Type.RuntimeSize == 0  continue;
+            addText(*b, "if !keysEqual(a.");
+            addText(*b, it.Name);
+            addText(*b, ", b.");
+            addText(*b, it.Name);
+            addText(*b, ")  return false;\n");
+        }
+        addText(*b, "return true;\n");
+        return cast(string) b;
+    }
+    if ti.Type == .Array {
+        arr := cast(*TypeInfoArray) ti;
+        if arr.ArrayCount >= 0 {
+            return "for i: 0..<a.Count { if !keysEqual(a[i], b[i])  return false; }\nreturn true;\n";
+        }
+    }
+    return "return a == b;\n";
+}
 
 WY_S0 :: cast(u64) 0xa076_1d64_78bd_642f;
 WY_S1 :: cast(u64) 0xe703_7ed1_a0b4_28db;

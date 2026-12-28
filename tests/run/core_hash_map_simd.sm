@@ -1,0 +1,93 @@
+// HashMap interface (SwissSIMD): insert, getOrPut, remove, churn, sparse iteration,
+// growth, pre-sized create, clear, distinct keys, float -0.0 and struct/array keys.
+
+Core :: #import "Core";
+HM   :: #import "HashMap"(impl = "SwissSIMD");
+
+Tag :: #type,distinct string;
+
+PaddedKey :: struct {
+    Tag:  u8;
+    Id:   s64;
+    Flag: bool;
+}
+
+NestedKey :: struct {
+    Name: string;
+    Pos:  [2] s32;
+    Meta: PaddedKey;
+}
+
+main :: () {
+    m := HM.create(string, s64);
+    defer HM.destroy(m);
+
+    ins1 := HM.set(m, "alpha", 1);
+    ins2 := HM.set(m, "beta", 2);
+    ins3 := HM.set(m, "alpha", 10);
+    vAlpha, okAlpha := HM.get(m, "alpha");
+    vMissing, okMissing := HM.get(m, "gamma");
+    Core.print("ins=% % % alpha=%,% miss=%,% count=%\n", ins1, ins2, ins3, vAlpha, okAlpha, vMissing, okMissing, HM.count(m));
+
+    p1, new1 := HM.getOrPut(m, "gamma");
+    p1.* += 30;
+    p2, new2 := HM.getOrPut(m, "gamma");
+    p2.* += 5;
+    vG, _ := HM.get(m, "gamma");
+    Core.print("gop=% % val=% count=%\n", new1, new2, vG, HM.count(m));
+
+    rem1 := HM.remove(m, "beta");
+    rem2 := HM.remove(m, "beta");
+    hasBeta := HM.contains(m, "beta");
+    HM.set(m, "beta", 200);
+    vB, _ := HM.get(m, "beta");
+    Core.print("rem=% % has=% re=% count=%\n", rem1, rem2, hasBeta, vB, HM.count(m));
+
+    // Pre-sized create -> growth beyond initial inline table -> sparse iteration.
+    nums := HM.create(s64, s64, 16);
+    defer HM.destroy(nums);
+    for i: 0..<128  HM.set(nums, i, i * 3);
+    for i: 0..<128  if i % 8 != 0  HM.remove(nums, i);
+
+    iterCount: s64 = 0;
+    iterSum: s64 = 0;
+    slot: s64 = 0;
+    for true {
+        k, vp, ok := HM.nextEntry(nums, *slot);
+        if !ok  break;
+        iterCount += 1;
+        iterSum += k + vp.*;
+    }
+    Core.print("sparse=%,%\n", iterCount, iterSum);
+
+    // Distinct, float -0.0, struct with padding and nested struct/fixed-array keys.
+    tags := HM.create(Tag, s64, 4);
+    defer HM.destroy(tags);
+    HM.set(tags, cast(Tag) "fast", 100);
+    vTag, okTag := HM.get(tags, cast(Tag) "fast");
+
+    fMap := HM.create(f64, s64);
+    defer HM.destroy(fMap);
+    pz: f64 = 0.0;
+    nz: f64 = -pz;
+    HM.set(fMap, pz, 77);
+    vF, okF := HM.get(fMap, nz);
+
+    sMap := HM.create(NestedKey, s64);
+    defer HM.destroy(sMap);
+    k1 := NestedKey.{ Name = "hero", Pos = s32.[ 3, -4 ], Meta = PaddedKey.{ Tag = 7, Id = 99, Flag = true } };
+    k2 := NestedKey.{ Name = "hero", Pos = s32.[ 3, -4 ], Meta = PaddedKey.{ Tag = 7, Id = 99, Flag = true } };
+    k3 := NestedKey.{ Name = "hero", Pos = s32.[ 3, -5 ], Meta = PaddedKey.{ Tag = 7, Id = 99, Flag = true } };
+    HM.set(sMap, k1, 555);
+    vS1, okS1 := HM.get(sMap, k2);
+    _, okS2 := HM.get(sMap, k3);
+    Core.print("extra=%,% %,%,%,% %\n", vTag, okTag, vF, okF, vS1, okS1, okS2);
+}
+
+/* expected
+ins=true true false alpha=10,true miss=0,false count=2
+gop=true false val=35 count=3
+rem=true false has=false re=200 count=3
+sparse=16,3840
+extra=100,true 77,true,555,true false
+*/

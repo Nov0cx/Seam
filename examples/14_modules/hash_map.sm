@@ -1,19 +1,27 @@
-// The HashMap module: a generic hash table with three impls.
+// The HashMap module: a generic hash table with four impls.
 //
 // Run: seam run examples/14_modules/hash_map.sm
 
 #import "Core";
 Strings :: #import "Strings";
 
-// HashMap is an interface (07_interfaces) with three impls that have the
+// HashMap is an interface (07_interfaces) with four impls that have the
 // same procedures:
-//     SwissSWAR        groups of 8 slots with control bytes (as Abseil's
-//                      Swiss table), fast lookups; the usual choice
-//     LinearTombstone  linear probing, removal marks the slot
-//     BackwardShift    linear probing, removal moves the next entries back
+//     SwissSIMD      groups of 16 slots with SIMD control bytes (as Abseil's
+//                    Swiss table), fast lookups; the usual choice
+//     SwissSWAR      groups of 8 slots with SWAR control bytes
+//     BackwardShift  linear probing, removal moves the next entries back
+//                    (no tombstones)
+//     Dense          SIMD index table over dense key/value arrays for
+//                    fast linear iteration and compact large values
 // The program selects one at the import. A change of impl is a change of
 // one line; the code that uses the map stays the same.
-Map :: #import "HashMap"(impl = "SwissSWAR");
+Map :: #import "HashMap"(impl = "SwissSIMD");
+
+Cell :: struct {
+    X: s32;
+    Y: s32;
+}
 
 // Counts the words of a text. The keys are views into the text: the map
 // stores the string (pointer and count), not a copy of the bytes, so the
@@ -22,11 +30,9 @@ countWords :: (text: string, allocator := context.Allocator) -> *Map.Map(string,
     counts := Map.create(string, s64, allocator = allocator);
     for word: Strings.split(text, " ") {
         if word.Count == 0  continue;
-        // getPtr gives a pointer to the value, or null. One lookup changes
-        // an existing value in place.
-        p := Map.getPtr(counts, word);
-        if p != null  p.* += 1;
-        else          Map.set(counts, word, 1);
+        // getOrPut hashes and probes once. On a new key, the value starts at 0.
+        p, _ := Map.getOrPut(counts, word);
+        p.* += 1;
     }
     return counts;
 }
@@ -56,13 +62,11 @@ main :: () {
     Map.remove(counts, "cat");
     print("after remove: contains 'cat' %, count %\n", Map.contains(counts, "cat"), Map.count(counts));
 
-    // Integer, enum, pointer and string keys work. A struct key does not
-    // (structs have no ==): pack the fields into one integer.
-    cellKey :: (x: s32, y: s32) -> s64 { return (cast(s64) y << 32) | cast(s64) cast(u32) x; }
-    grid := Map.create(s64, string);
+    // Integer, enum, pointer, string, fixed-array and struct keys work.
+    grid := Map.create(Cell, string);
     defer Map.destroy(grid);
-    Map.set(grid, cellKey(0, 0), "start");
-    Map.set(grid, cellKey(3, 4), "treasure");
-    at, _ := Map.get(grid, cellKey(3, 4));
+    Map.set(grid, Cell.{ 0, 0 }, "start");
+    Map.set(grid, Cell.{ 3, 4 }, "treasure");
+    at, _ := Map.get(grid, Cell.{ 3, 4 });
     print("at (3, 4): %\n", at);
 }

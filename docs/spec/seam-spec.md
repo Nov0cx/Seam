@@ -548,7 +548,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 | `Clock` | Interface | Monotonic/wall clocks and `sleepPrecise` (`OS`, `Fixed`) |
 | `Random` | Interface | Entropy source (`OS`, `Fixed`) |
 | `Net` | Interface | TCP and UDP sockets (`OS`, `Memory`) |
-| `HashMap` | Interface | Generic hash map (`SwissSWAR`, `BackwardShift`, `LinearTombstone`) |
+| `HashMap` | Interface | Generic hash map (`SwissSIMD`, `SwissSWAR`, `BackwardShift`, `Dense`) |
 | `SOA` | Module | Struct-of-arrays container built with `#insert` and reflection |
 | `Heap` | Module | Native thread-local heap allocator (`HEAP_NATIVE`) backed by `OSMemory` |
 | `Syscall` | Module | Direct Linux x86-64 kernel `syscall` intrinsic |
