@@ -159,7 +159,7 @@ seam build examples/10_build/Build.sm - test
 | `json.sm` | The JSON module: parse, query, change and write JSON, and map it to structs |
 | `image.sm` | The Image module: probe, encode and decode images |
 | `font.sm` | The Font module: encode and load `.smf` fonts, measure text, rasterize bitmaps and SDFs |
-| `model.sm` | The Model module: load a 3D scene and sample its animation |
+| `model.sm` | The Model module: load a 3D scene, compute tangents, sample an animation and write the scene in another format |
 | `time_random_process.sm` | Clock, Random, Process |
 | `network.sm` | TCP with the Net module, on the OS and in memory |
 | `window.sm` | Low-level OS window with event iteration and pixel blit |

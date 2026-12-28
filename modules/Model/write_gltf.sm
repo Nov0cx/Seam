@@ -1,0 +1,1158 @@
+// Model: write_gltf.sm (zlib license, see LICENSE-ZLIB).
+//
+// Writes glTF 2.0 and GLB. Each different array of the scene becomes one accessor, so arrays that primitives share
+// stay shared.
+
+writeGLTF :: (w: *SceneWriter) -> Error {
+    s := w.Scene;
+    g := GLTFWriter.{ W = w, Scene = s };
+    g.Binary.Allocator = w.A;
+    g.Accessors.Allocator = w.Scratch;
+    g.Views.Allocator = w.Scratch;
+    g.Used.Allocator = w.Scratch;
+    g.Required.Allocator = w.Scratch;
+    g.Samplers.Allocator = w.Scratch;
+    g.Cache = HashMap.create(u64, s32, 64, w.Scratch);
+    b: StringBuilder;
+    builderInit(*b, 64 * KiB, w.A);
+    j := *g.J;
+    JSON.writerInit(j, *b, .{ Indent = ifx w.Options.Format == .GLB then "" else w.Options.Indent });
+
+    JSON.writeObjectStart(j);
+    JSON.writeKey(j, "asset");
+    JSON.writeObjectStart(j);
+    JSON.writeKey(j, "version");
+    JSON.writeString(j, "2.0");
+    writeText(j, "generator", s.Generator);
+    writeText(j, "copyright", s.Copyright);
+    JSON.writeObjectEnd(j);
+
+    writeScenes(*g);
+    animated := newArray(s.Nodes.Count, bool, w.Scratch);
+    for * s.Animations  for * c: it.Channels  if c.Node >= 0  animated[c.Node] = true;
+    writeMeshes(*g);
+    writeNodes(*g, animated);
+    writeMaterials(*g);
+    writeTextures(*g);
+    writeSkins(*g);
+    writeAnimations(*g);
+    writeCameras(*g);
+    writeExtensions(*g);
+    if s.Extras.Count > 0 {
+        JSON.writeKey(j, "extras");
+        JSON.writeRaw(j, s.Extras);
+    }
+    writeAccessors(*g);
+    if g.Bad  return .{ Kind = .InvalidData, Message = "a number of the scene is not finite, or an index is not correct" };
+    if g.Binary.Count > 0xFFFF_0000 && w.Options.Format == .GLB  return .{ Kind = .InvalidData, Message = "the scene is too large for a GLB file" };
+
+    if w.Options.Format == .GLB {
+        if g.Binary.Count > 0  writeBuffer(*g, "");
+        JSON.writeObjectEnd(j);
+        for builderLength(*b) % 4 != 0  builderAppendByte(*b, 32);
+        text := builderTakeString(*b);
+        for g.Binary.Count % 4 != 0  arrayAdd(*g.Binary, 0);
+        binarySize := ifx g.Binary.Count > 0 then g.Binary.Count + 8 else 0;
+        file := newArray(20 + text.Count + binarySize, u8, w.A);
+        header := u32.[0x4654_6C67, 2, cast(u32) file.Count, cast(u32) text.Count, 0x4E4F_534A];
+        for value, i: header  putU32(file.Data + i * 4, value);
+        copyMemory(file.Data + 20, text.Data, text.Count);
+        if g.Binary.Count > 0 {
+            chunk := file.Data + 20 + text.Count;
+            putU32(chunk, cast(u32) g.Binary.Count);
+            putU32(chunk + 4, 0x004E_4942);
+            copyMemory(chunk + 8, g.Binary.Data, g.Binary.Count);
+        }
+        putFirst(w, file);
+        return .{};
+    }
+
+    if g.Binary.Count > 0 && w.Options.EmbedBuffer {
+        uri: StringBuilder;
+        builderInit(*uri, g.Binary.Count / 3 * 4 + 64, w.Scratch);
+        builderAppend(*uri, "data:application/octet-stream;base64,");
+        appendBase64(*uri, g.Binary);
+        writeBuffer(*g, builderTakeString(*uri));
+    } else if g.Binary.Count > 0 {
+        parts := string.[baseName(w), ".bin"];
+        path := Str.join(parts, "", w.Scratch);
+        addFile(w, path, g.Binary);
+        writeBuffer(*g, encodePercent(path, w.Scratch));
+    }
+    JSON.writeObjectEnd(j);
+    builderAppendByte(*b, 10);
+    putFirst(w, cast([] u8) builderTakeString(*b));
+    return .{};
+}
+
+appendBase64 :: (b: *StringBuilder, data: [] u8) {
+    LETTERS :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    i: s64 = 0;
+    for i < data.Count {
+        left := data.Count - i;
+        bits := cast(u32) data[i] << 16;
+        if left > 1  bits |= cast(u32) data[i + 1] << 8;
+        if left > 2  bits |= cast(u32) data[i + 2];
+        builderAppendByte(b, LETTERS[bits >> 18]);
+        builderAppendByte(b, LETTERS[(bits >> 12) & 63]);
+        builderAppendByte(b, ifx left > 1 then LETTERS[(bits >> 6) & 63] else cast(u8) #char "=");
+        builderAppendByte(b, ifx left > 2 then LETTERS[bits & 63] else cast(u8) #char "=");
+        i += 3;
+    }
+}
+
+#scope_file
+
+Accessor :: struct {
+    View:       s32 = -1;
+    Type:       s64;     // as Elements.Type
+    Count:      s64;
+    Components: s64;
+    HasBounds:  bool;
+    Low:        [4] f32;
+    High:       [4] f32;
+}
+
+View :: struct {
+    Offset: s64;
+    Size:   s64;
+    Target: s64;  // 34962: vertices, 34963: indices, 0: other data
+}
+
+Sampler :: struct {
+    WrapU:     Wrap;
+    WrapV:     Wrap;
+    MinFilter: Filter;
+    MagFilter: Filter;
+    MipFilter: Filter;
+}
+
+GLTFWriter :: struct {
+    W:         *SceneWriter;
+    Scene:     *Scene;
+    J:         JSON.Writer;
+    Binary:    [..] u8;
+    Accessors: [..] Accessor;
+    Views:     [..] View;
+    Cache:     *HashMap.Map(u64, s32);  // the accessor of an array
+    Used:      [..] string;             // extensions
+    Required:  [..] string;
+    Samplers:  [..] Sampler;
+    Meshes:    [] s32;                  // the index in the file, or -1 for a mesh without geometry
+    Lights:    [] s32;                  // the index in the file, or -1 for a kind that glTF does not have
+    Bad:       bool;
+}
+
+putU32 :: (p: *u8, value: u32) {
+    for i: 0..<4  p[i] = cast(u8) ((value >> (cast(u32) i * 8)) & 0xFF);
+}
+
+// The model is the first file of the output.
+putFirst :: (w: *SceneWriter, data: [] u8) {
+    addFile(w, w.Name, data);
+    last := w.Files.Count - 1;
+    file := w.Files[last];
+    for i: 0..<last  w.Files[last - i] = w.Files[last - i - 1];
+    w.Files[0] = file;
+}
+
+use :: (g: *GLTFWriter, name: string, required := false) {
+    found := false;
+    for g.Used  if it == name  found = true;
+    if !found  arrayAdd(*g.Used, name);
+    if !required  return;
+    for g.Required  if it == name  return;
+    arrayAdd(*g.Required, name);
+}
+
+encodePercent :: (path: string, allocator: Allocator) -> string {
+    b: StringBuilder;
+    builderInit(*b, path.Count + 16, allocator);
+    HEX :: "0123456789ABCDEF";
+    for i: 0..<path.Count {
+        c := path[i];
+        plain := Str.isUpper(c) || Str.isLower(c) || Str.isDigit(c) || c == #char "-" || c == #char "." || c == #char "_" || c == #char "~" || c == #char "/";
+        if plain {
+            builderAppendByte(*b, c);
+        } else {
+            builderAppendByte(*b, #char "%");
+            builderAppendByte(*b, HEX[c >> 4]);
+            builderAppendByte(*b, HEX[c & 15]);
+        }
+    }
+    return builderTakeString(*b);
+}
+
+writeText :: (j: *JSON.Writer, key: string, text: string) {
+    if text.Count == 0  return;
+    JSON.writeKey(j, key);
+    JSON.writeString(j, text);
+}
+
+writeIndex :: (j: *JSON.Writer, key: string, index: s32) {
+    if index < 0  return;
+    JSON.writeKey(j, key);
+    JSON.writeS64(j, cast(s64) index);
+}
+
+writeIndices :: (j: *JSON.Writer, key: string, items: [] s32) {
+    if items.Count == 0  return;
+    JSON.writeKey(j, key);
+    JSON.writeArrayStart(j);
+    for items  JSON.writeS64(j, cast(s64) it);
+    JSON.writeArrayEnd(j);
+}
+
+writeNumber :: (g: *GLTFWriter, j: *JSON.Writer, value: f32) {
+    if !Math.isFinite(value)  g.Bad = true;
+    JSON.writeF32(j, value);
+}
+
+writeFactor :: (g: *GLTFWriter, j: *JSON.Writer, key: string, value: f32, start: f32) {
+    if value == start  return;
+    JSON.writeKey(j, key);
+    writeNumber(g, j, value);
+}
+
+writeNumbers :: (g: *GLTFWriter, j: *JSON.Writer, key: string, values: [] f32) {
+    JSON.writeKey(j, key);
+    JSON.writeArrayStart(j);
+    for values  writeNumber(g, j, it);
+    JSON.writeArrayEnd(j);
+}
+
+writeVector :: (g: *GLTFWriter, j: *JSON.Writer, key: string, v: Vec3, start: Vec3) {
+    if v == start  return;
+    values := f32.[v.X, v.Y, v.Z];
+    writeNumbers(g, j, key, values);
+}
+
+writeExtras :: (j: *JSON.Writer, extras: string) {
+    if extras.Count == 0  return;
+    JSON.writeKey(j, "extras");
+    JSON.writeRaw(j, extras);
+}
+
+// An object that is written only when something is in it.
+Section :: struct {
+    J:       JSON.Writer;
+    Builder: StringBuilder;
+    Open:    bool;
+}
+
+// A writer for the content of the object `name` in the section.
+beginExtension :: (g: *GLTFWriter, s: *Section, name: string) -> *JSON.Writer {
+    if !s.Open {
+        builderInit(*s.Builder, 256, g.W.Scratch);
+        JSON.writerInit(*s.J, *s.Builder);
+        JSON.writeObjectStart(*s.J);
+        s.Open = true;
+    }
+    use(g, name);
+    JSON.writeKey(*s.J, name);
+    JSON.writeObjectStart(*s.J);
+    return *s.J;
+}
+
+endExtension :: (s: *Section) { JSON.writeObjectEnd(*s.J); }
+
+writeSection :: (j: *JSON.Writer, s: *Section) {
+    if !s.Open  return;
+    JSON.writeObjectEnd(*s.J);
+    JSON.writeKey(j, "extensions");
+    JSON.writeRaw(j, builderTakeString(*s.Builder));
+}
+
+// Adds the bytes as a buffer view.
+addView :: (g: *GLTFWriter, data: *void, size: s64, target: s64) -> s32 {
+    for g.Binary.Count % 4 != 0  arrayAdd(*g.Binary, 0);
+    offset := g.Binary.Count;
+    arrayReserve(*g.Binary, offset + size);
+    g.Binary.Count = offset + size;
+    copyMemory(g.Binary.Data + offset, data, size);
+    arrayAdd(*g.Views, .{ Offset = offset, Size = size, Target = target });
+    return cast(s32) (g.Views.Count - 1);
+}
+
+// The key of an array in the cache. The same memory with another count is another accessor.
+cacheKey :: (data: *void, count: s64, kind: s64) -> u64 {
+    return (cast(u64) data * 0x9E37_79B9_7F4A_7C15) ^ (cast(u64) count * 0xBF58_476D_1CE4_E5B9) ^ cast(u64) kind;
+}
+
+// The accessor for an array of f32 structs. bounds: with the smallest and largest value of each component.
+floatAccessor :: (g: *GLTFWriter, items: [] $T, target: s64, bounds := false) -> s32 {
+    WIDTH :: sizeOf(T) / 4;
+    values: [] f32;
+    values.Data = cast(*f32) items.Data;
+    values.Count = items.Count * WIDTH;
+    return floatsAccessor(g, values, WIDTH, target, bounds);
+}
+
+floatsAccessor :: (g: *GLTFWriter, values: [] f32, components: s64, target: s64, bounds: bool) -> s32 {
+    key := cacheKey(values.Data, values.Count, components * 2 + cast(s64) bounds);
+    index, found := HashMap.get(g.Cache, key);
+    if found  return index;
+    a := Accessor.{ Type = 5126, Count = values.Count / components, Components = components, HasBounds = bounds };
+    for values  if !Math.isFinite(it)  g.Bad = true;
+    if bounds {
+        for c: 0..<components {
+            a.Low[c] = values[c];
+            a.High[c] = values[c];
+        }
+        for v, i: values {
+            c := i % components;
+            if v < a.Low[c]   a.Low[c] = v;
+            if v > a.High[c]  a.High[c] = v;
+        }
+    }
+    a.View = addView(g, values.Data, values.Count * 4, target);
+    index = cast(s32) g.Accessors.Count;
+    arrayAdd(*g.Accessors, a);
+    HashMap.set(g.Cache, key, index);
+    return index;
+}
+
+indexAccessor :: (g: *GLTFWriter, indices: [] u32, vertices: s64) -> s32 {
+    key := cacheKey(indices.Data, indices.Count, 100);
+    index, found := HashMap.get(g.Cache, key);
+    if found  return index;
+    for indices  if cast(s64) it >= vertices  g.Bad = true;
+    a := Accessor.{ Type = 5125, Count = indices.Count, Components = 1 };
+    if vertices <= 0xFFFF {
+        a.Type = 5123;
+        small := newArray(indices.Count, u16, g.W.Scratch);
+        for indices  small[itIndex] = cast(u16) (it & 0xFFFF);
+        a.View = addView(g, small.Data, small.Count * 2, 34963);
+    } else {
+        a.View = addView(g, indices.Data, indices.Count * 4, 34963);
+    }
+    index = cast(s32) g.Accessors.Count;
+    arrayAdd(*g.Accessors, a);
+    HashMap.set(g.Cache, key, index);
+    return index;
+}
+
+jointAccessor :: (g: *GLTFWriter, joints: [] [4] u16) -> s32 {
+    key := cacheKey(joints.Data, joints.Count, 101);
+    index, found := HashMap.get(g.Cache, key);
+    if found  return index;
+    a := Accessor.{ Type = 5123, Count = joints.Count, Components = 4, View = addView(g, joints.Data, joints.Count * 8, 34962) };
+    index = cast(s32) g.Accessors.Count;
+    arrayAdd(*g.Accessors, a);
+    HashMap.set(g.Cache, key, index);
+    return index;
+}
+
+writeScenes :: (g: *GLTFWriter) {
+    s := g.Scene;
+    j := *g.J;
+    if s.Scenes.Count == 0 {
+        // A glTF file without scenes has only a library of nodes.
+        if s.Roots.Count == 0 || s.Format == .GLTF || s.Format == .GLB  return;
+        writeIndex(j, "scene", 0);
+        JSON.writeKey(j, "scenes");
+        JSON.writeArrayStart(j);
+        JSON.writeObjectStart(j);
+        writeText(j, "name", s.Name);
+        writeIndices(j, "nodes", s.Roots);
+        JSON.writeObjectEnd(j);
+        JSON.writeArrayEnd(j);
+        return;
+    }
+    for * sub: s.Scenes {
+        if sub.Name != s.Name || sub.Roots.Count != s.Roots.Count  continue;
+        same := true;
+        for sub.Roots  if it != s.Roots[itIndex]  same = false;
+        if !same  continue;
+        writeIndex(j, "scene", cast(s32) itIndex);
+        break;
+    }
+    JSON.writeKey(j, "scenes");
+    JSON.writeArrayStart(j);
+    for * s.Scenes {
+        JSON.writeObjectStart(j);
+        writeText(j, "name", it.Name);
+        writeIndices(j, "nodes", it.Roots);
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+}
+
+writeMeshes :: (g: *GLTFWriter) {
+    s := g.Scene;
+    g.Meshes = newArray(s.Meshes.Count, s32, g.W.Scratch);
+    count: s32 = 0;
+    for * mesh, i: s.Meshes {
+        g.Meshes[i] = -1;
+        for * p: mesh.Primitives {
+            if p.Positions.Count == 0  continue;
+            g.Meshes[i] = count;
+            count += 1;
+            break;
+        }
+        if g.Meshes[i] < 0  addWarning(g.W, "mesh % has no geometry and is not written", i);
+    }
+    if count == 0  return;
+    j := *g.J;
+    JSON.writeKey(j, "meshes");
+    JSON.writeArrayStart(j);
+    for * mesh, i: s.Meshes {
+        if g.Meshes[i] < 0  continue;
+        JSON.writeObjectStart(j);
+        writeText(j, "name", mesh.Name);
+        if mesh.Weights.Count > 0  writeNumbers(g, j, "weights", mesh.Weights);
+        JSON.writeKey(j, "primitives");
+        JSON.writeArrayStart(j);
+        for * p: mesh.Primitives  if p.Positions.Count > 0  writePrimitive(g, p);
+        JSON.writeArrayEnd(j);
+        writeExtras(j, extrasWithTargets(g, mesh));
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+}
+
+// The names of morph targets are in the extras of the mesh.
+extrasWithTargets :: (g: *GLTFWriter, mesh: *Mesh) -> string {
+    targets: [] MorphTarget;
+    for * mesh.Primitives  if it.Targets.Count > 0  targets = it.Targets;
+    named := false;
+    for * targets  if it.Name.Count > 0  named = true;
+    if !named  return mesh.Extras;
+    doc: JSON.Document;
+    if mesh.Extras.Count > 0 {
+        err: JSON.ParseError;
+        doc, err = JSON.parse(mesh.Extras, .{}, g.W.Scratch);
+        if err.Kind != .None || doc.Root.Kind != .Object || JSON.get(*doc.Root, "targetNames") != null  return mesh.Extras;
+    } else {
+        doc = JSON.createDocument(g.W.Scratch);
+        doc.Root = JSON.makeObject();
+    }
+    names := JSON.set(*doc, *doc.Root, "targetNames", .{ Kind = .Array });
+    for * targets  JSON.append(*doc, names, JSON.makeValue(it.Name));
+    return JSON.toString(*doc.Root, .{}, g.W.Scratch);
+}
+
+attributeName :: (g: *GLTFWriter, prefix: string, set: s64) -> string {
+    b: StringBuilder;
+    builderInit(*b, 32, g.W.Scratch);
+    formatToBuilder(*b, "%_%", prefix, set);
+    return builderTakeString(*b);
+}
+
+writeSets :: (g: *GLTFWriter, prefix: string, sets: [] [] $T, count: s64) {
+    for set, i: sets  writeAttribute(g, attributeName(g, prefix, i), set, count);
+}
+
+// Writes an attribute with a value for each vertex. An empty one is not written.
+writeAttribute :: (g: *GLTFWriter, name: string, items: [] $T, count: s64, bounds := false) {
+    if items.Count == 0  return;
+    if items.Count != count  g.Bad = true;
+    writeIndex(*g.J, name, floatAccessor(g, items, 34962, bounds));
+}
+
+writePrimitive :: (g: *GLTFWriter, p: *Primitive) {
+    j := *g.J;
+    count := p.Positions.Count;
+    JSON.writeObjectStart(j);
+    JSON.writeKey(j, "attributes");
+    JSON.writeObjectStart(j);
+    writeAttribute(g, "POSITION", p.Positions, count, true);
+    writeAttribute(g, "NORMAL", p.Normals, count);
+    writeAttribute(g, "TANGENT", p.Tangents, count);
+    writeSets(g, "TEXCOORD", p.UVs, count);
+    writeSets(g, "COLOR", p.Colors, count);
+    for set, i: p.Joints {
+        if set.Count != count  g.Bad = true;
+        writeIndex(j, attributeName(g, "JOINTS", i), jointAccessor(g, set));
+    }
+    writeSets(g, "WEIGHTS", p.Weights, count);
+    JSON.writeObjectEnd(j);
+
+    indices := p.Indices;
+    if p.Topology == .Polygons  indices = trianglesOf(p, g.W.Scratch);
+    if indices.Count > 0        writeIndex(j, "indices", indexAccessor(g, indices, count));
+    if p.Topology == .Points    writeIndex(j, "mode", 0);
+    if p.Topology == .Lines     writeIndex(j, "mode", 1);
+    if cast(s64) p.Material >= g.Scene.Materials.Count  g.Bad = true;
+    writeIndex(j, "material", p.Material);
+
+    if p.Targets.Count > 0 {
+        JSON.writeKey(j, "targets");
+        JSON.writeArrayStart(j);
+        for * p.Targets {
+            JSON.writeObjectStart(j);
+            writeAttribute(g, "POSITION", it.Positions, count, true);
+            writeAttribute(g, "NORMAL", it.Normals, count);
+            writeAttribute(g, "TANGENT", it.Tangents, count);
+            if it.Positions.Count == 0 && it.Normals.Count == 0 && it.Tangents.Count == 0 {
+                // An accessor without a buffer view has only zeros.
+                writeIndex(j, "POSITION", cast(s32) g.Accessors.Count);
+                arrayAdd(*g.Accessors, .{ Type = 5126, Count = count, Components = 3, HasBounds = true });
+            }
+            JSON.writeObjectEnd(j);
+        }
+        JSON.writeArrayEnd(j);
+    }
+
+    if p.Variants.Count > 0 {
+        extensions: Section;
+        x := beginExtension(g, *extensions, "KHR_materials_variants");
+        JSON.writeKey(x, "mappings");
+        JSON.writeArrayStart(x);
+        for * v, i: p.Variants {
+            // One mapping for the variants of a material that come after each other.
+            if i > 0 && p.Variants[i - 1].Material == v.Material  continue;
+            JSON.writeObjectStart(x);
+            writeIndex(x, "material", v.Material);
+            JSON.writeKey(x, "variants");
+            JSON.writeArrayStart(x);
+            for * other: p.Variants[i..<p.Variants.Count] {
+                if other.Material != v.Material  break;
+                JSON.writeS64(x, cast(s64) other.Variant);
+            }
+            JSON.writeArrayEnd(x);
+            JSON.writeObjectEnd(x);
+        }
+        JSON.writeArrayEnd(x);
+        endExtension(*extensions);
+        writeSection(j, *extensions);
+    }
+    JSON.writeObjectEnd(j);
+}
+
+writeNodes :: (g: *GLTFWriter, animated: [] bool) {
+    s := g.Scene;
+    j := *g.J;
+    g.Lights = newArray(s.Lights.Count, s32, g.W.Scratch);
+    lights: s32 = 0;
+    for * s.Lights {
+        known := it.Kind == .Directional || it.Kind == .Point || it.Kind == .Spot;
+        g.Lights[itIndex] = ifx known then lights else -1;
+        if known  lights += 1;
+        else      addWarning(g.W, "glTF has no lights of the kind %", it.Kind);
+    }
+    if s.Nodes.Count == 0  return;
+
+    // The scale modes of FBX have no equal in glTF: such a node gets the transform of the rest pose.
+    world: [] Mat4;
+    for * s.Nodes  if it.ScaleMode != .Matrix && world.Count == 0  world = worldMatrices(s, .{}, g.W.Scratch);
+
+    JSON.writeKey(j, "nodes");
+    JSON.writeArrayStart(j);
+    for * node, i: s.Nodes {
+        JSON.writeObjectStart(j);
+        writeText(j, "name", node.Name);
+        t := transformOf(node);
+        hasMatrix := node.HasMatrix;
+        matrix := node.Matrix;
+        if node.ScaleMode != .Matrix && node.Parent >= 0 {
+            inverse, ok := Math.inverse(world[node.Parent]);
+            local := inverse * world[i];
+            baked, exact := decompose(local);
+            if ok && !near(matrixOf(t), local) {
+                t = baked;
+                hasMatrix = !exact;
+                matrix = local;
+            }
+        }
+        if hasMatrix && animated[i] {
+            hasMatrix = false;
+            addWarning(g.W, "node % is animated and has a shear, which is not written", i);
+        }
+        if hasMatrix {
+            values: [] f32;
+            values.Data = cast(*f32) *matrix;
+            values.Count = 16;
+            writeNumbers(g, j, "matrix", values);
+        } else {
+            writeVector(g, j, "translation", t.Translation, .{});
+            q := t.Rotation;
+            if q.X != 0.0 || q.Y != 0.0 || q.Z != 0.0 || q.W != 1.0 {
+                values := f32.[q.X, q.Y, q.Z, q.W];
+                writeNumbers(g, j, "rotation", values);
+            }
+            writeVector(g, j, "scale", t.Scale, .{1, 1, 1});
+        }
+        writeIndices(j, "children", node.Children);
+        mesh := ifx node.Mesh >= 0 then g.Meshes[node.Mesh] else -1;
+        writeIndex(j, "mesh", mesh);
+        if mesh >= 0  writeIndex(j, "skin", node.Skin);
+        writeIndex(j, "camera", node.Camera);
+        if node.Weights.Count > 0 && mesh >= 0  writeNumbers(g, j, "weights", node.Weights);
+
+        extensions: Section;
+        light := ifx node.Light >= 0 then g.Lights[node.Light] else -1;
+        if light >= 0 {
+            writeIndex(beginExtension(g, *extensions, "KHR_lights_punctual"), "light", light);
+            endExtension(*extensions);
+        }
+        if node.Hidden {
+            x := beginExtension(g, *extensions, "KHR_node_visibility");
+            JSON.writeKey(x, "visible");
+            JSON.writeBool(x, false);
+            endExtension(*extensions);
+        }
+        if node.Instances.Count > 0  writeInstances(g, *extensions, node.Instances);
+        writeSection(j, *extensions);
+        writeExtras(j, node.Extras);
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+}
+
+near :: (a: Mat4, b: Mat4) -> bool {
+    p := cast(*f32) *a;
+    q := cast(*f32) *b;
+    for i: 0..<16  if Math.abs(p[i] - q[i]) > 1.0e-5 * Math.max(Math.abs(p[i]), cast(f32) 1.0)  return false;
+    return true;
+}
+
+writeInstances :: (g: *GLTFWriter, extensions: *Section, instances: [] Transform) {
+    n := instances.Count;
+    translations := newArray(n, Vec3, g.W.Scratch);
+    rotations := newArray(n, Quat, g.W.Scratch);
+    scales := newArray(n, Vec3, g.W.Scratch);
+    rotated := false;
+    scaled := false;
+    for * instances {
+        translations[itIndex] = it.Translation;
+        rotations[itIndex] = it.Rotation;
+        scales[itIndex] = it.Scale;
+        q := it.Rotation;
+        if q.X != 0.0 || q.Y != 0.0 || q.Z != 0.0 || q.W != 1.0  rotated = true;
+        if it.Scale != Vec3.{1, 1, 1}  scaled = true;
+    }
+    x := beginExtension(g, extensions, "EXT_mesh_gpu_instancing");
+    JSON.writeKey(x, "attributes");
+    JSON.writeObjectStart(x);
+    writeIndex(x, "TRANSLATION", floatAccessor(g, translations, 0));
+    if rotated  writeIndex(x, "ROTATION", floatAccessor(g, rotations, 0));
+    if scaled   writeIndex(x, "SCALE", floatAccessor(g, scales, 0));
+    JSON.writeObjectEnd(x);
+    endExtension(extensions);
+}
+
+NumberKey :: enum u8 { None; Scale; Strength; }
+
+writeMap :: (g: *GLTFWriter, j: *JSON.Writer, key: string, map: TextureUse, number := NumberKey.None) {
+    if map.Texture < 0  return;
+    if cast(s64) map.Texture >= g.Scene.Textures.Count  g.Bad = true;
+    if g.Scene.Textures[map.Texture].Image < 0  addWarning(g.W, "texture % has no image", map.Texture);
+    JSON.writeKey(j, key);
+    JSON.writeObjectStart(j);
+    writeIndex(j, "index", map.Texture);
+    if map.UVSet > 0  writeIndex(j, "texCoord", map.UVSet);
+    if number == .Scale     writeFactor(g, j, "scale", map.Strength, 1);
+    if number == .Strength  writeFactor(g, j, "strength", map.Strength, 1);
+    if map.Offset != Vec2.{0, 0} || map.Rotation != 0.0 || map.UVScale != Vec2.{1, 1} {
+        use(g, "KHR_texture_transform");
+        JSON.writeKey(j, "extensions");
+        JSON.writeObjectStart(j);
+        JSON.writeKey(j, "KHR_texture_transform");
+        JSON.writeObjectStart(j);
+        offset := f32.[map.Offset.X, map.Offset.Y];
+        scale := f32.[map.UVScale.X, map.UVScale.Y];
+        if map.Offset != Vec2.{0, 0}   writeNumbers(g, j, "offset", offset);
+        writeFactor(g, j, "rotation", map.Rotation, 0);
+        if map.UVScale != Vec2.{1, 1}  writeNumbers(g, j, "scale", scale);
+        JSON.writeObjectEnd(j);
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeObjectEnd(j);
+}
+
+sameMap :: (a: TextureUse, b: TextureUse) -> bool {
+    return a.Texture == b.Texture && a.UVSet == b.UVSet && a.Offset == b.Offset && a.Rotation == b.Rotation && a.UVScale == b.UVScale;
+}
+
+writeColor :: (g: *GLTFWriter, j: *JSON.Writer, key: string, c: Vec4) {
+    if c == Vec4.{1, 1, 1, 1}  return;
+    values := f32.[c.X, c.Y, c.Z, c.W];
+    writeNumbers(g, j, key, values);
+}
+
+writeMaterials :: (g: *GLTFWriter) {
+    j := *g.J;
+    if g.Scene.Materials.Count == 0  return;
+    JSON.writeKey(j, "materials");
+    JSON.writeArrayStart(j);
+    for * g.Scene.Materials  writeMaterial(g, it, itIndex);
+    JSON.writeArrayEnd(j);
+}
+
+writeMaterial :: (g: *GLTFWriter, m: *Material, index: s64) {
+    j := *g.J;
+    JSON.writeObjectStart(j);
+    writeText(j, "name", m.Name);
+
+    // glTF has the roughness and the metalness in the channels G and B of one texture.
+    glossiness := m.Shading == .Phong && (g.Scene.Format == .GLTF || g.Scene.Format == .GLB);
+    metalRough := TextureUse.{};
+    if sameMap(m.MetallicMap, m.RoughnessMap)                       metalRough = m.MetallicMap;
+    else if m.MetallicMap.Texture < 0 && m.Metallic == 0.0          metalRough = m.RoughnessMap;
+    else  addWarning(g.W, "material %: glTF needs the metallic and roughness maps in one texture", index);
+    if !glossiness && (m.SpecularMap.Texture >= 0 || m.ShininessMap.Texture >= 0)  addWarning(g.W, "material %: the specular and shininess maps are not written", index);
+    if m.BumpMap.Texture >= 0 || m.DisplacementMap.Texture >= 0                    addWarning(g.W, "material %: the bump and displacement maps are not written", index);
+    if m.OpacityMap.Texture >= 0 && m.OpacityMap.Texture != m.BaseColorMap.Texture  addWarning(g.W, "material %: the opacity map is not written", index);
+    if m.AmbientMap.Texture >= 0 || m.ReflectionMap.Texture >= 0                   addWarning(g.W, "material %: the ambient and reflection maps are not written", index);
+
+    JSON.writeKey(j, "pbrMetallicRoughness");
+    JSON.writeObjectStart(j);
+    writeColor(g, j, "baseColorFactor", m.BaseColor);
+    writeMap(g, j, "baseColorTexture", m.BaseColorMap);
+    writeFactor(g, j, "metallicFactor", m.Metallic, 1);
+    writeFactor(g, j, "roughnessFactor", m.Roughness, 1);
+    writeMap(g, j, "metallicRoughnessTexture", metalRough);
+    JSON.writeObjectEnd(j);
+    writeMap(g, j, "normalTexture", m.NormalMap, .Scale);
+    writeMap(g, j, "occlusionTexture", m.OcclusionMap, .Strength);
+    writeMap(g, j, "emissiveTexture", m.EmissiveMap);
+
+    x: Section;
+    e: *JSON.Writer;
+    // The factor is at most 1. A strength that is a power of 2 keeps all bits.
+    strength: f32 = 1;
+    largest := Math.max(m.Emissive.X, Math.max(m.Emissive.Y, m.Emissive.Z));
+    if Math.isFinite(largest)  for largest > strength  strength *= 2;
+    writeVector(g, j, "emissiveFactor", m.Emissive / strength, .{});
+    if strength != 1.0 {
+        writeFactor(g, beginExtension(g, *x, "KHR_materials_emissive_strength"), "emissiveStrength", strength, 1);
+        endExtension(*x);
+    }
+    if m.AlphaMode == .Mask   writeText(j, "alphaMode", "MASK");
+    if m.AlphaMode == .Blend  writeText(j, "alphaMode", "BLEND");
+    writeFactor(g, j, "alphaCutoff", m.AlphaCutoff, 0.5);
+    if m.DoubleSided {
+        JSON.writeKey(j, "doubleSided");
+        JSON.writeBool(j, true);
+    }
+
+    ONE :: Vec3.{1, 1, 1};
+    if m.Shading == .Unlit {
+        beginExtension(g, *x, "KHR_materials_unlit");
+        endExtension(*x);
+    }
+    if glossiness {
+        e = beginExtension(g, *x, "KHR_materials_pbrSpecularGlossiness");
+        writeColor(g, e, "diffuseFactor", m.BaseColor);
+        writeMap(g, e, "diffuseTexture", m.BaseColorMap);
+        writeVector(g, e, "specularFactor", m.Specular, ONE);
+        writeFactor(g, e, "glossinessFactor", 1 - m.Roughness, 1);
+        writeMap(g, e, "specularGlossinessTexture", m.SpecularMap);
+        endExtension(*x);
+    }
+    if m.IOR != 1.5 {
+        writeFactor(g, beginExtension(g, *x, "KHR_materials_ior"), "ior", m.IOR, 1.5);
+        endExtension(*x);
+    }
+    if m.Dispersion != 0.0 {
+        writeFactor(g, beginExtension(g, *x, "KHR_materials_dispersion"), "dispersion", m.Dispersion, 0);
+        endExtension(*x);
+    }
+    if m.SpecularFactor != 1.0 || m.SpecularTint != ONE || m.SpecularFactorMap.Texture >= 0 || m.SpecularTintMap.Texture >= 0 {
+        e = beginExtension(g, *x, "KHR_materials_specular");
+        writeFactor(g, e, "specularFactor", m.SpecularFactor, 1);
+        writeVector(g, e, "specularColorFactor", m.SpecularTint, ONE);
+        writeMap(g, e, "specularTexture", m.SpecularFactorMap);
+        writeMap(g, e, "specularColorTexture", m.SpecularTintMap);
+        endExtension(*x);
+    }
+    if m.Clearcoat != 0.0 || m.ClearcoatRoughness != 0.0 || m.ClearcoatMap.Texture >= 0 || m.ClearcoatRoughnessMap.Texture >= 0 || m.ClearcoatNormalMap.Texture >= 0 {
+        e = beginExtension(g, *x, "KHR_materials_clearcoat");
+        writeFactor(g, e, "clearcoatFactor", m.Clearcoat, 0);
+        writeFactor(g, e, "clearcoatRoughnessFactor", m.ClearcoatRoughness, 0);
+        writeMap(g, e, "clearcoatTexture", m.ClearcoatMap);
+        writeMap(g, e, "clearcoatRoughnessTexture", m.ClearcoatRoughnessMap);
+        writeMap(g, e, "clearcoatNormalTexture", m.ClearcoatNormalMap, .Scale);
+        endExtension(*x);
+    }
+    if m.Sheen != Math.VEC3_ZERO || m.SheenRoughness != 0.0 || m.SheenMap.Texture >= 0 || m.SheenRoughnessMap.Texture >= 0 {
+        e = beginExtension(g, *x, "KHR_materials_sheen");
+        writeVector(g, e, "sheenColorFactor", m.Sheen, .{});
+        writeFactor(g, e, "sheenRoughnessFactor", m.SheenRoughness, 0);
+        writeMap(g, e, "sheenColorTexture", m.SheenMap);
+        writeMap(g, e, "sheenRoughnessTexture", m.SheenRoughnessMap);
+        endExtension(*x);
+    }
+    if m.Transmission != 0.0 || m.TransmissionMap.Texture >= 0 {
+        e = beginExtension(g, *x, "KHR_materials_transmission");
+        writeFactor(g, e, "transmissionFactor", m.Transmission, 0);
+        writeMap(g, e, "transmissionTexture", m.TransmissionMap);
+        endExtension(*x);
+    }
+    if m.Thickness != 0.0 || m.ThicknessMap.Texture >= 0 || m.Attenuation != ONE || m.AttenuationDistance != 0.0 {
+        e = beginExtension(g, *x, "KHR_materials_volume");
+        writeFactor(g, e, "thicknessFactor", m.Thickness, 0);
+        writeMap(g, e, "thicknessTexture", m.ThicknessMap);
+        writeVector(g, e, "attenuationColor", m.Attenuation, ONE);
+        writeFactor(g, e, "attenuationDistance", m.AttenuationDistance, 0);
+        endExtension(*x);
+    }
+    if m.Anisotropy != 0.0 || m.AnisotropyRotation != 0.0 || m.AnisotropyMap.Texture >= 0 {
+        e = beginExtension(g, *x, "KHR_materials_anisotropy");
+        writeFactor(g, e, "anisotropyStrength", m.Anisotropy, 0);
+        writeFactor(g, e, "anisotropyRotation", m.AnisotropyRotation, 0);
+        writeMap(g, e, "anisotropyTexture", m.AnisotropyMap);
+        endExtension(*x);
+    }
+    if m.Iridescence != 0.0 || m.IridescenceIOR != 1.3 || m.IridescenceThicknessMin != 100.0 || m.IridescenceThicknessMax != 400.0 || m.IridescenceMap.Texture >= 0 || m.IridescenceThicknessMap.Texture >= 0 {
+        e = beginExtension(g, *x, "KHR_materials_iridescence");
+        writeFactor(g, e, "iridescenceFactor", m.Iridescence, 0);
+        writeFactor(g, e, "iridescenceIor", m.IridescenceIOR, 1.3);
+        writeFactor(g, e, "iridescenceThicknessMinimum", m.IridescenceThicknessMin, 100);
+        writeFactor(g, e, "iridescenceThicknessMaximum", m.IridescenceThicknessMax, 400);
+        writeMap(g, e, "iridescenceTexture", m.IridescenceMap);
+        writeMap(g, e, "iridescenceThicknessTexture", m.IridescenceThicknessMap);
+        endExtension(*x);
+    }
+    writeSection(j, *x);
+    writeExtras(j, m.Extras);
+    JSON.writeObjectEnd(j);
+}
+
+writeTextures :: (g: *GLTFWriter) {
+    s := g.Scene;
+    j := *g.J;
+    types := newArray(s.Images.Count, string, g.W.Scratch);
+    if s.Images.Count > 0 {
+        JSON.writeKey(j, "images");
+        JSON.writeArrayStart(j);
+        for * s.Images  types[itIndex] = writeImage(g, it, itIndex);
+        JSON.writeArrayEnd(j);
+    }
+    if s.Textures.Count == 0  return;
+    JSON.writeKey(j, "textures");
+    JSON.writeArrayStart(j);
+    for * t: s.Textures {
+        JSON.writeObjectStart(j);
+        writeText(j, "name", t.Name);
+        sampler := Sampler.{ WrapU = t.WrapU, WrapV = t.WrapV, MinFilter = t.MinFilter, MagFilter = t.MagFilter, MipFilter = t.MipFilter };
+        if t.WrapU != .Repeat || t.WrapV != .Repeat || t.MinFilter != .Unknown || t.MagFilter != .Unknown {
+            index := -1;
+            for * o: g.Samplers {
+                same := o.WrapU == sampler.WrapU && o.WrapV == sampler.WrapV && o.MinFilter == sampler.MinFilter && o.MagFilter == sampler.MagFilter && o.MipFilter == sampler.MipFilter;
+                if same  index = itIndex;
+            }
+            if index < 0 {
+                index = g.Samplers.Count;
+                arrayAdd(*g.Samplers, sampler);
+            }
+            writeIndex(j, "sampler", cast(s32) index);
+        }
+        if t.Image >= 0 {
+            type := types[t.Image];
+            name := "";
+            if type == "image/ktx2"       name = "KHR_texture_basisu";
+            else if type == "image/webp"  name = "EXT_texture_webp";
+            else if type == "image/avif"  name = "EXT_texture_avif";
+            if name.Count == 0 {
+                writeIndex(j, "source", t.Image);
+            } else {
+                use(g, name, true);
+                extensions: Section;
+                writeIndex(beginExtension(g, *extensions, name), "source", t.Image);
+                endExtension(*extensions);
+                writeSection(j, *extensions);
+            }
+        }
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+
+    if g.Samplers.Count == 0  return;
+    JSON.writeKey(j, "samplers");
+    JSON.writeArrayStart(j);
+    for * g.Samplers {
+        JSON.writeObjectStart(j);
+        if it.MagFilter != .Unknown  writeIndex(j, "magFilter", ifx it.MagFilter == .Nearest then cast(s32) 9728 else cast(s32) 9729);
+        if it.MinFilter != .Unknown {
+            value: s32 = ifx it.MinFilter == .Nearest then 9728 else 9729;
+            if it.MipFilter == .Nearest  value += 256;
+            if it.MipFilter == .Linear   value += 258;
+            writeIndex(j, "minFilter", value);
+        }
+        if it.WrapU != .Repeat  writeIndex(j, "wrapS", wrapNumber(it.WrapU));
+        if it.WrapV != .Repeat  writeIndex(j, "wrapT", wrapNumber(it.WrapV));
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+}
+
+wrapNumber :: (w: Wrap) -> s32 { return ifx w == .Clamp then 33071 else 33648; }
+
+// Writes an image and returns its media type. glTF has only PNG, JPEG and the formats of the extensions, so other
+// images become PNG.
+writeImage :: (g: *GLTFWriter, image: *ImageFile, index: s64) -> string {
+    w := g.W;
+    j := *g.J;
+    type := imageType(image);
+    path := image.Path;
+    data := image.Data;
+    known := type == "image/png" || type == "image/jpeg" || type == "image/ktx2" || type == "image/webp" || type == "image/avif";
+    if !known && data.Count > 0 {
+        img, err := Image.load(data, 0, .{}, w.Scratch);
+        if err == .None {
+            png, errPNG := Image.encodePNG(img.Width, img.Height, img.Channels, img.Data, w.A);
+            if errPNG == .None {
+                data = png;
+                type = "image/png";
+                dot := Str.lastIndexOf(path, cast(u8) #char ".");
+                parts := string.[path[0..<Math.max(dot, 0)], ".png"];
+                if dot > 0  path = Str.join(parts, "", w.Scratch);
+                known = true;
+            }
+        }
+    }
+    if !known  addWarning(w, "image %: glTF does not have this format", index);
+
+    JSON.writeObjectStart(j);
+    writeText(j, "name", image.Name);
+    embed := data.Count > 0 && (path.Count == 0 || w.Options.EmbedImages || !isInside(path));
+    if embed {
+        writeText(j, "mimeType", type);
+        writeIndex(j, "bufferView", addView(g, data.Data, data.Count, 0));
+    } else if path.Count > 0 {
+        writeText(j, "mimeType", image.MIMEType);
+        writeText(j, "uri", encodePercent(path, w.Scratch));
+        if data.Count > 0  addFile(w, path, data);
+    } else {
+        addWarning(w, "image % has no data", index);
+        writeText(j, "uri", "data:application/octet-stream;base64,");
+    }
+    JSON.writeObjectEnd(j);
+    return type;
+}
+
+writeSkins :: (g: *GLTFWriter) {
+    j := *g.J;
+    if g.Scene.Skins.Count == 0  return;
+    JSON.writeKey(j, "skins");
+    JSON.writeArrayStart(j);
+    for * skin: g.Scene.Skins {
+        JSON.writeObjectStart(j);
+        writeText(j, "name", skin.Name);
+        writeIndices(j, "joints", skin.Joints);
+        writeIndex(j, "skeleton", skin.Root);
+        identity := true;
+        for * skin.InverseBinds  if it.* != Math.MAT4_IDENTITY  identity = false;
+        if !identity  writeIndex(j, "inverseBindMatrices", floatAccessor(g, skin.InverseBinds, 0));
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+}
+
+writeAnimations :: (g: *GLTFWriter) {
+    j := *g.J;
+    any := false;
+    for * g.Scene.Animations {
+        if it.Channels.Count > 0  any = true;
+        else                      addWarning(g.W, "animation % has no channels and is not written", itIndex);
+    }
+    if !any  return;
+    SamplerKey :: struct {
+        Input:  s32;
+        Output: s32;
+        Mode:   Interpolation;
+    }
+    samplers: [..] SamplerKey;
+    samplers.Allocator = g.W.Scratch;
+    JSON.writeKey(j, "animations");
+    JSON.writeArrayStart(j);
+    for * animation: g.Scene.Animations {
+        if animation.Channels.Count == 0  continue;
+        samplers.Count = 0;
+        JSON.writeObjectStart(j);
+        writeText(j, "name", animation.Name);
+        JSON.writeKey(j, "channels");
+        JSON.writeArrayStart(j);
+        for * c: animation.Channels {
+            components := ifx c.Path == .Weights then cast(s64) 1 else cast(s64) c.Components;
+            key := SamplerKey.{ Input = floatsAccessor(g, c.Times, 1, 0, true), Output = floatsAccessor(g, c.Values, components, 0, false), Mode = c.Interpolation };
+            index := -1;
+            for * samplers  if it.Input == key.Input && it.Output == key.Output && it.Mode == key.Mode  index = itIndex;
+            if index < 0 {
+                index = samplers.Count;
+                arrayAdd(*samplers, key);
+            }
+            JSON.writeObjectStart(j);
+            writeIndex(j, "sampler", cast(s32) index);
+            JSON.writeKey(j, "target");
+            JSON.writeObjectStart(j);
+            writeIndex(j, "node", c.Node);
+            if c.Path == {
+                case .Translation;  writeText(j, "path", "translation");
+                case .Rotation;     writeText(j, "path", "rotation");
+                case .Scale;        writeText(j, "path", "scale");
+                case .Weights;      writeText(j, "path", "weights");
+            }
+            JSON.writeObjectEnd(j);
+            JSON.writeObjectEnd(j);
+        }
+        JSON.writeArrayEnd(j);
+        JSON.writeKey(j, "samplers");
+        JSON.writeArrayStart(j);
+        for * samplers {
+            JSON.writeObjectStart(j);
+            writeIndex(j, "input", it.Input);
+            writeIndex(j, "output", it.Output);
+            if it.Mode == .Step         writeText(j, "interpolation", "STEP");
+            if it.Mode == .CubicSpline  writeText(j, "interpolation", "CUBICSPLINE");
+            JSON.writeObjectEnd(j);
+        }
+        JSON.writeArrayEnd(j);
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+}
+
+writeCameras :: (g: *GLTFWriter) {
+    j := *g.J;
+    if g.Scene.Cameras.Count == 0  return;
+    JSON.writeKey(j, "cameras");
+    JSON.writeArrayStart(j);
+    for * c: g.Scene.Cameras {
+        JSON.writeObjectStart(j);
+        writeText(j, "name", c.Name);
+        perspective := c.Kind == .Perspective;
+        kind := ifx perspective then "perspective" else "orthographic";
+        writeText(j, "type", kind);
+        JSON.writeKey(j, kind);
+        JSON.writeObjectStart(j);
+        zNear := c.ZNear;
+        zFar := c.ZFar;
+        if perspective {
+            JSON.writeKey(j, "yfov");
+            writeNumber(g, j, c.YFov);
+            writeFactor(g, j, "aspectRatio", c.AspectRatio, 0);
+            if zNear <= 0.0  zNear = 0.001;  // glTF does not allow 0
+        } else {
+            JSON.writeKey(j, "xmag");
+            writeNumber(g, j, c.XMag);
+            JSON.writeKey(j, "ymag");
+            writeNumber(g, j, c.YMag);
+            if zFar <= zNear  zFar = zNear + 1000;  // glTF needs a value
+        }
+        JSON.writeKey(j, "znear");
+        writeNumber(g, j, zNear);
+        writeFactor(g, j, "zfar", zFar, 0);
+        JSON.writeObjectEnd(j);
+        JSON.writeObjectEnd(j);
+    }
+    JSON.writeArrayEnd(j);
+}
+
+// The extensions of the file: lights and variants, and the names of all extensions.
+writeExtensions :: (g: *GLTFWriter) {
+    s := g.Scene;
+    j := *g.J;
+    x: Section;
+    any := false;
+    for g.Lights  if it >= 0  any = true;
+    if any {
+        e := beginExtension(g, *x, "KHR_lights_punctual");
+        JSON.writeKey(e, "lights");
+        JSON.writeArrayStart(e);
+        for * light: s.Lights {
+            if g.Lights[itIndex] < 0  continue;
+            JSON.writeObjectStart(e);
+            writeText(e, "name", light.Name);
+            writeText(e, "type", ifx light.Kind == .Spot then "spot" else ifx light.Kind == .Point then "point" else "directional");
+            writeVector(g, e, "color", light.Color, .{1, 1, 1});
+            writeFactor(g, e, "intensity", light.Intensity, 1);
+            writeFactor(g, e, "range", light.Range, 0);
+            if light.Kind == .Spot {
+                JSON.writeKey(e, "spot");
+                JSON.writeObjectStart(e);
+                writeFactor(g, e, "innerConeAngle", light.InnerCone, 0);
+                writeFactor(g, e, "outerConeAngle", light.OuterCone, cast(f32) (Math.PI / 4.0));
+                JSON.writeObjectEnd(e);
+            }
+            JSON.writeObjectEnd(e);
+        }
+        JSON.writeArrayEnd(e);
+        endExtension(*x);
+    }
+    if s.Variants.Count > 0 {
+        e := beginExtension(g, *x, "KHR_materials_variants");
+        JSON.writeKey(e, "variants");
+        JSON.writeArrayStart(e);
+        for s.Variants {
+            JSON.writeObjectStart(e);
+            JSON.writeKey(e, "name");
+            JSON.writeString(e, it);
+            JSON.writeObjectEnd(e);
+        }
+        JSON.writeArrayEnd(e);
+        endExtension(*x);
+    }
+    writeSection(j, *x);
+    writeNames(j, "extensionsUsed", g.Used);
+    writeNames(j, "extensionsRequired", g.Required);
+}
+
+writeNames :: (j: *JSON.Writer, key: string, names: [] string) {
+    if names.Count == 0  return;
+    JSON.writeKey(j, key);
+    JSON.writeArrayStart(j);
+    for names  JSON.writeString(j, it);
+    JSON.writeArrayEnd(j);
+}
+
+writeAccessors :: (g: *GLTFWriter) {
+    j := *g.J;
+    if g.Accessors.Count > 0 {
+        JSON.writeKey(j, "accessors");
+        JSON.writeArrayStart(j);
+        for * a: g.Accessors {
+            JSON.writeObjectStart(j);
+            writeIndex(j, "bufferView", a.View);
+            JSON.writeKey(j, "componentType");
+            JSON.writeS64(j, a.Type);
+            JSON.writeKey(j, "count");
+            JSON.writeS64(j, a.Count);
+            type := "SCALAR";
+            if a.Components == {
+                case 2;   type = "VEC2";
+                case 3;   type = "VEC3";
+                case 4;   type = "VEC4";
+                case 16;  type = "MAT4";
+            }
+            writeText(j, "type", type);
+            if a.HasBounds {
+                writeNumbers(g, j, "min", a.Low[0..<a.Components]);
+                writeNumbers(g, j, "max", a.High[0..<a.Components]);
+            }
+            JSON.writeObjectEnd(j);
+        }
+        JSON.writeArrayEnd(j);
+    }
+    if g.Views.Count > 0 {
+        JSON.writeKey(j, "bufferViews");
+        JSON.writeArrayStart(j);
+        for * g.Views {
+            JSON.writeObjectStart(j);
+            writeIndex(j, "buffer", 0);
+            if it.Offset > 0 {
+                JSON.writeKey(j, "byteOffset");
+                JSON.writeS64(j, it.Offset);
+            }
+            JSON.writeKey(j, "byteLength");
+            JSON.writeS64(j, it.Size);
+            if it.Target != 0  writeIndex(j, "target", cast(s32) it.Target);
+            JSON.writeObjectEnd(j);
+        }
+        JSON.writeArrayEnd(j);
+    }
+}
+
+writeBuffer :: (g: *GLTFWriter, uri: string) {
+    j := *g.J;
+    JSON.writeKey(j, "buffers");
+    JSON.writeArrayStart(j);
+    JSON.writeObjectStart(j);
+    JSON.writeKey(j, "byteLength");
+    JSON.writeS64(j, g.Binary.Count);
+    writeText(j, "uri", uri);
+    JSON.writeObjectEnd(j);
+    JSON.writeArrayEnd(j);
+}

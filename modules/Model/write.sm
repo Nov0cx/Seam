@@ -1,0 +1,169 @@
+// Model: write.sm (zlib license, see LICENSE-ZLIB).
+//
+// Writes a scene as OBJ with MTL, glTF or GLB.
+//
+//     err := Model.writeFile(FS, "robot.glb", *scene);
+//
+// A scene that comes from a glTF or OBJ file is the same after it is written and read again in its format. What a
+// format cannot have is left out, and gives a warning in Output.Warnings of write.
+
+WriteOptions :: struct {
+    Format:       Format;  // Unknown: from the end of the name (.obj, .gltf, .glb)
+    EmbedImages:  bool;    // glTF, GLB: also images that have a path go into the file
+    EmbedBuffer:  bool;    // glTF: the buffer is a data URI, not a .bin file
+    Indent:       string;  // glTF: the spaces for each level. Empty: no line ends
+}
+
+OutputFile :: struct {
+    Path: string;  // relative to the directory of the model. The first file has the name of the model
+    Data: [] u8;
+}
+
+// The files of a written model. Free it with freeOutput.
+Output :: struct {
+    Files:    [] OutputFile;
+    Warnings: [] string;
+    Arena:    *Arena;
+    Backing:  Allocator;
+}
+
+// Writes the scene to memory. name is the file name of the model, without a directory. On an error the output is
+// empty.
+write :: (scene: *Scene, name: string, options := WriteOptions.{}, allocator := context.Allocator) -> output: Output, err: Error {
+    format := options.Format;
+    if format == .Unknown {
+        if hasExtension(name, ".obj")        format = .OBJ;
+        else if hasExtension(name, ".gltf")  format = .GLTF;
+        else if hasExtension(name, ".glb")   format = .GLB;
+    }
+    if format != .OBJ && format != .GLTF && format != .GLB {
+        return .{}, .{ Kind = .UnknownFormat, Message = "a model can be written as OBJ, glTF or GLB" };
+    }
+
+    scratch: Arena;
+    arenaInit(*scratch, 1 * MiB, allocator);
+    defer arenaFree(*scratch);
+    arena := new(Arena, allocator);
+    arenaInit(arena, 256 * KiB, allocator);
+    w := SceneWriter.{
+        Scene = scene,
+        Name = name,
+        Options = options,
+        A = arenaAllocator(arena),
+        Scratch = arenaAllocator(*scratch),
+        Output = .{ Arena = arena, Backing = allocator },
+    };
+    w.Options.Format = format;
+    w.Files.Allocator = w.Scratch;
+    w.Warnings.Allocator = w.Scratch;
+    err := ifx format == .OBJ then writeOBJ(*w) else writeGLTF(*w);
+    if err.Kind != .None {
+        freeOutput(*w.Output);
+        return .{}, err;
+    }
+    w.Output.Files = copyItems(w.Files, w.A);
+    w.Output.Warnings = copyItems(w.Warnings, w.A);
+    return w.Output, .{};
+}
+
+// Writes the scene and its files next to path. Existing files are replaced.
+writeFile :: ($FS: FileSystem, path: string, scene: *Scene, options := WriteOptions.{}) -> Error {
+    base := directoryOf(path);
+    output, err := write(scene, path[base.Count..<path.Count], options);
+    if err.Kind != .None  return err;
+    defer freeOutput(*output);
+    for * file: output.Files {
+        parts := string.[base, file.Path];
+        full := Str.join(parts, "", output.Arena.Backing);
+        defer free(full.Data, full.Count, output.Arena.Backing);
+        for i: base.Count..<full.Count {
+            if full[i] == #char "/"  FS.makeDirectory(full[0..<i]);
+        }
+        if FS.writeEntireFile(full, file.Data) != .None  return .{ Kind = .FileError, Message = "a file of the model cannot be written" };
+    }
+    return .{};
+}
+
+freeOutput :: (output: *Output) {
+    if output.Arena == null  return;
+    arenaFree(output.Arena);
+    free(output.Arena, sizeOf(Arena), output.Backing);
+    output.* = .{};
+}
+
+// The state of one write.
+SceneWriter :: struct {
+    Scene:    *Scene;
+    Name:     string;
+    Options:  WriteOptions;
+    A:        Allocator;  // the arena of the output
+    Scratch:  Allocator;  // freed at the end of the write
+    Output:   Output;
+    Files:    [..] OutputFile;
+    Warnings: [..] string;
+}
+
+addWarning :: (w: *SceneWriter, format: string, args: ..Any) {
+    b: StringBuilder;
+    builderInit(*b, 64, w.A);
+    formatToBuilder(*b, format, ..args);
+    text := builderTakeString(*b);
+    for w.Warnings  if it == text  return;
+    arrayAdd(*w.Warnings, text);
+}
+
+// Adds a file, or nothing when a file with the path is there. The file refers to data.
+addFile :: (w: *SceneWriter, path: string, data: [] u8) {
+    for * w.Files  if it.Path == path  return;
+    arrayAdd(*w.Files, .{ Path = Str.clone(path, w.A), Data = data });
+}
+
+// The name of the model without its extension.
+baseName :: (w: *SceneWriter) -> string {
+    dot := Str.lastIndexOf(w.Name, cast(u8) #char ".");
+    return ifx dot > 0 then w.Name[0..<dot] else w.Name;
+}
+
+hasExtension :: (name: string, extension: string) -> bool {
+    if name.Count < extension.Count  return false;
+    tail := name[name.Count - extension.Count..<name.Count];
+    for i: 0..<tail.Count  if Str.toLower(tail[i]) != extension[i]  return false;
+    return true;
+}
+
+// The media type of an image: from its first bytes, its MIMEType or the end of its path. Empty: not known.
+imageType :: (image: *ImageFile) -> string {
+    s := cast(string) image.Data;
+    if Str.startsWith(s, "\x89PNG")          return "image/png";
+    if Str.startsWith(s, "\xFF\xD8\xFF")     return "image/jpeg";
+    if Str.startsWith(s, "\xABKTX 20\xBB")   return "image/ktx2";
+    if s.Count >= 12 {
+        if s[0..<4] == "RIFF" && s[8..<12] == "WEBP"                           return "image/webp";
+        if s[4..<8] == "ftyp" && (s[8..<12] == "avif" || s[8..<12] == "avis")  return "image/avif";
+    }
+    if s.Count > 0 {
+        if Image.detectFormat(image.Data) == {
+            case .BMP;  return "image/bmp";
+            case .GIF;  return "image/gif";
+            case .PSD;  return "image/vnd.adobe.photoshop";
+            case .TGA;  return "image/x-tga";
+        }
+    }
+    if image.MIMEType.Count > 0  return image.MIMEType;
+    if hasExtension(image.Path, ".png")   return "image/png";
+    if hasExtension(image.Path, ".jpg") || hasExtension(image.Path, ".jpeg")  return "image/jpeg";
+    if hasExtension(image.Path, ".ktx2")  return "image/ktx2";
+    if hasExtension(image.Path, ".webp")  return "image/webp";
+    if hasExtension(image.Path, ".avif")  return "image/avif";
+    return "";
+}
+
+// True for a path that stays in the directory of the model.
+isInside :: (path: string) -> bool {
+    return path.Count > 0 && !isUNCPath(path) && !isAbsolute(path) && !escapesBaseDir(path);
+}
+
+appendF32 :: (b: *StringBuilder, value: f32) {
+    buffer: [Str.FLOAT_TEXT_MAX] u8;
+    builderAppend(b, Str.formatF32(value, buffer));
+}

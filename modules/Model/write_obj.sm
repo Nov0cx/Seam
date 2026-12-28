@@ -1,0 +1,370 @@
+// Model: write_obj.sm (zlib license, see LICENSE-ZLIB).
+//
+// Writes Wavefront OBJ with MTL. Each node with a mesh becomes an object. OBJ has no transforms, skins and morph
+// targets, so the vertices are those of the rest pose in the space of the scene.
+
+writeOBJ :: (w: *SceneWriter) -> Error {
+    s := w.Scene;
+    o := OBJWriter.{ W = w, Scene = s };
+    o.Names = HashMap.create(string, bool, 16, w.Scratch);
+    b := *o.Builder;
+    builderInit(b, 64 * KiB, w.A);
+
+    if s.Materials.Count > 0 {
+        parts := string.[cleanName(baseName(w), w.Scratch), ".mtl"];
+        library := Str.join(parts, "", w.Scratch);
+        o.Materials = newArray(s.Materials.Count, string, w.Scratch);
+        names := HashMap.create(string, bool, 16, w.Scratch);
+        for * s.Materials  o.Materials[itIndex] = uniqueName(names, it.Name, "material", itIndex, w.Scratch);
+        print(b, "mtllib %\n", library);
+        builderInit(*o.Library, 4 * KiB, w.A);
+        for * s.Materials  writeMTL(*o, it, itIndex);
+        addFile(w, library, cast([] u8) builderTakeString(*o.Library));
+    }
+    if s.Animations.Count > 0  addWarning(w, "OBJ has no animations");
+
+    world := worldMatrices(s, .{}, w.Scratch);
+    for * node, i: s.Nodes {
+        if node.Mesh < 0  continue;
+        if node.Instances.Count == 0  writeObject(*o, node, world, world[i]);
+        for * node.Instances          writeObject(*o, node, world, world[i] * matrixOf(it.*));
+    }
+    if o.Bad  return .{ Kind = .InvalidData, Message = "a number of the scene is not finite, or an index is not correct" };
+
+    addFile(w, w.Name, cast([] u8) builderTakeString(b));
+    // The model comes first.
+    last := w.Files.Count - 1;
+    file := w.Files[last];
+    for i: 0..<last  w.Files[last - i] = w.Files[last - i - 1];
+    w.Files[0] = file;
+    return .{};
+}
+
+#scope_file
+
+OBJWriter :: struct {
+    W:         *SceneWriter;
+    Scene:     *Scene;
+    Builder:   StringBuilder;
+    Library:   StringBuilder;
+    Materials: [] string;
+    Names:     *HashMap.Map(string, bool);  // of the objects
+    Objects:   s64;
+    Material:  s32 = -1;
+    Positions: s64;  // the numbers of vertices that are written
+    UVs:       s64;
+    Normals:   s64;
+    Bad:       bool;
+}
+
+// A name that is one word group on a line: without line ends, comments and spaces around it.
+cleanName :: (name: string, allocator: Allocator) -> string {
+    r := Str.clone(Str.trimSpace(name), allocator);
+    for i: 0..<r.Count {
+        if r.Data[i] < 32  r.Data[i] = 32;
+        if r.Data[i] == #char "#" && (i == 0 || r.Data[i - 1] == 32)  r.Data[i] = #char "_";
+        if r.Data[i] == #char "\\" && i == r.Count - 1                r.Data[i] = #char "_";
+    }
+    return Str.trimSpace(r);
+}
+
+uniqueName :: (names: *HashMap.Map(string, bool), wanted: string, kind: string, index: s64, allocator: Allocator) -> string {
+    name := cleanName(wanted, allocator);
+    base := ifx name.Count > 0 then name else kind;
+    number := ifx name.Count > 0 then cast(s64) 1 else index;
+    for name.Count == 0 || HashMap.contains(names, name) {
+        number += 1;
+        b: StringBuilder;
+        builderInit(*b, base.Count + 32, allocator);
+        formatToBuilder(*b, "%_%", base, number);
+        name = builderTakeString(*b);
+    }
+    HashMap.set(names, name, true);
+    return name;
+}
+
+writeNumbers :: (o: *OBJWriter, b: *StringBuilder, key: string, values: [] f32) {
+    builderAppend(b, key);
+    for values {
+        if !Math.isFinite(it)  o.Bad = true;
+        builderAppendByte(b, 32);
+        appendF32(b, it);
+    }
+    builderAppendByte(b, 10);
+}
+
+writeVec3 :: (o: *OBJWriter, b: *StringBuilder, key: string, v: Vec3) {
+    values := f32.[v.X, v.Y, v.Z];
+    writeNumbers(o, b, key, values);
+}
+
+writeObject :: (o: *OBJWriter, node: *Node, world: [] Mat4, matrix: Mat4) {
+    w := o.W;
+    s := o.Scene;
+    b := *o.Builder;
+    mesh := *s.Meshes[node.Mesh];
+    // The faces before the first name are an object without a name.
+    wanted := ifx node.Name.Count > 0 then node.Name else mesh.Name;
+    if wanted.Count > 0 || o.Objects > 0  print(b, "o %\n", uniqueName(o.Names, wanted, "object", o.Objects, w.Scratch));
+    o.Objects += 1;
+
+    joints: [] Mat4;
+    if node.Skin >= 0  joints = skinMatrices(*s.Skins[node.Skin], world, w.Scratch);
+    weights := ifx node.Weights.Count > 0 then node.Weights else mesh.Weights;
+    for * p: mesh.Primitives {
+        if p.Positions.Count == 0  continue;
+        positions, normals := posedVertices(o, p, weights, joints, matrix);
+        for v, i: positions {
+            if p.Colors.Count > 0 {
+                c := p.Colors[0][i];
+                values := f32.[v.X, v.Y, v.Z, c.X, c.Y, c.Z];
+                writeNumbers(o, b, "v", values);
+            } else {
+                writeVec3(o, b, "v", v);
+            }
+        }
+        hasUV := p.UVs.Count > 0;
+        if hasUV {
+            for p.UVs[0] {
+                if !Math.isFinite(it.X) || !Math.isFinite(it.Y)  o.Bad = true;
+                buffer: [Str.FLOAT_TEXT_MAX] u8;
+                builderAppend(b, "vt ");
+                appendF32(b, it.X);
+                builderAppendByte(b, 32);
+                builderAppend(b, Str.formatF64(1 - cast(f64) it.Y, buffer));
+                builderAppendByte(b, 10);
+            }
+        }
+        for normals  writeVec3(o, b, "vn", it);
+        if p.Material != o.Material {
+            if cast(s64) p.Material >= s.Materials.Count {
+                o.Bad = true;
+                return;
+            }
+            // A usemtl without a name goes back to no material.
+            print(b, "usemtl %\n", ifx p.Material >= 0 then o.Materials[p.Material] else "");
+            o.Material = p.Material;
+        }
+        writeFaces(o, p, hasUV, normals.Count > 0, Math.determinant(matrix) < 0.0);
+        o.Positions += positions.Count;
+        if hasUV  o.UVs += positions.Count;
+        o.Normals += normals.Count;
+    }
+}
+
+// The vertices of the rest pose. Without a skin, morph weights and a matrix they are those of the primitive.
+posedVertices :: (o: *OBJWriter, p: *Primitive, weights: [] f32, joints: [] Mat4, matrix: Mat4) -> positions: [] Vec3, normals: [] Vec3 {
+    positions := p.Positions;
+    normals := p.Normals;
+    morphed := false;
+    for weights  if it != 0.0 && itIndex < p.Targets.Count  morphed = true;
+    skinned := joints.Count > 0 && p.Joints.Count > 0;
+    if !morphed && !skinned && matrix == Math.MAT4_IDENTITY  return positions, normals;
+
+    positions = copyItems(positions, o.W.Scratch);
+    normals = copyItems(normals, o.W.Scratch);
+    for weight, t: weights {
+        if weight == 0.0 || t >= p.Targets.Count  continue;
+        for p.Targets[t].Positions  positions[itIndex] += it * weight;
+        if normals.Count > 0  for p.Targets[t].Normals  normals[itIndex] += it * weight;
+    }
+    normalMatrix := directions(matrix);
+    for i: 0..<positions.Count {
+        m := matrix;
+        n := normalMatrix;
+        if skinned {
+            m = .{};
+            for set, k: p.Joints {
+                v := cast(*f32) *p.Weights[k][i];
+                for c: 0..<4 {
+                    if v[c] == 0.0  continue;
+                    if cast(s64) set[i][c] >= joints.Count {
+                        o.Bad = true;
+                        return .{}, .{};
+                    }
+                    j := joints[set[i][c]];
+                    for column: 0..<4  m.Cols[column] += j.Cols[column] * v[c];
+                }
+            }
+            n = directions(m);
+        }
+        positions[i] = Math.transformPoint(m, positions[i]);
+        if normals.Count > 0  normals[i] = safeNormalize(Math.transformDirection(n, normals[i]));
+    }
+    return positions, normals;
+}
+
+// The matrix for normals: the inverse of the transpose, times the determinant.
+directions :: (m: Mat4) -> Mat4 {
+    x := Vec3.{m.Cols[0].X, m.Cols[0].Y, m.Cols[0].Z};
+    y := Vec3.{m.Cols[1].X, m.Cols[1].Y, m.Cols[1].Z};
+    z := Vec3.{m.Cols[2].X, m.Cols[2].Y, m.Cols[2].Z};
+    a := Math.cross(y, z);
+    b := Math.cross(z, x);
+    c := Math.cross(x, y);
+    sign: f32 = ifx Math.dot(a, x) < 0.0 then -1.0 else 1.0;
+    a *= sign;
+    b *= sign;
+    c *= sign;
+    return .{ Cols = .[.{a.X, a.Y, a.Z, 0}, .{b.X, b.Y, b.Z, 0}, .{c.X, c.Y, c.Z, 0}, .{0, 0, 0, 1}] };
+}
+
+writeFaces :: (o: *OBJWriter, p: *Primitive, hasUV: bool, hasNormal: bool, flipped: bool) {
+    b := *o.Builder;
+    count := ifx p.Indices.Count > 0 then p.Indices.Count else p.Positions.Count;
+    if p.Topology == .Points {
+        builderAppend(b, "p");
+        for i: 0..<count  print(b, " %", o.Positions + cornerOf(o, p, i) + 1);
+        builderAppendByte(b, 10);
+        return;
+    }
+    first: s64 = 0;
+    face: s64 = 0;
+    for first < count {
+        size: s64 = ifx p.Topology == .Lines then 2 else 3;
+        if p.Topology == .Polygons {
+            if face >= p.FaceSizes.Count  break;
+            size = cast(s64) p.FaceSizes[face];
+        }
+        if size == 0 || size > count - first  break;
+        builderAppend(b, ifx p.Topology == .Lines then "l" else "f");
+        for i: 0..<size {
+            // A mirrored transform turns the winding around. The first corner stays.
+            at := ifx flipped && i > 0 && p.Topology != .Lines then size - i else i;
+            v := cornerOf(o, p, first + at) + 1;
+            print(b, " %", o.Positions + v);
+            if hasUV           print(b, "/%", o.UVs + v);
+            else if hasNormal  builderAppendByte(b, #char "/");
+            if hasNormal       print(b, "/%", o.Normals + v);
+        }
+        builderAppendByte(b, 10);
+        first += size;
+        face += 1;
+    }
+}
+
+cornerOf :: (o: *OBJWriter, p: *Primitive, i: s64) -> s64 {
+    v := ifx p.Indices.Count > 0 then cast(s64) p.Indices[i] else i;
+    if v >= p.Positions.Count  o.Bad = true;
+    return v;
+}
+
+writeFactor :: (o: *OBJWriter, key: string, value: f32) {
+    values := f32.[value];
+    writeNumbers(o, *o.Library, key, values);
+}
+
+MapLine :: struct {
+    Key: string;
+    Use: TextureUse;
+}
+
+writeMTL :: (o: *OBJWriter, m: *Material, index: s64) {
+    b := *o.Library;
+    if index > 0  builderAppendByte(b, 10);
+    print(b, "newmtl %\n", o.Materials[index]);
+    if m.Ambient != Math.VEC3_ZERO  writeVec3(o, b, "Ka", m.Ambient);
+    writeVec3(o, b, "Kd", .{m.BaseColor.X, m.BaseColor.Y, m.BaseColor.Z});
+    if m.Specular != Math.VEC3_ZERO  writeVec3(o, b, "Ks", m.Specular);
+    if m.Emissive != Math.VEC3_ZERO  writeVec3(o, b, "Ke", m.Emissive);
+    if m.Shading == .Metallic {
+        writeFactor(o, "Pr", m.Roughness);
+        writeFactor(o, "Pm", m.Metallic);
+    }
+    if m.Shininess != 0.0           writeFactor(o, "Ns", m.Shininess);
+    if m.IOR != 1.5                 writeFactor(o, "Ni", m.IOR);
+    if m.BaseColor.W != 1.0         writeFactor(o, "d", m.BaseColor.W);
+    if m.Sheen != Math.VEC3_ZERO    writeVec3(o, b, "Ps", m.Sheen);
+    if m.Clearcoat != 0.0           writeFactor(o, "Pc", m.Clearcoat);
+    if m.ClearcoatRoughness != 0.0  writeFactor(o, "Pcr", m.ClearcoatRoughness);
+    if m.Anisotropy != 0.0          writeFactor(o, "aniso", m.Anisotropy);
+    if m.AnisotropyRotation != 0.0  writeFactor(o, "anisor", turnsOf(m.AnisotropyRotation));
+
+    maps := MapLine.[
+        .{ Key = "map_Kd", Use = m.BaseColorMap }, .{ Key = "map_Ka", Use = m.AmbientMap },
+        .{ Key = "map_Ks", Use = m.SpecularMap }, .{ Key = "map_Ke", Use = m.EmissiveMap },
+        .{ Key = "map_Ns", Use = m.ShininessMap }, .{ Key = "map_d", Use = m.OpacityMap },
+        .{ Key = "map_Pr", Use = m.RoughnessMap }, .{ Key = "map_Pm", Use = m.MetallicMap },
+        .{ Key = "map_Ps", Use = m.SheenMap }, .{ Key = "map_ao", Use = m.OcclusionMap },
+        .{ Key = "map_bump", Use = m.BumpMap }, .{ Key = "norm", Use = m.NormalMap },
+        .{ Key = "disp", Use = m.DisplacementMap }, .{ Key = "refl", Use = m.ReflectionMap },
+    ];
+    if m.Emissive == Math.VEC3_ZERO  maps[3].Use.Texture = -1;  // the map alone would shine
+    // In the order of the textures, which is the order that a reader finds them.
+    for true {
+        next: s64 = -1;
+        for * maps  if it.Use.Texture >= 0 && (next < 0 || it.Use.Texture < maps[next].Use.Texture)  next = itIndex;
+        if next < 0  break;
+        writeMap(o, *maps[next], index);
+        maps[next].Use.Texture = -1;
+    }
+    // A map of roughness or metalness makes a reader choose the other shading, so this is the last line.
+    if m.Shading == .Unlit  builderAppend(b, "illum 0\n");
+    else                    builderAppend(b, "illum 2\n");
+}
+
+// The value of anisor that gives the angle when it is read.
+turnsOf :: (angle: f32) -> f32 {
+    TAU :: cast(f32) Math.TAU;
+    turns := angle / TAU;
+    bits := Math.floatBits(turns);
+    for i: 0..<3 {
+        candidate := Math.floatFromBits(bits + cast(u32) i - 1);
+        if candidate * TAU == angle  return candidate;
+    }
+    return turns;
+}
+
+writeMap :: (o: *OBJWriter, line: *MapLine, material: s64) {
+    w := o.W;
+    b := *o.Library;
+    map := line.Use;
+    if cast(s64) map.Texture >= o.Scene.Textures.Count {
+        o.Bad = true;
+        return;
+    }
+    texture := *o.Scene.Textures[map.Texture];
+    if texture.Image < 0  return;
+    if map.Rotation != 0.0 || map.UVSet != 0  addWarning(w, "material %: OBJ has no rotation of a texture and no second UV set", material);
+    builderAppend(b, line.Key);
+    // The scale of OBJ starts at the bottom of the texture: see textureUse.
+    start := 1 - map.UVScale.Y;
+    offset := Vec2.{map.Offset.X, start - map.Offset.Y};
+    if offset != Vec2.{0, 0}       writeOption(o, "-o", offset);
+    if map.UVScale != Vec2.{1, 1}  writeOption(o, "-s", map.UVScale);
+    if map.Strength != 1.0 {
+        builderAppend(b, " -bm ");
+        appendF32(b, map.Strength);
+    }
+    if texture.WrapU == .Clamp  builderAppend(b, " -clamp on");
+    print(b, " %\n", imageFile(o, texture.Image));
+}
+
+writeOption :: (o: *OBJWriter, name: string, v: Vec2) {
+    b := *o.Library;
+    if !Math.isFinite(v.X) || !Math.isFinite(v.Y)  o.Bad = true;
+    print(b, " % ", name);
+    appendF32(b, v.X);
+    builderAppendByte(b, 32);
+    appendF32(b, v.Y);
+}
+
+// The path of an image. An image without a path in the directory of the model becomes a file there.
+imageFile :: (o: *OBJWriter, index: s32) -> string {
+    w := o.W;
+    image := *o.Scene.Images[index];
+    path := image.Path;
+    if !isInside(path) && (path.Count == 0 || image.Data.Count > 0) {
+        type := imageType(image);
+        extension := "";
+        EXTENSIONS :: string.["image/png", ".png", "image/jpeg", ".jpg", "image/ktx2", ".ktx2", "image/webp", ".webp", "image/avif", ".avif", "image/bmp", ".bmp", "image/x-tga", ".tga", "image/gif", ".gif"];
+        for i: 0..<EXTENSIONS.Count / 2  if EXTENSIONS[i * 2] == type  extension = EXTENSIONS[i * 2 + 1];
+        b: StringBuilder;
+        builderInit(*b, 64, w.Scratch);
+        formatToBuilder(*b, "%_image%%", cleanName(baseName(w), w.Scratch), index, extension);
+        path = builderTakeString(*b);
+        if image.Data.Count == 0  addWarning(w, "image % has no data", index);
+    }
+    if image.Data.Count > 0  addFile(w, path, image.Data);
+    return path;
+}
