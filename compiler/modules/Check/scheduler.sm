@@ -550,9 +550,7 @@ earlier :: (a: [] *Task, b: [] *Task) -> *Task {
 hasProducerWaitingForContext :: (c: *Checker) -> bool {
     if c.OpenProducers == 0  return false;
     for t: waitingIn(*c.WaitingDecls) {
-        if isProducerTask(t.Kind) && t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType {
-            return true;
-        }
+        if isProducerTask(t.Kind) && waitsForContext(c, t)  return true;
     }
     return false;
 }
@@ -581,7 +579,7 @@ breakDeclStall :: (c: *Checker) -> bool {
     earliestProducer: *Task;
     for t: waitingIn(*c.WaitingDecls) {
         if waitsForBody(c, t)  continue;
-        if !c.Out.ContextType.Complete && t.Kind != .ContextType && t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType  continue;
+        if !c.Out.ContextType.Complete && t.Kind != .ContextType && waitsForContext(c, t)  continue;
         if earliest == null  earliest = t;
         if earliestProducer == null && isProducerTask(t.Kind) {
             earliestProducer = t;
@@ -652,8 +650,7 @@ unblockProducers :: (c: *Checker) -> bool {
     }
     c.Producers.Count = n;
     for t: c.Producers {
-        isCtxWait := t.Waiting.Kind == .TypeComplete && t.Waiting.Type == c.Out.ContextType;
-        if t.InQueue || (t.Waiting.Kind != .NameInScope && t.Waiting.Kind != .ModuleMember && !waitsForBody(c, t) && !isCtxWait) {
+        if t.InQueue || (t.Waiting.Kind != .NameInScope && t.Waiting.Kind != .ModuleMember && !waitsForBody(c, t) && !waitsForContext(c, t)) {
             return false;
         }
     }
@@ -663,16 +660,28 @@ unblockProducers :: (c: *Checker) -> bool {
 }
 
 waitsForBody :: (c: *Checker, t: *Task) -> bool {
+    last := endOfEntityWaits(c, t);
+    return last != null && last.Waiting.Kind == .ProcBody;
+}
+
+// True when t, or a declaration that it waits for, waits for the complete Context type.
+waitsForContext :: (c: *Checker, t: *Task) -> bool {
+    last := endOfEntityWaits(c, t);
+    return last != null && last.Waiting.Kind == .TypeComplete && last.Waiting.Type == c.Out.ContextType;
+}
+
+// The first task that does not wait for an entity in the chain of entity waits from t, or null when the
+// chain has a cycle or a task that does not wait.
+endOfEntityWaits :: (c: *Checker, t: *Task) -> *Task {
     cur := t;
     for _: 0..<c.Tasks.Count {
-        if cur == null || cur.Done  return false;
-        if cur.Waiting.Kind == .ProcBody  return true;
-        if cur.Waiting.Kind != .Entity  return false;
+        if cur == null || cur.Done  return null;
+        if cur.Waiting.Kind != .Entity  return cur;
         next, ok := HM.get(c.EntityTasks, cur.Waiting.Entity);
-        if !ok  return false;
+        if !ok  return null;
         cur = next;
     }
-    return false;
+    return null;
 }
 
 // Follows Entity wait edges starting at start to find the earliest task in a cycle, if any.
