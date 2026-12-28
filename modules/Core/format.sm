@@ -20,7 +20,7 @@ tprint :: (format: string, args: ..Any) -> string @format {
     b: StringBuilder;
     builderInit(*b, format.Count + 32, TEMP);
     formatToBuilder(*b, format, ..args);
-    return builderStringView(*b);
+    return builderTakeString(*b);
 }
 
 // Formats values into a string allocated with context.Allocator.
@@ -33,7 +33,7 @@ aprint :: (allocator: Allocator, format: string, args: ..Any) -> string @format 
     b: StringBuilder;
     builderInit(*b, format.Count + 32, allocator);
     formatToBuilder(*b, format, ..args);
-    return builderStringView(*b);
+    return builderTakeString(*b);
 }
 
 // Appends a formatted string to b. Each '%' is replaced by the next value in args.
@@ -158,7 +158,7 @@ typeToString :: (ti: *TypeInfo, allocator := context.Allocator) -> string {
     b: StringBuilder;
     builderInit(*b, 32, allocator);
     typeToBuilder(*b, ti);
-    return builderStringView(*b);
+    return builderTakeString(*b);
 }
 
 // Overload accepting a Type value directly.
@@ -168,7 +168,33 @@ typeToString :: (T: Type, allocator := context.Allocator) -> string {
 
 #scope_file
 
+FmtStr :: #import "Strings";
+
 MAX_FORMAT_DEPTH :: 16;
+
+isFixedStringType :: (tiSt: *TypeInfoStruct) -> bool {
+    for n: tiSt.Notes {
+        if n.Name == "fixedString"  return true;
+    }
+    if tiSt.Members.Count == 2 {
+        for n: tiSt.Members[1].Notes {
+            if n.Name == "fixedString"  return true;
+        }
+    }
+    return false;
+}
+
+formatFixedString :: (b: *StringBuilder, tiSt: *TypeInfoStruct, base: *u8) {
+    if tiSt.Members.Count < 2  return;
+    mData  := tiSt.Members[0];
+    mCount := tiSt.Members[1];
+    if mData.Type.Type != .Array || mCount.Type.Type != .Integer  return;
+    tiArr := cast(*TypeInfoArray) mData.Type;
+    count := cast(s64) readUnsignedInt(cast(*void) (base + mCount.Offset), mCount.Type.RuntimeSize);
+    if count < 0  count = 0;
+    if tiArr.ArrayCount >= 0 && count > tiArr.ArrayCount  count = tiArr.ArrayCount;
+    if count > 0  builderAppendBytes(b, (base + mData.Offset)[0..<count]);
+}
 
 formatValueDepth :: (b: *StringBuilder, value: Any, depth: s64) {
     ti := value.Type;
@@ -203,8 +229,15 @@ formatValueDepth :: (b: *StringBuilder, value: Any, depth: s64) {
         s := (cast(*string) value.ValuePointer).*;
         builderAppend(b, s);
     } else if ti.Type == .Pointer {
-        addr := (cast(*u64) value.ValuePointer).*;
-        appendPointer(b, addr);
+        tiPtr := cast(*TypeInfoPointer) ti;
+        if tiPtr.PointerTo == typeInfo(FmtStr.SmallString) {
+            p := (cast(**FmtStr.SmallString) value.ValuePointer).*;
+            if p == null  builderAppend(b, "null");
+            else          builderAppend(b, FmtStr.view(p));
+        } else {
+            addr := (cast(*u64) value.ValuePointer).*;
+            appendPointer(b, addr);
+        }
     } else if ti.Type == .RelativePointer {
         tiRel := cast(*TypeInfoRelativePointer) ti;
         offsetSize := ifx tiRel.OffsetType != null then tiRel.OffsetType.RuntimeSize else 4;
@@ -247,7 +280,15 @@ formatValueDepth :: (b: *StringBuilder, value: Any, depth: s64) {
             if !found  appendS64(b, sval);
         }
     } else if ti.Type == .Struct {
+        if ti == typeInfo(FmtStr.SmallString) {
+            builderAppend(b, FmtStr.view(cast(*FmtStr.SmallString) value.ValuePointer));
+            return;
+        }
         tiSt := cast(*TypeInfoStruct) ti;
+        if isFixedStringType(tiSt) {
+            formatFixedString(b, tiSt, cast(*u8) value.ValuePointer);
+            return;
+        }
         if tiSt.Name.Count > 0  builderAppend(b, tiSt.Name);
         builderAppend(b, ".{");
         base := cast(*u8) value.ValuePointer;

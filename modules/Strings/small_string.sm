@@ -1,0 +1,310 @@
+// SmallString: 24-byte #no_copy owning string with inline storage up to 23 bytes
+// and heap spill above 23 bytes (zlib license, see LICENSE-ZLIB).
+
+SMALL_STRING_INLINE_CAPACITY :: 23;
+SMALL_STRING_HEAP_FLAG       :: cast(u64) 0x8000_0000_0000_0000;
+SMALL_STRING_CAP_MASK        :: cast(u64) 0x7FFF_FFFF_FFFF_FFFF;
+SMALL_STRING_HEADER_SIZE     :: sizeOf(Allocator);
+
+SmallStringInline :: struct {
+    Bytes: [SMALL_STRING_INLINE_CAPACITY] u8;
+    Tag:   u8; // bit 7 == 0, bits 0..6 == length (0..23)
+}
+
+SmallStringHeap :: struct {
+    Data:      *u8; // points directly to byte 0, immediately after the 16-byte Allocator header
+    Count:     s64;
+    TaggedCap: u64; // bit 63 == 1, bits 0..62 == capacity in bytes
+}
+
+SmallStringStorage :: union {
+    Inline: SmallStringInline;
+    Heap:   SmallStringHeap;
+}
+
+// 24-byte #no_copy owning string. Zero initialization is an empty inline string.
+SmallString :: struct #no_copy {
+    Storage: SmallStringStorage;
+}
+
+#assert sizeOf(Allocator) == 16;
+#assert sizeOf(SmallString) == 24;
+#assert alignOf(SmallString) == 8;
+
+isInline :: (s: *SmallString) -> bool {
+    return (s.Storage.Inline.Tag & 0x80) == 0;
+}
+
+len :: (s: *SmallString) -> s64 {
+    if isInline(s)  return cast(s64) (s.Storage.Inline.Tag & 0x7F);
+    return s.Storage.Heap.Count;
+}
+
+capacity :: (s: *SmallString) -> s64 {
+    if isInline(s)  return SMALL_STRING_INLINE_CAPACITY;
+    return cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
+}
+
+// Returns a non-owning view of s. Valid until s is mutated, moved, or freed.
+view :: (s: *SmallString) -> string {
+    if isInline(s) {
+        n := cast(s64) (s.Storage.Inline.Tag & 0x7F);
+        if n == 0  return "";
+        return cast(string) s.Storage.Inline.Bytes[0..<n];
+    }
+    n := s.Storage.Heap.Count;
+    if n == 0  return "";
+    return cast(string) s.Storage.Heap.Data[0..<n];
+}
+
+// Creates a SmallString from s. Does not allocate when s.Count <= 23.
+fromString :: (s: string, allocator := context.Allocator, loc := #caller_location) -> SmallString {
+    out: SmallString;
+    if s.Count <= SMALL_STRING_INLINE_CAPACITY {
+        if s.Count > 0  copyMemory(*out.Storage.Inline.Bytes[0], s.Data, s.Count);
+        out.Storage.Inline.Tag = cast(u8) s.Count;
+        return move(out);
+    }
+    data := smallStringAllocRaw(s.Count, allocator, loc);
+    if #unlikely data == null  return move(out);
+    copyMemory(data, s.Data, s.Count);
+    out.Storage.Heap.Data = data;
+    out.Storage.Heap.Count = s.Count;
+    out.Storage.Heap.TaggedCap = cast(u64) s.Count | SMALL_STRING_HEAP_FLAG;
+    return move(out);
+}
+
+clone :: (s: *SmallString, allocator := context.Allocator, loc := #caller_location) -> SmallString {
+    return fromString(view(s), allocator, loc);
+}
+
+// Replaces the contents of s with text. Safe when text aliases s.
+set :: (s: *SmallString, text: string, allocator := context.Allocator, loc := #caller_location) {
+    if text.Count <= capacity(s) {
+        if isInline(s) {
+            if text.Count > 0  copyMemory(*s.Storage.Inline.Bytes[0], text.Data, text.Count);
+            s.Storage.Inline.Tag = cast(u8) text.Count;
+        } else {
+            if text.Count > 0  copyMemory(s.Storage.Heap.Data, text.Data, text.Count);
+            s.Storage.Heap.Count = text.Count;
+        }
+        return;
+    }
+    newCap := smallStringGrowCap(text.Count);
+    if isInline(s) {
+        data := smallStringAllocRaw(newCap, allocator, loc);
+        if #unlikely data == null  return;
+        copyMemory(data, text.Data, text.Count);
+        s.Storage.Heap.Data = data;
+        s.Storage.Heap.Count = text.Count;
+        s.Storage.Heap.TaggedCap = cast(u64) newCap | SMALL_STRING_HEAP_FLAG;
+        return;
+    }
+    oldData := s.Storage.Heap.Data;
+    oldCap  := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
+    a       := smallStringHeader(oldData).*;
+    data    := smallStringAllocRaw(newCap, a, loc);
+    if #unlikely data == null  return;
+    copyMemory(data, text.Data, text.Count);
+    smallStringFreeRaw(oldData, oldCap, loc);
+    s.Storage.Heap.Data = data;
+    s.Storage.Heap.Count = text.Count;
+    s.Storage.Heap.TaggedCap = cast(u64) newCap | SMALL_STRING_HEAP_FLAG;
+}
+
+// Appends text to s. Safe when text aliases s.
+append :: (s: *SmallString, text: string, allocator := context.Allocator, loc := #caller_location) {
+    if text.Count <= 0  return;
+    curLen := len(s);
+    needed := curLen + text.Count;
+    if needed <= capacity(s) {
+        if isInline(s) {
+            copyMemory(*s.Storage.Inline.Bytes[curLen], text.Data, text.Count);
+            s.Storage.Inline.Tag = cast(u8) needed;
+        } else {
+            copyMemory(s.Storage.Heap.Data + curLen, text.Data, text.Count);
+            s.Storage.Heap.Count = needed;
+        }
+        return;
+    }
+    newCap := smallStringGrowCap(needed);
+    if isInline(s) {
+        data := smallStringAllocRaw(newCap, allocator, loc);
+        if #unlikely data == null  return;
+        if curLen > 0  copyMemory(data, *s.Storage.Inline.Bytes[0], curLen);
+        copyMemory(data + curLen, text.Data, text.Count);
+        s.Storage.Heap.Data = data;
+        s.Storage.Heap.Count = needed;
+        s.Storage.Heap.TaggedCap = cast(u64) newCap | SMALL_STRING_HEAP_FLAG;
+        return;
+    }
+    oldData := s.Storage.Heap.Data;
+    oldCap  := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
+    srcAddr := cast(u64) text.Data;
+    oldAddr := cast(u64) oldData;
+    aliased := srcAddr >= oldAddr && srcAddr < oldAddr + cast(u64) oldCap;
+    aliasOff: s64 = 0;
+    if aliased  aliasOff = cast(s64) (srcAddr - oldAddr);
+    newData := smallStringResizeRaw(oldData, oldCap, newCap, loc);
+    if #unlikely newData == null  return;
+    srcPtr := ifx aliased then newData + aliasOff else text.Data;
+    copyMemory(newData + curLen, srcPtr, text.Count);
+    s.Storage.Heap.Data = newData;
+    s.Storage.Heap.Count = needed;
+    s.Storage.Heap.TaggedCap = cast(u64) newCap | SMALL_STRING_HEAP_FLAG;
+}
+
+appendByte :: (s: *SmallString, byte: u8, allocator := context.Allocator, loc := #caller_location) {
+    if isInline(s) {
+        n := cast(s64) (s.Storage.Inline.Tag & 0x7F);
+        if n < SMALL_STRING_INLINE_CAPACITY {
+            s.Storage.Inline.Bytes[n] = byte;
+            s.Storage.Inline.Tag = cast(u8) (n + 1);
+            return;
+        }
+    } else {
+        n   := s.Storage.Heap.Count;
+        cap := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
+        if n < cap {
+            s.Storage.Heap.Data[n] = byte;
+            s.Storage.Heap.Count = n + 1;
+            return;
+        }
+    }
+    b := [1] u8.[byte];
+    append(s, cast(string) b[0..<1], allocator, loc);
+}
+
+// Sets length to 0 while keeping any allocated heap capacity.
+clear :: (s: *SmallString) {
+    if isInline(s) {
+        s.Storage.Inline.Tag = 0;
+    } else {
+        s.Storage.Heap.Count = 0;
+    }
+}
+
+// Ensures capacity is at least minCapacity bytes. Spills to heap if minCapacity > 23.
+reserve :: (s: *SmallString, minCapacity: s64, allocator := context.Allocator, loc := #caller_location) {
+    if minCapacity <= capacity(s)  return;
+    if isInline(s) {
+        n := cast(s64) (s.Storage.Inline.Tag & 0x7F);
+        data := smallStringAllocRaw(minCapacity, allocator, loc);
+        if #unlikely data == null  return;
+        if n > 0  copyMemory(data, *s.Storage.Inline.Bytes[0], n);
+        s.Storage.Heap.Data = data;
+        s.Storage.Heap.Count = n;
+        s.Storage.Heap.TaggedCap = cast(u64) minCapacity | SMALL_STRING_HEAP_FLAG;
+        return;
+    }
+    oldData := s.Storage.Heap.Data;
+    oldCap  := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
+    newData := smallStringResizeRaw(oldData, oldCap, minCapacity, loc);
+    if #unlikely newData == null  return;
+    s.Storage.Heap.Data = newData;
+    s.Storage.Heap.TaggedCap = cast(u64) minCapacity | SMALL_STRING_HEAP_FLAG;
+}
+
+// Reduces heap allocation to fit the current length, returning to inline storage when length <= 23.
+shrinkToFit :: (s: *SmallString, loc := #caller_location) {
+    if isInline(s)  return;
+    n       := s.Storage.Heap.Count;
+    oldCap  := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
+    oldData := s.Storage.Heap.Data;
+    if n <= SMALL_STRING_INLINE_CAPACITY {
+        tmp: [SMALL_STRING_INLINE_CAPACITY] u8;
+        if n > 0  copyMemory(*tmp[0], oldData, n);
+        smallStringFreeRaw(oldData, oldCap, loc);
+        s.* = .{};
+        if n > 0  copyMemory(*s.Storage.Inline.Bytes[0], *tmp[0], n);
+        s.Storage.Inline.Tag = cast(u8) n;
+        return;
+    }
+    if n < oldCap {
+        newData := smallStringResizeRaw(oldData, oldCap, n, loc);
+        if newData != null {
+            s.Storage.Heap.Data = newData;
+            s.Storage.Heap.TaggedCap = cast(u64) n | SMALL_STRING_HEAP_FLAG;
+        }
+    }
+}
+
+// Frees any heap allocation and resets s to an empty inline string.
+free :: (s: *SmallString, loc := #caller_location) {
+    if !isInline(s) {
+        oldCap := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
+        smallStringFreeRaw(s.Storage.Heap.Data, oldCap, loc);
+    }
+    s.* = .{};
+}
+
+operator == :: (a: SmallString, b: SmallString) -> bool { return view(*a) == view(*b); }
+operator == :: (a: SmallString, b: string) -> bool #symmetric { return view(*a) == b; }
+operator <  :: (a: SmallString, b: SmallString) -> bool { return view(*a) < view(*b); }
+operator <  :: (a: SmallString, b: string) -> bool { return view(*a) < b; }
+operator <  :: (a: string, b: SmallString) -> bool { return a < view(*b); }
+operator <= :: (a: SmallString, b: SmallString) -> bool { return view(*a) <= view(*b); }
+operator <= :: (a: SmallString, b: string) -> bool { return view(*a) <= b; }
+operator <= :: (a: string, b: SmallString) -> bool { return a <= view(*b); }
+operator >  :: (a: SmallString, b: SmallString) -> bool { return view(*a) > view(*b); }
+operator >  :: (a: SmallString, b: string) -> bool { return view(*a) > b; }
+operator >  :: (a: string, b: SmallString) -> bool { return a > view(*b); }
+operator >= :: (a: SmallString, b: SmallString) -> bool { return view(*a) >= view(*b); }
+operator >= :: (a: SmallString, b: string) -> bool { return view(*a) >= b; }
+operator >= :: (a: string, b: SmallString) -> bool { return a >= view(*b); }
+
+operator *[] :: (s: *SmallString, index: s64) -> *u8 {
+    if isInline(s) {
+        n := cast(s64) (s.Storage.Inline.Tag & 0x7F);
+        return *s.Storage.Inline.Bytes[0..<n][index];
+    }
+    return *s.Storage.Heap.Data[0..<s.Storage.Heap.Count][index];
+}
+
+forExpansion :: (s: *SmallString, body: Code, flags: ForFlags) #expand {
+    BY_POINTER :: cast(bool) (flags & .Pointer);
+    REVERSE    :: cast(bool) (flags & .Reverse);
+    _v := view(s);
+    for <=REVERSE _i: 0..<_v.Count {
+        #if BY_POINTER  `it := *_v.Data[_i];
+        else            `it :=  _v.Data[_i];
+        `itIndex := _i;
+        #insert body;
+    }
+}
+
+#scope_file
+
+smallStringHeader :: (data: *u8) -> *Allocator {
+    return cast(*Allocator) (data - SMALL_STRING_HEADER_SIZE);
+}
+
+smallStringAllocRaw :: (cap: s64, allocator: Allocator, loc: SourceCodeLocation) -> *u8 {
+    raw := alloc(SMALL_STRING_HEADER_SIZE + cap, 16, allocator, loc);
+    if #unlikely raw == null  return null;
+    (cast(*Allocator) raw).* = allocator;
+    return cast(*u8) raw + SMALL_STRING_HEADER_SIZE;
+}
+
+smallStringResizeRaw :: (data: *u8, oldCap: s64, newCap: s64, loc: SourceCodeLocation) -> *u8 {
+    header := smallStringHeader(data);
+    a := header.*;
+    newRaw := resize(cast(*void) header, SMALL_STRING_HEADER_SIZE + oldCap, SMALL_STRING_HEADER_SIZE + newCap, 16, a, loc);
+    if #unlikely newRaw == null  return null;
+    return cast(*u8) newRaw + SMALL_STRING_HEADER_SIZE;
+}
+
+smallStringFreeRaw :: (data: *u8, oldCap: s64, loc: SourceCodeLocation) {
+    header := smallStringHeader(data);
+    a := header.*;
+    context.AllocLocation = loc;
+    a.Proc(.Free, 0, SMALL_STRING_HEADER_SIZE + oldCap, cast(*void) header, 0, a.Data);
+}
+
+smallStringGrowCap :: (needed: s64) -> s64 {
+    target := SMALL_STRING_HEADER_SIZE + needed;
+    total: s64 = 64;
+    for total < target && total <= 0x3FFF_FFFF_FFFF_FFFF  total *= 2;
+    if total < target  return needed;
+    return total - SMALL_STRING_HEADER_SIZE;
+}

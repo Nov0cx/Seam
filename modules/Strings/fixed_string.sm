@@ -1,0 +1,103 @@
+// FixedString($N): copyable fixed-capacity inline string with zero heap allocation
+// (zlib license, see LICENSE-ZLIB).
+
+// Copyable fixed-capacity inline string for structs, arrays and SOA.
+FixedString :: struct ($N: s64) {
+    Data: [N] u8;
+    #if N <= 255 {
+        Count: u8 @fixedString;
+    } else #if N <= 65535 {
+        Count: u16 @fixedString;
+    } else #if N <= 0xFFFF_FFFF {
+        Count: u32 @fixedString;
+    } else {
+        Count: s64 @fixedString;
+    }
+} @fixedString;
+
+// Creates a FixedString(N) from s. Returns ok = false and truncates when s.Count > N.
+fromString :: ($N: s64, s: string) -> value: FixedString(N), ok: bool {
+    out: FixedString(N);
+    toCopy := ifx s.Count <= N then s.Count else N;
+    if toCopy > 0  copyMemory(*out.Data[0], s.Data, toCopy);
+    out.Count = xx toCopy;
+    return out, s.Count <= N;
+}
+
+len :: (s: *FixedString($N)) -> s64 { return cast(s64) s.Count; }
+len :: (s: FixedString($N)) -> s64  { return cast(s64) s.Count; }
+
+capacity :: (s: *FixedString($N)) -> s64 { return N; }
+capacity :: (_: FixedString($N)) -> s64  { return N; }
+
+view :: (s: *FixedString($N)) -> string {
+    n := cast(s64) s.Count;
+    if n == 0  return "";
+    return cast(string) s.Data[0..<n];
+}
+
+clear :: (s: *FixedString($N)) {
+    s.Count = 0;
+}
+
+// Replaces the contents of s with text. Returns false and truncates when text.Count > N.
+set :: (s: *FixedString($N), text: string) -> bool {
+    toCopy := ifx text.Count <= N then text.Count else N;
+    if toCopy > 0  copyMemory(*s.Data[0], text.Data, toCopy);
+    s.Count = xx toCopy;
+    return text.Count <= N;
+}
+
+// Appends text to s. Returns false and appends only the bytes that fit when full.
+append :: (s: *FixedString($N), text: string) -> bool {
+    cur    := cast(s64) s.Count;
+    avail  := N - cur;
+    toCopy := ifx text.Count <= avail then text.Count else avail;
+    if toCopy > 0  copyMemory(*s.Data[cur], text.Data, toCopy);
+    s.Count = xx (cur + toCopy);
+    return text.Count <= avail;
+}
+
+// Appends one byte to s. Returns false when s is full.
+appendByte :: (s: *FixedString($N), byte: u8) -> bool {
+    cur := cast(s64) s.Count;
+    if cur >= N  return false;
+    s.Data[cur] = byte;
+    s.Count = xx (cur + 1);
+    return true;
+}
+
+operator == :: (a: FixedString($N), b: FixedString($M)) -> bool { return view(*a) == view(*b); }
+operator == :: (a: FixedString($N), b: string) -> bool #symmetric { return view(*a) == b; }
+operator <  :: (a: FixedString($N), b: FixedString($M)) -> bool { return view(*a) < view(*b); }
+operator <  :: (a: FixedString($N), b: string) -> bool { return view(*a) < b; }
+operator <  :: (a: string, b: FixedString($N)) -> bool { return a < view(*b); }
+operator <= :: (a: FixedString($N), b: FixedString($M)) -> bool { return view(*a) <= view(*b); }
+operator <= :: (a: FixedString($N), b: string) -> bool { return view(*a) <= b; }
+operator <= :: (a: string, b: FixedString($N)) -> bool { return a <= view(*b); }
+operator >  :: (a: FixedString($N), b: FixedString($M)) -> bool { return view(*a) > view(*b); }
+operator >  :: (a: FixedString($N), b: string) -> bool { return view(*a) > b; }
+operator >  :: (a: string, b: FixedString($N)) -> bool { return a > view(*b); }
+operator >= :: (a: FixedString($N), b: FixedString($M)) -> bool { return view(*a) >= view(*b); }
+operator >= :: (a: FixedString($N), b: string) -> bool { return view(*a) >= b; }
+operator >= :: (a: string, b: FixedString($N)) -> bool { return a >= view(*b); }
+
+operator *[] :: (s: *FixedString($N), index: s64) -> *u8 {
+    return *s.Data[0..<cast(s64) s.Count][index];
+}
+
+operator [] :: (s: FixedString($N), index: s64) -> u8 {
+    return s.Data[0..<cast(s64) s.Count][index];
+}
+
+forExpansion :: (s: *FixedString($N), body: Code, flags: ForFlags) #expand {
+    BY_POINTER :: cast(bool) (flags & .Pointer);
+    REVERSE    :: cast(bool) (flags & .Reverse);
+    _n := cast(s64) s.Count;
+    for <=REVERSE _i: 0..<_n {
+        #if BY_POINTER  `it := *s.Data[_i];
+        else            `it :=  s.Data[_i];
+        `itIndex := _i;
+        #insert body;
+    }
+}

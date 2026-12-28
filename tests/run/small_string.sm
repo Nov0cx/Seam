@@ -1,0 +1,380 @@
+// SmallString, FixedString($N), and Core.StringBuilder small-buffer optimization.
+
+#import "Core";
+#import "Strings";
+Strings :: #import "Strings";
+#import "SOA";
+
+#assert sizeOf(Strings.SmallString) == 24;
+#assert alignOf(Strings.SmallString) == 8;
+#assert sizeOf(Strings.FixedString(15)) == 16;
+#assert sizeOf(Strings.FixedString(255)) == 256;
+#assert sizeOf(Strings.FixedString(256)) == 258;
+
+NamedItem :: struct {
+    ID:   s64;
+    Name: Strings.FixedString(16);
+}
+
+makeOwned :: (s: string) -> Strings.SmallString {
+    return Strings.fromString(s);
+}
+
+consumeOwned :: (s: Strings.SmallString) -> s64 {
+    res := Strings.len(*s);
+    Strings.free(*s);
+    return res;
+}
+
+testSmallStringBoundaries :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    withAllocator(trackingAllocator(*track)) {
+        // Zero initialization is an empty inline string.
+        z: Strings.SmallString;
+        assert(Strings.isInline(*z));
+        assert(Strings.len(*z) == 0);
+        assert(Strings.capacity(*z) == 23);
+        assert(Strings.view(*z) == "");
+        Strings.free(*z);
+        assert(track.Count == 0 && track.Total == 0);
+
+        // Boundary lengths 0, 1, 22, 23 stay inline with zero heap allocations.
+        s0 := Strings.fromString("");
+        s1 := Strings.fromString("a");
+        s22 := Strings.fromString("0123456789012345678901");
+        s23 := Strings.fromString("01234567890123456789012");
+        assert(Strings.isInline(*s0) && Strings.len(*s0) == 0);
+        assert(Strings.isInline(*s1) && Strings.len(*s1) == 1 && Strings.view(*s1) == "a");
+        assert(Strings.isInline(*s22) && Strings.len(*s22) == 22 && Strings.view(*s22) == "0123456789012345678901");
+        assert(Strings.isInline(*s23) && Strings.len(*s23) == 23 && Strings.view(*s23) == "01234567890123456789012");
+        assert(track.Count == 0 && track.Total == 0);
+        Strings.free(*s0);
+        Strings.free(*s1);
+        Strings.free(*s22);
+        Strings.free(*s23);
+
+        // Length 24 spills to heap.
+        s24 := Strings.fromString("012345678901234567890123");
+        assert(!Strings.isInline(*s24));
+        assert(Strings.len(*s24) == 24);
+        assert(Strings.capacity(*s24) >= 24);
+        assert(Strings.view(*s24) == "012345678901234567890123");
+        assert(track.Count == 1);
+        Strings.free(*s24);
+        assert(Strings.isInline(*s24) && Strings.len(*s24) == 0);
+        assert(track.Count == 0 && track.Total == 0);
+
+        // Byte-by-byte growth across 23 -> 24 and beyond.
+        g: Strings.SmallString;
+        for i: 0..<23 {
+            Strings.appendByte(*g, cast(u8) (#char "a" + (i % 26)));
+            assert(Strings.isInline(*g));
+        }
+        assert(track.Count == 0);
+        assert(Strings.len(*g) == 23);
+        Strings.appendByte(*g, #char "!");
+        assert(!Strings.isInline(*g));
+        assert(Strings.len(*g) == 24);
+        assert(track.Count == 1);
+        for 0..<100  Strings.appendByte(*g, #char "z");
+        assert(Strings.len(*g) == 124);
+        assert(g[0] == #char "a" && g[22] == #char "w" && g[23] == #char "!" && g[123] == #char "z");
+
+        // shrinkToFit on heap (> 23 bytes) shrinks capacity to exact length.
+        Strings.reserve(*g, 300);
+        assert(Strings.capacity(*g) >= 300);
+        Strings.shrinkToFit(*g);
+        assert(!Strings.isInline(*g));
+        assert(Strings.len(*g) == 124 && Strings.capacity(*g) == 124);
+
+        // set to <= 23 keeps heap buffer until shrinkToFit returns it to inline.
+        Strings.set(*g, "back_to_inline_23_bytes");
+        assert(!Strings.isInline(*g));
+        assert(Strings.len(*g) == 23);
+        assert(track.Count == 1);
+        Strings.shrinkToFit(*g);
+        assert(Strings.isInline(*g));
+        assert(Strings.len(*g) == 23);
+        assert(Strings.capacity(*g) == 23);
+        assert(Strings.view(*g) == "back_to_inline_23_bytes");
+        assert(track.Count == 0 && track.Total == 0);
+
+        // clear + shrinkToFit back to inline from heap.
+        Strings.reserve(*g, 64);
+        assert(!Strings.isInline(*g) && Strings.capacity(*g) >= 64);
+        Strings.clear(*g);
+        assert(!Strings.isInline(*g) && Strings.len(*g) == 0);
+        Strings.shrinkToFit(*g);
+        assert(Strings.isInline(*g) && Strings.len(*g) == 0);
+        assert(track.Count == 0 && track.Total == 0);
+
+        // Self-aliasing append and set (inline -> heap and heap -> heap).
+        a := Strings.fromString("0123456789AB");
+        Strings.append(*a, Strings.view(*a));
+        assert(!Strings.isInline(*a));
+        assert(Strings.view(*a) == "0123456789AB0123456789AB");
+        Strings.append(*a, Strings.view(*a));
+        assert(Strings.len(*a) == 48);
+        Strings.set(*a, Strings.view(*a)[12..<24]);
+        assert(Strings.view(*a) == "0123456789AB");
+        Strings.free(*a);
+
+        // Clone and header allocator preservation.
+        t2: TrackingAllocator;
+        trackingInit(*t2, HEAP);
+        orig := Strings.fromString("allocator_in_heap_header_test_string", trackingAllocator(*t2));
+        assert(!Strings.isInline(*orig));
+        assert(t2.Count == 1 && track.Count == 0);
+        Strings.append(*orig, "_extended_beyond_initial_cap_1234567890");
+        assert(t2.Count == 1 && track.Count == 0);
+        copy := Strings.clone(*orig); // uses context.Allocator (track)
+        assert(track.Count == 1 && t2.Count == 1);
+        assert(copy == orig);
+        Strings.free(*orig);
+        assert(t2.Count == 0 && t2.Total == 0);
+        Strings.free(*copy);
+    }
+    assert(track.Count == 0 && track.Total == 0, "SmallString leaked % bytes (% blocks)", track.Total, track.Count);
+}
+
+testSmallStringMoveAndOps :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    withAllocator(trackingAllocator(*track)) {
+        a := makeOwned("this_string_spills_onto_the_heap_12345");
+        assert(!Strings.isInline(*a));
+        b := move(a);
+        assert(Strings.isInline(*a) && Strings.len(*a) == 0);
+        assert(!Strings.isInline(*b) && b == "this_string_spills_onto_the_heap_12345");
+        Strings.free(*a); // no-op on moved-from
+
+        c := makeOwned("short");
+        b, c = move(c), move(b);
+        assert(b == "short" && Strings.isInline(*b));
+        assert(c == "this_string_spills_onto_the_heap_12345" && !Strings.isInline(*c));
+        assert(consumeOwned(move(c)) == 38);
+        assert(Strings.isInline(*c) && Strings.len(*c) == 0);
+        Strings.free(*b);
+
+        // Operators: ==, !=, <, <=, >, >=, []
+        x := Strings.fromString("alpha");
+        y := Strings.fromString("beta_long_string_that_spills_heap");
+        z := Strings.fromString("alpha");
+        defer Strings.free(*x);
+        defer Strings.free(*y);
+        defer Strings.free(*z);
+
+        assert(x == z && !(x != z));
+        assert(x != y && !(x == y));
+        assert(x == "alpha" && "alpha" == x);
+        assert(y == "beta_long_string_that_spills_heap");
+        assert(x < y && x <= y && x <= z && !(y < x));
+        assert(y > x && y >= x && x >= z);
+        assert(x < "beta" && "aaa" < x);
+
+        // Indexing read and write via operator *[]
+        x[0] = #char "A";
+        y[0] = #char "B";
+        assert(x == "Alpha");
+        assert(y[0] == #char "B");
+
+        // forExpansion: value, reverse, pointer mutation
+        rev: [5] u8;
+        k := 0;
+        for < ch: x {
+            rev[k] = ch;
+            k += 1;
+        }
+        assert(cast(string) rev[0..<5] == "ahplA");
+
+        for * ch: x {
+            if ch.* >= #char "a" && ch.* <= #char "z"  ch.* -= 32;
+        }
+        assert(x == "ALPHA");
+
+        // Core formatting for SmallString (*SmallString and rvalue SmallString)
+        nullPtr: *Strings.SmallString = null;
+        assert(tprint("[%|%|%|%]", *x, *y, nullPtr, Strings.fromString("rval")) ==
+            "[ALPHA|Beta_long_string_that_spills_heap|null|rval]");
+    }
+    assert(track.Count == 0 && track.Total == 0, "SmallString move/ops leaked % bytes", track.Total);
+}
+
+testFixedString :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    withAllocator(trackingAllocator(*track)) {
+        fs, ok := Strings.fromString(8, "hello");
+        assert(ok && Strings.len(*fs) == 5 && Strings.capacity(fs) == 8 && fs == "hello");
+
+        trunc, ok2 := Strings.fromString(4, "hello");
+        assert(!ok2 && Strings.len(trunc) == 4 && trunc == "hell");
+
+        // Append fit and overflow
+        assert(Strings.append(*fs, "!"));
+        assert(fs == "hello!");
+        assert(!Strings.append(*fs, "12345"));
+        assert(fs == "hello!12" && Strings.len(fs) == 8);
+        assert(!Strings.appendByte(*fs, #char "x"));
+
+        // Copyable value semantics
+        fs2 := fs;
+        fs2[0] = #char "H";
+        assert(fs == "hello!12" && fs2 == "Hello!12");
+        assert(fs2 < fs);
+
+        // Cross-capacity comparison
+        wide, ok3 := Strings.fromString(300, "hello!12");
+        assert(ok3 && fs == wide && wide == "hello!12");
+
+        // forExpansion
+        upper := fs;
+        for * c: upper {
+            if c.* >= #char "a" && c.* <= #char "z"  c.* -= 32;
+        }
+        assert(upper == "HELLO!12");
+
+        // Core formatting for FixedString and structs containing FixedString
+        fs16, ok16 := Strings.fromString(16, "hello!12");
+        assert(ok16);
+        item := NamedItem.{ ID = 7, Name = fs16 };
+        assert(tprint("%:%", fs, wide) == "hello!12:hello!12");
+        assert(tprint("%", item) == "NamedItem.{ ID = 7, Name = hello!12 }");
+
+        // Fixed array and SOA
+        arr: [2] Strings.FixedString(16);
+        assert(Strings.set(*arr[0], "first"));
+        assert(Strings.set(*arr[1], "second"));
+        assert(arr[0] == "first" && arr[1] == "second");
+
+        items: SOA(NamedItem, 3);
+        items[0] = NamedItem.{ ID = 1, Name = arr[0] };
+        items[1] = NamedItem.{ ID = 2, Name = arr[1] };
+        items[2] = NamedItem.{ ID = 3, Name = fs16 };
+        assert(items[0].Name == "first" && items[1].Name == "second" && items[2].Name == "hello!12");
+        assert(items.Name[2] == "hello!12");
+    }
+    assert(track.Count == 0 && track.Total == 0, "FixedString allocated % bytes", track.Total);
+}
+
+noAllocLogProc :: (message: string, level: LogLevel, data: *void) {
+    out := cast(*Strings.FixedString(64)) data;
+    Strings.set(out, message);
+}
+
+clobberStack :: () -> s64 {
+    junk: [512] u8;
+    for i: 0..<512  junk[i] = cast(u8) (i & 0xFF);
+    return cast(s64) junk[511];
+}
+
+testStringBuilderSBO :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    withAllocator(trackingAllocator(*track)) {
+        // Inline up to 128 bytes with zero allocations.
+        b: StringBuilder;
+        defer builderFree(*b);
+        assert(builderIsInline(*b));
+        builderReserve(*b, 128);
+        assert(builderIsInline(*b) && track.Count == 0);
+
+        for i: 0..<128  builderAppendByte(*b, cast(u8) (#char "0" + (i % 10)));
+        assert(builderIsInline(*b));
+        assert(builderLength(*b) == 128);
+        assert(track.Count == 0 && track.Total == 0);
+
+        // Byte 129 spills to heap while preserving all 128 prior bytes.
+        builderAppendByte(*b, #char "X");
+        assert(!builderIsInline(*b));
+        assert(builderLength(*b) == 129);
+        assert(track.Count == 1);
+        v := builderStringView(*b);
+        assert(v.Count == 129 && v[0] == #char "0" && v[127] == #char "7" && v[128] == #char "X");
+
+        // builderReset keeps spilled buffer.
+        builderReset(*b);
+        assert(!builderIsInline(*b) && builderLength(*b) == 0);
+        builderAppend(*b, "reused");
+        assert(builderStringView(*b) == "reused");
+        builderFree(*b);
+        assert(builderIsInline(*b) && track.Count == 0 && track.Total == 0);
+
+        // Short log does not allocate.
+        captured: Strings.FixedString(64);
+        logger := Logger.{ noAllocLogProc, *captured, .Debug };
+        withLogger(logger) {
+            log("short msg %", 42);
+        }
+        assert(captured == "short msg 42");
+        assert(track.Count == 0 && track.Total == 0);
+
+        // tprint / aprint never return a view into a stack-local buffer.
+        a := trackingAllocator(*track);
+        shortStr := aprint(a, "hello %", 123);
+        assert(clobberStack() == 255);
+        assert(shortStr == "hello 123");
+        assert(track.Count == 1 && track.Total == 9);
+        a.Proc(.Free, 0, shortStr.Count, shortStr.Data, 0, a.Data);
+        assert(track.Count == 0 && track.Total == 0);
+
+        // Long aprint (> 128 bytes) spills and transfers ownership cleanly.
+        longPart := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        longStr := aprint(a, "%-%-%", longPart, longPart, "end");
+        assert(clobberStack() == 255);
+        assert(longStr.Count == 64 + 1 + 64 + 1 + 3);
+        assert(Strings.endsWith(longStr, "-end"));
+        assert(track.Count == 1);
+        a.Proc(.Free, 0, longStr.Count, longStr.Data, 0, a.Data);
+        assert(track.Count == 0 && track.Total == 0);
+
+        // Empty aprint does not allocate.
+        emptyStr := aprint(a, "");
+        assert(emptyStr == "" && track.Count == 0 && track.Total == 0);
+
+        // tprint short and long survive stack clobber.
+        mark := tempMark();
+        defer tempRewind(mark);
+        ts1 := tprint("temp %", 7);
+        ts2 := tprint("temp % %", longPart, longPart);
+        assert(clobberStack() == 255);
+        assert(ts1 == "temp 7");
+        assert(ts2.Count == 5 + 64 + 1 + 64);
+    }
+    assert(track.Count == 0 && track.Total == 0, "StringBuilder SBO leaked % bytes", track.Total);
+}
+
+COMPTIME_OK :: #run () -> bool {
+    s := Strings.fromString("01234567890123456789012");
+    if !Strings.isInline(*s) || Strings.len(*s) != 23  return false;
+    Strings.appendByte(*s, #char "!");
+    if Strings.isInline(*s) || Strings.len(*s) != 24  return false;
+    Strings.set(*s, "ok");
+    Strings.shrinkToFit(*s);
+    if !Strings.isInline(*s) || s != "ok"  return false;
+    Strings.free(*s);
+
+    fs, ok := Strings.fromString(8, "ct");
+    if !ok || fs != "ct"  return false;
+
+    b: StringBuilder;
+    defer builderFree(*b);
+    for 0..<130  builderAppendByte(*b, #char "a");
+    if builderIsInline(*b) || builderLength(*b) != 130  return false;
+    return true;
+}();
+
+#assert COMPTIME_OK;
+
+main :: () {
+    testSmallStringBoundaries();
+    testSmallStringMoveAndOps();
+    testFixedString();
+    testStringBuilderSBO();
+    print("small_string ok\n");
+}
+
+/* expected
+small_string ok
+*/

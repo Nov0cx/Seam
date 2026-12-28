@@ -1,40 +1,91 @@
-// StringBuilder: mutable byte buffer for building strings (zlib license, see LICENSE-ZLIB).
+// StringBuilder: mutable byte buffer for building strings with inline small-buffer storage
+// (zlib license, see LICENSE-ZLIB).
+
+STRING_BUILDER_INLINE_CAPACITY :: 128;
 
 StringBuilder :: struct {
-    Buffer: [..] u8;
+    Inline:    [STRING_BUILDER_INLINE_CAPACITY] u8;
+    InlineLen: s64;
+    Spilled:   bool;
+    Buffer:    [..] u8;
 }
 
 builderInit :: (b: *StringBuilder, capacity: s64 = 0, allocator := context.Allocator) {
+    b.InlineLen = 0;
+    b.Spilled = false;
     b.Buffer.Allocator = allocator;
-    if capacity > 0  arrayReserve(*b.Buffer, capacity);
+    if capacity > STRING_BUILDER_INLINE_CAPACITY {
+        arrayReserve(*b.Buffer, capacity);
+        b.Spilled = true;
+    }
 }
 
 builderFree :: (b: *StringBuilder) {
-    arrayFree(*b.Buffer);
+    if b.Spilled  arrayFree(*b.Buffer);
+    b.InlineLen = 0;
+    b.Spilled = false;
 }
 
 builderReset :: (b: *StringBuilder) {
-    arrayReset(*b.Buffer);
+    if b.Spilled  arrayReset(*b.Buffer);
+    else          b.InlineLen = 0;
 }
 
 builderReserve :: (b: *StringBuilder, capacity: s64) {
+    if !b.Spilled {
+        if capacity <= STRING_BUILDER_INLINE_CAPACITY  return;
+        builderSpill(b, capacity);
+        return;
+    }
     arrayReserve(*b.Buffer, capacity);
 }
 
 builderLength :: (b: *StringBuilder) -> s64 {
-    return b.Buffer.Count;
+    return ifx b.Spilled then b.Buffer.Count else b.InlineLen;
+}
+
+builderTruncate :: (b: *StringBuilder, newLen: s64) {
+    n := ifx newLen < 0 then 0 else newLen;
+    if b.Spilled {
+        if n < b.Buffer.Count  b.Buffer.Count = n;
+    } else {
+        if n < b.InlineLen  b.InlineLen = n;
+    }
+}
+
+builderIsInline :: (b: *StringBuilder) -> bool {
+    return !b.Spilled;
 }
 
 builderAppendByte :: (b: *StringBuilder, byte: u8) {
+    if !b.Spilled {
+        if b.InlineLen < STRING_BUILDER_INLINE_CAPACITY {
+            b.Inline[b.InlineLen] = byte;
+            b.InlineLen += 1;
+            return;
+        }
+        builderSpill(b, STRING_BUILDER_INLINE_CAPACITY * 2);
+    }
     arrayAdd(*b.Buffer, byte);
 }
 
 builderAppendBytes :: (b: *StringBuilder, bytes: [] u8) {
     if bytes.Count <= 0  return;
+    if !b.Spilled {
+        needed := b.InlineLen + bytes.Count;
+        if needed <= STRING_BUILDER_INLINE_CAPACITY {
+            copyBytes(*b.Inline[b.InlineLen], bytes.Data, bytes.Count);
+            b.InlineLen = needed;
+            return;
+        }
+        newCap := STRING_BUILDER_INLINE_CAPACITY * 2;
+        for newCap < needed  newCap *= 2;
+        builderSpill(b, newCap);
+    }
     count  := b.Buffer.Count;
     needed := count + bytes.Count;
     if needed > b.Buffer.Allocated {
-        newCap := ifx b.Buffer.Allocated > 0 then b.Buffer.Allocated * 2 else 64;
+        newCap := ifx b.Buffer.Allocated > 0 then b.Buffer.Allocated * 2 else STRING_BUILDER_INLINE_CAPACITY * 2;
         for newCap < needed  newCap *= 2;
         arrayReserve(*b.Buffer, newCap);
     }
@@ -48,14 +99,51 @@ builderAppend :: (b: *StringBuilder, text: string) {
 
 // Returns a view of the builder's bytes without allocating. Valid until the builder changes or is freed.
 builderStringView :: (b: *StringBuilder) -> string {
-    return cast(string) b.Buffer;
+    if b.Spilled  return cast(string) b.Buffer;
+    if b.InlineLen <= 0  return "";
+    return cast(string) b.Inline[0..<b.InlineLen];
 }
 
 // Allocates and returns a copy of the builder's contents.
 builderToString :: (b: *StringBuilder, allocator := context.Allocator) -> string {
-    if b.Buffer.Count <= 0  return "";
-    bytes := newArray(b.Buffer.Count, u8, allocator);
+    n := builderLength(b);
+    if n <= 0  return "";
+    bytes := newArray(n, u8, allocator);
     if #unlikely bytes.Count == 0  return "";
-    copyBytes(bytes.Data, b.Buffer.Data, bytes.Count);
+    src := ifx b.Spilled then b.Buffer.Data else *b.Inline[0];
+    copyBytes(bytes.Data, src, n);
     return cast(string) bytes;
+}
+
+// Returns an owned string from the builder and resets the builder to empty.
+// When inline, allocates an exact-size copy with the builder's allocator (or context.Allocator).
+// When spilled, takes ownership of the spilled buffer without copying.
+builderTakeString :: (b: *StringBuilder) -> string {
+    if b.Spilled {
+        s := cast(string) b.Buffer;
+        b.Buffer.Data = null;
+        b.Buffer.Count = 0;
+        b.Buffer.Allocated = 0;
+        b.Spilled = false;
+        b.InlineLen = 0;
+        return s;
+    }
+    if b.InlineLen <= 0  return "";
+    alloc := ifx b.Buffer.Allocator.Proc != null then b.Buffer.Allocator else context.Allocator;
+    bytes := newArray(b.InlineLen, u8, alloc);
+    if #unlikely bytes.Count == 0  return "";
+    copyBytes(bytes.Data, *b.Inline[0], b.InlineLen);
+    b.InlineLen = 0;
+    return cast(string) bytes;
+}
+
+#scope_file
+
+builderSpill :: (b: *StringBuilder, capacity: s64) {
+    arrayReserve(*b.Buffer, capacity);
+    if b.InlineLen > 0 {
+        copyBytes(b.Buffer.Data, *b.Inline[0], b.InlineLen);
+        b.Buffer.Count = b.InlineLen;
+    }
+    b.Spilled = true;
 }
