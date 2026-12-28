@@ -1,0 +1,281 @@
+// JSON module: JSONPath, JSON Schema, makePatch, HashMap fields, field defaults in decode and UTF-16.
+#import "Core";
+JSON :: #import "JSON";
+Dense :: #import "HashMap"(impl = "Dense");
+Swiss :: #import "HashMap"(impl = "SwissSIMD");
+
+STORE :: #string END
+{"store": {"book": [
+    {"category": "reference", "author": "Nigel Rees", "title": "Sayings of the Century", "price": 8.95},
+    {"category": "fiction", "author": "Evelyn Waugh", "title": "Sword of Honour", "price": 12.99},
+    {"category": "fiction", "author": "Herman Melville", "title": "Moby Dick", "isbn": "0-553-21311-3", "price": 8.99}],
+  "it's\n": {"color": "red", "price": 399}}}
+END;
+
+testPath :: () {
+    print("-- path\n");
+    doc, _ := JSON.parse(STORE);
+    defer JSON.freeDocument(*doc);
+    PATHS :: string.[
+        "$.store.book[*].author", "$..price", "$..book[-1:]['title', 'price']", "$..book[?@.isbn].title", "$..book[?(@.price < 10 && !(@.category == \"fiction\"))].title",
+        "$..book[?length(@.title) >= 15].price", "$..book[?match(@.author, '.*M.*')].author", "$..book[?search(@.title, '^S')].price",
+        "$..[?count(@.*) == 2].color", "$.store.book[::-2].price", "$..book[?@.price == value($..book[0].price)].author", "$.nope[0]",
+        "store", "$.", "$[01]", "$[?@.a[*] == 1]", "$[?length(@.a)]", "$[?1]", "$['a", "$ ",
+    ];
+    for PATHS {
+        nodes, err := JSON.query(*doc.Root, it);
+        defer free(nodes.Data, nodes.Count * sizeOf(*JSON.Value));
+        print("%:", it);
+        if err.Kind != .None  print(" % at %", err.Message, err.Offset);
+        for nodes  print(" %", JSON.toString(it, allocator = TEMP));
+        print("\n");
+    }
+    nodes, _ := JSON.query(*doc.Root, "$..*[?@ == 'red' || @ == 12.99]");
+    defer free(nodes.Data, nodes.Count * sizeOf(*JSON.Value));
+    b: StringBuilder;
+    defer builderFree(*b);
+    for nodes  JSON.writeNormalizedPath(*b, *doc.Root, it);
+    print("%\n", builderStringView(*b));
+}
+
+SCHEMA :: #string END
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://seam.com/person.json",
+ "type": "object", "required": ["name", "age"],
+ "properties": {
+   "name": {"type": "string", "minLength": 2, "pattern": "^\\p{Lu}"},
+   "age": {"type": "integer", "minimum": 0, "exclusiveMaximum": 150},
+   "score": {"multipleOf": 0.01},
+   "address": {"$ref": "address.json"},
+   "friends": {"type": "array", "uniqueItems": true, "items": {"$ref": "#"}},
+   "born": {"format": "date"}},
+ "if": {"required": ["child"]}, "then": {"properties": {"child": {"const": true}}},
+ "dependentRequired": {"score": ["born"]},
+ "unevaluatedProperties": false}
+END;
+
+testSchema :: () {
+    print("-- schema\n");
+    address, _ := JSON.parse("{\"type\":\"object\",\"properties\":{\"zip\":{\"$ref\":\"#zip\"}},\"$defs\":{\"z\":{\"$anchor\":\"zip\",\"type\":\"string\",\"maxLength\":5}}}");
+    defer JSON.freeDocument(*address);
+    person, perr := JSON.parse(SCHEMA);
+    assert(perr.Kind == .None, perr.Message);
+    defer JSON.freeDocument(*person);
+    schemas := JSON.createSchemas(.{ AssertFormats = true });
+    defer JSON.freeSchemas(schemas);
+    JSON.addSchema(schemas, *address.Root, "https://seam.com/address.json");
+    schema, err := JSON.compileSchema(schemas, *person.Root);
+    assert(err.Kind == .None, err.Message);
+
+    VALUES :: string.[
+        "{\"name\":\"Ann\",\"age\":30.0,\"score\":1.13,\"born\":\"2024-02-29\",\"address\":{\"zip\":\"12345\"},\"child\":true}",
+        "{\"name\":\"a\",\"age\":150,\"extra\":1}",
+        "{\"name\":\"Bo\",\"age\":1,\"score\":0.001,\"born\":\"2023-02-29\",\"child\":false}",
+        "{\"name\":\"Bo\",\"age\":1,\"address\":{\"zip\":\"123456\"},\"score\":1}",
+        "{\"name\":\"Bo\",\"age\":1,\"friends\":[{\"name\":\"Cy\",\"age\":2},{\"name\":\"Di\"},{\"age\":2.0,\"name\":\"Cy\"}]}",
+        "[]",
+    ];
+    arena: Arena;
+    arenaInit(*arena);
+    defer arenaFree(*arena);
+    for VALUES {
+        doc, _ := JSON.parse(it);
+        defer JSON.freeDocument(*doc);
+        errors := JSON.validateErrors(schema, *doc.Root, arenaAllocator(*arena));
+        assert(JSON.validate(schema, *doc.Root) == (errors.Count == 0));
+        print("%\n", ifx errors.Count == 0 then "valid" else "not valid");
+        for errors  print("  '%' % (%)\n", it.InstancePath, it.Message, it.SchemaPath);
+    }
+
+    BAD :: string.["{\"type\":\"int\"}", "{\"$ref\":\"other.json\"}", "{\"$ref\":\"#/$defs/x\"}", "{\"pattern\":\"(\"}", "{\"minLength\":-1}", "{\"not\":1}",
+                   "{\"$schema\":\"http://seam.com/x\"}"];
+    for BAD {
+        doc, _ := JSON.parse(it);
+        defer JSON.freeDocument(*doc);
+        set := JSON.createSchemas();
+        defer JSON.freeSchemas(set);
+        _, e := JSON.compileSchema(set, *doc.Root);
+        print("% at %: %\n", e.Kind, e.Offset, e.Message);
+    }
+
+    // An old version: "$ref" hides the keywords next to it, and "items" can be an array.
+    old, _ := JSON.parse("{\"definitions\":{\"n\":{\"type\":\"number\"}},\"items\":[{\"$ref\":\"#/definitions/n\",\"minimum\":5}],\"additionalItems\":false}");
+    defer JSON.freeDocument(*old);
+    set := JSON.createSchemas(.{ Version = .Draft7 });
+    defer JSON.freeSchemas(set);
+    oldSchema, oldErr := JSON.compileSchema(set, *old.Root);
+    assert(oldErr.Kind == .None);
+    for string.["[1]", "[1,2]", "[\"\"]"] {
+        doc, _ := JSON.parse(it);
+        defer JSON.freeDocument(*doc);
+        print("% ", JSON.validate(oldSchema, *doc.Root));
+    }
+    print("\n");
+}
+
+diff :: (a: string, b: string) {
+    from, _ := JSON.parse(a);
+    to, _ := JSON.parse(b);
+    defer JSON.freeDocument(*from);
+    defer JSON.freeDocument(*to);
+    patch := JSON.makePatch(*from, *from.Root, *to.Root);
+    print("%\n", JSON.toString(*patch, allocator = TEMP));
+    err, _ := JSON.applyPatch(*from, *patch);
+    assert(err == .None && JSON.equal(*from.Root, *to.Root));
+}
+
+testDiff :: () {
+    print("-- diff\n");
+    diff("[1,2,3,4]", "[0,1,2,4,5]");
+    diff("{\"a\":{\"x\":1},\"b\":[{\"k\":1},{\"k\":2}],\"c/d\":1}", "{\"a\":{\"x\":2},\"b\":[{\"k\":1},{\"k\":3}],\"e~\":null}");
+    diff("[[1,2],[3]]", "[[1],[3],[2]]");
+    diff("1", "[1]");
+    diff("{\"a\":1}", "{\"a\":1.0}");
+}
+
+Item :: struct {
+    Name  := "none";
+    Count: s32 = 3;
+    Tags:  [] string;
+}
+Color :: enum u8 { Red; Green; }
+Config :: struct {
+    Items:  [] Item;
+    More:   [..] Item;
+    One:    *Item;
+    Limits: *Dense.Map(string, s32);
+    ByID:   *Swiss.Map(u64, Item);
+    Colors: *Dense.Map(Color, f32);
+    None:   *Dense.Map(string, s32);
+}
+
+testMaps :: () {
+    print("-- maps and defaults\n");
+    arena: Arena;
+    arenaInit(*arena);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+    maps := JSON.MapType.[JSON.makeMapType(Dense, string, s32), JSON.makeMapType(Swiss, u64, Item), JSON.makeMapType(Dense, Color, f32)];
+    SRC :: #string END
+{"Items": [{}, {"Count": 1}, null], "More": [{"Name": "m"}], "One": {}, "Limits": {"a": 1, "b": 2},
+ "ByID": {"18446744073709551615": {"Name": "big"}}, "Colors": {"Green": 0.5}}
+END;
+    c: Config;
+    err := JSON.decode(SRC, *c, .{ Maps = maps }, a);
+    assert(err.Kind == .None, err.Message);
+    err = JSON.decode("{\"Limits\":{\"b\":7,\"c\":8}}", *c, .{ Maps = maps }, a);
+    assert(err.Kind == .None, err.Message);
+    b: StringBuilder;
+    defer builderFree(*b);
+    print("% ", JSON.encode(*b, c, .{ Maps = maps }));
+    print("%\n", builderStringView(*b));
+    for string.["{\"ByID\":{\"x\":{}}}", "{\"Colors\":{\"Blue\":1}}", "{\"Limits\":[]}", "{\"Limits\":{\"a\":\"\"}}"] {
+        bad := JSON.decode(it, *c, .{ Maps = maps }, a);
+        print("% at %, ", bad.Kind, bad.Offset);
+    }
+    print("%\n", JSON.encode(*b, c));
+}
+
+testUTF16 :: () {
+    print("-- utf-16\n");
+    TEXTS :: string.["\xFF\xFE{\x00\"\x00a\x00\"\x00:\x00\"\x00\x3D\xD8\x00\xDE\"\x00}\x00", "\xFE\xFF\x00[\x001\x00]", "\x00[\x001\x00]", "7\x00",
+                     "\"\x00\x00\xD8\"\x00", "[\x001\x00]"];
+    for TEXTS {
+        doc, err := JSON.parse(it);
+        defer JSON.freeDocument(*doc);
+        if err.Kind != .None  print("% at %\n", err.Kind, err.Offset);
+        else                  print("%\n", JSON.toString(*doc.Root, allocator = TEMP));
+    }
+    doc, _ := JSON.parse(TEXTS[4], .{ ReplaceInvalidUnicode = true });
+    defer JSON.freeDocument(*doc);
+    print("%\n", JSON.toString(*doc.Root, allocator = TEMP));
+    size: struct { Count: u8; };
+    err := JSON.decode("{\x00\"\x00C\x00o\x00u\x00n\x00t\x00\"\x00:\x009\x00}\x00", *size);
+    print("% %\n", err.Kind, size.Count);
+}
+
+main :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    ctx := context;
+    ctx.Allocator = trackingAllocator(*track);
+    push_context ctx {
+        testPath();
+        testSchema();
+        testDiff();
+        testMaps();
+        testUTF16();
+    }
+    print("leaks %\n", track.Count);
+}
+
+/* expected
+-- path
+$.store.book[*].author: "Nigel Rees" "Evelyn Waugh" "Herman Melville"
+$..price: 8.95 12.99 8.99 399
+$..book[-1:]['title', 'price']: "Moby Dick" 8.99
+$..book[?@.isbn].title: "Moby Dick"
+$..book[?(@.price < 10 && !(@.category == "fiction"))].title: "Sayings of the Century"
+$..book[?length(@.title) >= 15].price: 8.95 12.99
+$..book[?match(@.author, '.*M.*')].author: "Herman Melville"
+$..book[?search(@.title, '^S')].price:
+$..[?count(@.*) == 2].color: "red"
+$.store.book[::-2].price: 8.99 8.95
+$..book[?@.price == value($..book[0].price)].author: "Nigel Rees"
+$.nope[0]:
+store: a path starts with '$' at 0
+$.: expected a name or '*' at 2
+$[01]: the integer is not correct at 2
+$[?@.a[*] == 1]: the query can select more than one value at 12
+$[?length(@.a)]: a value is not a condition; expected a comparison at 14
+$[?1]: a value is not a condition; expected a comparison at 4
+$['a: the string is not correct at 4
+$ : expected '.', '..' or '[' at 1
+$['store']['it\'s\n']['color']$['store']['book'][1]['price']
+-- schema
+valid
+not valid
+  '/name' the string is too short (https://seam.com/person.json#/properties/name/minLength)
+  '/name' the string does not match "pattern" (https://seam.com/person.json#/properties/name/pattern)
+  '/age' the number is too large (https://seam.com/person.json#/properties/age/exclusiveMaximum)
+  '/extra' no value is allowed here (https://seam.com/person.json#/unevaluatedProperties)
+not valid
+  '/child' the value is not the constant (https://seam.com/person.json#/then/properties/child/const)
+  '/score' the number is not a multiple of "multipleOf" (https://seam.com/person.json#/properties/score/multipleOf)
+  '/born' the string does not have the format of "format" (https://seam.com/person.json#/properties/born/format)
+  '/child' no value is allowed here (https://seam.com/person.json#/unevaluatedProperties)
+not valid
+  '/born' the object does not have the member that another member needs (https://seam.com/person.json#/dependentRequired)
+  '/address/zip' the string is too long (https://seam.com/address.json#zip/maxLength)
+not valid
+  '/friends' the array has two equal items (https://seam.com/person.json#/properties/friends/uniqueItems)
+  '/friends/1/age' the object does not have the member (https://seam.com/person.json#/required)
+not valid
+  '' the value has the wrong type (https://seam.com/person.json#/type)
+InvalidSchema at 8: the name of the type is not known
+UnknownReference at 8: no schema has the URI of the reference; add it with addSchema
+UnknownReference at 8: the reference points to nothing
+InvalidRegex at 11: '(' without ')'
+InvalidSchema at 13: the keyword needs an integer that is not negative
+InvalidSchema at 7: a schema must be an object, true or false
+UnknownReference at 11: the metaschema in "$schema" is not known; add it with addSchema
+true false false 
+-- diff
+[{"op":"add","path":"/0","value":0},{"op":"remove","path":"/3"},{"op":"add","path":"/4","value":5}]
+[{"op":"remove","path":"/c~1d"},{"op":"replace","path":"/a/x","value":2},{"op":"replace","path":"/b/1/k","value":3},{"op":"add","path":"/e~0","value":null}]
+[{"op":"remove","path":"/0/1"},{"op":"add","path":"/2","value":[2]}]
+[{"op":"replace","path":"","value":[1]}]
+[]
+-- maps and defaults
+None {"Items":[{"Name":"none","Count":3,"Tags":[]},{"Name":"none","Count":1,"Tags":[]},{"Name":"none","Count":3,"Tags":[]}],"More":[{"Name":"m","Count":3,"Tags":[]}],"One":{"Name":"none","Count":3,"Tags":[]},"Limits":{"a":1,"b":7,"c":8},"ByID":{"18446744073709551615":{"Name":"big","Count":3,"Tags":[]}},"Colors":{"Green":0.5},"None":null}
+TypeMismatch at 13, TypeMismatch at 18, TypeMismatch at 10, TypeMismatch at 15, UnsupportedType
+-- utf-16
+{"a":"😀"}
+[1]
+[1]
+7
+InvalidUnicode at 1
+InvalidUnicode at 2
+"�"
+None 9
+leaks 0
+*/

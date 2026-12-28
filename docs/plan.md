@@ -648,7 +648,8 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
   - [ ] Writers for OBJ, glTF and GLB
 - [ ] Format parsers (`json`, `xml`)
   - [x] `JSON` (zlib): RFC 8259 parser and writer, JSON5 and JSON with comments, JSON Lines (`parseNext`), arena-backed tree, streaming `for JSON.events(text)` and `Writer`, JSON Pointer (RFC 6901), JSON Patch (RFC 6902), JSON Merge Patch (RFC 7396), canonical form (RFC 8785), and struct mapping with `encode`, `decode` and the notes `@json`, `@jsonRequired`, `@jsonSkip`. Floats are correctly rounded in both directions (`Strings.parseF64`, `formatF64`, `formatF32`). The 318 files of JSONTestSuite pass; test `tests/run/json.sm`, example `examples/14_modules/json.sm`
-  - [ ] `JSON`: JSONPath (RFC 9535), JSON Schema, creation of a JSON Patch from two trees, `HashMap` fields in `encode` and `decode`, default values of the fields for new array elements in `decode`, UTF-16 input
+  - [x] `JSON`: JSONPath (RFC 9535; `query`, `compilePath`, normalized paths; the 753 tests of the compliance suite pass), JSON Schema 2020-12, 2019-09, draft 7 and draft 6 (`compileSchema`, `validate`, `validateErrors`; all tests of the official suite pass that are not in its `format` and `optional` parts), `makePatch`, `HashMap` fields with `makeMapType`, field defaults for new array elements, pointer targets and map values (with `TypeInfoStruct.Default`), UTF-16 input. Test `tests/run/json_query.sm`
+  - [ ] `JSON` Schema: `idn-hostname` and Punycode, comparison of numbers that fit in no 64-bit integer, lookahead and back references in `pattern` (needs the backtracking mode of `Regex`)
   - [x] `INI` (zlib): `for INI.entries(text)` with sections, comments, quoted texts and an error for each bad line; `find`, `parseBool`, `writeSection` and `writePair`; test `tests/run/ini.sm`, example `examples/14_modules/ini.sm`
   - [x] `XML` (zlib): XML 1.0 (Fifth Edition) and Namespaces in XML 1.0 parser and writer; UTF-8 and UTF-16 BOM, EOL normalization, internal DTD subset (`ENTITY`, `ATTLIST`, `ELEMENT`, `NOTATION`), entity expansion with cycle and size limits, arena-backed DOM, streaming `for XML.events(text)`, `parseFile` and `Writer`; test `tests/run/xml.sm`, example `examples/14_modules/xml.sm`
 - [x] Data-only font format (with a tool to convert `ttf` into this format)
@@ -671,7 +672,6 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
   - [x] A Vulkan 1.3 renderer for the batches, as example modules: `examples/15_programs/modules/VulkanApp` (device, swapchain, buffers, textures, pipelines) and `VulkanUI` (draws a batch); `tools/shaders.sm` compiles the shaders
   - [ ] A font host: glyph atlas, shaping and font fallback behind `UIHost` (needs the data-only font format)
   - [ ] The full Unicode bidirectional algorithm: now each run has one direction and nested levels are not resolved
-
 - [ ] Regular expression library
   - [x] `Regex` (zlib): ECMA-262 syntax with Unicode general categories, groups and named groups, lazy quantifiers, `IgnoreCase` (ASCII), `MultiLine`, `DotAll` and the I-Regexp syntax (RFC 9485); `isMatch`, `matchesAll`, `find`, `captures`, `for Regex.matches(*r, text)`, `replaceAll`, `escape`. A search takes linear time: SIMD search for the first bytes, an automaton over UTF-8 bytes that is made during the search, and a simulation of all threads for the groups. Checked against Python `re` with 8,761 random expressions. Test `tests/run/regex.sm`, example `examples/14_modules/regex.sm`
   - [ ] Backtracking mode, selected with a field of `Options` (the linear mode stays the default): lookahead, lookbehind, back references, atomic groups and possessive quantifiers, with a step limit so that a search always ends
@@ -679,6 +679,7 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
   - [ ] Search for more than one literal at the same time (`fox|dog|cat`), and for a literal inside the expression
   - [ ] Unicode: `IgnoreCase` for all letters, `\p` with scripts, `\w` and `\b` for Unicode letters, class set operations (flag `v`)
   - [ ] Compile an expression at compile time with `#run`
+
 ### Shaders in Seam (standard modules)
 
 - [ ] `Shader` standard module (`zlib`): write vertex, fragment, compute and mesh shaders in Seam with `TypedCode`, structs and typed notes (`@location`, `@binding`, `@builtin`, `@workgroupSize`)

@@ -82,7 +82,132 @@ makeMergePatch :: (doc: *Document, from: *Value, to: *Value) -> Value {
     return result;
 }
 
+// The JSON Patch that changes from into to, in the document doc. Elements of arrays that are the same in from
+// and to stay, so an insert at the start of an array is one operation. The time and the memory for an array
+// grow with the product of the two counts, without the equal elements at the start and at the end; above
+// DIFF_MAX, elements are compared only with the element at the same index.
+makePatch :: (doc: *Document, from: *Value, to: *Value) -> Value {
+    result := makeArray();
+    diffValues(doc, *result, "", from, to);
+    return result;
+}
+
+DIFF_MAX :: 4_000_000;
+
 #scope_file
+
+addOperation :: (doc: *Document, patch: *Value, op: string, path: string, value: *Value) {
+    operation := append(doc, patch, makeObject());
+    set(doc, operation, "op", makeValue(op));
+    set(doc, operation, "path", makeValue(path));
+    if value != null  set(doc, operation, "value", clone(value, doc.Allocator));
+}
+
+childPath :: (doc: *Document, path: string, key: string) -> string {
+    b: StringBuilder;
+    builderInit(*b, path.Count + key.Count + 1, doc.Allocator);
+    builderAppend(*b, path);
+    pointerAppend(*b, key);
+    return builderTakeString(*b);
+}
+
+indexPath :: (doc: *Document, path: string, index: s64) -> string {
+    return aprint(doc.Allocator, "%/%", path, index);
+}
+
+diffValues :: (doc: *Document, patch: *Value, path: string, from: *Value, to: *Value) {
+    if equal(from, to)  return;
+    if from.Kind == .Object && to.Kind == .Object {
+        // Only the last member with a key counts, as in get.
+        for * from.Members {
+            if get(from, it.Key) != *it.Value  continue;
+            if get(to, it.Key) == null  addOperation(doc, patch, "remove", childPath(doc, path, it.Key), null);
+        }
+        for * to.Members {
+            if get(to, it.Key) != *it.Value  continue;
+            old := get(from, it.Key);
+            if old == null               addOperation(doc, patch, "add", childPath(doc, path, it.Key), *it.Value);
+            else if !equal(old, *it.Value)  diffValues(doc, patch, childPath(doc, path, it.Key), old, *it.Value);
+        }
+        return;
+    }
+    if from.Kind == .Array && to.Kind == .Array {
+        diffArrays(doc, patch, path, from.Items, to.Items);
+        return;
+    }
+    addOperation(doc, patch, "replace", path, to);
+}
+
+diffArrays :: (doc: *Document, patch: *Value, path: string, from: [] Value, to: [] Value) {
+    start: s64 = 0;
+    for start < from.Count && start < to.Count && equal(*from[start], *to[start])  start += 1;
+    n := from.Count - start;
+    m := to.Count - start;
+    for n > 0 && m > 0 && equal(*from[start + n - 1], *to[start + m - 1]) {
+        n -= 1;
+        m -= 1;
+    }
+
+    // Common[i * (m + 1) + k]: the count of elements that from[start + i..] and to[start + k..] have in common,
+    // in the same order.
+    common: [] s32;
+    defer if common.Count > 0  free(common.Data, common.Count * sizeOf(s32));
+    hashes: [] u64;
+    defer if hashes.Count > 0  free(hashes.Data, hashes.Count * sizeOf(u64));
+    if n > 0 && m > 0 && n <= DIFF_MAX / m {
+        hashes = newArray(n + m, u64);
+        for i: 0..<n  hashes[i] = hashValue(*from[start + i]);
+        for k: 0..<m  hashes[n + k] = hashValue(*to[start + k]);
+        common = newArray((n + 1) * (m + 1), s32);
+        for < i: 0..<n {
+            for < k: 0..<m {
+                down := common[(i + 1) * (m + 1) + k];
+                right := common[i * (m + 1) + k + 1];
+                best := ifx down > right then down else right;
+                if hashes[i] == hashes[n + k]  best = common[(i + 1) * (m + 1) + k + 1] + 1;
+                common[i * (m + 1) + k] = best;
+            }
+        }
+    }
+
+    i: s64 = 0;
+    k: s64 = 0;
+    index := start;  // the position in the array after the operations before
+    for i < n || k < m {
+        // The elements up to the next common one: removed from from, added in to.
+        removed: s64 = 0;
+        added: s64 = 0;
+        if common.Count == 0 {
+            removed = n - i;
+            added = m - k;
+        } else {
+            for i + removed < n || k + added < m {
+                a := i + removed;
+                b := k + added;
+                if a < n && b < m && hashes[a] == hashes[n + b] && equal(*from[start + a], *to[start + b])  break;
+                if b >= m || (a < n && common[(a + 1) * (m + 1) + b] >= common[a * (m + 1) + b + 1])  removed += 1;
+                else                                                                                  added += 1;
+            }
+        }
+        changed := ifx removed < added then removed else added;
+        for c: 0..<changed {
+            diffValues(doc, patch, indexPath(doc, path, index), *from[start + i + c], *to[start + k + c]);
+            index += 1;
+        }
+        for changed..<removed  addOperation(doc, patch, "remove", indexPath(doc, path, index), null);
+        for c: changed..<added {
+            addOperation(doc, patch, "add", indexPath(doc, path, index), *to[start + k + c]);
+            index += 1;
+        }
+        i += removed;
+        k += added;
+        for common.Count > 0 && i < n && k < m && hashes[i] == hashes[n + k] && equal(*from[start + i], *to[start + k]) {
+            i += 1;
+            k += 1;
+            index += 1;
+        }
+    }
+}
 
 // Compares a level of a pointer, with its escapes, to a key.
 tokenEquals :: (token: string, key: string) -> bool {

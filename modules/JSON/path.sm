@@ -1,0 +1,730 @@
+// JSON: path.sm (zlib license, see LICENSE-ZLIB).
+//
+// JSONPath (RFC 9535).
+//
+//     cheap, err := JSON.query(*doc.Root, "$.store.book[?@.price < 10].title");
+//     defer free(cheap.Data, cheap.Count * sizeOf(*JSON.Value));
+//     for cheap  print("%\n", it.String);
+//
+// To use a path more than one time, compile it:
+//
+//     path, err := JSON.compilePath("$..author");
+//     defer JSON.freePath(*path);
+//     nodes := JSON.queryPath(*path, *doc.Root);
+//
+// Extension functions: length, count, match, search and value.
+
+// Owns the memory of a compiled path. It keeps no reference to the text.
+Path :: struct {
+    Query:     *PathQuery;
+    Arena:     *Arena;
+    Backing:   Allocator;
+}
+
+compilePath :: (text: string, allocator := context.Allocator) -> path: Path, err: ParseError {
+    arena := new(Arena, allocator);
+    arenaInit(arena, 2 * KiB, allocator);
+    path := Path.{ Arena = arena, Backing = allocator };
+    p := PathParser.{ Text = text, Allocator = arenaAllocator(arena) };
+    if text.Count == 0 || text[0] != #char "$" {
+        pathError(*p, "a path starts with '$'");
+    } else {
+        path.Query = parseQuery(*p);
+        if p.Pos < text.Count  pathError(*p, "expected '.', '..' or '['");
+    }
+    if p.Error.Kind != .None {
+        freePath(*path);
+        return .{}, p.Error;
+    }
+    return path, .{};
+}
+
+freePath :: (path: *Path) {
+    if path.Arena == null  return;
+    arenaFree(path.Arena);
+    free(path.Arena, sizeOf(Arena), path.Backing);
+    path.* = .{};
+}
+
+// The values that a path selects, in the order of RFC 9535. A value can be there more than once. The pointers
+// are valid until the tree changes. The caller frees the slice.
+query :: (root: *Value, text: string, allocator := context.Allocator) -> nodes: [] *Value, err: ParseError {
+    path, err := compilePath(text);
+    if err.Kind != .None  return .{}, err;
+    defer freePath(*path);
+    return queryPath(*path, root, allocator), .{};
+}
+
+queryPath :: (path: *Path, root: *Value, allocator := context.Allocator) -> [] *Value {
+    if root == null  return .{};
+    arena: Arena;
+    arenaInit(*arena);
+    defer arenaFree(*arena);
+    e := PathEvaluator.{ Root = root, Allocator = arenaAllocator(*arena) };
+    nodes := evaluateQuery(*e, path.Query, root);
+    result := newArray(nodes.Count, *Value, allocator);
+    for nodes  result[itIndex] = it;
+    return result;
+}
+
+// Appends the normalized path of node, for example $['a'][0]. It searches the tree of root and returns false
+// when node is not in it.
+writeNormalizedPath :: (b: *StringBuilder, root: *Value, node: *Value) -> bool {
+    builderAppendByte(b, #char "$");
+    levels: [..] PathLevel;
+    defer arrayFree(*levels);
+    if !findLevels(*levels, root, node)  return false;
+    for < i: 0..<levels.Count {
+        if levels[i].Key.Data == null && levels[i].Index >= 0  print(b, "[%]", levels[i].Index);
+        else                                                   appendNormalizedName(b, levels[i].Key);
+    }
+    return true;
+}
+
+#scope_file
+
+PathLevel :: struct {
+    Key:   string;
+    Index: s64 = -1;
+}
+
+// The levels from node to root.
+findLevels :: (levels: *[..] PathLevel, v: *Value, node: *Value) -> bool {
+    if v == node  return true;
+    if v.Kind == .Array {
+        for * v.Items {
+            if !findLevels(levels, it, node)  continue;
+            arrayAdd(levels, PathLevel.{ Index = itIndex });
+            return true;
+        }
+    } else if v.Kind == .Object {
+        for * v.Members {
+            if !findLevels(levels, *it.Value, node)  continue;
+            arrayAdd(levels, PathLevel.{ Key = it.Key });
+            return true;
+        }
+    }
+    return false;
+}
+
+appendNormalizedName :: (b: *StringBuilder, name: string) {
+    HEX :: "0123456789abcdef";
+    builderAppend(b, "['");
+    for i: 0..<name.Count {
+        c := name[i];
+        short: u8 = 0;
+        if c == 8                                      short = #char "b";
+        else if c == 9                                 short = #char "t";
+        else if c == 10                                short = #char "n";
+        else if c == 12                                short = #char "f";
+        else if c == 13                                short = #char "r";
+        else if c == #char "'" || c == #char "\\"      short = c;
+        if short != 0 {
+            builderAppendByte(b, #char "\\");
+            builderAppendByte(b, short);
+        } else if c < 32 {
+            builderAppend(b, "\\u00");
+            builderAppendByte(b, HEX[c >> 4]);
+            builderAppendByte(b, HEX[c & 15]);
+        } else {
+            builderAppendByte(b, c);
+        }
+    }
+    builderAppend(b, "']");
+}
+
+PathQuery :: struct {
+    Absolute: bool;  // starts at the root ($), not at the current value (@)
+    Singular: bool;  // selects at most one value
+    Segments: [..] PathSegment;
+}
+
+PathSegment :: struct {
+    Descendant: bool;
+    Selectors:  [..] PathSelector;
+}
+
+SelectorKind :: enum u8 { Name; Wildcard; Index; Slice; Filter; }
+
+PathSelector :: struct {
+    Kind:     SelectorKind;
+    HasStart: bool;
+    HasEnd:   bool;
+    HasBlank: bool;  // around the selector
+    Name:     string;
+    Start:    s64;  // also the index
+    End:      s64;
+    Step:     s64 = 1;
+    Filter:   *PathExpr;
+}
+
+ExprKind :: enum u8 {
+    Literal;
+    Query;
+    Function;
+    Not;
+    And;
+    Or;
+    Equal;
+    NotEqual;
+    Less;
+    LessEqual;
+    Greater;
+    GreaterEqual;
+}
+
+PathFunction :: enum u8 { Length; Count; Match; Search; Value; }
+
+PathExpr :: struct {
+    Kind:     ExprKind;
+    Function: PathFunction;
+    HasRegex: bool;  // the pattern of match and search is a literal, and Regex is its code
+    Literal:  Value;
+    Query:    *PathQuery;
+    Left:     *PathExpr;  // also the first argument
+    Right:    *PathExpr;
+    Regex:    Regex.Regex;
+}
+
+PathParser :: struct {
+    Text:      string;
+    Pos:       s64;
+    Depth:     s64;
+    Allocator: Allocator;
+    Error:     ParseError;
+}
+
+pathError :: (p: *PathParser, message: string) #cold {
+    if p.Error.Kind == .None  p.Error = errorAt(p.Text, .InvalidPath, p.Pos, message);
+}
+
+failed :: (p: *PathParser) -> bool #force_inline { return p.Error.Kind != .None; }
+
+current :: (p: *PathParser) -> u8 #force_inline {
+    return ifx p.Pos < p.Text.Count then p.Text[p.Pos] else 0;
+}
+
+accept :: (p: *PathParser, word: string) -> bool {
+    if !Str.startsWith(p.Text[p.Pos..<p.Text.Count], word)  return false;
+    p.Pos += word.Count;
+    return true;
+}
+
+skipBlank :: (p: *PathParser) {
+    for current(p) == 32 || current(p) == 9 || current(p) == 10 || current(p) == 13  p.Pos += 1;
+}
+
+// Parses '$' or '@' and the segments. Stops before a blank that has no segment after it.
+parseQuery :: (p: *PathParser) -> *PathQuery {
+    q := new(PathQuery, p.Allocator);
+    q.Absolute = current(p) == #char "$";
+    q.Singular = true;
+    q.Segments.Allocator = p.Allocator;
+    p.Pos += 1;
+    for !failed(p) {
+        end := p.Pos;
+        skipBlank(p);
+        c := current(p);
+        if c != #char "." && c != #char "[" {
+            p.Pos = end;
+            break;
+        }
+        segment := PathSegment.{};
+        segment.Selectors.Allocator = p.Allocator;
+        segment.Descendant = accept(p, "..");
+        if !segment.Descendant && c == #char "."  p.Pos += 1;
+        if current(p) == #char "[" && (segment.Descendant || c == #char "[") {
+            bracket(p, *segment);
+        } else if accept(p, "*") {
+            arrayAdd(*segment.Selectors, PathSelector.{ Kind = .Wildcard });
+        } else {
+            start := p.Pos;
+            for p.Pos < p.Text.Count {
+                n := current(p);
+                if n >= 128 {
+                    _, size, ok := Str.decode(p.Text[p.Pos..<p.Text.Count]);
+                    if !ok  pathError(p, "the path is not UTF-8");
+                    p.Pos += size;
+                } else if Str.isAlpha(n) || n == #char "_" || (p.Pos > start && Str.isDigit(n)) {
+                    p.Pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if p.Pos == start  pathError(p, "expected a name or '*'");
+            arrayAdd(*segment.Selectors, PathSelector.{ Kind = .Name, Name = Str.clone(p.Text[start..<p.Pos], p.Allocator) });
+        }
+        if failed(p)  break;
+        kind := segment.Selectors[0].Kind;
+        if segment.Descendant || segment.Selectors[0].HasBlank || segment.Selectors.Count > 1 || (kind != .Name && kind != .Index)  q.Singular = false;
+        arrayAdd(*q.Segments, segment);
+    }
+    return q;
+}
+
+bracket :: (p: *PathParser, segment: *PathSegment) {
+    p.Pos += 1;
+    for true {
+        // A singular query has no blank between the brackets.
+        first := p.Pos;
+        skipBlank(p);
+        s := PathSelector.{ HasBlank = p.Pos > first };
+        c := current(p);
+        if c == #char "'" || c == #char "\"" {
+            s.Kind = .Name;
+            s.Name = stringLiteral(p);
+        } else if c == #char "*" {
+            p.Pos += 1;
+            s.Kind = .Wildcard;
+        } else if c == #char "?" {
+            p.Pos += 1;
+            s.Kind = .Filter;
+            skipBlank(p);
+            s.Filter = orExpr(p);
+        } else if c == #char ":" || c == #char "-" || Str.isDigit(c) {
+            indexOrSlice(p, *s);
+        } else {
+            pathError(p, "expected a name in quotes, an index, a slice, '*' or '?'");
+        }
+        if failed(p)  return;
+        first = p.Pos;
+        skipBlank(p);
+        s.HasBlank = s.HasBlank || p.Pos > first;
+        arrayAdd(*segment.Selectors, s);
+        if accept(p, "]")  return;
+        if !accept(p, ",") {
+            pathError(p, "expected ',' or ']'");
+            return;
+        }
+    }
+}
+
+integer :: (p: *PathParser) -> s64 {
+    start := p.Pos;
+    negative := accept(p, "-");
+    first := p.Pos;
+    for Str.isDigit(current(p))  p.Pos += 1;
+    v, ok := Str.parseS64(p.Text[start..<p.Pos]);
+    if !ok || v > 9007199254740991 || v < -9007199254740991 || (p.Text[first] == 48 && (negative || p.Pos > first + 1)) {
+        p.Pos = start;
+        pathError(p, "the integer is not correct");
+    }
+    return v;
+}
+
+indexOrSlice :: (p: *PathParser, s: *PathSelector) {
+    s.Kind = .Index;
+    if current(p) != #char ":" {
+        s.HasStart = true;
+        s.Start = integer(p);
+        end := p.Pos;
+        skipBlank(p);
+        if current(p) != #char ":" {
+            p.Pos = end;
+            return;
+        }
+    }
+    s.Kind = .Slice;
+    p.Pos += 1;
+    skipBlank(p);
+    if current(p) == #char "-" || Str.isDigit(current(p)) {
+        s.HasEnd = true;
+        s.End = integer(p);
+        skipBlank(p);
+    }
+    if !accept(p, ":")  return;
+    skipBlank(p);
+    if current(p) == #char "-" || Str.isDigit(current(p))  s.Step = integer(p);
+}
+
+stringLiteral :: (p: *PathParser) -> string {
+    quote := current(p);
+    p.Pos += 1;
+    b: StringBuilder;
+    builderInit(*b, 0, p.Allocator);
+    for p.Pos < p.Text.Count {
+        c := current(p);
+        if c == quote {
+            p.Pos += 1;
+            return builderTakeString(*b);
+        }
+        if c < 32  break;
+        if c != #char "\\" {
+            _, size, ok := Str.decode(p.Text[p.Pos..<p.Text.Count]);
+            if !ok  break;
+            builderAppend(*b, p.Text[p.Pos..<p.Pos + size]);
+            p.Pos += size;
+            continue;
+        }
+        e: u8 = ifx p.Pos + 1 < p.Text.Count then p.Text[p.Pos + 1] else 0;
+        byte: u8 = 0;
+        if e == {
+            case #char "b";  byte = 8;
+            case #char "f";  byte = 12;
+            case #char "n";  byte = 10;
+            case #char "r";  byte = 13;
+            case #char "t";  byte = 9;
+            case #char "/", #char "\\";  byte = e;
+            case;  if e == quote  byte = e;
+        }
+        if byte != 0 {
+            builderAppendByte(*b, byte);
+            p.Pos += 2;
+            continue;
+        }
+        if e != #char "u"  break;
+        cp, ok := codeUnit(p, p.Pos + 2);
+        size: s64 = 6;
+        if ok && cp >= 0xD800 && cp <= 0xDFFF {
+            low: u32 = 0;
+            okLow := cp < 0xDC00 && Str.startsWith(p.Text[p.Pos + 6..<p.Text.Count], "\\u");
+            if okLow  low, okLow = codeUnit(p, p.Pos + 8);
+            ok = okLow && low >= 0xDC00 && low <= 0xDFFF;
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+            size = 12;
+        }
+        if !ok  break;
+        bytes, count, _ := Str.encode(cp);
+        builderAppend(*b, cast(string) bytes[0..<count]);
+        p.Pos += size;
+    }
+    pathError(p, "the string is not correct");
+    return "";
+}
+
+codeUnit :: (p: *PathParser, pos: s64) -> u32, bool {
+    if pos + 4 > p.Text.Count  return 0, false;
+    v, ok := Str.parseU64(p.Text[pos..<pos + 4], 16);
+    return cast(u32) v, ok;
+}
+
+makeExpr :: (p: *PathParser, kind: ExprKind, left: *PathExpr = null, right: *PathExpr = null) -> *PathExpr {
+    e := new(PathExpr, p.Allocator);
+    e.Kind = kind;
+    e.Left = left;
+    e.Right = right;
+    return e;
+}
+
+orExpr :: (p: *PathParser) -> *PathExpr {
+    left := andExpr(p);
+    for !failed(p) {
+        end := p.Pos;
+        skipBlank(p);
+        if !accept(p, "||") {
+            p.Pos = end;
+            break;
+        }
+        skipBlank(p);
+        left = makeExpr(p, .Or, left, andExpr(p));
+    }
+    return left;
+}
+
+andExpr :: (p: *PathParser) -> *PathExpr {
+    left := basicExpr(p);
+    for !failed(p) {
+        end := p.Pos;
+        skipBlank(p);
+        if !accept(p, "&&") {
+            p.Pos = end;
+            break;
+        }
+        skipBlank(p);
+        left = makeExpr(p, .And, left, basicExpr(p));
+    }
+    return left;
+}
+
+// A logical value: a term in parentheses, '!', a comparison, or the test of a query or a function.
+basicExpr :: (p: *PathParser) -> *PathExpr {
+    negated := accept(p, "!");
+    if negated  skipBlank(p);
+    e: *PathExpr;
+    if current(p) == #char "(" {
+        if p.Depth >= 128 {
+            pathError(p, "the filter has too many levels");
+            return null;
+        }
+        p.Depth += 1;
+        p.Pos += 1;
+        skipBlank(p);
+        e = orExpr(p);
+        skipBlank(p);
+        if !accept(p, ")")  pathError(p, "expected ')'");
+        p.Depth -= 1;
+    } else {
+        start := p.Pos;
+        e = operand(p);
+        if failed(p)  return null;
+        end := p.Pos;
+        skipBlank(p);
+        kind := ExprKind.Literal;
+        if accept(p, "==")       kind = .Equal;
+        else if accept(p, "!=")  kind = .NotEqual;
+        else if accept(p, "<=")  kind = .LessEqual;
+        else if accept(p, ">=")  kind = .GreaterEqual;
+        else if accept(p, "<")   kind = .Less;
+        else if accept(p, ">")   kind = .Greater;
+        if kind == .Literal {
+            p.Pos = end;
+            if e.Kind == .Literal || (e.Kind == .Function && e.Function != .Match && e.Function != .Search) {
+                pathError(p, "a value is not a condition; expected a comparison");
+            }
+        } else {
+            if negated {
+                p.Pos = start;
+                pathError(p, "'!' before a comparison needs parentheses");
+            }
+            requireValue(p, e);
+            skipBlank(p);
+            right := operand(p);
+            if failed(p)  return null;
+            requireValue(p, right);
+            e = makeExpr(p, kind, e, right);
+        }
+    }
+    return ifx negated then makeExpr(p, .Not, e) else e;
+}
+
+// An operand of a comparison, or an argument of a function, must give at most one value.
+requireValue :: (p: *PathParser, e: *PathExpr) {
+    if e.Kind == .Query && !e.Query.Singular  pathError(p, "the query can select more than one value");
+    if e.Kind == .Function && (e.Function == .Match || e.Function == .Search)  pathError(p, "match and search do not give a value");
+}
+
+operand :: (p: *PathParser) -> *PathExpr {
+    c := current(p);
+    if c == #char "$" || c == #char "@" {
+        e := makeExpr(p, .Query);
+        if p.Depth >= 128 {
+            pathError(p, "the filter has too many levels");
+            return e;
+        }
+        p.Depth += 1;
+        e.Query = parseQuery(p);
+        p.Depth -= 1;
+        return e;
+    }
+    if c == #char "'" || c == #char "\"" {
+        e := makeExpr(p, .Literal);
+        e.Literal = makeValue(stringLiteral(p));
+        return e;
+    }
+    if c == #char "-" || Str.isDigit(c) {
+        e := makeExpr(p, .Literal);
+        scalar(p, e);
+        return e;
+    }
+    start := p.Pos;
+    for Str.isLower(current(p)) || current(p) == #char "_" || (p.Pos > start && Str.isDigit(current(p)))  p.Pos += 1;
+    name := p.Text[start..<p.Pos];
+    if current(p) == #char "(" {
+        NAMES :: string.["length", "count", "match", "search", "value"];
+        for NAMES  if it == name  return function(p, cast(PathFunction) itIndex);
+    }
+    p.Pos = start;
+    e := makeExpr(p, .Literal);
+    if name == "true" || name == "false" || name == "null"  scalar(p, e);
+    else                                                    pathError(p, "expected a query, a literal or a function");
+    return e;
+}
+
+// A number, true, false or null, with the grammar of JSON.
+scalar :: (p: *PathParser, e: *PathExpr) {
+    end := p.Pos + 1;
+    for end < p.Text.Count {
+        c := p.Text[end];
+        sign := (c == #char "+" || c == #char "-") && (p.Text[end - 1] | 32) == #char "e";
+        if !sign && c != #char "." && !Str.isAlnum(c)  break;
+        end += 1;
+    }
+    parser: Parser;
+    parserInit(*parser, p.Text[p.Pos..<end]);
+    defer parserFree(*parser);
+    ev := parserNext(*parser);
+    if ev.Kind == .Error || parser.Pos != end - p.Pos {
+        pathError(p, "the literal is not correct");
+        return;
+    }
+    if ev.Kind == .Bool {
+        e.Literal = makeValue(ev.Bool);
+    } else if ev.Kind != .Null {
+        e.Literal = .{ Kind = ifx ev.Kind == .Integer then Kind.Integer else Kind.Float, Number = ev.Number };
+        e.Literal.Number.Text = Str.clone(ev.Number.Text, p.Allocator);
+    }
+    p.Pos = end;
+}
+
+function :: (p: *PathParser, which: PathFunction) -> *PathExpr {
+    e := makeExpr(p, .Function);
+    e.Function = which;
+    p.Pos += 1;
+    skipBlank(p);
+    nodes := which == .Count || which == .Value;
+    count := ifx which == .Match || which == .Search then 2 else 1;
+    for i: 0..<count {
+        if i > 0 {
+            skipBlank(p);
+            if !accept(p, ",")  pathError(p, "expected ','");
+            skipBlank(p);
+        }
+        arg := operand(p);
+        if failed(p)  return e;
+        if !nodes                   requireValue(p, arg);
+        else if arg.Kind != .Query  pathError(p, "the argument must be a query");
+        if i == 0  e.Left = arg;
+        else       e.Right = arg;
+    }
+    skipBlank(p);
+    if !accept(p, ")")  pathError(p, "expected ')'");
+    if count == 2 && e.Right.Kind == .Literal && e.Right.Literal.Kind == .String {
+        // A pattern that is not correct matches nothing.
+        e.HasRegex = true;
+        e.Regex, _ = Regex.compile(e.Right.Literal.String, .{ Syntax = .IRegexp }, p.Allocator);
+    }
+    return e;
+}
+
+PathEvaluator :: struct {
+    Root:      *Value;
+    Allocator: Allocator;
+}
+
+evaluateQuery :: (e: *PathEvaluator, q: *PathQuery, at: *Value) -> [] *Value {
+    nodes: [..] *Value;
+    nodes.Allocator = e.Allocator;
+    arrayAdd(*nodes, ifx q.Absolute then e.Root else at);
+    for * segment: q.Segments {
+        found: [..] *Value;
+        found.Allocator = e.Allocator;
+        for node: nodes {
+            if segment.Descendant  descend(e, segment, node, *found);
+            else for * segment.Selectors  select(e, it, node, *found);
+        }
+        arrayFree(*nodes);
+        nodes = found;
+    }
+    return nodes;
+}
+
+descend :: (e: *PathEvaluator, segment: *PathSegment, node: *Value, found: *[..] *Value) {
+    for * segment.Selectors  select(e, it, node, found);
+    if node.Kind == .Array {
+        for * node.Items  descend(e, segment, it, found);
+    } else if node.Kind == .Object {
+        for * node.Members  descend(e, segment, *it.Value, found);
+    }
+}
+
+select :: (e: *PathEvaluator, s: *PathSelector, node: *Value, found: *[..] *Value) {
+    if s.Kind == {
+        case .Name;
+            child := get(node, s.Name);
+            if child != null  arrayAdd(found, child);
+        case .Index;
+            child := at(node, ifx s.Start < 0 && node.Kind == .Array then s.Start + node.Items.Count else s.Start);
+            if child != null  arrayAdd(found, child);
+        case .Wildcard, .Filter;
+            if node.Kind == .Array {
+                for * node.Items    if s.Kind == .Wildcard || condition(e, s.Filter, it)         arrayAdd(found, it);
+            } else if node.Kind == .Object {
+                for * node.Members  if s.Kind == .Wildcard || condition(e, s.Filter, *it.Value)  arrayAdd(found, *it.Value);
+            }
+        case .Slice;
+            if node.Kind != .Array || s.Step == 0  return;
+            n := node.Items.Count;
+            forward := s.Step > 0;
+            // The range of the indices of the slice: [0, n) forward and (-1, n - 1] backward.
+            low: s64 = ifx forward then 0 else -1;
+            high := ifx forward then n else n - 1;
+            start := ifx s.HasStart then clampIndex(s.Start, n, low, high) else ifx forward then low else high;
+            end := ifx s.HasEnd then clampIndex(s.End, n, low, high) else ifx forward then high else low;
+            i := start;
+            for ifx forward then i < end else i > end {
+                arrayAdd(found, *node.Items[i]);
+                i += s.Step;
+            }
+    }
+}
+
+clampIndex :: (index: s64, count: s64, low: s64, high: s64) -> s64 {
+    i := ifx index < 0 then index + count else index;
+    return ifx i < low then low else ifx i > high then high else i;
+}
+
+condition :: (e: *PathEvaluator, x: *PathExpr, at: *Value) -> bool {
+    if x.Kind == {
+        case .Not;    return !condition(e, x.Left, at);
+        case .And;    return condition(e, x.Left, at) && condition(e, x.Right, at);
+        case .Or;     return condition(e, x.Left, at) || condition(e, x.Right, at);
+        case .Query;  return evaluateQuery(e, x.Query, at).Count > 0;
+        case .Function;
+            text, okText := operandValue(e, x.Left, at);
+            if !okText || text.Kind != .String  return false;
+            regex := *x.Regex;
+            made: Regex.Regex;
+            if !x.HasRegex {
+                pattern, okPattern := operandValue(e, x.Right, at);
+                if !okPattern || pattern.Kind != .String  return false;
+                made, _ = Regex.compile(pattern.String, .{ Syntax = .IRegexp }, e.Allocator);
+                regex = *made;
+            }
+            if regex.Code.Count == 0  return false;
+            return ifx x.Function == .Match then Regex.matchesAll(regex, text.String) else Regex.isMatch(regex, text.String);
+        case;
+    }
+    a, okA := operandValue(e, x.Left, at);
+    b, okB := operandValue(e, x.Right, at);
+    if x.Kind == {
+        case .Equal;         return sameValue(*a, okA, *b, okB);
+        case .NotEqual;      return !sameValue(*a, okA, *b, okB);
+        case .Less;          return okA && okB && lessValue(*a, *b);
+        case .Greater;       return okA && okB && lessValue(*b, *a);
+        case .LessEqual;     return sameValue(*a, okA, *b, okB) || (okA && okB && lessValue(*a, *b));
+        case .GreaterEqual;  return sameValue(*a, okA, *b, okB) || (okA && okB && lessValue(*b, *a));
+        case;
+    }
+    return false;
+}
+
+sameValue :: (a: *Value, okA: bool, b: *Value, okB: bool) -> bool {
+    return okA == okB && (!okA || equal(a, b));
+}
+
+lessValue :: (a: *Value, b: *Value) -> bool {
+    if a.Kind == .String && b.Kind == .String  return Str.compare(a.String, b.String) < 0;
+    return isNumber(a) && isNumber(b) && compareNumbers(a, b) < 0;
+}
+
+// The value of an operand. False when there is none.
+operandValue :: (e: *PathEvaluator, x: *PathExpr, at: *Value) -> Value, bool {
+    none: Value;
+    if x.Kind == .Literal  return x.Literal, true;
+    if x.Kind == .Query {
+        v := ifx x.Query.Absolute then e.Root else at;
+        for * x.Query.Segments {
+            s := *it.Selectors[0];
+            if s.Kind == .Name  v = get(v, s.Name);
+            else                v = elementAt(v, s.Start);
+            if v == null  return none, false;
+        }
+        return v.*, true;
+    }
+    if x.Function == .Length {
+        v, ok := operandValue(e, x.Left, at);
+        if !ok  return none, false;
+        if v.Kind == .String  return makeValue(Str.codepointCount(v.String)), true;
+        if v.Kind == .Array   return makeValue(v.Items.Count), true;
+        if v.Kind == .Object  return makeValue(v.Members.Count), true;
+        return none, false;
+    }
+    nodes := evaluateQuery(e, x.Left.Query, at);
+    if x.Function == .Count  return makeValue(nodes.Count), true;
+    if nodes.Count != 1      return none, false;
+    return nodes[0].*, true;
+}
+
+elementAt :: (v: *Value, index: s64) -> *Value {
+    return at(v, ifx index < 0 && v.Kind == .Array then index + v.Items.Count else index);
+}

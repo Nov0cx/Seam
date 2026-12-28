@@ -1,0 +1,1217 @@
+// JSON: schema.sm (zlib license, see LICENSE-ZLIB).
+//
+// JSON Schema: versions 2020-12, 2019-09, draft 7 and draft 6.
+//
+//     schemas := JSON.createSchemas();
+//     defer JSON.freeSchemas(schemas);
+//     JSON.addSchema(schemas, *address.Root, "https://seam.com/address.json");  // for the $ref in other schemas
+//     schema, err := JSON.compileSchema(schemas, *person.Root);
+//
+//     if !JSON.validate(schema, *doc.Root) {
+//         for JSON.validateErrors(schema, *doc.Root, TEMP)  print("%: %\n", it.InstancePath, it.Message);
+//     }
+//
+// The trees of the schemas must stay as long as the set. Schemas are not read from files or from the network:
+// add each one that a $ref names, also the metaschemas. "$schema" selects the version. "format" is only a
+// remark, as the standard says, unless SchemaOptions.AssertFormats is set; "idn-hostname" and the Punycode in
+// "hostname" are not checked. Numbers that fit in no 64-bit integer are compared as f64. A set belongs to one thread, also
+// in validate, because the regular expressions have a cache.
+
+SchemaVersion :: enum u8 {
+    Draft6;
+    Draft7;
+    Draft2019;
+    Draft2020;
+}
+
+SchemaOptions :: struct {
+    Version:       SchemaVersion = .Draft2020;  // of a schema without "$schema"
+    AssertFormats: bool;
+}
+
+ValidationError :: struct {
+    InstancePath: string;  // a JSON Pointer to the value
+    SchemaPath:   string;  // the URI of the keyword
+    Message:      string;
+}
+
+SchemaSet :: struct {
+    Options:   SchemaOptions;
+    Arena:     *Arena;
+    Allocator: Allocator;  // of Arena
+    Backing:   Allocator;
+    Resources: *HashMap.Map(string, *SchemaResource);  // by URI without a fragment
+    Owners:    *HashMap.Map(u64, *SchemaResource);     // by the address of the value of a schema
+    Nodes:     *HashMap.Map(u64, *Schema);             // by the address of the value of a schema
+    Regexes:   *HashMap.Map(string, *Regex.Regex);
+    Pending:   [..] *Schema;  // with references that are not resolved
+    Error:     ParseError;
+}
+
+SchemaResource :: struct {
+    URI:       string;
+    Root:      *Value;
+    Version:   SchemaVersion;
+    Asserts:   bool = true;  // the vocabulary of the metaschema has the validation keywords
+    Formats:   bool;         // "format" is an assertion
+    Compiled:  bool;
+    Anchors:   [..] SchemaAnchor;
+}
+
+SchemaAnchor :: struct {
+    Name:    string;
+    Value:   *Value;
+    Dynamic: bool;     // "$dynamicAnchor", or "$recursiveAnchor" with an empty name
+    Node:    *Schema;  // for a dynamic anchor
+}
+
+SchemaKind :: enum u8 { Object; True; False; }
+
+SchemaTypes :: enum_flags u8 { Null; Bool; Integer; Number; String; Array; Object; }
+
+NamedSchema :: struct {
+    Name:   string;
+    Regex:  *Regex.Regex;  // patternProperties
+    Schema: *Schema;
+}
+
+DependentNames :: struct {
+    Name:     string;
+    Required: [] string;
+}
+
+SchemaFormat :: enum u8 { None; DateTime; Date; Time; Pattern; IPv4; IPv6; URI; Email; Hostname; RegexText; }
+
+Schema :: struct {
+    Kind:        SchemaKind;
+    Resource:    *SchemaResource;
+    Source:      *Value;
+    Path:        string;    // the URI of the schema
+    Types:       SchemaTypes;     // 0: each type
+    Tracks:      bool;      // has "unevaluatedItems" or "unevaluatedProperties"
+    UniqueItems: bool;
+    Format:      SchemaFormat;
+    FormatRegex: *Regex.Regex;
+    FormatName:  string;
+    DynamicName: string;
+    HasDynamic:  bool;      // Dynamic is a reference that the dynamic scope can change
+
+    Enum:             *Value;
+    Const:            *Value;
+    MultipleOf:       *Value;
+    Maximum:          *Value;
+    ExclusiveMaximum: *Value;
+    Minimum:          *Value;
+    ExclusiveMinimum: *Value;
+    MaxLength:        s64 = -1;
+    MinLength:        s64;
+    Pattern:          *Regex.Regex;
+    MaxItems:         s64 = -1;
+    MinItems:         s64;
+    MaxContains:      s64 = -1;
+    MinContains:      s64 = 1;
+    MaxProperties:    s64 = -1;
+    MinProperties:    s64;
+    Required:         [] string;
+    DependentRequired: [] DependentNames;
+
+    PrefixItems:           [] *Schema;
+    Items:                 *Schema;  // for the items after PrefixItems
+    Contains:              *Schema;
+    UnevaluatedItems:      *Schema;
+    Properties:            *HashMap.Map(string, *Schema);
+    PatternProperties:     [] NamedSchema;
+    AdditionalProperties:  *Schema;
+    PropertyNames:         *Schema;
+    DependentSchemas:      [] NamedSchema;
+    UnevaluatedProperties: *Schema;
+    AllOf:                 [] *Schema;
+    AnyOf:                 [] *Schema;
+    OneOf:                 [] *Schema;
+    Not:                   *Schema;
+    If:                    *Schema;
+    Then:                  *Schema;
+    Else:                  *Schema;
+    Ref:                   *Schema;
+    Dynamic:               *Schema;
+}
+
+createSchemas :: (options := SchemaOptions.{}, allocator := context.Allocator) -> *SchemaSet {
+    arena := new(Arena, allocator);
+    arenaInit(arena, 16 * KiB, allocator);
+    a := arenaAllocator(arena);
+    set := new(SchemaSet, a);
+    set.Options = options;
+    set.Arena = arena;
+    set.Allocator = a;
+    set.Backing = allocator;
+    set.Resources = HashMap.create(string, *SchemaResource, 16, a);
+    set.Owners = HashMap.create(u64, *SchemaResource, 64, a);
+    set.Nodes = HashMap.create(u64, *Schema, 64, a);
+    set.Regexes = HashMap.create(string, *Regex.Regex, 16, a);
+    set.Pending.Allocator = a;
+    return set;
+}
+
+freeSchemas :: (set: *SchemaSet) {
+    arena := set.Arena;
+    backing := set.Backing;
+    arenaFree(arena);
+    free(arena, sizeOf(Arena), backing);
+}
+
+// Adds a schema that other schemas refer to. uri is where the schema comes from; it can be empty when the
+// schema has an "$id".
+addSchema :: (set: *SchemaSet, root: *Value, uri := "") -> ParseError {
+    set.Error = .{};
+    addResource(set, root, uri);
+    return set.Error;
+}
+
+// Prepares a schema and all schemas that it refers to. The set owns the result. The offset of an error is the
+// position in the source of the tree that has the error.
+compileSchema :: (set: *SchemaSet, root: *Value, uri := "") -> schema: *Schema, err: ParseError {
+    set.Error = .{};
+    if !HashMap.contains(set.Owners, cast(u64) root)  addResource(set, root, uri);
+    schema := compileNode(set, root);
+    for set.Error.Kind == .None && set.Pending.Count > 0 {
+        node := set.Pending[set.Pending.Count - 1];
+        set.Pending.Count -= 1;
+        resolveReferences(set, node);
+    }
+    if set.Error.Kind != .None  return null, set.Error;
+    return schema, .{};
+}
+
+// True when v is correct for the schema. Stops at the first error.
+validate :: (schema: *Schema, v: *Value) -> bool {
+    arena: Arena;
+    arenaInit(*arena);
+    defer arenaFree(*arena);
+    x := Validator.{ Scratch = arenaAllocator(*arena) };
+    return validateNode(*x, schema, v, null, null, .{});
+}
+
+// All errors of v; empty when v is correct. The slice and its strings are in allocator: use an arena. For
+// "anyOf", "oneOf" and "not" there is one error, without those of the schemas in them.
+validateErrors :: (schema: *Schema, v: *Value, allocator := context.Allocator) -> [] ValidationError {
+    arena: Arena;
+    arenaInit(*arena);
+    defer arenaFree(*arena);
+    errors: [..] ValidationError;
+    errors.Allocator = allocator;
+    x := Validator.{ Scratch = arenaAllocator(*arena), Errors = *errors, Allocator = allocator };
+    validateNode(*x, schema, v, null, null, .{});
+    return errors;
+}
+
+// Resolves the reference ref in a document with the URI base (RFC 3986, 5.2).
+resolveURI :: (base: string, ref: string, allocator := context.Allocator) -> string {
+    b := splitURI(base);
+    r := splitURI(ref);
+    out: StringBuilder;
+    builderInit(*out, 0, allocator);
+    scheme := ifx r.Scheme.Count > 0 then r.Scheme else b.Scheme;
+    if scheme.Count > 0 {
+        builderAppend(*out, scheme);
+        builderAppendByte(*out, #char ":");
+    }
+    own := r.Scheme.Count > 0 || r.HasAuthority;
+    if ifx own then r.HasAuthority else b.HasAuthority {
+        builderAppend(*out, "//");
+        builderAppend(*out, ifx own then r.Authority else b.Authority);
+    }
+    query := r.Query;
+    if own || (r.Path.Count > 0 && r.Path[0] == #char "/") {
+        appendPath(*out, r.Path);
+    } else if r.Path.Count == 0 {
+        builderAppend(*out, b.Path);
+        if query.Count == 0  query = b.Query;
+    } else {
+        slash := Str.lastIndexOf(b.Path, cast(u8) #char "/");
+        folder := ifx slash >= 0 then b.Path[0..<slash + 1] else ifx b.HasAuthority then "/" else "";
+        merged := aprint(TEMP, "%%", folder, r.Path);
+        appendPath(*out, merged);
+    }
+    builderAppend(*out, query);
+    builderAppend(*out, r.Fragment);
+    return builderTakeString(*out);
+}
+
+#scope_file
+
+schemaError :: (set: *SchemaSet, v: *Value, kind: Error, message: string) #cold {
+    if set.Error.Kind != .None  return;
+    set.Error = .{ Kind = kind, Offset = v.Offset, Message = message };
+}
+
+addResource :: (set: *SchemaSet, root: *Value, uri: string) {
+    r := new(SchemaResource, set.Allocator);
+    r.Anchors.Allocator = set.Allocator;
+    r.Root = root;
+    r.URI, _ = cutFragment(Str.clone(uri, set.Allocator));
+    r.Version = set.Options.Version;
+    r.Formats = set.Options.AssertFormats;
+    selectVersion(set, r);
+    HashMap.set(set.Resources, r.URI, r);
+    indexSchema(set, root, r);
+}
+
+// Reads "$schema" of the root of a resource.
+selectVersion :: (set: *SchemaSet, r: *SchemaResource) {
+    schema := get(r.Root, "$schema");
+    if schema == null || schema.Kind != .String  return;
+    URIS :: string.["http://json-schema.org/draft-06/schema", "http://json-schema.org/draft-07/schema",
+                    "https://json-schema.org/draft/2019-09/schema", "https://json-schema.org/draft/2020-12/schema"];
+    uri, _ := cutFragment(schema.String);
+    for URIS {
+        if it == uri {
+            r.Version = cast(SchemaVersion) itIndex;
+            return;
+        }
+    }
+    meta, found := HashMap.get(set.Resources, uri);
+    if !found {
+        schemaError(set, schema, .UnknownReference, "the metaschema in \"$schema\" is not known; add it with addSchema");
+        return;
+    }
+    r.Version = meta.Version;
+    vocabulary := get(meta.Root, "$vocabulary");
+    if vocabulary == null  return;
+    r.Asserts = false;
+    for * vocabulary.Members {
+        if Str.endsWith(it.Key, "/vocab/validation")        r.Asserts = true;
+        if Str.endsWith(it.Key, "/vocab/format-assertion")  r.Formats = true;
+    }
+}
+
+// Finds the identifiers in a schema and in the schemas in it.
+indexSchema :: (set: *SchemaSet, v: *Value, owner: *SchemaResource) {
+    if v.Kind != .Object || HashMap.contains(set.Owners, cast(u64) v)  return;
+    r := owner;
+    old := r.Version <= .Draft7;
+    // In old versions a "$ref" hides all keywords next to it.
+    hidden := old && isString(get(v, "$ref"));
+    id := get(v, "$id");
+    if !hidden && isString(id) {
+        uri, fragment := cutFragment(id.String);
+        if uri.Count > 0 {
+            full, _ := cutFragment(resolveURI(owner.URI, uri, set.Allocator));
+            if v != owner.Root {
+                r = new(SchemaResource, set.Allocator);
+                r.* = .{ Root = v, Version = owner.Version, Asserts = owner.Asserts, Formats = owner.Formats };
+                r.Anchors.Allocator = set.Allocator;
+                r.URI = full;
+                selectVersion(set, r);
+            }
+            r.URI = full;
+            HashMap.set(set.Resources, full, r);
+        }
+        if fragment.Count > 0 && old  arrayAdd(*r.Anchors, SchemaAnchor.{ Name = fragment, Value = v });
+    }
+    HashMap.set(set.Owners, cast(u64) v, r);
+    if r.Version >= .Draft2019 {
+        anchor := get(v, "$anchor");
+        if isString(anchor)  arrayAdd(*r.Anchors, SchemaAnchor.{ Name = anchor.String, Value = v });
+        dynamic := get(v, "$dynamicAnchor");
+        if r.Version == .Draft2020 && isString(dynamic)                       arrayAdd(*r.Anchors, SchemaAnchor.{ Name = dynamic.String, Value = v, Dynamic = true });
+        if r.Version == .Draft2019 && v == r.Root && getBool(v, "$recursiveAnchor")  arrayAdd(*r.Anchors, SchemaAnchor.{ Value = v, Dynamic = true });
+    }
+    if hidden  return;
+
+    ONE  :: string.["additionalProperties", "propertyNames", "contains", "not", "if", "then", "else", "additionalItems", "unevaluatedItems",
+                    "unevaluatedProperties", "contentSchema", "items"];
+    LIST :: string.["allOf", "anyOf", "oneOf", "prefixItems", "items"];
+    MAP  :: string.["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"];
+    for ONE {
+        child := get(v, it);
+        if child != null  indexSchema(set, child, r);
+    }
+    for key: LIST  for * elements(get(v, key))  indexSchema(set, it, r);
+    for key: MAP   for * members(get(v, key))   indexSchema(set, *it.Value, r);
+}
+
+isString :: (v: *Value) -> bool { return v != null && v.Kind == .String; }
+
+keywordPath :: (set: *SchemaSet, node: *Schema, keyword: string, child := "", index: s64 = -1) -> string {
+    b: StringBuilder;
+    builderInit(*b, 0, set.Allocator);
+    builderAppend(*b, node.Path);
+    pointerAppend(*b, keyword);
+    if index >= 0            print(*b, "/%", index);
+    else if child.Data != null  pointerAppend(*b, child);
+    return builderTakeString(*b);
+}
+
+compileNode :: (set: *SchemaSet, v: *Value, path := "") -> *Schema {
+    known, found := HashMap.get(set.Nodes, cast(u64) v);
+    if found  return known;
+    node := new(Schema, set.Allocator);
+    node.Source = v;
+    node.Path = path;
+    HashMap.set(set.Nodes, cast(u64) v, node);
+    if v.Kind == .Bool {
+        node.Kind = ifx v.Bool then SchemaKind.True else SchemaKind.False;
+        return node;
+    }
+    if v.Kind != .Object {
+        schemaError(set, v, .InvalidSchema, "a schema must be an object, true or false");
+        return node;
+    }
+    r, _ := HashMap.get(set.Owners, cast(u64) v);
+    node.Resource = r;
+    if v == r.Root  node.Path = aprint(set.Allocator, "%#", r.URI);
+    if !r.Compiled {
+        r.Compiled = true;
+        for * r.Anchors  if it.Dynamic  it.Node = compileNode(set, it.Value, aprint(set.Allocator, "%#%", r.URI, it.Name));
+    }
+    ref := get(v, "$ref");
+    if isString(ref) || (r.Version >= .Draft2019 && (get(v, "$dynamicRef") != null || get(v, "$recursiveRef") != null)) {
+        arrayAdd(*set.Pending, node);
+        if r.Version <= .Draft7  return node;
+    }
+
+    node.AllOf = schemaList(set, node, "allOf");
+    node.AnyOf = schemaList(set, node, "anyOf");
+    node.OneOf = schemaList(set, node, "oneOf");
+    node.Not = child(set, node, "not");
+    if r.Version >= .Draft7 {
+        node.If = child(set, node, "if");
+        if node.If != null {
+            node.Then = child(set, node, "then");
+            node.Else = child(set, node, "else");
+        }
+    }
+
+    items := get(v, "items");
+    if r.Version == .Draft2020 {
+        node.PrefixItems = schemaList(set, node, "prefixItems");
+        node.Items = child(set, node, "items");
+    } else if items != null && items.Kind == .Array {
+        node.PrefixItems = schemaList(set, node, "items");
+        node.Items = child(set, node, "additionalItems");
+    } else {
+        node.Items = child(set, node, "items");
+    }
+    node.Contains = child(set, node, "contains");
+    node.PropertyNames = child(set, node, "propertyNames");
+    node.AdditionalProperties = child(set, node, "additionalProperties");
+    properties := schemaMap(set, node, "properties");
+    if properties.Count > 0 {
+        node.Properties = HashMap.create(string, *Schema, properties.Count, set.Allocator);
+        for properties  HashMap.set(node.Properties, it.Name, it.Schema);
+    }
+    node.PatternProperties = schemaMap(set, node, "patternProperties");
+    for * node.PatternProperties  it.Regex = regexOf(set, get(v, "patternProperties"), it.Name);
+
+    dependencies: [..] NamedSchema;
+    dependencies.Allocator = set.Allocator;
+    names: [..] DependentNames;
+    names.Allocator = set.Allocator;
+    for * m: members(get(v, "dependencies")) {
+        if m.Value.Kind == .Array  arrayAdd(*names, DependentNames.{ m.Key, nameList(set, *m.Value) });
+        else                       arrayAdd(*dependencies, NamedSchema.{ Name = m.Key, Schema = compileNode(set, *m.Value, keywordPath(set, node, "dependencies", m.Key)) });
+    }
+    if r.Version >= .Draft2019 {
+        for schemaMap(set, node, "dependentSchemas")  arrayAdd(*dependencies, it);
+        for * m: members(get(v, "dependentRequired"))  arrayAdd(*names, DependentNames.{ m.Key, nameList(set, *m.Value) });
+        node.UnevaluatedItems = child(set, node, "unevaluatedItems");
+        node.UnevaluatedProperties = child(set, node, "unevaluatedProperties");
+        node.Tracks = node.UnevaluatedItems != null || node.UnevaluatedProperties != null;
+        if node.Contains != null {
+            node.MinContains = count(set, v, "minContains", 1);
+            node.MaxContains = count(set, v, "maxContains", -1);
+        }
+    }
+    node.DependentSchemas = dependencies;
+
+    if r.Formats  selectFormat(set, node);
+    if !r.Asserts  return node;
+    node.DependentRequired = names;
+    type := get(v, "type");
+    if type != null {
+        if type.Kind == .String {
+            node.Types = typeFlag(set, type);
+        } else {
+            if type.Kind != .Array || type.Items.Count == 0  schemaError(set, type, .InvalidSchema, "\"type\" must be a name or an array of names");
+            for * elements(type)  node.Types |= typeFlag(set, it);
+        }
+    }
+    node.Enum = get(v, "enum");
+    if node.Enum != null && node.Enum.Kind != .Array  schemaError(set, node.Enum, .InvalidSchema, "\"enum\" must be an array");
+    node.Const = get(v, "const");
+    node.MultipleOf = numberOf(set, v, "multipleOf");
+    node.Maximum = numberOf(set, v, "maximum");
+    node.ExclusiveMaximum = numberOf(set, v, "exclusiveMaximum");
+    node.Minimum = numberOf(set, v, "minimum");
+    node.ExclusiveMinimum = numberOf(set, v, "exclusiveMinimum");
+    node.MaxLength = count(set, v, "maxLength", -1);
+    node.MinLength = count(set, v, "minLength", 0);
+    node.MaxItems = count(set, v, "maxItems", -1);
+    node.MinItems = count(set, v, "minItems", 0);
+    node.MaxProperties = count(set, v, "maxProperties", -1);
+    node.MinProperties = count(set, v, "minProperties", 0);
+    node.UniqueItems = getBool(v, "uniqueItems");
+    pattern := get(v, "pattern");
+    if pattern != null {
+        if pattern.Kind == .String  node.Pattern = regexOf(set, pattern, pattern.String);
+        else                        schemaError(set, pattern, .InvalidSchema, "\"pattern\" must be a string");
+    }
+    required := get(v, "required");
+    if required != null  node.Required = nameList(set, required);
+    return node;
+}
+
+child :: (set: *SchemaSet, node: *Schema, keyword: string) -> *Schema {
+    v := get(node.Source, keyword);
+    if v == null  return null;
+    return compileNode(set, v, keywordPath(set, node, keyword));
+}
+
+schemaList :: (set: *SchemaSet, node: *Schema, keyword: string) -> [] *Schema {
+    v := get(node.Source, keyword);
+    if v == null  return .{};
+    if v.Kind != .Array {
+        schemaError(set, v, .InvalidSchema, "the keyword needs an array of schemas");
+        return .{};
+    }
+    list := newArray(v.Items.Count, *Schema, set.Allocator);
+    for * v.Items  list[itIndex] = compileNode(set, it, keywordPath(set, node, keyword, index = itIndex));
+    return list;
+}
+
+schemaMap :: (set: *SchemaSet, node: *Schema, keyword: string) -> [] NamedSchema {
+    v := get(node.Source, keyword);
+    if v == null  return .{};
+    if v.Kind != .Object {
+        schemaError(set, v, .InvalidSchema, "the keyword needs an object with schemas");
+        return .{};
+    }
+    list := newArray(v.Members.Count, NamedSchema, set.Allocator);
+    for * v.Members  list[itIndex] = .{ Name = it.Key, Schema = compileNode(set, *it.Value, keywordPath(set, node, keyword, it.Key)) };
+    return list;
+}
+
+nameList :: (set: *SchemaSet, v: *Value) -> [] string {
+    if v.Kind != .Array  schemaError(set, v, .InvalidSchema, "the keyword needs an array of names");
+    list := newArray(elements(v).Count, string, set.Allocator);
+    for * elements(v) {
+        if it.Kind != .String  schemaError(set, it, .InvalidSchema, "a name must be a string");
+        else                   list[itIndex] = it.String;
+    }
+    return list;
+}
+
+count :: (set: *SchemaSet, v: *Value, keyword: string, fallback: s64) -> s64 {
+    number := get(v, keyword);
+    if number == null  return fallback;
+    n, ok := asS64(number);
+    if !ok || n < 0 {
+        schemaError(set, number, .InvalidSchema, "the keyword needs an integer that is not negative");
+        return fallback;
+    }
+    return n;
+}
+
+numberOf :: (set: *SchemaSet, v: *Value, keyword: string) -> *Value {
+    number := get(v, keyword);
+    if number != null && !isNumber(number)  schemaError(set, number, .InvalidSchema, "the keyword needs a number");
+    return number;
+}
+
+typeFlag :: (set: *SchemaSet, v: *Value) -> SchemaTypes {
+    NAMES :: string.["null", "boolean", "integer", "number", "string", "array", "object"];
+    if v.Kind == .String  for NAMES  if it == v.String  return cast(SchemaTypes) (cast(u8) 1 << cast(u8) itIndex);
+    schemaError(set, v, .InvalidSchema, "the name of the type is not known");
+    return cast(SchemaTypes) 0;
+}
+
+regexOf :: (set: *SchemaSet, at: *Value, pattern: string) -> *Regex.Regex {
+    known, found := HashMap.get(set.Regexes, pattern);
+    if found  return known;
+    r := new(Regex.Regex, set.Allocator);
+    err: Regex.Error;
+    r.*, err = Regex.compile(pattern, .{}, set.Allocator);
+    if err.Message.Count > 0  schemaError(set, at, .InvalidRegex, err.Message);
+    HashMap.set(set.Regexes, pattern, r);
+    return r;
+}
+
+// Finds the schema of a URI reference in node. anchor is the anchor that the fragment names.
+findReference :: (set: *SchemaSet, node: *Schema, at: *Value) -> found: *Schema, anchor: *SchemaAnchor {
+    if at.Kind != .String {
+        schemaError(set, at, .InvalidSchema, "a reference must be a string");
+        return null, null;
+    }
+    full := resolveURI(node.Resource.URI, at.String, set.Allocator);
+    uri, fragment := cutFragment(full);
+    r, known := HashMap.get(set.Resources, uri);
+    if !known {
+        schemaError(set, at, .UnknownReference, "no schema has the URI of the reference; add it with addSchema");
+        return null, null;
+    }
+    path := aprint(set.Allocator, "%#%", uri, fragment);
+    name := percentDecode(fragment, set.Allocator);
+    if name.Count == 0  return compileNode(set, r.Root, path), null;
+    if name[0] != #char "/" {
+        for * r.Anchors  if it.Name == name  return compileNode(set, it.Value, path), it;
+        schemaError(set, at, .UnknownReference, "the schema has no anchor with this name");
+        return null, null;
+    }
+    // The nearest schema around the target gives the base URI of a schema that indexSchema did not see.
+    owner := r;
+    v := r.Root;
+    rest := name;
+    for v != null && rest.Count > 0 {
+        end := Str.indexOf(rest[1..<rest.Count], cast(u8) #char "/");
+        next := ifx end < 0 then rest.Count else end + 1;
+        v = pointer(v, rest[0..<next]);
+        rest = rest[next..<rest.Count];
+        if v == null  break;
+        around, has := HashMap.get(set.Owners, cast(u64) v);
+        if has  owner = around;
+    }
+    if v == null {
+        schemaError(set, at, .UnknownReference, "the reference points to nothing");
+        return null, null;
+    }
+    indexSchema(set, v, owner);
+    return compileNode(set, v, path), null;
+}
+
+resolveReferences :: (set: *SchemaSet, node: *Schema) {
+    v := node.Source;
+    ref := get(v, "$ref");
+    if ref != null  node.Ref, _ = findReference(set, node, ref);
+    if node.Resource.Version == .Draft2020 {
+        dynamic := get(v, "$dynamicRef");
+        if dynamic == null  return;
+        anchor: *SchemaAnchor;
+        node.Dynamic, anchor = findReference(set, node, dynamic);
+        if anchor == null || node.Dynamic == null  return;
+        // Two anchors can have the name. A dynamic one makes the reference dynamic.
+        for * node.Dynamic.Resource.Anchors {
+            if it.Dynamic && it.Name == anchor.Name && it.Value == anchor.Value {
+                node.HasDynamic = true;
+                node.DynamicName = anchor.Name;
+            }
+        }
+    } else if node.Resource.Version == .Draft2019 {
+        recursive := get(v, "$recursiveRef");
+        if recursive == null  return;
+        node.Dynamic, _ = findReference(set, node, recursive);
+        if node.Dynamic != null && node.Dynamic.Resource != null  node.HasDynamic = getBool(node.Dynamic.Resource.Root, "$recursiveAnchor");
+    }
+}
+
+// Validation.
+
+Validator :: struct {
+    Scratch:   Allocator;
+    Errors:    *[..] ValidationError;  // null: only the result is necessary
+    Allocator: Allocator;
+    Depth:     s64;
+}
+
+DEPTH_MAX :: 2000;
+
+// The resources that the validation went through, the last one first.
+Scope :: struct {
+    Resource: *SchemaResource;
+    Parent:   *Scope;
+}
+
+// The way from the root of the instance to a value, the last step first.
+Step :: struct {
+    Parent: *Step;
+    Key:    string;
+    Index:  s64 = -1;
+}
+
+report :: (x: *Validator, node: *Schema, keyword: string, at: *Step, message: string) -> bool #cold {
+    if x.Errors == null  return false;
+    b: StringBuilder;
+    builderInit(*b, 0, x.Allocator);
+    appendSteps(*b, at);
+    path: StringBuilder;
+    builderInit(*path, 0, x.Allocator);
+    builderAppend(*path, node.Path);
+    if keyword.Count > 0  pointerAppend(*path, keyword);
+    arrayAdd(x.Errors, ValidationError.{ builderTakeString(*b), builderTakeString(*path), message });
+    return false;
+}
+
+appendSteps :: (b: *StringBuilder, at: *Step) {
+    if at == null  return;
+    appendSteps(b, at.Parent);
+    if at.Index >= 0  print(b, "/%", at.Index);
+    else              pointerAppend(b, at.Key);
+}
+
+typesOf :: (v: *Value) -> SchemaTypes {
+    if v.Kind == {
+        case .Null;     return .Null;
+        case .Bool;     return .Bool;
+        case .Integer;  return .Integer | .Number;
+        case .Float;
+            // From 2^53 each f64 is an integer.
+            f := v.Number.Float;
+            whole := f >= 9007199254740992.0 || f <= -9007199254740992.0;
+            if !whole  whole = cast(f64) cast(s64) f == f;
+            return ifx whole then SchemaTypes.Integer | SchemaTypes.Number else SchemaTypes.Number;
+        case .String;   return .String;
+        case .Array;    return .Array;
+        case .Object;   return .Object;
+    }
+    return .Null;
+}
+
+// Validates v at the same place as the schema around node. seen gets the items or members that node evaluates.
+apply :: (x: *Validator, node: *Schema, v: *Value, scope: *Scope, at: *Step, seen: [] bool, quiet := false) -> bool {
+    errors := x.Errors;
+    if quiet  x.Errors = null;
+    own: [] bool;
+    if seen.Count > 0  own = newArray(seen.Count, bool, x.Scratch);
+    ok := validateNode(x, node, v, scope, at, own);
+    if ok  for own  if it  seen[itIndex] = true;
+    x.Errors = errors;
+    return ok;
+}
+
+validateNode :: (x: *Validator, node: *Schema, v: *Value, outer: *Scope, at: *Step, seenAround: [] bool) -> bool {
+    if node.Kind == .True   return true;
+    if node.Kind == .False  return report(x, node, "", at, "no value is allowed here");
+    if x.Depth >= DEPTH_MAX  return report(x, node, "", at, "the validation has too many levels");
+    x.Depth += 1;
+    defer x.Depth -= 1;
+
+    inner := Scope.{ node.Resource, outer };
+    scope := ifx outer != null && outer.Resource == node.Resource then outer else *inner;
+    seen := seenAround;
+    size := ifx v.Kind == .Array then v.Items.Count else ifx v.Kind == .Object then v.Members.Count else 0;
+    if node.Tracks && seen.Count == 0 && size > 0  seen = newArray(size, bool, x.Scratch);
+    // Without a list of errors, the first error ends the validation.
+    all := x.Errors != null;
+    ok := true;
+
+    types := typesOf(v);
+    if node.Types != 0 && (node.Types & types) == 0 {
+        ok = report(x, node, "type", at, "the value has the wrong type");
+        if !all  return false;
+    }
+    if node.Const != null && !equal(node.Const, v) {
+        ok = report(x, node, "const", at, "the value is not the constant");
+        if !all  return false;
+    }
+    if node.Enum != null {
+        found := false;
+        for * node.Enum.Items  if equal(it, v) { found = true; break; }
+        if !found  ok = report(x, node, "enum", at, "the value is not one of the allowed values");
+        if !ok && !all  return false;
+    }
+    if isNumber(v)               ok = validateNumber(x, node, v, at) && ok;
+    else if v.Kind == .String    ok = validateString(x, node, v.String, at) && ok;
+    if !ok && !all  return false;
+
+    if node.Ref != null && !apply(x, node.Ref, v, scope, at, seen)  ok = false;
+    if node.Dynamic != null {
+        target := node.Dynamic;
+        if node.HasDynamic {
+            // The first resource of the scope that has the anchor.
+            s := scope;
+            for s != null {
+                if s.Resource != null {
+                    for * s.Resource.Anchors  if it.Dynamic && it.Name == node.DynamicName  target = it.Node;
+                }
+                s = s.Parent;
+            }
+        }
+        if !apply(x, target, v, scope, at, seen)  ok = false;
+    }
+    if !ok && !all  return false;
+    for node.AllOf {
+        if apply(x, it, v, scope, at, seen)  continue;
+        ok = false;
+        if !all  return false;
+    }
+    if node.AnyOf.Count > 0 {
+        found := false;
+        for node.AnyOf {
+            if apply(x, it, v, scope, at, seen, quiet = true)  found = true;
+            if found && seen.Count == 0  break;
+        }
+        if !found  ok = report(x, node, "anyOf", at, "the value fits none of the schemas of \"anyOf\"");
+    }
+    if node.OneOf.Count > 0 {
+        found := 0;
+        for node.OneOf  if apply(x, it, v, scope, at, seen, quiet = true)  found += 1;
+        if found != 1  ok = report(x, node, "oneOf", at, ifx found == 0 then "the value fits none of the schemas of \"oneOf\"" else "the value fits more than one schema of \"oneOf\"");
+    }
+    if node.Not != null && apply(x, node.Not, v, scope, at, .{}, quiet = true)  ok = report(x, node, "not", at, "the value fits the schema of \"not\"");
+    if node.If != null {
+        branch := ifx apply(x, node.If, v, scope, at, seen, quiet = true) then node.Then else node.Else;
+        if branch != null && !apply(x, branch, v, scope, at, seen)  ok = false;
+    }
+    if !ok && !all  return false;
+
+    if v.Kind == .Array        ok = validateArray(x, node, v, scope, at, seen) && ok;
+    else if v.Kind == .Object  ok = validateObject(x, node, v, scope, at, seen) && ok;
+    return ok;
+}
+
+validateNumber :: (x: *Validator, node: *Schema, v: *Value, at: *Step) -> bool {
+    ok := true;
+    if node.Maximum != null && compareNumbers(v, node.Maximum) > 0                     ok = report(x, node, "maximum", at, "the number is too large");
+    if node.ExclusiveMaximum != null && compareNumbers(v, node.ExclusiveMaximum) >= 0  ok = report(x, node, "exclusiveMaximum", at, "the number is too large");
+    if node.Minimum != null && compareNumbers(v, node.Minimum) < 0                     ok = report(x, node, "minimum", at, "the number is too small");
+    if node.ExclusiveMinimum != null && compareNumbers(v, node.ExclusiveMinimum) <= 0  ok = report(x, node, "exclusiveMinimum", at, "the number is too small");
+    if node.MultipleOf != null && !isMultiple(v, node.MultipleOf)                      ok = report(x, node, "multipleOf", at, "the number is not a multiple of \"multipleOf\"");
+    return ok;
+}
+
+// The number as digits * 10^exponent. False when it has more digits than fit in u64.
+decimal :: (v: *Value) -> digits: u64, exponent: s64, ok: bool {
+    buffer: [Str.FLOAT_TEXT_MAX] u8;
+    text := v.Number.Text;
+    if v.Kind == .Integer {
+        i := v.Number.Integer;
+        return ifx i < 0 then cast(u64) 0 - cast(u64) i else cast(u64) i, 0, true;
+    }
+    if text.Count == 0  text = Str.formatF64(v.Number.Float, buffer);
+    digits: u64 = 0;
+    exponent: s64 = 0;  // of the last digit in digits
+    zeros: s64 = 0;     // after the last digit in digits
+    fraction := false;
+    for i: 0..<text.Count {
+        c := text[i];
+        if Str.isDigit(c) {
+            if fraction  exponent -= 1;
+            zeros += 1;
+            if c == 48  continue;
+            for 0..<zeros {
+                if digits > 1_000_000_000_000_000_000  return 0, 0, false;
+                digits *= 10;
+            }
+            digits += cast(u64) (c - 48);
+            zeros = 0;
+        } else if c == #char "." {
+            fraction = true;
+        } else if (c | 32) == #char "e" {
+            e, ok := Str.parseS64(Str.trimPrefix(text[i + 1..<text.Count], "+"));
+            return digits, exponent + zeros + e, ok;
+        } else if c != #char "-" {
+            return 0, 0, false;
+        }
+    }
+    return digits, exponent + zeros, true;
+}
+
+isMultiple :: (v: *Value, of: *Value) -> bool {
+    a, exponentA, okA := decimal(v);
+    b, exponentB, okB := decimal(of);
+    if !okA || !okB {
+        q := v.Number.Float / of.Number.Float;
+        return (q >= 9007199254740992.0 || q <= -9007199254740992.0) || cast(f64) cast(s64) q == q;
+    }
+    if a == 0  return true;
+    if b == 0  return false;
+    shift := exponentA - exponentB;
+    for shift < 0 && a % 10 == 0 {
+        a /= 10;
+        shift += 1;
+    }
+    if shift < 0  return false;
+    rest := a % b;
+    for 0..<shift {
+        if rest == 0  break;
+        two := addModulo(rest, rest, b);
+        five := addModulo(addModulo(two, two, b), rest, b);
+        rest = addModulo(five, five, b);
+    }
+    return rest == 0;
+}
+
+addModulo :: (a: u64, b: u64, m: u64) -> u64 { return ifx a >= m - b then a - (m - b) else a + b; }
+
+validateString :: (x: *Validator, node: *Schema, s: string, at: *Step) -> bool {
+    ok := true;
+    if node.MaxLength >= 0 || node.MinLength > 0 {
+        n := Str.codepointCount(s);
+        if node.MaxLength >= 0 && n > node.MaxLength  ok = report(x, node, "maxLength", at, "the string is too long");
+        if n < node.MinLength                         ok = report(x, node, "minLength", at, "the string is too short");
+    }
+    if node.Pattern != null && !Regex.isMatch(node.Pattern, s)  ok = report(x, node, "pattern", at, "the string does not match \"pattern\"");
+    if node.Format != .None && !checkFormat(node, s)            ok = report(x, node, "format", at, "the string does not have the format of \"format\"");
+    return ok;
+}
+
+validateArray :: (x: *Validator, node: *Schema, v: *Value, scope: *Scope, at: *Step, seen: [] bool) -> bool {
+    ok := true;
+    n := v.Items.Count;
+    if node.MaxItems >= 0 && n > node.MaxItems          ok = report(x, node, "maxItems", at, "the array has too many items");
+    if n < node.MinItems                                ok = report(x, node, "minItems", at, "the array has too few items");
+    if node.UniqueItems && !isUnique(v.Items, x.Scratch)  ok = report(x, node, "uniqueItems", at, "the array has two equal items");
+    for * v.Items {
+        schema := ifx itIndex < node.PrefixItems.Count then node.PrefixItems[itIndex] else node.Items;
+        if schema == null  break;
+        step := Step.{ Parent = at, Index = itIndex };
+        if !validateNode(x, schema, it, scope, *step, .{})  ok = false;
+        if seen.Count > 0       seen[itIndex] = true;
+        if !ok && x.Errors == null  return false;
+    }
+    if node.Contains != null {
+        found: s64 = 0;
+        for * v.Items {
+            step := Step.{ Parent = at, Index = itIndex };
+            if !apply(x, node.Contains, it, scope, *step, .{}, quiet = true)  continue;
+            found += 1;
+            if seen.Count > 0 && node.Resource.Version == .Draft2020  seen[itIndex] = true;
+        }
+        if found < node.MinContains                             ok = report(x, node, "contains", at, "the array has too few items that fit \"contains\"");
+        if node.MaxContains >= 0 && found > node.MaxContains    ok = report(x, node, "maxContains", at, "the array has too many items that fit \"contains\"");
+    }
+    if node.UnevaluatedItems != null {
+        for * v.Items {
+            if seen[itIndex]  continue;
+            step := Step.{ Parent = at, Index = itIndex };
+            if !validateNode(x, node.UnevaluatedItems, it, scope, *step, .{})  ok = false;
+            seen[itIndex] = true;
+        }
+    }
+    return ok;
+}
+
+isUnique :: (items: [] Value, scratch: Allocator) -> bool {
+    if items.Count <= 8 {
+        for i: 1..<items.Count  for k: 0..<i  if equal(*items[i], *items[k])  return false;
+        return true;
+    }
+    first := HashMap.create(u64, s64, items.Count, scratch);  // by hash: 1 + the index of the last item
+    before := newArray(items.Count, s64, scratch);
+    for * item, i: items {
+        last, _ := HashMap.getOrPut(first, hashValue(item));
+        k := last.*;
+        for k > 0 {
+            if equal(item, *items[k - 1])  return false;
+            k = before[k - 1];
+        }
+        before[i] = last.*;
+        last.* = i + 1;
+    }
+    return true;
+}
+
+validateObject :: (x: *Validator, node: *Schema, v: *Value, scope: *Scope, at: *Step, seen: [] bool) -> bool {
+    ok := true;
+    n := v.Members.Count;
+    if node.MaxProperties >= 0 && n > node.MaxProperties  ok = report(x, node, "maxProperties", at, "the object has too many members");
+    if n < node.MinProperties                             ok = report(x, node, "minProperties", at, "the object has too few members");
+    for node.Required {
+        if get(v, it) != null  continue;
+        step := Step.{ Parent = at, Key = it };
+        ok = report(x, node, "required", *step, "the object does not have the member");
+    }
+    for * node.DependentRequired {
+        if get(v, it.Name) == null  continue;
+        for name: it.Required {
+            if get(v, name) != null  continue;
+            step := Step.{ Parent = at, Key = name };
+            ok = report(x, node, "dependentRequired", *step, "the object does not have the member that another member needs");
+        }
+    }
+    if !ok && x.Errors == null  return false;
+    for * node.DependentSchemas  if get(v, it.Name) != null && !apply(x, it.Schema, v, scope, at, seen)  ok = false;
+
+    if node.Properties != null || node.PatternProperties.Count > 0 || node.AdditionalProperties != null || node.PropertyNames != null {
+        for * m, i: v.Members {
+            step := Step.{ Parent = at, Key = m.Key };
+            known := false;
+            if node.Properties != null {
+                schema, found := HashMap.get(node.Properties, m.Key);
+                known = found;
+                if found && !validateNode(x, schema, *m.Value, scope, *step, .{})  ok = false;
+            }
+            for * node.PatternProperties {
+                if !Regex.isMatch(it.Regex, m.Key)  continue;
+                known = true;
+                if !validateNode(x, it.Schema, *m.Value, scope, *step, .{})  ok = false;
+            }
+            if !known && node.AdditionalProperties != null {
+                known = true;
+                if !validateNode(x, node.AdditionalProperties, *m.Value, scope, *step, .{})  ok = false;
+            }
+            if node.PropertyNames != null {
+                name := makeValue(m.Key);
+                if !validateNode(x, node.PropertyNames, *name, scope, *step, .{})  ok = false;
+            }
+            if known && seen.Count > 0  seen[i] = true;
+            if !ok && x.Errors == null  return false;
+        }
+    }
+    if node.UnevaluatedProperties != null {
+        for * m, i: v.Members {
+            if seen[i]  continue;
+            step := Step.{ Parent = at, Key = m.Key };
+            if !validateNode(x, node.UnevaluatedProperties, *m.Value, scope, *step, .{})  ok = false;
+            seen[i] = true;
+        }
+    }
+    return ok;
+}
+
+// Formats.
+
+selectFormat :: (set: *SchemaSet, node: *Schema) {
+    format := get(node.Source, "format");
+    if !isString(format)  return;
+    name := format.String;
+    PCT    :: "%[0-9A-Fa-f]{2}";
+    LABEL  :: "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
+    ATOM   :: "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+";
+    if name == {
+        case "date-time";  node.Format = .DateTime;
+        case "date";       node.Format = .Date;
+        case "time";       node.Format = .Time;
+        case "ipv4";       node.Format = .IPv4;
+        case "ipv6";       node.Format = .IPv6;
+        case "regex";      node.Format = .RegexText;
+        case "hostname";
+            node.Format = .Hostname;
+            node.FormatRegex = regexOf(set, format, aprint(set.Allocator, "^%(?:\\.%)*$", LABEL, LABEL));
+        case "email", "idn-email";
+            node.Format = .Email;
+            // "idn-email" allows each character that is not ASCII.
+            atom := ATOM;
+            label := LABEL;
+            if name[0] == #char "i" {
+                atom = "(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]|[^\\x00-\\x9F])+";
+                label = "(?:[A-Za-z0-9]|[^\\x00-\\x9F\\p{M}])(?:(?:[A-Za-z0-9-]|[^\\x00-\\x9F])*(?:[A-Za-z0-9]|[^\\x00-\\x9F]))?";
+            }
+            node.FormatRegex = regexOf(set, format, aprint(set.Allocator, "^(?:%(?:\\.%)*|\"(?:[^\"\\\\\\x00-\\x1F]|\\\\[ -~])*\")@(?:%(?:\\.%)*|\\[(\\d[\\d.]*)\\]|\\[[Ii][Pp][Vv]6:([0-9A-Fa-f:.]+)\\])$", atom, atom, label, label));
+        case "uuid";
+            node.FormatRegex = regexOf(set, format, "^[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$");
+        case "duration";
+            node.FormatRegex = regexOf(set, format, "^P(?:\\d+W|(?:\\d+D|\\d+M(?:\\d+D)?|\\d+Y(?:\\d+M(?:\\d+D)?)?)(?:T(?:\\d+S|\\d+M(?:\\d+S)?|\\d+H(?:\\d+M(?:\\d+S)?)?))?|T(?:\\d+S|\\d+M(?:\\d+S)?|\\d+H(?:\\d+M(?:\\d+S)?)?))$");
+        case "json-pointer";
+            node.FormatRegex = regexOf(set, format, "^(?:/(?:[^~/]|~[01])*)*$");
+        case "relative-json-pointer";
+            node.FormatRegex = regexOf(set, format, "^(?:0|[1-9][0-9]*)(?:#|(?:/(?:[^~/]|~[01])*)*)$");
+        case "uri-template";
+            node.FormatRegex = regexOf(set, format, "^(?:[^\\x00-\\x20\"<>\\\\^`{|}%\\x7F]|%[0-9A-Fa-f]{2}|\\{[+#./;?&=,!@|]?(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2})(?:\\.?(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2}))*(?::[1-9][0-9]{0,3}|\\*)?(?:,(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2})(?:\\.?(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2}))*(?::[1-9][0-9]{0,3}|\\*)?)*\\})*$");
+        case "uri", "uri-reference", "iri", "iri-reference";
+            node.Format = .URI;
+            more := ifx name[0] == #char "i" then "[^\\x00-\\x9F\\p{Co}]|" else "";
+            c := aprint(set.Allocator, "(?:%[A-Za-z0-9._~!$&'()*+,;=:@-]|%)", more, PCT);
+            host := aprint(set.Allocator, "(?:%[A-Za-z0-9._~!$&'()*+,;=-]|%)", more, PCT);
+            user := aprint(set.Allocator, "(?:%[A-Za-z0-9._~!$&'()*+,;=:-]|%)", more, PCT);
+            authority := aprint(set.Allocator, "//(?:%*@)?(?:\\[(?:([0-9A-Fa-f:.]+)|[vV][0-9A-Fa-f]+\\.[A-Za-z0-9._~!$&'()*+,;=:-]+)\\]|%*)(?::\\d*)?(?:/%*)*", user, host, c);
+            tail := aprint(set.Allocator, "(?:\\?(?:%|[/?%])*)?(?:#(?:%|[/?])*)?$", c, ifx more.Count > 0 then "\\p{Co}" else "", c);
+            full := aprint(set.Allocator, "[A-Za-z][A-Za-z0-9+.-]*:(?:%|/?(?:%+(?:/%*)*)?)", authority, c, c);
+            // The first part of a relative path has no ':'.
+            relative := aprint(set.Allocator, "%|/(?:%+(?:/%*)*)?|(?:%|@)+(?:/%*)*|", authority, c, c, host, c);
+            if Str.endsWith(name, "reference")  node.FormatRegex = regexOf(set, format, aprint(set.Allocator, "^(?:%|%)%", full, relative, tail));
+            else                                node.FormatRegex = regexOf(set, format, aprint(set.Allocator, "^%%", full, tail));
+        case;  return;
+    }
+    if node.Format == .None  node.Format = .Pattern;
+}
+
+checkFormat :: (node: *Schema, s: string) -> bool {
+    if node.Format == {
+        case .Pattern;    return Regex.isMatch(node.FormatRegex, s);
+        case .Hostname;   return s.Count <= 253 && Regex.isMatch(node.FormatRegex, s);
+        case .Date;       return isDate(s);
+        case .Time;       return isTime(s);
+        case .DateTime;   return s.Count > 11 && (s[10] | 32) == #char "t" && isDate(s[0..<10]) && isTime(s[11..<s.Count]);
+        case .IPv4;       return isIPv4(s);
+        case .IPv6;       return isIPv6(s);
+        case .RegexText;
+            r, err := Regex.compile(s);
+            if err.Message.Count > 0  return false;
+            Regex.freeRegex(*r);
+            return true;
+        case .URI, .Email;
+            groups: [5] Regex.Match;
+            if !Regex.captures(node.FormatRegex, s, groups)  return false;
+            if node.Format == .Email {
+                if groups[1].Start >= 0  return isIPv4(Regex.slice(s, groups[1]));
+                return groups[2].Start < 0 || isIPv6(Regex.slice(s, groups[2]));
+            }
+            for i: 1..<5  if groups[i].Start >= 0 && !isIPv6(Regex.slice(s, groups[i]))  return false;
+        case;
+    }
+    return true;
+}
+
+twoDigits :: (s: string, at: s64) -> s64 {
+    if at + 2 > s.Count || !Str.isDigit(s[at]) || !Str.isDigit(s[at + 1])  return -1;
+    return cast(s64) (s[at] - 48) * 10 + cast(s64) (s[at + 1] - 48);
+}
+
+isDate :: (s: string) -> bool {
+    if s.Count != 10 || s[4] != #char "-" || s[7] != #char "-"  return false;
+    century := twoDigits(s, 0);
+    year := twoDigits(s, 2);
+    month := twoDigits(s, 5);
+    day := twoDigits(s, 8);
+    if century < 0 || year < 0 || month < 1 || month > 12 || day < 1  return false;
+    DAYS :: s64.[31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    leap := ifx year == 0 then century % 4 == 0 else year % 4 == 0;
+    return day <= DAYS[month - 1] || (month == 2 && day == 29 && leap);
+}
+
+// A time of RFC 3339. A leap second is at 23:59:60 UTC.
+isTime :: (s: string) -> bool {
+    hour := twoDigits(s, 0);
+    minute := twoDigits(s, 3);
+    second := twoDigits(s, 6);
+    if s.Count < 9 || s[2] != #char ":" || s[5] != #char ":"  return false;
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60  return false;
+    i: s64 = 8;
+    if s[i] == #char "." {
+        i += 1;
+        first := i;
+        for i < s.Count && Str.isDigit(s[i])  i += 1;
+        if i == first || i >= s.Count  return false;
+    }
+    offset: s64 = 0;
+    if (s[i] | 32) == #char "z" {
+        if i + 1 != s.Count  return false;
+    } else {
+        offsetHour := twoDigits(s, i + 1);
+        offsetMinute := twoDigits(s, i + 4);
+        if i + 6 != s.Count || s[i + 3] != #char ":" || (s[i] != #char "+" && s[i] != #char "-")   return false;
+        if offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59              return false;
+        offset = offsetHour * 60 + offsetMinute;
+        if s[i] == #char "-"  offset = -offset;
+    }
+    return second < 60 || (hour * 60 + minute - offset + 2 * 1440) % 1440 == 1439;
+}
+
+isIPv4 :: (s: string) -> bool {
+    parts: s64 = 0;
+    for Str.split(s, ".") {
+        n, ok := Str.parseU64(it);
+        if !ok || n > 255 || it.Count > 3 || (it.Count > 1 && it[0] == 48)  return false;
+        parts += 1;
+    }
+    return parts == 4;
+}
+
+isIPv6 :: (s: string) -> bool {
+    groups: s64 = 0;
+    gap := false;
+    i: s64 = 0;
+    if Str.startsWith(s, "::") {
+        gap = true;
+        i = 2;
+        if i == s.Count  return true;
+    }
+    for true {
+        start := i;
+        for i < s.Count && Str.isHexDigit(s[i])  i += 1;
+        if i < s.Count && s[i] == #char "." {
+            if !isIPv4(s[start..<s.Count])  return false;
+            groups += 2;
+            break;
+        }
+        if i == start || i - start > 4  return false;
+        groups += 1;
+        if i == s.Count       break;
+        if s[i] != #char ":"  return false;
+        i += 1;
+        if i < s.Count && s[i] == #char ":" {
+            if gap  return false;
+            gap = true;
+            i += 1;
+            if i == s.Count  break;
+        }
+    }
+    return ifx gap then groups < 8 else groups == 8;
+}
+
+// URIs.
+
+URIParts :: struct {
+    Scheme:       string;
+    Authority:    string;
+    Path:         string;
+    Query:        string;  // with '?'
+    Fragment:     string;  // with '#'
+    HasAuthority: bool;
+}
+
+splitURI :: (uri: string) -> URIParts {
+    p: URIParts;
+    rest := uri;
+    hash := Str.indexOf(rest, cast(u8) #char "#");
+    if hash >= 0 {
+        p.Fragment = rest[hash..<rest.Count];
+        rest = rest[0..<hash];
+    }
+    question := Str.indexOf(rest, cast(u8) #char "?");
+    if question >= 0 {
+        p.Query = rest[question..<rest.Count];
+        rest = rest[0..<question];
+    }
+    colon := Str.indexOf(rest, cast(u8) #char ":");
+    slash := Str.indexOf(rest, cast(u8) #char "/");
+    if colon > 0 && (slash < 0 || colon < slash) {
+        p.Scheme = rest[0..<colon];
+        rest = rest[colon + 1..<rest.Count];
+    }
+    if Str.startsWith(rest, "//") {
+        p.HasAuthority = true;
+        rest = rest[2..<rest.Count];
+        end := Str.indexOf(rest, cast(u8) #char "/");
+        if end < 0  end = rest.Count;
+        p.Authority = rest[0..<end];
+        rest = rest[end..<rest.Count];
+    }
+    p.Path = rest;
+    return p;
+}
+
+// Appends a path without its "." and ".." parts.
+appendPath :: (out: *StringBuilder, path: string) {
+    parts: [..] string;
+    defer arrayFree(*parts);
+    rooted := path.Count > 0 && path[0] == #char "/";
+    last := "";
+    for Str.split(ifx rooted then path[1..<path.Count] else path, "/") {
+        last = it;
+        if it == ".."      { if parts.Count > 0  parts.Count -= 1; }
+        else if it != "."  arrayAdd(*parts, it);
+    }
+    if last == "." || last == ".."  arrayAdd(*parts, "");
+    if rooted  builderAppendByte(out, #char "/");
+    for parts {
+        if itIndex > 0  builderAppendByte(out, #char "/");
+        builderAppend(out, it);
+    }
+}
+
+cutFragment :: (uri: string) -> before: string, fragment: string {
+    before, fragment, _ := Str.cut(uri, "#");
+    return before, fragment;
+}
+
+percentDecode :: (s: string, allocator: Allocator) -> string {
+    if !Str.contains(s, cast(u8) #char "%")  return s;
+    b: StringBuilder;
+    builderInit(*b, s.Count, allocator);
+    i: s64 = 0;
+    for i < s.Count {
+        if s[i] == #char "%" && i + 2 < s.Count {
+            n, ok := Str.parseU64(s[i + 1..<i + 3], 16);
+            if ok {
+                builderAppendByte(*b, cast(u8) n);
+                i += 3;
+                continue;
+            }
+        }
+        builderAppendByte(*b, s[i]);
+        i += 1;
+    }
+    return builderTakeString(*b);
+}

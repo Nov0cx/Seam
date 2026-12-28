@@ -18,6 +18,13 @@
 // | struct                              | an object; the fields of a `using` struct are inline |
 // | [N] T, [] T, [..] T                 | an array                                             |
 // | *T                                  | null or the value                                    |
+// | *HashMap.Map(K, V)                  | an object. Needs a MapType in the options            |
+//
+// The type of a HashMap is private to its implementation, so encode and decode get its procedures from the
+// options. K is a string, an integer or an enum:
+//
+//     MAPS :: JSON.MapType.[JSON.makeMapType(HashMap, string, s32)];
+//     JSON.decode(text, *config, .{ Maps = MAPS });
 //
 // A union, a procedure, a Type, an Any and a relative pointer are not supported in decode. encode writes an
 // Any as its value. A cycle of pointers ends with an error at MaxDepth.
@@ -28,15 +35,45 @@ KeyStyle :: enum u8 {
     SnakeCase;  // max_health
 }
 
+// The procedures of one type of HashMap, from makeMapType.
+MapType :: struct {
+    Pointer: *TypeInfo;  // of *HashMap.Map(K, V)
+    Key:     *TypeInfo;
+    Value:   *TypeInfo;
+    create:  (allocator: Allocator) -> *void;
+    put:     (map: *void, key: *void) -> *void, bool;              // the value, and true for a new key
+    next:    (map: *void, slot: *s64, key: *void) -> *void, bool;  // the next value; writes its key
+}
+
+// $HM is the import of HashMap, for example #import "HashMap"(impl = "Dense").
+makeMapType :: ($HM: HashMapInterface, $K: Type, $V: Type) -> MapType {
+    create :: (allocator: Allocator) -> *void {
+        return HM.create(K, V, 0, allocator);
+    }
+    put :: (map: *void, key: *void) -> *void, bool {
+        value, added := HM.getOrPut(cast(*HM.Map(K, V)) map, (cast(*K) key).*);
+        return value, added;
+    }
+    next :: (map: *void, slot: *s64, key: *void) -> *void, bool {
+        k, value, found := HM.nextEntry(cast(*HM.Map(K, V)) map, slot);
+        to := cast(*K) key;
+        if found  to.* = k;
+        return value, found;
+    }
+    return .{ Pointer = typeInfo(*HM.Map(K, V)), Key = typeInfo(K), Value = typeInfo(V), create = create, put = put, next = next };
+}
+
 EncodeOptions :: struct {
     Write:    WriteOptions;
     Keys:     KeyStyle;      // for fields without @json
+    Maps:     [] MapType;    // the members are in the order of the table
     MaxDepth: s64 = 512;
 }
 
 DecodeOptions :: struct {
     Parse:               ParseOptions;
     Keys:                KeyStyle;  // for fields without @json
+    Maps:                [] MapType;
     RejectUnknownFields: bool;
 }
 
@@ -53,8 +90,9 @@ encodeInto :: (w: *Writer, value: Any, options := EncodeOptions.{}) -> Error {
 }
 
 // Parses text into *out. A field that is not in the text, or is null there, keeps its value, so out can have
-// defaults; the elements of new arrays start as zero. Strings, arrays and pointers are allocated with
-// allocator and are not freed on an error: use an arena.
+// defaults. The elements of new arrays and the targets of new pointers start with the defaults of their fields.
+// A HashMap that is there keeps its entries. Strings, arrays, pointers and maps are allocated with allocator and
+// are not freed on an error: use an arena.
 decode :: (text: string, out: *$T, options := DecodeOptions.{}, allocator := context.Allocator) -> ParseError {
     return decodeText(text, typeInfo(T), out, options, allocator);
 }
@@ -67,10 +105,17 @@ decodeTree :: (v: *Value, out: *$T, options := DecodeOptions.{}, allocator := co
 }
 
 decodeText :: (text: string, type: *TypeInfo, out: *void, options: DecodeOptions, allocator: Allocator) -> ParseError {
-    doc, err := parse(text, options.Parse, allocator);
+    // A copy of UTF-16 lives in the document, and the positions of errors are those of the copy.
+    doc := createDocument(allocator);
+    source, err := toUTF8(text, options.Parse.ReplaceInvalidUnicode, doc.Allocator);
+    if err.Kind == .None {
+        err = parseInto(*doc, source, options.Parse);
+    } else {
+        freeDocument(*doc);
+    }
     if err.Kind != .None  return err;
     defer freeDocument(*doc);
-    d := Decoder.{ Options = options, Allocator = allocator, Text = text };
+    d := Decoder.{ Options = options, Allocator = allocator, Text = source };
     decodeValue(*d, *doc.Root, type, cast(*u8) out);
     return d.Error;
 }
@@ -87,6 +132,26 @@ Decoder :: struct {
 RawItems :: struct {
     Data:  *u8;
     Count: s64;
+}
+
+findMap :: (maps: [] MapType, pointer: *TypeInfo) -> *MapType {
+    for * maps  if it.Pointer == pointer  return it;
+    return null;
+}
+
+KeyMemory :: struct #align(16) { Bytes: [64] u8; }
+
+// Writes the zeroed memory of a value with the defaults of its type.
+initDefaults :: (info: *TypeInfo, out: *u8) {
+    if info.Type == .Struct {
+        from := (cast(*TypeInfoStruct) info).Default;
+        if from != null  copyMemory(out, from, info.RuntimeSize);
+    } else if info.Type == .Distinct {
+        initDefaults((cast(*TypeInfoDistinct) info).BaseType, out);
+    } else if info.Type == .Array && (cast(*TypeInfoArray) info).ArrayCount > 0 {
+        array := cast(*TypeInfoArray) info;
+        for i: 0..<array.ArrayCount  initDefaults(array.ElementType, out + i * array.ElementType.RuntimeSize);
+    }
 }
 
 findNote :: (notes: [] Note, name: string) -> *Note {
@@ -183,6 +248,8 @@ encodeValue :: (w: *Writer, value: Any, options: EncodeOptions, depth: s64) -> E
         case .Pointer;
             target := (cast(**u8) p).*;
             to := (cast(*TypeInfoPointer) info).PointerTo;
+            map := ifx target != null then findMap(options.Maps, info) else null;
+            if map != null                          return encodeMap(w, map, target, options, depth);
             if target == null                       writeNull(w);
             else if to == null || to.Type == .Void  return .UnsupportedType;
             else                                    return encodeValue(w, .{ to, target }, options, depth + 1);
@@ -227,6 +294,42 @@ encodeFields :: (w: *Writer, info: *TypeInfoStruct, base: *u8, options: EncodeOp
         err := encodeValue(w, field, options, depth + 1);
         if err != .None  return err;
     }
+    return .None;
+}
+
+encodeMap :: (w: *Writer, map: *MapType, target: *void, options: EncodeOptions, depth: s64) -> Error {
+    key: KeyMemory;
+    if map.Key.RuntimeSize > sizeOf(KeyMemory)  return .UnsupportedType;
+    writeObjectStart(w);
+    slot: s64 = 0;
+    for true {
+        value, found := map.next(target, *slot, *key);
+        if !found  break;
+        info := map.Key;
+        for info.Type == .Distinct  info = (cast(*TypeInfoDistinct) info).BaseType;
+        p := cast(*u8) *key;
+        if info.Type == .String {
+            writeKey(w, (cast(*string) p).*);
+        } else if info.Type == .Integer || info.Type == .Enum {
+            integer := ifx info.Type == .Enum then (cast(*TypeInfoEnum) info).InternalType else cast(*TypeInfoInteger) info;
+            v := readInteger(p, integer);
+            name := "";
+            if info.Type == .Enum {
+                e := cast(*TypeInfoEnum) info;
+                for e.Values  if it == v && name.Count == 0  name = e.Names[itIndex];
+            }
+            b: StringBuilder;
+            defer builderFree(*b);
+            if name.Count > 0          writeKey(w, name);
+            else if integer.Signed {   print(*b, "%", v); writeKey(w, builderStringView(*b)); }
+            else {                     print(*b, "%", cast(u64) v); writeKey(w, builderStringView(*b)); }
+        } else {
+            return .UnsupportedType;
+        }
+        err := encodeValue(w, .{ map.Value, value }, options, depth + 1);
+        if err != .None  return err;
+    }
+    writeObjectEnd(w);
     return .None;
 }
 
@@ -318,9 +421,12 @@ decodeValue :: (d: *Decoder, v: *Value, info: *TypeInfo, out: *u8) -> bool {
         case .Array;
             return decodeArray(d, v, cast(*TypeInfoArray) info, out);
         case .Pointer;
+            map := findMap(d.Options.Maps, info);
+            if map != null  return decodeMap(d, v, map, cast(**void) out);
             to := (cast(*TypeInfoPointer) info).PointerTo;
             if to == null || to.Type == .Void  return reject(d, v, .UnsupportedType, "a *void has no JSON form");
             target := cast(*u8) alloc(to.RuntimeSize, allocator = d.Allocator);
+            initDefaults(to, target);
             (cast(**u8) out).* = target;
             return decodeValue(d, v, to, target);
         case;
@@ -345,7 +451,36 @@ decodeArray :: (d: *Decoder, v: *Value, info: *TypeInfoArray, out: *u8) -> bool 
         }
     }
     for i: 0..<count {
+        if info.ArrayCount < 0  initDefaults(info.ElementType, data + i * size);
         if !decodeValue(d, *v.Items[i], info.ElementType, data + i * size)  return false;
+    }
+    return true;
+}
+
+decodeMap :: (d: *Decoder, v: *Value, map: *MapType, out: **void) -> bool {
+    if v.Kind != .Object  return reject(d, v, .TypeMismatch, "expected an object");
+    if map.Key.RuntimeSize > sizeOf(KeyMemory)  return reject(d, v, .UnsupportedType, "the key type of the map is too large");
+    if out.* == null  out.* = map.create(d.Allocator);
+    info := map.Key;
+    for info.Type == .Distinct  info = (cast(*TypeInfoDistinct) info).BaseType;
+    for * member: v.Members {
+        // An integer key is the text of a number.
+        text := Value.{ Kind = .String, Offset = member.Value.Offset, String = member.Key };
+        if info.Type == .Integer || (info.Type == .Enum && member.Key.Count > 0 && !Str.isAlpha(member.Key[0]) && member.Key[0] != #char "_") {
+            i, okI := Str.parseS64(member.Key);
+            u, okU := Str.parseU64(member.Key);
+            if !okI && !okU  return reject(d, *member.Value, .TypeMismatch, "the key of this value is not an integer");
+            text = makeValue(i);
+            text.Offset = member.Value.Offset;
+            if !okI  text = .{ Kind = .Float, Offset = member.Value.Offset, Number = .{ Float = cast(f64) u, Text = member.Key } };
+        } else if info.Type != .String && info.Type != .Enum {
+            return reject(d, v, .UnsupportedType, "the key type of the map has no JSON form");
+        }
+        key: KeyMemory;
+        if !decodeValue(d, *text, info, cast(*u8) *key)  return false;
+        value, added := map.put(out.*, *key);
+        if added  initDefaults(map.Value, cast(*u8) value);
+        if !decodeValue(d, *member.Value, map.Value, cast(*u8) value)  return false;
     }
     return true;
 }

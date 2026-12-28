@@ -1,8 +1,11 @@
-// JSON module: parser, writer, document tree, JSON Pointer, JSON Patch and struct mapping
+// JSON module: parser, writer, document tree, JSON Pointer, JSON Patch, JSONPath, JSON Schema and struct mapping
 // (zlib license, see LICENSE-ZLIB).
 //
 // Standards: RFC 8259 (JSON), JSON5 and JSON with comments (ParseOptions.Syntax), RFC 6901 (JSON Pointer),
-// RFC 6902 (JSON Patch), RFC 7396 (JSON Merge Patch), RFC 8785 (canonical form).
+// RFC 6902 (JSON Patch), RFC 7396 (JSON Merge Patch), RFC 8785 (canonical form), RFC 9535 (JSONPath),
+// JSON Schema 2020-12, 2019-09, draft 7 and draft 6.
+//
+// A text can be UTF-8 or UTF-16, with or without a BOM. The tree and all other texts are UTF-8.
 //
 //     JSON :: #import "JSON";
 //
@@ -25,13 +28,17 @@
 
 #import "Core";
 Str :: #import "Strings";
+Regex :: #import "Regex";
 HashMap :: #import "HashMap"(impl = "BackwardShift");
+HashMapInterface :: #interface "HashMap";
 FileSystem :: #interface "FileSystem";
 
 #load "parser.sm";
 #load "write.sm";
 #load "patch.sm";
 #load "reflect.sm";
+#load "path.sm";
+#load "schema.sm";
 
 Error :: enum u8 {
     None;
@@ -52,6 +59,10 @@ Error :: enum u8 {
     UnknownField;       // decode: the struct has no such field
     MissingField;       // decode: a field with @jsonRequired is not in the object
     UnsupportedType;    // decode and encode: a union, a procedure, ...
+    InvalidPath;        // JSONPath
+    InvalidRegex;
+    InvalidSchema;
+    UnknownReference;   // JSON Schema: no schema has the URI of a $ref
 }
 
 ParseError :: struct {
@@ -124,7 +135,8 @@ Document :: struct {
 }
 
 // Parses one JSON value. Strings without escapes and numbers are slices of src, so src must stay valid
-// as long as the document. Free the document with freeDocument. On an error the document is empty.
+// as long as the document; UTF-16 is converted to a UTF-8 copy in the document, and the positions of values
+// and errors are those of the copy. Free the document with freeDocument. On an error the document is empty.
 parse :: (src: string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError {
     doc := createDocument(allocator);
     err := parseInto(*doc, src, options);
@@ -152,7 +164,7 @@ parseFile :: ($FS: FileSystem, path: string, options := ParseOptions.{}, allocat
 //         defer JSON.freeDocument(*doc);
 //     }
 //
-// The position of an error is relative to text.
+// The position of an error is relative to text. For UTF-16, call toUTF8 before the loop.
 parseNext :: (text: *string, options := ParseOptions.{}, allocator := context.Allocator) -> doc: Document, err: ParseError, found: bool {
     p: Parser;
     parserInit(*p, text.*, options);
@@ -173,8 +185,13 @@ parseNext :: (text: *string, options := ParseOptions.{}, allocator := context.Al
 }
 
 parseInto :: (doc: *Document, src: string, options: ParseOptions) -> ParseError {
+    text, textErr := toUTF8(src, options.ReplaceInvalidUnicode, doc.Allocator);
+    if textErr.Kind != .None {
+        freeDocument(doc);
+        return textErr;
+    }
     p: Parser;
-    parserInit(*p, src, options, doc.Allocator);
+    parserInit(*p, text, options, doc.Allocator);
     root, err := buildTree(*p, doc.Backing);
     if err.Kind != .None {
         freeDocument(doc);
@@ -182,6 +199,44 @@ parseInto :: (doc: *Document, src: string, options: ParseOptions) -> ParseError 
     }
     doc.Root = root;
     return .{};
+}
+
+// Converts UTF-16 to UTF-8, in allocator. Other texts have no change and no copy. UTF-16 has a BOM, or a zero
+// byte in its first two bytes: a JSON text starts with an ASCII character. replaceInvalid gives U+FFFD in place
+// of half of a surrogate pair.
+toUTF8 :: (data: string, replaceInvalid := false, allocator := context.Allocator) -> text: string, err: ParseError {
+    if data.Count < 2  return data, .{};
+    bom := (cast(u32) data[0] << 8) | cast(u32) data[1];
+    little := bom == 0xFFFE || (data[0] != 0 && data[1] == 0);
+    if !little && bom != 0xFEFF && (data[0] != 0 || data[1] == 0)  return data, .{};
+    low := ifx little then 0 else 1;
+
+    // One unit becomes at most 3 bytes, a surrogate pair 4 bytes.
+    out := newArray(data.Count / 2 * 3 + 3, u8, allocator);
+    n: s64 = 0;
+    i: s64 = ifx bom == 0xFFFE || bom == 0xFEFF then 2 else 0;
+    for i < data.Count {
+        cp: u32 = 0xD800;  // a single byte at the end is not correct
+        if i + 1 < data.Count  cp = cast(u32) data[i + low] | (cast(u32) data[i + 1 - low] << 8);
+        i += 2;
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            second: u32 = 0;
+            if cp < 0xDC00 && i + 1 < data.Count  second = cast(u32) data[i + low] | (cast(u32) data[i + 1 - low] << 8);
+            if second >= 0xDC00 && second <= 0xDFFF {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (second - 0xDC00);
+                i += 2;
+            } else if replaceInvalid {
+                cp = Str.REPLACEMENT_CHAR;
+            } else {
+                err := errorAt(cast(string) out[0..<n], .InvalidUnicode, n, "the text is not UTF-16");
+                free(out.Data, out.Count, allocator);
+                return "", err;
+            }
+        }
+        count, _ := Str.encodeInto(out[n..<out.Count], cp);
+        n += count;
+    }
+    return cast(string) out[0..<n], .{};
 }
 
 // An empty document (Root is null) for a tree that the program builds.
@@ -377,6 +432,54 @@ clone :: (v: *Value, allocator: Allocator) -> Value {
         r.Members = list;
     }
     return r;
+}
+
+isNumber :: (v: *Value) -> bool { return v.Kind == .Integer || v.Kind == .Float; }
+
+// -1, 0 or 1 for two numbers. Integers that fit in s64 or u64 are compared as integers.
+compareNumbers :: (a: *Value, b: *Value) -> s64 {
+    if a.Kind == .Integer && b.Kind == .Integer {
+        x := a.Number.Integer;
+        y := b.Number.Integer;
+        return ifx x < y then -1 else ifx x > y then 1 else 0;
+    }
+    u, okU := asU64(a);
+    w, okW := asU64(b);
+    if okU && okW  return ifx u < w then -1 else ifx u > w then 1 else 0;
+    f := a.Number.Float;
+    g := b.Number.Float;
+    return ifx f < g then -1 else ifx f > g then 1 else 0;
+}
+
+// A hash of a tree. Two trees that are equal have the same hash.
+hashValue :: (v: *Value) -> u64 {
+    if v.Kind == .Integer || v.Kind == .Float {
+        f := ifx v.Number.Float == 0.0 then 0.0 else v.Number.Float;
+        return hashMix((cast(*u64) *f).* + 2);
+    }
+    if v.Kind == .Bool    return ifx v.Bool then hashMix(5) else hashMix(7);
+    if v.Kind == .String  return hashText(v.String);
+    h: u64 = cast(u64) v.Kind;
+    if v.Kind == .Array {
+        for * v.Items  h = hashMix(h ^ hashValue(it));
+    } else if v.Kind == .Object {
+        // The order of the members has no effect.
+        for * v.Members  h += hashMix(hashText(it.Key) ^ hashMix(hashValue(*it.Value)));
+    }
+    return hashMix(h);
+}
+
+hashMix :: (x: u64) -> u64 {
+    h := x + 0x9E37_79B9_7F4A_7C15;
+    h = (h ^ (h >> 30)) * 0xBF58_476D_1CE4_E5B9;
+    h = (h ^ (h >> 27)) * 0x94D0_49BB_1331_11EB;
+    return h ^ (h >> 31);
+}
+
+hashText :: (s: string) -> u64 {
+    h: u64 = 0xCBF2_9CE4_8422_2325;
+    for i: 0..<s.Count  h = (h ^ cast(u64) s[i]) * 0x100_0000_01B3;
+    return hashMix(h);
 }
 
 // Compares two trees. The order of members has no effect, and 1 equals 1.0.
