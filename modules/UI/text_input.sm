@@ -143,8 +143,9 @@ textEditor :: (buf: *[..] u8, maxLen: s64, placeholder: string, multi: bool, acc
     n := pushMerged(e, el, loc);
     st := nodeState(n, TextInputState, freeTextInput);
     s := interact(n);
-    st.Caret  = clamp(st.Caret, cast(s64) 0, buf.*.Count);
-    st.Anchor = clamp(st.Anchor, cast(s64) 0, buf.*.Count);
+    current := cast(string) buf.*[0..<buf.*.Count];
+    st.Caret  = clampCharBoundary(current, st.Caret);
+    st.Anchor = clampCharBoundary(current, st.Anchor);
     oldCaret := st.Caret;
     changed := false;
 
@@ -212,6 +213,12 @@ stepHistory :: (from: *[..] UndoStep, to: *[..] UndoStep, st: *TextInputState, b
     st.EditKind = .None;
     heapFreeString(step.Text);
     return true;
+}
+
+clampCharBoundary :: (s: string, at: s64) -> s64 {
+    i := clamp(at, cast(s64) 0, s.Count);
+    for i > 0 && i < s.Count && (s[i] & 0xC0) == 0x80  i -= 1;
+    return i;
 }
 
 prevChar :: (s: string, at: s64) -> s64 {
@@ -321,7 +328,8 @@ offsetAt :: (n: *Node, text: string, p: Vec2) -> s64 {
     noSpans: [] TextSpan;
     e, style := editorLayout(n, text);
     row := clamp(cast(s64) floor(p[1] / e.LineH), cast(s64) 0, e.Lines.Count - 1);
-    return offsetInLine(text, noSpans, style, e.Lines[row], p[0]);
+    shift := textLineOffsetX(context.UI, n, e.Lines[row].Width, innerSize(n)[0]);
+    return offsetInLine(text, noSpans, style, e.Lines[row], p[0] - shift);
 }
 
 pointerSelect :: (n: *Node, st: *TextInputState, s: Signal, buf: *[..] u8) {
@@ -366,13 +374,19 @@ moveCaret :: (st: *TextInputState, to: s64, select: bool) {
 moveLine :: (n: *Node, st: *TextInputState, text: string, dir: s64, select: bool) {
     noSpans: [] TextSpan;
     e, style := editorLayout(n, text);
+    areaW := innerSize(n)[0];
     row := lineOf(e, st.Caret);
-    if !st.WantSet  st.WantX = caretInLine(text, noSpans, style, e.Lines[row], st.Caret);
+    if !st.WantSet {
+        st.WantX = textLineOffsetX(context.UI, n, e.Lines[row].Width, areaW) + caretInLine(text, noSpans, style, e.Lines[row], st.Caret);
+    }
     want := st.WantX;
     next := row + dir;
     if next < 0                    moveCaret(st, 0, select);
     else if next >= e.Lines.Count  moveCaret(st, text.Count, select);
-    else                           moveCaret(st, offsetInLine(text, noSpans, style, e.Lines[next], want), select);
+    else {
+        shift := textLineOffsetX(context.UI, n, e.Lines[next].Width, areaW);
+        moveCaret(st, offsetInLine(text, noSpans, style, e.Lines[next], want - shift), select);
+    }
     st.WantX = want;
     st.WantSet = true;
 }
@@ -476,12 +490,13 @@ paintEdit :: (n: *Node, st: *TextInputState, text: string, caret: s64, typing: b
     noSpans: [] TextSpan;
     e, style := editorLayout(n, text);
     z := n.Zoom;
+    inner := innerSize(n);
     row := lineOf(e, caret);
     x := caretInLine(text, noSpans, style, e.Lines[row], caret);
+    lineShift := textLineOffsetX(ui, n, e.Lines[row].Width, inner[0]);
     y := cast(f32) row * e.LineH;
 
     if follow {
-        inner := innerSize(n);
         n.ScrollVel = .{ 0, 0 };
         if canScroll(n, 0)  n.Scroll[0] = max(0.0, clamp(n.Scroll[0], x + 2 * z - inner[0], x));
         if canScroll(n, 1)  n.Scroll[1] = max(0.0, clamp(n.Scroll[1], y + e.LineH - inner[1], y));
@@ -500,6 +515,7 @@ paintEdit :: (n: *Node, st: *TextInputState, text: string, caret: s64, typing: b
     if lo < hi {
         for line, i: e.Lines {
             if hi < line.Start || lo > line.End  continue;
+            shift := textLineOffsetX(ui, n, line.Width, inner[0]) / z;
             for r: lineRuns(text, noSpans, style, line) {
                 a := max(lo, r.Start);
                 b := min(hi, r.End);
@@ -507,17 +523,18 @@ paintEdit :: (n: *Node, st: *TextInputState, text: string, caret: s64, typing: b
                 x0 := caretInLine(text, noSpans, style, line, a) / z;
                 x1 := ifx b == r.End then (ifx r.RightToLeft then r.X else r.X + r.Width) / z else caretInLine(text, noSpans, style, line, b) / z;
                 top := oy + cast(f32) i * h;
-                if typing  paintLine(ox + min(x0, x1), top + h - 1, ox + max(x0, x1), top + h - 1, 1, t.Text, n = n);
-                else       paintRect(xywh(ox + min(x0, x1), top, abs(x1 - x0), h), t.Selection, 2, n = n);
+                if typing  paintLine(ox + shift + min(x0, x1), top + h - 1, ox + shift + max(x0, x1), top + h - 1, 1, t.Text, n = n);
+                else       paintRect(xywh(ox + shift + min(x0, x1), top, abs(x1 - x0), h), t.Selection, 2, n = n);
             }
         }
     }
 
-    ui.TextCaret = xywh(n.Rect.Pos[0] + (ox + x / z) * z, n.Rect.Pos[1] + (oy + y / z) * z, 1, e.LineH);
+    caretX := (lineShift + x) / z;
+    ui.TextCaret = xywh(n.Rect.Pos[0] + (ox + caretX) * z, n.Rect.Pos[1] + (oy + y / z) * z, 1, e.LineH);
     on := true;
     if !ui.Config.NoAnim {
         on = cast(s64) floor((ui.Time - st.BlinkAt) / BLINK) % 2 == 0;
         uiRequestFrame();
     }
-    if on  paintRect(xywh(ox + x / z, oy + y / z, 1.5, h), t.Text, 0, true, n);
+    if on  paintRect(xywh(ox + caretX, oy + y / z, 1.5, h), t.Text, 0, true, n);
 }

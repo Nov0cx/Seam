@@ -273,6 +273,9 @@ virtualBegin :: (count: s64, rowH: f32, overscan: s64 = 2, loc := #caller_locati
 
 virtualEnd :: () { popNode(); }
 
+WINDOW_Z_MIN :: cast(s16) 10;
+WINDOW_Z_MAX :: cast(s16) 299;
+
 WindowState :: struct {
     Pos:    Vec2;
     Size:   Vec2;       // 0 takes the content
@@ -307,15 +310,13 @@ openWindow :: (title: string, open: *bool, el: Element, loc: SourceCodeLocation)
     if w.FirstPass {
         st.Pos = .{ 20 + 300 * cast(f32) ui.WindowCount, 20 };
         if el.Inset.Left != 0 || el.Inset.Top != 0  st.Pos = .{ el.Inset.Left, el.Inset.Top };
-        st.Z = ui.NextWindowZ;
-        ui.NextWindowZ += 1;
+        st.Z = nextWindowZ(ui);
         saved, ok := settingVec("window", title);
         if ok  st.Pos = saved;
     }
     ui.WindowCount += 1;
     if ui.PressedID[0] != 0 && isInSubtree(w.ID, findNode(ui.PressedID[0])) && st.Z != ui.NextWindowZ - 1 {
-        st.Z = ui.NextWindowZ;
-        ui.NextWindowZ += 1;
+        st.Z = nextWindowZ(ui);
     }
     w.Base.Z = st.Z;
 
@@ -393,11 +394,12 @@ openPopup :: (open: *bool, anchor: *Node, pos: Vec2, side: Side, el: Element, lo
     prev := findNode(id);
 
     outside := false;
-    if ui.MousePressed != 0 {
+    wasOpen := prev != null && prev.LastFrame + 1 >= ui.FrameIndex;
+    if wasOpen && ui.MousePressed != 0 {
         hit := findNode(ui.UnderID);
         outside = !isInSubtree(id, hit) && (anchor == null || !isInSubtree(anchor.ID, hit));
     }
-    if outside || (prev != null && !hasInnerPopup(prev) && uiTakeCancel()) {
+    if outside || (wasOpen && !hasInnerPopup(prev) && uiTakeCancel()) {
         open.* = false;
         uiRequestPass();
         return false;
@@ -523,12 +525,13 @@ tooltipBox :: (n: *Node = null, side: Side = .Below, el: Element = .{}, loc := #
 // treeNode("Physics") { ... }: a section that opens and closes. With .Persist in `el`, the settings
 // keep the state.
 treeNode :: (title: string, open: bool = false, el: Element = .{}, loc := #caller_location, body: Code) #expand {
-    if openSection(title, open, el, loc) {
+    __open := openSection(title, open, el, loc);
+    defer popNode();
+    if __open {
         pushNode(.{ Key = "body", Pad = .{ Left = 14 }, Gap = .{ 4, 4 } });
         defer popNode();
         #insert body;
     }
-    popNode();
 }
 
 openSection :: (title: string, open: bool, el: Element, loc: SourceCodeLocation) -> bool {
@@ -568,6 +571,49 @@ arrow :: (open: bool) {
 }
 
 #scope_file
+
+nextWindowZ :: (ui: *UIContext) -> s16 {
+    if ui.NextWindowZ >= WINDOW_Z_MAX  compactWindowZ(ui);
+    z := ui.NextWindowZ;
+    if ui.NextWindowZ < WINDOW_Z_MAX  ui.NextWindowZ += 1;
+    return z;
+}
+
+compactWindowZ :: (ui: *UIContext) {
+    WindowZ :: struct { Node: *Node; State: *WindowState; }
+    list: [..] WindowZ;
+    list.Allocator = ui.Frame;
+    want := typeKey(WindowState);
+    slot: s64 = 0;
+    for true {
+        _, n, found := Table.nextEntry(ui.Nodes, *slot);
+        if !found  break;
+        s := n.*.States;
+        for s != null {
+            if s.Key == 1 && s.Type == want {
+                st := cast(*WindowState) s.Data;
+                if st.Z > 0  arrayAdd(*list, .{ n.*, st });
+                break;
+            }
+            s = s.Next;
+        }
+    }
+    for i: 1..<list.Count {
+        cur := list[i];
+        j := i - 1;
+        for j >= 0 && list[j].State.Z > cur.State.Z {
+            list[j + 1] = list[j];
+            j -= 1;
+        }
+        list[j + 1] = cur;
+    }
+    for it, i: list {
+        z := min(WINDOW_Z_MIN + cast(s16) i, WINDOW_Z_MAX);
+        it.State.Z = z;
+        if it.Node.LastPass == ui.PassSerial  it.Node.Base.Z = z;
+    }
+    ui.NextWindowZ = min(WINDOW_Z_MIN + cast(s16) list.Count, WINDOW_Z_MAX);
+}
 
 hasInnerPopup :: (n: *Node) -> bool {
     for children(n) {

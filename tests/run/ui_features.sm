@@ -1,6 +1,7 @@
 // UI module: paint-order hit testing, clipping, focus/keyboard, flexbox, textInput,
 // wheel bubbling, virtual list, popups, tooltips, and inspect notes.
 #import "Core";
+Math :: #import "Math";
 #import "UI";
 
 Flags :: enum_flags u8 {
@@ -264,6 +265,318 @@ testVirtualAndWidgets :: () {
     print("virtual: few nodes=% hasVer=% hasRead=%\n", uiNodeCount(*ui) < 150, hasText(*ui, "Version: 7"), hasText(*ui, "Read"));
 }
 
+testDragPayloadLifetime :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    showSource := true;
+    draw :: (show: bool) {
+        if show {
+            n := label("DragMe");
+            dragSource(n, "Asset", cast(s64) 7);
+        } else {
+            // Allocate other frame strings to overwrite cleared frame memory.
+            for 0..<16  label("OverwriteFrameArenaMemory");
+        }
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(showSource); }
+    r := findTextRect(*ui, "DragMe");
+    input.MouseX = r.Pos[0] + 2;
+    input.MouseY = r.Pos[1] + 2;
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(showSource); }
+    input.MouseX += 20;
+    uiFrame(*ui, input) { draw(showSource); }
+
+    // Hide the source while still dragging: payload label must stay intact across frame clear.
+    showSource = false;
+    input.MouseX += 10;
+    uiFrame(*ui, input) { draw(showSource); }
+    kept := hasText(*ui, "Asset");
+
+    // Release clears payload.
+    input.MouseDown = false;
+    uiFrame(*ui, input) { draw(showSource); }
+    cleared := !hasText(*ui, "Asset");
+    print("payload: kept=% cleared=%\n", kept, cleared);
+}
+
+testUtf8CaretClamp :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    buf: [..] u8;
+    defer arrayFree(*buf);
+    for cast([] u8) "abcdef"  arrayAdd(*buf, it);
+
+    draw :: (b: *[..] u8) { textInput("", b); }
+
+    input := Input.{ ViewW = 300, ViewH = 100, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*buf); }
+    input.MouseX = 20;
+    input.MouseY = 12;
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(*buf); }
+    input.MouseDown = false;
+    uiFrame(*ui, input) { draw(*buf); }
+
+    // Move caret to byte 3 ("abc|def").
+    input.KeyEvents = .[ .{ Key = .Home, Action = .Press }, .{ Key = .Right, Action = .Press }, .{ Key = .Right, Action = .Press }, .{ Key = .Right, Action = .Press } ];
+    uiFrame(*ui, input) { draw(*buf); }
+    input.KeyEvents = .[];
+
+    // Externally replace with 2-byte UTF-8 chars ("äö", 4 bytes); byte 3 is inside 'ö'.
+    buf.Count = 0;
+    for cast([] u8) "äö"  arrayAdd(*buf, it);
+    input.Text = "X";
+    uiFrame(*ui, input) { draw(*buf); }
+    print("utf8-caret: \"%\"\n", cast(string) buf[0..<buf.Count]);
+}
+
+testComboEnterChoice :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    items := [] string.[ "One", "Two", "Three" ];
+    idx: s64 = 0;
+
+    draw :: (list: [] string, i: *s64) {
+        comboBox("Pick", list, i);
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    uiMultiFrame(*ui, input) { draw(items, *idx); }
+
+    // Click combo button to open popup.
+    r := findTextRect(*ui, "One");
+    input.MouseX = r.Pos[0] + 2;
+    input.MouseY = r.Pos[1] + 2;
+    input.MouseDown = true;
+    uiMultiFrame(*ui, input) { draw(items, *idx); }
+    input.MouseDown = false;
+    uiMultiFrame(*ui, input) { draw(items, *idx); }
+
+    // Down moves cursor to "Two", Enter selects it and closes popup.
+    input.KeyEvents = .[ .{ Key = .Down, Action = .Press } ];
+    uiMultiFrame(*ui, input) { draw(items, *idx); }
+    input.KeyEvents = .[ .{ Key = .Enter, Action = .Press } ];
+    uiMultiFrame(*ui, input) { draw(items, *idx); }
+    input.KeyEvents = .[];
+    uiMultiFrame(*ui, input) { draw(items, *idx); }
+    print("combo-enter: idx=% closed=%\n", idx, !hasText(*ui, "Three"));
+}
+
+testGraphMultiDrag :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    graph: GraphView;
+    defer freeGraph(*graph);
+    arrayAdd(*graph.Selected, cast(u64) 1);
+    arrayAdd(*graph.Selected, cast(u64) 2);
+    posA := Vec2.{ 10, 10 };
+    posB := Vec2.{ 10, 100 };
+
+    draw :: (g: *GraphView, a: *Vec2, b: *Vec2) {
+        nodeGraph(g, .{ W = px(400), H = px(300) }) {
+            graphNode(g, 1, "NodeA", a) { label("A"); }
+            graphNode(g, 2, "NodeB", b) { label("B"); }
+        }
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*graph, *posA, *posB); }
+
+    // Drag the second node (NodeB) while both are selected.
+    r := findTextRect(*ui, "NodeB");
+    input.MouseX = r.Pos[0] + 5;
+    input.MouseY = r.Pos[1] + 5;
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(*graph, *posA, *posB); }
+    input.MouseX += 30;
+    input.MouseY += 20;
+    uiFrame(*ui, input) { draw(*graph, *posA, *posB); }
+    input.MouseDown = false;
+    uiFrame(*ui, input) { draw(*graph, *posA, *posB); }
+
+    sameDelta := Math.abs((posB[0] - posA[0]) - 0) < 0.01 && Math.abs((posB[1] - posA[1]) - 90) < 0.01;
+    moved := Math.abs(posA[0] - 40) < 0.01 && Math.abs(posA[1] - 30) < 0.01;
+    print("graph-drag: sameDelta=% moved=%\n", sameDelta, moved);
+}
+
+testWindowBelowModal :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    modalOpen := false;
+    winClicks := 0;
+
+    draw :: (mOpen: *bool, clicks: *s64) {
+        window("W1", el = .{ Inset = .{ Left = 20, Top = 20 } }) {
+            if button("W1Btn")  clicks.* += 1;
+        }
+        window("W2", el = .{ Inset = .{ Left = 160, Top = 20 } }) {
+            label("W2Body");
+        }
+        modal(mOpen, "Confirm") {
+            label("ModalText");
+        }
+    }
+
+    input := Input.{ ViewW = 600, ViewH = 400, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*modalOpen, *winClicks); }
+    r1 := findTextRect(*ui, "W1");
+    r2 := findTextRect(*ui, "W2");
+
+    // Repeatedly raise W1 and W2 past the old Z=400 modal threshold.
+    for i: 0..<320 {
+        r := ifx i % 2 == 0 then r1 else r2;
+        input.MouseX = r.Pos[0] + 2;
+        input.MouseY = r.Pos[1] + 2;
+        input.MouseTapped = .Left;
+        uiFrame(*ui, input) { draw(*modalOpen, *winClicks); }
+    }
+    input.MouseTapped = 0;
+
+    // Open modal and click where W1Btn sits: modal must stay above W1 and block the click.
+    modalOpen = true;
+    uiMultiFrame(*ui, input) { draw(*modalOpen, *winClicks); }
+    btn := findTextRect(*ui, "W1Btn");
+    input.MouseX = btn.Pos[0] + 2;
+    input.MouseY = btn.Pos[1] + 2;
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(*modalOpen, *winClicks); }
+    input.MouseDown = false;
+    uiFrame(*ui, input) { draw(*modalOpen, *winClicks); }
+    print("window-modal: clicks=% nextZ<300=%\n", winClicks, ui.NextWindowZ < 300);
+}
+
+testTreeNodeAndGridFlow :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    treeCount := 0;
+    gridCount := 0;
+    uiFrame(*ui, input) {
+        for i: 0..<4 {
+            treeNode(fprint("Sec%", i), open = true) {
+                label("inside");
+                treeCount += 1;
+                if i == 1  continue;
+                if i == 2  break;
+            }
+        }
+        for virtualGrid(8, 60, 20) {
+            label("cell");
+            if it % 2 == 0  continue;
+            gridCount += 1;
+            if it == 3  break;
+        }
+    }
+    print("flow: tree=% grid=%\n", treeCount, gridCount);
+}
+
+testRtlCaret :: () {
+    ui: UIContext;
+    uiInit(*ui, .{ RightToLeft = true, NoAnim = true });
+    defer uiShutdown(*ui);
+
+    buf: [..] u8;
+    defer arrayFree(*buf);
+    for cast([] u8) "abc"  arrayAdd(*buf, it);
+
+    draw :: (b: *[..] u8) { textInput("", b, el = .{ W = px(200) }); }
+
+    input := Input.{ ViewW = 300, ViewH = 100, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*buf); }
+    txt := findTextRect(*ui, "abc");
+
+    // Click at the right edge of the right-aligned text to focus and place caret at end.
+    input.MouseX = txt.Pos[0] + txt.Size[0] - 1;
+    input.MouseY = txt.Pos[1] + 4;
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(*buf); }
+    input.MouseDown = false;
+    uiFrame(*ui, input) { draw(*buf); }
+
+    caretNearRight := Math.abs(ui.TextCaret.Pos[0] - (txt.Pos[0] + txt.Size[0])) < 1.5;
+    print("rtl-caret: rightAligned=% caretMatch=%\n", txt.Pos[0] > 100, caretNearRight);
+}
+
+testContextMenuTap :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    draw :: () {
+        button("Target");
+        contextMenu() {
+            menuItem("Copy");
+        }
+    }
+
+    input := Input.{ ViewW = 400, ViewH = 300, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(); }
+    r := findTextRect(*ui, "Target");
+
+    // Right-click tap (press and release in one frame) must open and keep the context menu open.
+    input.MouseX = r.Pos[0] + 2;
+    input.MouseY = r.Pos[1] + 2;
+    input.MouseTapped = .Right;
+    uiMultiFrame(*ui, input) { draw(); }
+    input.MouseTapped = 0;
+    uiMultiFrame(*ui, input) { draw(); }
+    print("context-tap: open=%\n", hasText(*ui, "Copy"));
+}
+
+testShortcutCtrlShiftZ :: () {
+    ui: UIContext;
+    uiInit(*ui);
+    defer uiShutdown(*ui);
+
+    buf: [..] u8;
+    defer arrayFree(*buf);
+    for cast([] u8) "abc"  arrayAdd(*buf, it);
+    globalRedo := false;
+
+    draw :: (b: *[..] u8, redoFlag: *bool) {
+        if shortcut(.Z, .Ctrl | .Shift)  redoFlag.* = true;
+        textInput("", b);
+    }
+
+    input := Input.{ ViewW = 300, ViewH = 100, DeltaTime = 0.016 };
+    uiFrame(*ui, input) { draw(*buf, *globalRedo); }
+    input.MouseX = 20;
+    input.MouseY = 12;
+    input.MouseDown = true;
+    uiFrame(*ui, input) { draw(*buf, *globalRedo); }
+    input.MouseDown = false;
+    uiFrame(*ui, input) { draw(*buf, *globalRedo); }
+
+    input.KeyEvents = .[ .{ Key = .End, Action = .Press } ];
+    uiFrame(*ui, input) { draw(*buf, *globalRedo); }
+    input.KeyEvents = .[];
+    input.Text = "d";
+    uiFrame(*ui, input) { draw(*buf, *globalRedo); }
+    input.Text = "";
+
+    // Ctrl+Z undoes "d" -> "abc", then Ctrl+Shift+Z redoes in the field without firing global shortcut.
+    input.KeyEvents = .[ .{ Key = .Z, Mods = .Ctrl, Action = .Press } ];
+    uiFrame(*ui, input) { draw(*buf, *globalRedo); }
+    input.KeyEvents = .[ .{ Key = .Z, Mods = .Ctrl | .Shift, Action = .Press } ];
+    uiFrame(*ui, input) { draw(*buf, *globalRedo); }
+    print("shortcut-redo: global=% text=\"%\"\n", globalRedo, cast(string) buf[0..<buf.Count]);
+}
+
 main :: () {
     testHitOrderAndClip();
     testFocusAndKeyboard();
@@ -271,6 +584,15 @@ main :: () {
     testTextInput();
     testWheelPopupTooltip();
     testVirtualAndWidgets();
+    testDragPayloadLifetime();
+    testUtf8CaretClamp();
+    testComboEnterChoice();
+    testGraphMultiDrag();
+    testWindowBelowModal();
+    testTreeNodeAndGridFlow();
+    testRtlCaret();
+    testContextMenuTap();
+    testShortcutCtrlShiftZ();
 }
 
 /* expected
@@ -281,4 +603,13 @@ wrap: 20
 textInput: "Seam" cursor=Text
 tip=true popClosed=true
 virtual: few nodes=true hasVer=true hasRead=true
+payload: kept=true cleared=true
+utf8-caret: "äXö"
+combo-enter: idx=1 closed=true
+graph-drag: sameDelta=true moved=true
+window-modal: clicks=0 nextZ<300=true
+flow: tree=3 grid=2
+rtl-caret: rightAligned=true caretMatch=true
+context-tap: open=true
+shortcut-redo: global=false text="abcd"
 */
