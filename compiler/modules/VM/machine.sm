@@ -157,7 +157,7 @@ init :: (vm: *Machine, m: *IR.Module, diags: *Diag.Diagnostics, out: *StringBuil
     initHandlers(vm);
     vm.Prog.Handlers = *vm.Handlers[0];
     if !virtualArenaInit(*vm.Stack, STACK_RESERVE) || !virtualArenaInit(*vm.Memory, STRINGS_RESERVE + 3 * GLOBALS_RESERVE + DATA_RESERVE) {
-        Diag.error(diags, m.File, .{}, "out of memory");
+        Diag.error(diags, null, .{}, "out of memory");
         return false;
     }
     at: s64 = 0;
@@ -232,6 +232,10 @@ call :: (vm: *Machine, ref: IR.ProcRef, args: [] u64) -> bool {
     p := m.Procs[cast(s64) ref];
     code := procCode(*vm.Prog, ref);
     assert(code != null, "VM: call of a #foreign procedure");
+    if code.FrameTooLarge {
+        Diag.error(vm.Diags, procFile(m, p), p.Span, "stack frame of '%' exceeds the VM limit", p.Name);
+        return false;
+    }
     f := pushFrame(vm, code, vm.Top, null, null);
     if f == null {
         Diag.error(vm.Diags, procFile(m, p), p.Span, "call depth limit exceeded");
@@ -242,7 +246,7 @@ call :: (vm: *Machine, ref: IR.ProcRef, args: [] u64) -> bool {
     }
     if IR.hasContextParam(m, p.Type) {
         g   := m.Globals[cast(s64) m.DefaultContext];
-        ctx := allocData(vm, g.Type.Size, g.Type.Align, null, null);
+        ctx := allocData(vm, g.Type.Size, g.Type.Align, f, code.Code.Data);
         if ctx == null {
             vm.Top = 0;
             vm.Depth = 0;
@@ -278,7 +282,7 @@ allocData :: (vm: *Machine, size: s64, align: s64, f: *u8, ip: *u32) -> *u8 {
 }
 
 outOfMemory :: (vm: *Machine) -> bool #cold {
-    Diag.error(vm.Diags, vm.M.File, .{}, "out of memory");
+    Diag.error(vm.Diags, null, .{}, "out of memory");
     return false;
 }
 
@@ -491,13 +495,17 @@ checkMemory :: (vm: *Machine, f: *u8, ip: *u32) -> bool {
 // An error of an allocation. It points at the code that asked for the memory, not into the Memory
 // module. Returns false.
 allocError :: (vm: *Machine, f: *u8, ip: *u32, format: string, args: ..Any) -> bool #cold {
+    if f == null {
+        f  = vm.HookFrame;
+        ip = vm.HookIP;
+    }
     for f != null {
         h := header(f);
         if !Strings.startsWith(h.Code.Proc.StdName, "Memory.")  return trap(vm, f, ip, format, ..args);
         ip = h.RetIP;
         f  = h.Caller;
     }
-    Diag.error(vm.Diags, vm.M.File, .{}, format, ..args);
+    Diag.error(vm.Diags, null, .{}, format, ..args);
     return false;
 }
 
@@ -645,13 +653,15 @@ f64Bits :: (x: f64) -> u64 #force_inline {
 
 // An AllocatorProc call of the machine allocator, a heap procedure or Memory.tempProc. Blocks come
 // from allocData and live until the next begin, so a #run result can point into them. Free does nothing.
-allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bool {
+allocatorRun :: (vm: *Machine, f: *u8, ip: *u32, args: *u32, isTemp: bool) -> u64, bool {
     ALLOCATE  :: 0; // the values of Memory.AllocatorMode
     RESIZE    :: 1;
+    FREE_ALL  :: 3;
+    MARK      :: 4;
+    REWIND    :: 5;
     CAPS      :: 6;
     CAPS_FREE :: 1;
-    nRes := cast(s64) ops.*;
-    args := ops + 2 + nRes;
+    CAPS_TEMP :: 2 | 4; // AllocatorCaps.FreeAll | .MarkRewind
     mode    := rd(f, args[0]) & 0xFF;
     size    := cast(s64) rd(f, args[1]);
     oldSize := cast(s64) rd(f, args[2]);
@@ -659,48 +669,71 @@ allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bo
     align   := cast(s64) rd(f, args[4]);
     result: u64 = 0;
     if mode == ALLOCATE || mode == RESIZE {
-        if #unlikely size < 0  return allocError(vm, f, ip, "allocation of a negative size %", size);
+        if #unlikely size < 0  return 0, allocError(vm, f, ip, "allocation of a negative size %", size);
         if align < 16 || (align & (align - 1)) != 0  align = 16;
         p := allocData(vm, size, align, f, ip);
-        if p == null  return false;
+        if p == null  return 0, false;
         if mode == RESIZE && old != 0 && oldSize > 0  copyBytes(p, cast(*u8) old, Math.min(oldSize, size));
         if isTemp {
             vm.TempUsed = cast(s64) alignForward(cast(u64) vm.TempUsed, cast(u64) align) + Math.max(size, cast(s64) 1);
         }
         result = cast(u64) p;
+    } else if isTemp && mode == FREE_ALL {
+        vm.TempUsed = 0;
+    } else if isTemp && mode == MARK {
+        result = cast(u64) vm.TempUsed;
+    } else if isTemp && mode == REWIND {
+        vm.TempUsed = cast(s64) old;
     } else if mode == CAPS {
-        result = CAPS_FREE;
+        result = ifx isTemp then cast(u64) CAPS_TEMP else cast(u64) CAPS_FREE;
     }
+    return result, true;
+}
+
+allocatorCall :: (vm: *Machine, f: *u8, ip: *u32, ops: *u32, isTemp: bool) -> bool {
+    nRes := cast(s64) ops.*;
+    result, ok := allocatorRun(vm, f, ip, ops + 2 + nRes, isTemp);
+    if !ok  return false;
     if nRes > 0 && ops[2] != NO_OFFSET  wr(f, ops[2], result);
     return true;
 }
 
-// A call of a Memory procedure that the machine runs itself (builtinOf). ops is the result count word.
-builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
-    nRes := cast(s64) ops.*;
-    args := ops + 2 + nRes;
+builtinRun :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, nArg: s64, args: *u32) -> u64, bool, bool {
     if b == {
-        case .HeapAlloc;   return allocatorCall(vm, f, ip, ops, false);
-        case .TempAlloc;   return allocatorCall(vm, f, ip, ops, true);
+        case .HeapAlloc;
+            res, ok := allocatorRun(vm, f, ip, args, false);
+            return res, true, ok;
+        case .TempAlloc;
+            res, ok := allocatorRun(vm, f, ip, args, true);
+            return res, true, ok;
         case .TempMark;
-            if nRes > 0 && ops[2] != NO_OFFSET  wr(f, ops[2], cast(u64) vm.TempUsed);
+            return cast(u64) vm.TempUsed, true, true;
         case .TempRewind;
-            if ops[1] > 0  vm.TempUsed = cast(s64) rd(f, args.*);
+            if nArg > 0  vm.TempUsed = cast(s64) rd(f, args.*);
         case .TempReset;
             vm.TempUsed = 0;
         case .CopyBytes;
             to   := rd(f, args.*);
             from := rd(f, args[1]);
             size := cast(s64) rd(f, args[2]);
-            if !checkBytes(vm, f, ip, to, size)  return false;
-            if #unlikely from < NULL_PAGE && size > 0  return trap(vm, f, ip, "null pointer dereference");
+            if !checkBytes(vm, f, ip, to, size)  return 0, false, false;
+            if #unlikely from < NULL_PAGE && size > 0  return 0, false, trap(vm, f, ip, "null pointer dereference");
             copyBytes(cast(*u8) to, cast(*u8) from, size);
         case .ZeroBytes;
             to   := rd(f, args.*);
             size := cast(s64) rd(f, args[1]);
-            if !checkBytes(vm, f, ip, to, size)  return false;
+            if !checkBytes(vm, f, ip, to, size)  return 0, false, false;
             zeroBytes(cast(*u8) to, size);
     }
+    return 0, false, true;
+}
+
+// A call of a Memory procedure that the machine runs itself (builtinOf). ops is the result count word.
+builtinCall :: (vm: *Machine, f: *u8, ip: *u32, b: Builtin, ops: *u32) -> bool {
+    nRes := cast(s64) ops.*;
+    res, hasRes, ok := builtinRun(vm, f, ip, b, cast(s64) ops[1], ops + 2 + nRes);
+    if !ok  return false;
+    if hasRes && nRes > 0 && ops[2] != NO_OFFSET  wr(f, ops[2], res);
     return true;
 }
 
@@ -749,6 +782,10 @@ enter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
         stepLimit(vm, f, ip);
         return null;
     }
+    if #unlikely code.FrameTooLarge {
+        trap(vm, f, ip, "stack frame of '%' exceeds the VM limit", code.Proc.Name);
+        return null;
+    }
     g := pushFrame(vm, code, vm.Top, ip, f);
     if #unlikely g == null {
         trap(vm, f, ip, "call depth limit exceeded");
@@ -765,6 +802,10 @@ tailEnter :: (vm: *Machine, f: *u8, ip: *u32, code: *ProcCode) -> *u8 {
     vm.Budget -= 1;
     if #unlikely vm.Budget < 0 {
         stepLimit(vm, f, ip);
+        return null;
+    }
+    if #unlikely code.FrameTooLarge {
+        trap(vm, f, ip, "stack frame of '%' exceeds the VM limit", code.Proc.Name);
         return null;
     }
     n    := Math.min(cast(s64) ip[2], code.Params.Count);

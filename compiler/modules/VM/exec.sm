@@ -1333,18 +1333,52 @@ hTailCallDirect :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
     return #tail handlerAt(start)(vm, g, start);
 }
 
+tailReturnTarget :: (vm: *Machine, f: *u8, hasResult: bool, result: u64) -> *u8, *u32 #force_inline {
+    h := header(f);
+    vm.Top = h.Mark;
+    vm.Depth -= 1;
+    call := h.RetIP;
+    if call == null  return null, null;
+    caller := h.Caller;
+    nRes := cast(s64) call[2];
+    if hasResult && nRes > 0 && call[4] != NO_OFFSET  wr(caller, call[4], result);
+    return caller, call + 4 + nRes + cast(s64) call[3];
+}
+
 hTailCallIndirect :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
     bits := rd(f, ip[1]);
     if #unlikely bits == 0  return trap(vm, f, ip, "call to null procedure");
+    if #unlikely bits == MACHINE_ALLOCATOR {
+        vm.Budget -= 1;
+        if #unlikely vm.Budget < 0  return #tail stepLimit(vm, f, ip);
+        res, ok := allocatorRun(vm, f, ip, ip + 3, false);
+        if !ok  return false;
+        caller, nx := tailReturnTarget(vm, f, true, res);
+        if nx == null  return true;
+        return #tail handlerAt(nx)(vm, caller, nx);
+    }
     ref := cast(s64) (bits - 1);
-    if #unlikely bits == MACHINE_ALLOCATOR || ref >= vm.M.Procs.Count || kindOf(vm, ref) != cast(u8) ProcKind.Normal {
+    if #unlikely ref >= vm.M.Procs.Count {
         return trap(vm, f, ip, "tail call of a procedure value that is not a Seam procedure of the program");
     }
-    code := directCode(vm, cast(u32) ref);
-    g := tailEnter(vm, f, ip, code);
-    if #unlikely g == null  return false;
-    start := code.Code.Data;
-    return #tail handlerAt(start)(vm, g, start);
+    k := kindOf(vm, ref);
+    if #likely k == cast(u8) ProcKind.Normal {
+        code := directCode(vm, cast(u32) ref);
+        g := tailEnter(vm, f, ip, code);
+        if #unlikely g == null  return false;
+        start := code.Code.Data;
+        return #tail handlerAt(start)(vm, g, start);
+    }
+    if k > cast(u8) ProcKind.Builtin {
+        vm.Budget -= 1;
+        if #unlikely vm.Budget < 0  return #tail stepLimit(vm, f, ip);
+        res, hasRes, ok := builtinRun(vm, f, ip, cast(Builtin) (k - cast(u8) ProcKind.Builtin - 1), cast(s64) ip[2], ip + 3);
+        if !ok  return false;
+        caller, nx := tailReturnTarget(vm, f, hasRes, res);
+        if nx == null  return true;
+        return #tail handlerAt(nx)(vm, caller, nx);
+    }
+    return trap(vm, f, ip, "tail call of a procedure value that is not a Seam procedure of the program");
 }
 
 hRet :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {

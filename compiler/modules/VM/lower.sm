@@ -78,6 +78,7 @@ Lowerer :: struct {
     AggEnd:     s64;
     BodySize:   s64;      // of the slots
     BodyAlign:  s64;      // of the slots and aggregate values
+    Overflow:   bool;     // a frame offset exceeded PAYLOAD
     Slots:      [] u32;   // tagged
     BlockPCs:   [] s64;   // -1 for a block that is not reachable
     Fixups:     [..] Fixup;
@@ -119,6 +120,12 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     for s, i: p.Slots {
         if !zero[i]  l.Slots[i] = bodyAlloc(*l, s.Type.Size, s.Type.Align);
     }
+    if l.Overflow {
+        pc := new(ProcCode, prog.Alloc);
+        pc.Proc          = p;
+        pc.FrameTooLarge = true;
+        return pc;
+    }
 
     nParams := IR.paramCount(l.M, p);
     pc := new(ProcCode, prog.Alloc);
@@ -154,6 +161,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     pc.ZeroSize    = cast(u32) zeroSize;
     pc.SlotOffsets = newArray(l.Slots.Count, u32, prog.Alloc);
     layoutFrame(*l, pc, order);
+    if pc.FrameTooLarge  return pc;
     for f: l.Fixups {
         l.Code[f.At] = cast(u32) cast(s32) (l.BlockPCs[f.Block] - f.Instr);
     }
@@ -410,16 +418,30 @@ fitsS32 :: (x: s64) -> bool {
 // The bytes of a new slot.
 bodyAlloc :: (l: *Lowerer, size: s64, align: s64) -> u32 {
     a := Math.max(align, cast(s64) 1);
-    l.BodySize = Types.alignForward(l.BodySize, a);
-    off := l.BodySize;
-    l.BodySize += Math.max(size, cast(s64) 1);
+    s := Math.max(size, cast(s64) 1);
+    if l.BodySize > cast(s64) PAYLOAD || a > cast(s64) PAYLOAD || s > cast(s64) PAYLOAD {
+        l.Overflow = true;
+        return TAG_BODY;
+    }
+    off := Types.alignForward(l.BodySize, a);
+    if off > cast(s64) PAYLOAD || s > cast(s64) PAYLOAD - off {
+        l.Overflow = true;
+        return TAG_BODY;
+    }
+    l.BodySize = off + s;
     l.BodyAlign = Math.max(l.BodyAlign, a);
     return TAG_BODY | cast(u32) off;
 }
 
 // The bytes of a new aggregate value.
 newAgg :: (l: *Lowerer, size: s64, align: s64) -> u32 {
-    agg := AggValue.{ Offset = l.AggEnd, Size = Math.max(size, cast(s64) 1), Align = Math.max(align, cast(s64) 1) };
+    s := Math.max(size, cast(s64) 1);
+    a := Math.max(align, cast(s64) 1);
+    if l.AggEnd > cast(s64) PAYLOAD || s > cast(s64) PAYLOAD - l.AggEnd {
+        l.Overflow = true;
+        return TAG_AGG;
+    }
+    agg := AggValue.{ Offset = l.AggEnd, Size = s, Align = a };
     arrayAdd(*l.Aggs, agg);
     l.AggEnd   += agg.Size;
     l.BodyAlign = Math.max(l.BodyAlign, agg.Align);
@@ -723,7 +745,7 @@ lowerOffsetAddr :: (l: *Lowerer, dst: IR.Reg, base: IR.Value, off: s64, op: Op) 
         at := ifx base.Kind == .Slot then l.Slots[cast(s64) base.SlotVal] else bl.Offset;
         slot = cast(s64) (at & PAYLOAD) + off;
     }
-    if inFrame && slot >= 0 && slot <= l.BodySize {
+    if inFrame && slot >= 0 && slot <= l.BodySize && slot <= cast(s64) PAYLOAD {
         lowerFrameRef(l, dst, TAG_BODY | cast(u32) slot);
     } else if base.Kind == .Global {
         defineConst(l, dst, globalAddr(l, base.GlobalVal, off));
