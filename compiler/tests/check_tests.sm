@@ -1608,6 +1608,66 @@ checkToolingExpandExplainAndOrigins :: () @test {
         expect(Strings.contains(expanded, "} */;"));
     }
 
+    // 1a. The expanded code keeps its meaning and parses.
+    withAllocator(trackingAllocator(*tracker)) {
+        code := #string DONE
+            Bits :: struct #c_layout { A: u32 #bits 3 @low; }
+            Kind :: enum { One; Two; }
+            pair :: () -> s64, s64 { return 1, 2; }
+            double :: (e: Code) -> s64 #expand { return #insert e * 2; }
+            check :: (cond: Code, limit: s64 = 3) #expand {
+                if !#insert cond  skip(limit);
+            }
+            skip :: (n: s64) {}
+            main :: () {
+                a, b := pair();
+                c := double(a + b);
+                d := -#insert "a - b" * 3;
+                f := #if sizeOf(s64) == 8 then a + 1 else b;
+                check(a > b);
+                if a == 1  #insert "skip(1); skip(2);";
+                else       skip(3);
+                g := ifx a == {
+                    case 1; b;
+                    case;   c;
+                };
+                h := (ifx a else b) + d + g;
+                _ = h * f;
+            }
+        DONE;
+
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+
+        file := Source.makeFile("expand_meaning.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+
+        expanded := Check.expandToString(out.Root, out, alloc);
+        expect(Strings.contains(expanded, "A: u32 #bits 3 @low;"));
+        expect(Strings.contains(expanded, "-> s64, s64 {"));
+        expect(Strings.contains(expanded, "double(a + b) /* {"));
+        expect(Strings.contains(expanded, "(a + b) * 2"));
+        expect(Strings.contains(expanded, "-(a - b) * 3"));
+        expect(Strings.contains(expanded, "limit: s64 = 3;"));
+        expect(Strings.contains(expanded, "!(a > b)"));
+        expect(Strings.contains(expanded, "(ifx a else b) + d"));
+
+        again := Source.makeFile("expanded.sm", expanded, alloc);
+        tokens = Lexer.tokenize(again, *diags, alloc);
+        _ = Parser.parseTokens(again, tokens, *diags, alloc);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+
     // 2. expandToString on standalone .smi with ExpandSmi = true.
     withAllocator(trackingAllocator(*tracker)) {
         smi := #string DONE
