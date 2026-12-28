@@ -24,13 +24,18 @@ evalFail :: (p: *Parser, reason: string, type := CValue.{}) -> CValue {
     return .{ Size = type.Size, Unsigned = type.Unsigned };
 }
 
-// Evaluates the expression up to the closing token: ',', ';', ')', ']', '}' or the end.
+// Evaluates the expression up to the closing token: ',', ';', ')', ']', '}' or the end. The position is
+// at that token also when the expression has no value.
 evalConst :: (p: *Parser) -> CValue {
     p.EvalReason = "";
+    start := p.Pos;
     v := evalTernary(p);
     skipIgnorable(p);
     if !isExprEnd(pPeek(p).Kind) {
         v = evalFail(p, tprint("'%' in a constant expression is not supported", pPeek(p).Text));
+    }
+    if !v.Ok {
+        p.Pos = start;
         depth: s64 = 0;
         for pPeek(p).Kind != .Eof {
             k := pPeek(p).Kind;
@@ -249,6 +254,7 @@ evalIdent :: (p: *Parser) -> CValue {
     }
     if name == "sizeof"     return evalSizeOf(p);
     if isAlignOfWord(name)  return evalAlignOf(p, name);
+    if name == "__builtin_offsetof" || name == "offsetof"  return evalOffsetOf(p);
     v, ok := HMap.get(p.EnumValues, name);
     if !ok    return evalFail(p, tprint("'%' is not an integer constant", name));
     if !v.Ok  return evalFail(p, tprint("the value of '%' is not known", name));
@@ -268,6 +274,23 @@ evalAlignOf :: (p: *Parser, name: string) -> CValue {
     _ = pMatch(p, .RParen);
     if l.State != .Known  return evalFail(p, l.Reason);
     return makeCValue(cast(u64) l.Align, p.Unit.Target.PointerSize, true);
+}
+
+// `offsetof(type, member)` with a designator of names: `a.b`.
+evalOffsetOf :: (p: *Parser) -> CValue {
+    if pPeek(p).Kind != .LParen || !isTypeStart(p, pPeek(p, 1))  return evalFail(p, "the operand of 'offsetof' is not a type");
+    p.Pos += 1;
+    type := parseTypeName(p);
+    pos: s64 = 0;
+    for pMatch(p, .Comma) || pMatch(p, .Dot) {
+        name := pAdvance(p).Text;
+        member, offset := findMember(*p.Layouts, type, name);
+        if member == null  return evalFail(p, tprint("the offset of '%' is not known", name));
+        type = member;
+        pos += offset;
+    }
+    if !pMatch(p, .RParen)  return evalFail(p, "the member of 'offsetof' is not supported");
+    return makeCValue(cast(u64) pos, p.Unit.Target.PointerSize, true);
 }
 
 evalSizeOf :: (p: *Parser) -> CValue {

@@ -9,6 +9,7 @@ Parser :: struct {
     Attrs:      TypeAttributes;            // collected since the last reset
     EnumValues: *HMap.Map(string, CValue);
     DeclIndex:  *HMap.Map(string, s64); // CName -> index in Unit.Decls (for upgrading forward decls)
+    ProcNames:  *HMap.Map(string, bool); // the declared procedures
     Layouts:    LayoutContext;
     IsPreproc:  bool;                   // evaluates a `#if` condition: no types, 64-bit values
     EvalReason: string;                 // why evalConst gave no value
@@ -29,6 +30,7 @@ parserInit :: (p: *Parser, u: *Unit, toks: [] Token) {
     p.Pack = 0;
     p.EnumValues = HMap.create(string, CValue, 128, a);
     p.DeclIndex = HMap.create(string, s64, 128, a);
+    p.ProcNames = HMap.create(string, bool, 128, a);
     layoutInit(*p.Layouts, u);
 }
 
@@ -524,7 +526,7 @@ parseStructBody :: (p: *Parser) -> [..] Field {
         // Anonymous nested struct/union: `struct { int a; };`
         if pPeek(p).Kind == .Semi {
             p.Pos += 1;
-            if fSpec.BaseType.Kind == .InlineStruct || fSpec.BaseType.Kind == .InlineUnion || isTaggedMember(p, fSpec) {
+            if fSpec.BaseType.Kind == .InlineStruct || fSpec.BaseType.Kind == .InlineUnion || isUnnamedMember(p, fSpec) {
                 addField(p, *fields, "", fSpec.BaseType);
             }
             continue;
@@ -586,11 +588,14 @@ addUnsupportedField :: (p: *Parser, fields: *[..] Field) {
     addField(p, fields, "", unsupportedType(p, tprint("the field at '%' in line % is not supported", t.Text, t.Line)));
 }
 
-// MSVC makes `struct Tag { ... };` without a name an anonymous member. In standard C it adds no field.
-isTaggedMember :: (p: *Parser, spec: DeclSpec) -> bool {
-    if p.Unit.Target.OS != .Windows || !spec.TagDeclAdded  return false;
-    d := findTypeDecl(*p.Layouts, spec.TagName);
-    return d != null && d.Kind != .Enum;
+// MSVC makes `struct Tag { ... };`, `struct Tag;` and `TypedefName;` anonymous members when the type is a
+// complete struct or union. In standard C they add no field.
+isUnnamedMember :: (p: *Parser, spec: DeclSpec) -> bool {
+    if p.Unit.Target.OS != .Windows  return false;
+    t := resolveTypedefs(*p.Layouts, spec.BaseType);
+    if t.Kind != .Named  return false;
+    d := findTypeDecl(*p.Layouts, t.Name);
+    return d != null && (d.Kind == .Struct || d.Kind == .Union) && !d.Opaque;
 }
 
 parseEnumSpec :: (p: *Parser, spec: *DeclSpec) -> *CType {
@@ -1012,14 +1017,8 @@ parseTopLevelDecl :: (p: *Parser) {
 
         if name.Count > 0 && !spec.IsStatic && !spec.IsInline {
             if type.Kind == .Proc {
-                alreadyDeclared := false;
-                for d: p.Unit.Decls {
-                    if d.Kind == .Proc && d.CName == name {
-                        alreadyDeclared = true;
-                        break;
-                    }
-                }
-                if !alreadyDeclared {
+                if !HMap.contains(p.ProcNames, name) {
+                    _ = HMap.set(p.ProcNames, name, true);
                     params: [..] Param;
                     params.Allocator = p.Alloc;
                     for type.Params  arrayAdd(*params, it);

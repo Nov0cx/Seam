@@ -325,6 +325,32 @@ recordLayout :: (ctx: *LayoutContext, rec: RecordType, placements: *[..] Placeme
     return .{ Size = size, Align = align, Required = ifx rec.AlignAs > 0 then align else required };
 }
 
+// The type and the byte offset of a member of a struct or union, also in its anonymous members.
+findMember :: (ctx: *LayoutContext, type: *CType, name: string) -> *CType, offset: s64 {
+    t := resolveTypedefs(ctx, type);
+    rec: RecordType;
+    if t.Kind == .InlineStruct || t.Kind == .InlineUnion {
+        rec = inlineRecord(t);
+    } else {
+        if t.Kind != .Named  return null, 0;
+        d := findTypeDecl(ctx, t.Name);
+        if d == null || (d.Kind != .Struct && d.Kind != .Union)  return null, 0;
+        rec = declRecord(d);
+    }
+    places: [..] Placement;
+    places.Allocator = unitAlloc(ctx.Unit);
+    if recordLayout(ctx, rec, *places).State != .Known  return null, 0;
+    for f: rec.Fields {
+        if f.IsBitField  continue;
+        base := places[itIndex].Pos / 8;
+        if f.CName == name  return f.Type, base;
+        if f.CName.Count > 0  continue;
+        member, offset := findMember(ctx, f.Type, name);
+        if member != null  return member, base + offset;
+    }
+    return null, 0;
+}
+
 // A field of the Seam declaration. Source is the index of the C field, or -1 for padding.
 SeamField :: struct {
     Field:  Field;
@@ -332,7 +358,8 @@ SeamField :: struct {
 }
 
 // The fields of the Seam struct. Explicit padding replaces `unsigned : 0` and the unnamed bitfields that
-// Seam does not place as C does. A bitfield of a union goes into its own anonymous struct.
+// Seam does not place as C does. A bitfield of a union goes into its own anonymous struct. Padding also
+// gives a type of only flexible array members the size that it has with MSVC.
 lowerFields :: (ctx: *LayoutContext, rec: RecordType) -> [] SeamField {
     a := unitAlloc(ctx.Unit);
     out: [..] SeamField;
@@ -340,6 +367,19 @@ lowerFields :: (ctx: *LayoutContext, rec: RecordType) -> [] SeamField {
     places: [..] Placement;
     places.Allocator = a;
     c := recordLayout(ctx, rec, *places);
+
+    if c.State == .Known && ctx.Unit.Target.OS == .Windows {
+        hasData := false;
+        for places  if it.End > 0  hasData = true;
+        if !hasData {
+            for f: rec.Fields  if !f.IsBitField  arrayAdd(*out, SeamField.{ Field = f, Source = itIndex });
+            bytes := newCType(ctx.Unit, .Array);
+            bytes.Elem = newCType(ctx.Unit, .UInt8);
+            bytes.ArrayCount = c.Size;
+            arrayAdd(*out, SeamField.{ Field = .{ Type = bytes, Offset = -1 }, Source = -1 });
+            return cast([] SeamField) out;
+        }
+    }
 
     if c.State != .Known || rec.IsUnion {
         for f: rec.Fields {

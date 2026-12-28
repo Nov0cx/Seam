@@ -58,9 +58,24 @@ typedef struct holds_packed { int id; packed value; } holds_packed;
 typedef struct points_to_packed { packed *value; int id; } points_to_packed;
 typedef struct __attribute__((aligned(16))) aligned_struct { float v[4]; } aligned_struct;
 
+// The declaration after an array size that is not known stays.
+typedef char offset_check[(((int)__builtin_offsetof(struct { char x; double y; }, y)) == 8) ? 1 : -1];
+typedef struct member_offset { char bytes[__builtin_offsetof(nested_members, z)]; } member_offset;
+typedef char unknown_size[(((int)__builtin_popcount(3)) == 2) ? 1 : -1];
+typedef struct after_unknown_size { int x; } after_unknown_size;
+
 void takesPacked(packed value);
 void takesMatrix(float m[4][3]);
 void takesImplicitOpaque(struct never_declared *p);
+END;
+
+// MSVC extensions: a type name without a member name, and a union of flexible array members.
+MS_HEADER :: #string END
+
+typedef struct base_info { uint32_t size; double x; } base_info;
+typedef struct extended_info { base_info; uint16_t extra; } extended_info;
+typedef struct tagged_info { struct base_info; uint16_t extra; } tagged_info;
+typedef struct entries { uint32_t count; union { uint16_t small[]; uint32_t large[]; }; } entries;
 END;
 
 #run build();
@@ -72,7 +87,9 @@ build :: () #compile_time {
     dir = tprint("%/cb_layout", Str.replaceAll(dir, "\\", "/", TEMP));
     _ = OSFS.makeDirectory(dir);
     header := tprint("%/layout.h", dir);
-    err := OSFS.writeEntireFile(header, cast([] u8) HEADER);
+    source := HEADER;
+    #if OS == .Windows  source = tprint("%%", HEADER, MS_HEADER);
+    err := OSFS.writeEntireFile(header, cast([] u8) source);
     assert(err == .None, "failed to write layout.h");
 
     opts := CB.ParseOptions.{};
@@ -89,8 +106,16 @@ build :: () #compile_time {
         if Str.startsWith(line, "// CBindings:")  print("%\n", line);
     }
     for text: string.["m: [2] [3] s32;", "table: [3] #type (p0: s32) #c_call;", "grid: *[4] s32;", "one: plain;",
-                      "payload: [0] u16;", "(m: *[3] f32)", "#assert alignOf(message) == 4;"] {
+                      "payload: [0] u16;", "(m: *[3] f32)", "#assert alignOf(message) == 4;",
+                      "offset_check :: [1] u8;", "#assert sizeOf(member_offset) == 16;",
+                      "#assert sizeOf(after_unknown_size) == 4;"] {
         if !Str.contains(code, text)  print("missing: %\n", text);
+    }
+    #if OS == .Windows {
+        for text: string.["#assert offsetOf(extended_info, extra) == 16;", "#assert offsetOf(tagged_info, extra) == 16;",
+                          "#assert sizeOf(entries) == 8;"] {
+            if !Str.contains(code, text)  print("missing: %\n", text);
+        }
     }
 
     w := compilerCreateWorkspace("cb_layout");
@@ -117,5 +142,6 @@ build :: () #compile_time {
 
 /* expected
 verified: true
+// CBindings: 'unknown_size' is opaque in Seam: the size of an array is not known: '__builtin_popcount' is not an integer constant
 failed: false
 */
