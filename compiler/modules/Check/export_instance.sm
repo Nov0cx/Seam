@@ -238,7 +238,7 @@ addExportedProc :: (c: *Checker, d: *Ast.Directive, inst: *Module, prefix: strin
             continue;
         }
         visited := HM.create(*Types.Type, bool, 8, TEMP);
-        if !isCExportableType(pt, visited) {
+        if !isCParamType(pt, visited) {
             checkError(c, d.Span, "'#export_instance' cannot export '%' of '%': parameter % has type %, which is not supported in C export", me.Name, inst.Iface.Name, i + 1, typeName(pt));
             noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
             return false;
@@ -255,7 +255,7 @@ addExportedProc :: (c: *Checker, d: *Ast.Directive, inst: *Module, prefix: strin
     }
     if t.Results.Count == 1 {
         visited := HM.create(*Types.Type, bool, 8, TEMP);
-        if !isCExportableType(t.Results[0], visited) {
+        if !isCParamType(t.Results[0], visited) {
             checkError(c, d.Span, "'#export_instance' cannot export '%' of '%': return type % is not supported in C export", me.Name, inst.Iface.Name, typeName(t.Results[0]));
             noteIn(c, me.File, me.Span, "'%' is declared here", me.Name);
             return false;
@@ -281,6 +281,11 @@ addExportedProc :: (c: *Checker, d: *Ast.Directive, inst: *Module, prefix: strin
     return true;
 }
 
+// A C procedure cannot take or return an array by value.
+isCParamType :: (t: *Types.Type, visited: *HM.Map(*Types.Type, bool)) -> bool {
+    return Types.underlying(t).Kind != .Array && isCExportableType(t, visited);
+}
+
 isCExportableType :: (t: *Types.Type, visited: *HM.Map(*Types.Type, bool)) -> bool {
     if t == null || t.Kind == .Invalid  return false;
     if t.Kind == {
@@ -297,8 +302,8 @@ isCExportableType :: (t: *Types.Type, visited: *HM.Map(*Types.Type, bool)) -> bo
             return isCExportableType(t.Elem, visited);
         case .Proc;
             if !t.CCall || t.IsVariadic || t.Results.Count > 1  return false;
-            for p: t.Params  if !isCExportableType(p, visited)  return false;
-            if t.Results.Count == 1 && !isCExportableType(t.Results[0], visited)  return false;
+            for p: t.Params  if !isCParamType(p, visited)  return false;
+            if t.Results.Count == 1 && !isCParamType(t.Results[0], visited)  return false;
             return true;
         case .Struct, .Union;
             if t.OpaqueOwner != null  return false; // opaque by value is not allowed
@@ -315,35 +320,41 @@ isCExportableType :: (t: *Types.Type, visited: *HM.Map(*Types.Type, bool)) -> bo
 }
 
 CHeaderGen :: struct {
-    B:          StringBuilder;
-    Prefix:     string;
-    Emitted:    *HM.Map(*Types.Type, bool);
-    InProgress: *HM.Map(*Types.Type, bool);
-    NeedString: bool;
-    SliceNames: *HM.Map(*Types.Type, string);
-    SliceOrder: [..] *Types.Type;
-    TypeOrder:  [..] *Types.Type;
-    OpaqueOrder:[..] *Types.Type;
-    Alloc:      Allocator;
+    B:           StringBuilder;
+    Prefix:      string;
+    NeedString:  bool;
+    Names:       *HM.Map(*Types.Type, string);
+    UsedNames:   *HM.Map(string, bool);
+    Declared:    *HM.Map(*Types.Type, bool); // structs, unions and slices with a forward declaration
+    Visiting:    *HM.Map(*Types.Type, bool);
+    Defined:     *HM.Map(*Types.Type, bool); // types with a definition in Definitions
+    Tags:        [..] *Types.Type; // the keys of Declared in order
+    Definitions: [..] *Types.Type; // each type after the types that its definition needs
+    Pending:     [..] *Types.Type; // types that a pointer reached
 }
 
 // Generates a C99/C++ header for an exported interface instance.
 generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> string {
     g: CHeaderGen;
     g.Prefix     = ei.Prefix;
-    g.Emitted    = HM.create(*Types.Type, bool, 16, TEMP);
-    g.InProgress = HM.create(*Types.Type, bool, 16, TEMP);
-    g.SliceNames = HM.create(*Types.Type, string, 8, TEMP);
-    g.SliceOrder.Allocator  = TEMP;
-    g.TypeOrder.Allocator   = TEMP;
-    g.OpaqueOrder.Allocator = TEMP;
-    g.Alloc = allocator;
+    g.Names      = HM.create(*Types.Type, string, 16, TEMP);
+    g.UsedNames  = HM.create(string, bool, 16, TEMP);
+    g.Declared   = HM.create(*Types.Type, bool, 16, TEMP);
+    g.Visiting   = HM.create(*Types.Type, bool, 16, TEMP);
+    g.Defined    = HM.create(*Types.Type, bool, 16, TEMP);
+    g.Tags.Allocator        = TEMP;
+    g.Definitions.Allocator = TEMP;
+    g.Pending.Allocator     = TEMP;
 
-    // Collect all referenced types in dependency order.
-    for ec: ei.Consts  collectCTypes(*g, ec.Entity.Type);
+    for ec: ei.Consts  needCType(*g, ec.Entity.Type, complete = true);
     for ep: ei.Procs {
-        for pt: ep.CParams  collectCTypes(*g, pt);
-        if ep.Type.Results.Count == 1  collectCTypes(*g, ep.Type.Results[0]);
+        for pt: ep.CParams  needCType(*g, pt, complete = true);
+        if ep.Type.Results.Count == 1  needCType(*g, ep.Type.Results[0], complete = true);
+    }
+    for g.Pending.Count > 0 {
+        t := g.Pending[g.Pending.Count - 1];
+        g.Pending.Count -= 1;
+        needCType(*g, t, complete = true);
     }
 
     guard := makeHeaderGuard(ei.HeaderPath, ei.Prefix, ei.Instance.Iface.Name);
@@ -364,27 +375,13 @@ generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> str
         builderAppend(*g.B, "typedef struct seam_string {\n    const uint8_t *Data;\n    int64_t Count;\n} seam_string;\n\n");
     }
 
-    // Forward declarations for opaque types.
-    for ot: g.OpaqueOrder {
-        cname := cTypeName(*g, ot);
-        formatToBuilder(*g.B, "typedef struct % %;\n", cname, cname);
+    for t: g.Tags {
+        cname := cTypeName(*g, t);
+        formatToBuilder(*g.B, "typedef % % %;\n", ifx t.Kind == .Union then "union" else "struct", cname, cname);
     }
-    if g.OpaqueOrder.Count > 0  builderAppend(*g.B, "\n");
+    if g.Tags.Count > 0  builderAppend(*g.B, "\n");
 
-    // Shared type definitions in topological order.
-    for st: g.TypeOrder {
-        emitCTypeDef(*g, st);
-    }
-
-    // Slice typedefs.
-    for sl: g.SliceOrder {
-        sname, _ := HM.get(g.SliceNames, sl);
-        formatToBuilder(*g.B, "typedef struct % {\n    ", sname);
-        writeCDecl(*g, sl.Elem, "*Data");
-        builderAppend(*g.B, ";\n    int64_t Count;\n} ");
-        builderAppend(*g.B, sname);
-        builderAppend(*g.B, ";\n\n");
-    }
+    for t: g.Definitions  emitCTypeDef(*g, t);
 
     // Exported required constants.
     for ec: ei.Consts {
@@ -398,19 +395,8 @@ generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> str
     for ep: ei.Procs {
         builderAppend(*g.B, "extern ");
         retT := ifx ep.Type.Results.Count == 1 then ep.Type.Results[0] else Types.tVoid;
-        writeCType(*g, retT);
-        builderAppend(*g.B, " ");
-        builderAppend(*g.B, ep.Symbol);
-        builderAppend(*g.B, "(");
-        if ep.CParams.Count == 0 {
-            builderAppend(*g.B, "void");
-        } else {
-            for pt, i: ep.CParams {
-                if i > 0  builderAppend(*g.B, ", ");
-                writeCDecl(*g, pt, ep.ParamNames[i]);
-            }
-        }
-        builderAppend(*g.B, ");\n");
+        writeCDecl(*g, retT, tprint("%(%)", ep.Symbol, cParamList(*g, ep.CParams, ep.ParamNames)));
+        builderAppend(*g.B, ";\n");
     }
 
     builderAppend(*g.B, "\n#ifdef __cplusplus\n}\n#endif\n\n");
@@ -432,56 +418,42 @@ makeHeaderGuard :: (headerPath: string, prefix: string, ifaceName: string) -> st
     return builderStringView(*b);
 }
 
-collectCTypes :: (g: *CHeaderGen, t: *Types.Type) {
+// Adds the declarations that a use of t needs. A pointer to a struct needs only its name; complete is
+// true when the use needs the size of t.
+needCType :: (g: *CHeaderGen, t: *Types.Type, complete: bool) {
     if t == null  return;
     if t.Kind == {
         case .String;
             g.NeedString = true;
         case .Pointer;
-            if t.Elem != null && t.Elem.OpaqueOwner != null {
-                if !HM.contains(g.Emitted, t.Elem) {
-                    HM.set(g.Emitted, t.Elem, true);
-                    arrayAdd(*g.OpaqueOrder, t.Elem);
-                }
-            } else {
-                collectCTypes(g, t.Elem);
-            }
+            needCType(g, t.Elem, complete = false);
         case .Array;
-            collectCTypes(g, t.Elem);
-        case .Slice;
-            collectCTypes(g, t.Elem);
-            if !HM.contains(g.SliceNames, t) {
-                sname := tprint("%Slice_%", g.Prefix, cSanitizeName(Types.toString(t.Elem, TEMP)));
-                HM.set(g.SliceNames, t, sname);
-                arrayAdd(*g.SliceOrder, t);
+            // C has no array of an incomplete type, also behind a pointer.
+            needCType(g, t.Elem, complete = true);
+        case .Proc;
+            for p: t.Params  needCType(g, p, complete = false);
+            if t.Results.Count == 1  needCType(g, t.Results[0], complete = false);
+        case .Struct, .Union, .Slice;
+            if !HM.contains(g.Declared, t) {
+                HM.set(g.Declared, t, true);
+                arrayAdd(*g.Tags, t);
             }
-        case .Distinct;
-            collectCTypes(g, t.Elem);
-            if !HM.contains(g.Emitted, t) {
-                HM.set(g.Emitted, t, true);
-                arrayAdd(*g.TypeOrder, t);
-            }
-        case .Enum;
-            if !HM.contains(g.Emitted, t) {
-                HM.set(g.Emitted, t, true);
-                arrayAdd(*g.TypeOrder, t);
-            }
-        case .Struct, .Union;
-            if t.OpaqueOwner != null {
-                if !HM.contains(g.Emitted, t) {
-                    HM.set(g.Emitted, t, true);
-                    arrayAdd(*g.OpaqueOrder, t);
-                }
+            if t.OpaqueOwner != null || HM.contains(g.Defined, t) || HM.contains(g.Visiting, t)  return;
+            if !complete {
+                arrayAdd(*g.Pending, t);
                 return;
             }
-            if HM.contains(g.Emitted, t) || HM.contains(g.InProgress, t)  return;
-            HM.set(g.InProgress, t, true);
-            for f: t.Fields  collectCTypes(g, f.Type);
-            HM.set(g.Emitted, t, true);
-            arrayAdd(*g.TypeOrder, t);
-        case .Proc;
-            for p: t.Params  collectCTypes(g, p);
-            if t.Results.Count == 1  collectCTypes(g, t.Results[0]);
+            HM.set(g.Visiting, t, true);
+            if t.Kind == .Slice  needCType(g, t.Elem, complete = false);
+            else                 for f: t.Fields  needCType(g, f.Type, complete = true);
+            HM.remove(g.Visiting, t);
+            HM.set(g.Defined, t, true);
+            arrayAdd(*g.Definitions, t);
+        case .Distinct, .Enum;
+            needCType(g, t.Elem, complete);
+            if HM.contains(g.Defined, t)  return;
+            HM.set(g.Defined, t, true);
+            arrayAdd(*g.Definitions, t);
         case;
     }
 }
@@ -500,10 +472,25 @@ cSanitizeName :: (name: string) -> string {
     return builderStringView(*b);
 }
 
+// The C name of a named type or a slice. Two types with the same name in Seam get different names.
 cTypeName :: (g: *CHeaderGen, t: *Types.Type) -> string {
-    raw := ifx t.Name.Count > 0 then cSanitizeName(t.Name) else "Anon";
-    if g.Prefix.Count == 0  return raw;
-    return tprint("%%", g.Prefix, raw);
+    existing, found := HM.get(g.Names, t);
+    if found  return existing;
+    raw: string;
+    if t.Kind == .Slice {
+        raw = tprint("Slice_%", cSanitizeName(Types.toString(t.Elem, TEMP)));
+    } else {
+        raw = ifx t.Name.Count > 0 then cSanitizeName(t.Name) else "Anon";
+    }
+    name := tprint("%%", g.Prefix, raw);
+    n := 2;
+    for HM.contains(g.UsedNames, name) {
+        name = tprint("%%_%", g.Prefix, raw, n);
+        n += 1;
+    }
+    HM.set(g.UsedNames, name, true);
+    HM.set(g.Names, t, name);
+    return name;
 }
 
 emitCTypeDef :: (g: *CHeaderGen, t: *Types.Type) {
@@ -523,9 +510,12 @@ emitCTypeDef :: (g: *CHeaderGen, t: *Types.Type) {
                 builderAppend(*g.B, " };\n");
             }
             builderAppend(*g.B, "\n");
+        case .Slice;
+            formatToBuilder(*g.B, "struct % {\n    ", cname);
+            writeCDecl(g, t.Elem, ifx t.Elem.Kind == .Array then "(*Data)" else "*Data");
+            builderAppend(*g.B, ";\n    int64_t Count;\n};\n\n");
         case .Struct, .Union;
-            kw := ifx t.Kind == .Union then "union" else "struct";
-            formatToBuilder(*g.B, "typedef % % {\n", kw, cname);
+            formatToBuilder(*g.B, "% % {\n", ifx t.Kind == .Union then "union" else "struct", cname);
             if t.Fields.Count == 0 {
                 builderAppend(*g.B, "    uint8_t _empty;\n");
             } else {
@@ -538,7 +528,7 @@ emitCTypeDef :: (g: *CHeaderGen, t: *Types.Type) {
                     builderAppend(*g.B, ";\n");
                 }
             }
-            formatToBuilder(*g.B, "} %;\n\n", cname);
+            builderAppend(*g.B, "};\n\n");
         case;
     }
 }
@@ -567,41 +557,42 @@ writeCType :: (g: *CHeaderGen, t: *Types.Type) {
             builderAppend(*g.B, ifx t.Size == 4 then "float" else "double");
         case .String;
             builderAppend(*g.B, "seam_string");
-        case .Pointer;
-            writeCType(g, t.Elem);
-            builderAppend(*g.B, " *");
-        case .Slice;
-            sname, ok := HM.get(g.SliceNames, t);
-            builderAppend(*g.B, ifx ok then sname else "void *");
-        case .Distinct, .Enum, .Struct, .Union;
+        case .Distinct, .Enum, .Struct, .Union, .Slice;
             builderAppend(*g.B, cTypeName(g, t));
         case;
             builderAppend(*g.B, "void");
     }
 }
 
+// Declares name with the type t. name can be a declarator, such as '*Data' or 'f(void)'.
 writeCDecl :: (g: *CHeaderGen, t: *Types.Type, name: string) {
-    if t.Kind == .Array {
-        writeCType(g, t.Elem);
-        formatToBuilder(*g.B, " %[%]", name, t.Len);
-        return;
+    if t.Kind == {
+        case .Array;
+            writeCDecl(g, t.Elem, tprint("%[%]", name, t.Len));
+        case .Pointer;
+            elem := ifx t.Elem != null then t.Elem else Types.tVoid;
+            writeCDecl(g, elem, tprint(ifx elem.Kind == .Array then "(*%)" else "*%", name));
+        case .Proc;
+            names: [] string;
+            retT := ifx t.Results.Count == 1 then t.Results[0] else Types.tVoid;
+            writeCDecl(g, retT, tprint("(*%)(%)", name, cParamList(g, t.Params, names)));
+        case;
+            writeCType(g, t);
+            if name.Count > 0  formatToBuilder(*g.B, " %", name);
     }
-    if t.Kind == .Proc {
-        retT := ifx t.Results.Count == 1 then t.Results[0] else Types.tVoid;
-        writeCType(g, retT);
-        formatToBuilder(*g.B, " (*%)(", name);
-        if t.Params.Count == 0 {
-            builderAppend(*g.B, "void");
-        } else {
-            for p, i: t.Params {
-                if i > 0  builderAppend(*g.B, ", ");
-                writeCType(g, p);
-            }
-        }
-        builderAppend(*g.B, ")");
-        return;
+}
+
+// The parameters of a C prototype, without names when names is empty.
+cParamList :: (g: *CHeaderGen, params: [] *Types.Type, names: [] string) -> string {
+    if params.Count == 0  return "void";
+    saved := g.B;
+    g.B = .{};
+    builderInit(*g.B, 64, TEMP);
+    for p, i: params {
+        if i > 0  builderAppend(*g.B, ", ");
+        writeCDecl(g, p, ifx names.Count > 0 then names[i] else "");
     }
-    writeCType(g, t);
-    if t.Kind != .Pointer  builderAppend(*g.B, " ");
-    builderAppend(*g.B, name);
+    text := builderStringView(*g.B);
+    g.B = saved;
+    return text;
 }
