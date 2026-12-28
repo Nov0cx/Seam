@@ -263,6 +263,13 @@ checkTailPlace :: (c: *Checker, arg: *Ast.Node, argType: *Types.Type, paramType:
         checkError(c, arg.Span, "a by-reference argument of a '#tail' call must have the type of the parameter");
         return;
     }
+    choice := runtimeIfx(c, arg);
+    if choice != null {
+        // Lowering passes the address of the branch that the condition picks.
+        checkTailByRefArg(c, ifx choice.ThenExpr != null then choice.ThenExpr else choice.Cond, paramType);
+        checkTailByRefArg(c, choice.ElseExpr, paramType);
+        return;
+    }
     place, param := tailPlace(c, arg);
     if place == .Param {
         arrayAdd(*c.ProcInfo.TailParams, TailParam.{ Param = param, Span = arg.Span });
@@ -283,6 +290,32 @@ insertedExpr :: (c: *Checker, n: *Ast.Node) -> *Ast.Node {
     return ifx ok && nodes.Count == 1 then nodes[0] else null;
 }
 
+// The 'ifx' with two values that n is, or null.
+runtimeIfx :: (c: *Checker, n: *Ast.Node) -> *Ast.Ifx {
+    x := n;
+    for x != null && !outContains(c.Out.Values, c.Base.Values, x) {
+        if x.Kind == {
+            case .Paren;
+                x = (cast(*Ast.Paren) x).Expr;
+            case .Directive;
+                x = insertedExpr(c, x);
+            case .Ifx;
+                v := cast(*Ast.Ifx) x;
+                if !v.IsStatic  return ifx v.Cond.Kind == .Switch then null else v;
+                x = chosenBranch(c, v);
+            case;
+                return null;
+        }
+    }
+    return null;
+}
+
+// The branch that the static 'ifx' v takes.
+chosenBranch :: (c: *Checker, v: *Ast.Ifx) -> *Ast.Node {
+    taken, _ := outGet(c.Out.StaticIfs, c.Base.StaticIfs, *v.Base);
+    return ifx taken then v.ThenExpr else v.ElseExpr;
+}
+
 // Where the value of n is, with the by-reference parameter that holds it.
 tailPlace :: (c: *Checker, n: *Ast.Node) -> TailPlace, *Entity {
     if outContains(c.Out.Values, c.Base.Values, n)  return .Frame, null;
@@ -297,6 +330,10 @@ tailPlace :: (c: *Checker, n: *Ast.Node) -> TailPlace, *Entity {
             x = insertedExpr(c, x);
             continue;
         }
+        if x.Kind == .Ifx && (cast(*Ast.Ifx) x).IsStatic {
+            x = chosenBranch(c, cast(*Ast.Ifx) x);
+            continue;
+        }
         if x.Kind == .Deref  return throughPointer(c, (cast(*Ast.Deref) x).Expr);
         if x.Kind == .Selector {
             sel := cast(*Ast.Selector) x;
@@ -305,7 +342,7 @@ tailPlace :: (c: *Checker, n: *Ast.Node) -> TailPlace, *Entity {
             bt, ok := nodeType(c, sel.Expr);
             if ok && bt != null {
                 bu := Types.underlying(bt);
-                if bu.Kind == .Pointer  return throughPointer(c, sel.Expr);
+                if bu.Kind == .Pointer || bu.Kind == .RelativePtr  return throughPointer(c, sel.Expr);
                 if bu.Kind == .Struct || bu.Kind == .Union {
                     x = sel.Expr;
                     continue;

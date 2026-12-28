@@ -359,6 +359,11 @@ lowerCall :: (l: *Lowerer, v: *Ast.Call, t: *Types.Type, forceInline := false, d
             if expansion != null && (Types.isCode(pt.Params[pi]) || pt.Params[pi] == Types.tCallerScope || (pi < expansion.Params.Count && expansion.Params[pi] != null && expansion.Params[pi].Kind == .Const)) {
                 continue;
             }
+            if tail && IR.paramByRef(pt, pi) {
+                args[pi + 1] = lowerTailPlace(l, ev.Expr);
+                byAddr[pi] = true;
+                continue;
+            }
             if !doInline && IR.paramByRef(pt, pi) && isPlaceOf(l, ev.Expr, pt.Params[pi]) {
                 args[pi + 1] = lowerAddr(l, ev.Expr);
                 byAddr[pi] = true;
@@ -475,6 +480,53 @@ callResultType :: (l: *Lowerer, valueResults: [] *Types.Type) -> *Types.Type {
         return Types.tuple(*l.Checked.Table, valueResults);
     }
     return Types.tVoid;
+}
+
+// The address of the by-reference argument n of a #tail call. The checker allows an 'ifx' between two places.
+lowerTailPlace :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
+    if n.Kind == .Paren  return lowerTailPlace(l, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Directive && (cast(*Ast.Directive) n).Name == "insert" {
+        d := cast(*Ast.Directive) n;
+        nodes, _ := HM.get(l.Checked.Inserts, d);
+        site := beginInsert(l, d, nodes);
+        defer endInsert(l, site);
+        return lowerTailPlace(l, nodes[0]);
+    }
+    if n.Kind != .Ifx  return lowerAddr(l, n);
+    v := cast(*Ast.Ifx) n;
+    if v.IsStatic  return lowerTailPlace(l, chosenExpr(l, v));
+
+    ptrT   := ptrTo(l, typeOf(l, n));
+    result := IR.valSlot(tempSlot(l, ptrT));
+    HM.set(l.TailAddrs, result.SlotVal, true);
+    first: IR.Value;
+    cond:  IR.Value;
+    if v.ThenExpr == null {
+        t    := typeOf(l, v.Cond);
+        first = lowerTailPlace(l, v.Cond);
+        cond  = lowerTruthy(l, load(l, t, first), t);
+    } else {
+        cond = lowerExpr(l, v.Cond);
+    }
+    thenB := addBlock(l);
+    elseB := addBlock(l);
+    done  := addBlock(l);
+    condB := l.Block;
+    base  := l.Defers.Count;
+    l.Block = thenB;
+    if v.ThenExpr != null  first = lowerTailPlace(l, v.ThenExpr);
+    store(l, ptrT, result, first);
+    guardDefers(l, base, condB);
+    br(l, done);
+    base = l.Defers.Count;
+    l.Block = elseB;
+    store(l, ptrT, result, lowerTailPlace(l, v.ElseExpr));
+    guardDefers(l, base, condB);
+    br(l, done);
+    l.Block = condB;
+    brIf(l, cond, thenB, elseB, branchWeight(l, *v.Base));
+    l.Block = done;
+    return load(l, ptrT, result);
 }
 
 // A #tail call: the callee writes the by-reference results of the procedure, and the procedure
