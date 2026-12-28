@@ -58,7 +58,7 @@ entryNext :: (it: *EntryIter) -> entry: Entry, ok: bool {
                 bad.Error = .BadSection;
                 return bad, true;
             }
-            name, ok := unquote(line[1..<line.Count - 1], it.Allocator);
+            name, ok, _ := unquote(line[1..<line.Count - 1], it.Allocator);
             if !ok {
                 bad.Error = .BadQuote;
                 return bad, true;
@@ -72,9 +72,14 @@ entryNext :: (it: *EntryIter) -> entry: Entry, ok: bool {
             bad.Error = .NoEquals;
             return bad, true;
         }
-        key, okKey := unquote(line[0..<at], it.Allocator);
-        value, okValue := unquote(line[at + 1..<line.Count], it.Allocator);
-        if !okKey || !okValue {
+        key, okKey, keyAlloc := unquote(line[0..<at], it.Allocator);
+        if !okKey {
+            bad.Error = .BadQuote;
+            return bad, true;
+        }
+        value, okValue, _ := unquote(line[at + 1..<line.Count], it.Allocator);
+        if !okValue {
+            if keyAlloc  free(key.Data, key.Count, it.Allocator);
             bad.Error = .BadQuote;
             return bad, true;
         }
@@ -98,16 +103,35 @@ forExpansion :: (list: EntryIter, body: Code, flags: ForFlags) #expand {
     }
 }
 
+isSliceOf :: (s: string, base: string) -> bool {
+    return s.Count == 0 || (s.Data >= base.Data && s.Data < base.Data + base.Count);
+}
+
 // The last value of a key, so a later line overrides an earlier one.
 find :: (text: string, section: string, key: string, allocator := context.Allocator) -> value: string, ok: bool {
+    isTemp := allocator.Proc == TEMP.Proc && allocator.Data == TEMP.Data;
+    mark := tempMark();
     value := "";
     found := false;
-    for entries(text, allocator) {
+    for entries(text, TEMP) {
         if it.Error != .None || it.Section != section || it.Key != key  continue;
         value = it.Value;
         found = true;
     }
-    return value, found;
+    if !found {
+        if !isTemp  tempRewind(mark);
+        return "", false;
+    }
+    if !isSliceOf(value, text) {
+        if !isTemp {
+            cloned := Str.clone(value, allocator);
+            tempRewind(mark);
+            return cloned, true;
+        }
+        return value, true;
+    }
+    if !isTemp  tempRewind(mark);
+    return value, true;
 }
 
 // "true", "yes", "on" and "1", or "false", "no", "off" and "0".
@@ -155,9 +179,9 @@ equalsAt :: (line: string) -> s64 {
     return -1;
 }
 
-unquote :: (text: string, allocator: Allocator) -> string, bool {
+unquote :: (text: string, allocator: Allocator) -> string, bool, bool {
     s := Str.trimSpace(text);
-    if s.Count == 0 || s[0] != QUOTE  return s, true;
+    if s.Count == 0 || s[0] != QUOTE  return s, true, false;
 
     // The end quote is the last byte, and the only one without a '\'.
     escapes: s64 = 0;
@@ -169,9 +193,9 @@ unquote :: (text: string, allocator: Allocator) -> string, bool {
         }
         i += 1;
     }
-    if i != s.Count - 1  return "", false;
+    if i != s.Count - 1  return "", false, false;
     inner := s[1..<i];
-    if escapes == 0  return inner, true;
+    if escapes == 0  return inner, true, false;
 
     out := newArray(inner.Count - escapes, u8, allocator);
     n: s64 = 0;
@@ -187,13 +211,13 @@ unquote :: (text: string, allocator: Allocator) -> string, bool {
             else if c == #char "t"  c = 9;
             else if c != QUOTE && c != BACKSLASH {
                 free(out.Data, out.Count, allocator);
-                return "", false;
+                return "", false, false;
             }
         }
         out[n] = c;
         n += 1;
     }
-    return cast(string) out, true;
+    return cast(string) out, true, true;
 }
 
 // `special` has the bytes that also need quotes.

@@ -487,6 +487,7 @@ parseStructOrUnionSpec :: (p: *Parser, isUnion: bool, spec: *DeclSpec) -> *CType
     }
 
     // Anonymous struct/union.
+    if attrs.Unsupported.Count > 0  return unsupportedType(p, attrs.Unsupported);
     t := newCType(p.Unit, ifx isUnion then CTypeKind.InlineUnion else CTypeKind.InlineStruct);
     t.Fields = cast([] Field) fields;
     t.Pack = pack;
@@ -725,13 +726,16 @@ parseDeclarator :: (p: *Parser, baseType: *CType) -> name: string, type: *CType 
         ptr := newCType(p.Unit, .Pointer);
         ptr.Elem = ifx isBlock then newCType(p.Unit, .Void) else cur;
         cur = ptr;
-        for pPeek(p).Kind == .Ident {
+        for true {
+            skipIgnorable(p);
+            if pPeek(p).Kind != .Ident  break;
             w := pPeek(p).Text;
-            if w == "const" {
+            if w == "const" || w == "__const" || w == "__const__" {
                 ptr.IsConst = true;
             } else if w == "__ptr32" {
                 cur = unsupportedType(p, "a '__ptr32' pointer is not supported");
-            } else if w != "volatile" && w != "restrict" && w != "__restrict" && w != "__restrict__" {
+            } else if w != "volatile" && w != "restrict" && w != "__restrict" && w != "__restrict__" &&
+                      w != "_Atomic" && w != "_Nonnull" && w != "_Nullable" && w != "_Null_unspecified" {
                 break;
             }
             p.Pos += 1;
@@ -917,15 +921,17 @@ parseTypedef :: (p: *Parser) {
                     });
                 }
             } else {
-                addDecl(p, Decl.{
-                    Kind       = .Typedef,
-                    AlignAs    = p.Attrs.AlignAs,
-                    Name       = name,
-                    CName      = name,
-                    SourceFile = startTok.File,
-                    Line       = startTok.Line,
-                    Type       = type,
-                });
+                if findTypeDecl(*p.Layouts, name) == null {
+                    addDecl(p, Decl.{
+                        Kind       = .Typedef,
+                        AlignAs    = p.Attrs.AlignAs,
+                        Name       = name,
+                        CName      = name,
+                        SourceFile = startTok.File,
+                        Line       = startTok.Line,
+                        Type       = type,
+                    });
+                }
             }
         }
         skipIgnorable(p);
@@ -1005,19 +1011,28 @@ parseTopLevelDecl :: (p: *Parser) {
 
         if name.Count > 0 && !spec.IsStatic && !spec.IsInline {
             if type.Kind == .Proc {
-                params: [..] Param;
-                params.Allocator = p.Alloc;
-                for type.Params  arrayAdd(*params, it);
-                addDecl(p, Decl.{
-                    Kind       = .Proc,
-                    Name       = name,
-                    CName      = name,
-                    SourceFile = startTok.File,
-                    Line       = startTok.Line,
-                    Type       = type.ReturnType,
-                    Params     = params,
-                    Variadic   = type.Variadic,
-                });
+                alreadyDeclared := false;
+                for d: p.Unit.Decls {
+                    if d.Kind == .Proc && d.CName == name {
+                        alreadyDeclared = true;
+                        break;
+                    }
+                }
+                if !alreadyDeclared {
+                    params: [..] Param;
+                    params.Allocator = p.Alloc;
+                    for type.Params  arrayAdd(*params, it);
+                    addDecl(p, Decl.{
+                        Kind       = .Proc,
+                        Name       = name,
+                        CName      = name,
+                        SourceFile = startTok.File,
+                        Line       = startTok.Line,
+                        Type       = type.ReturnType,
+                        Params     = params,
+                        Variadic   = type.Variadic,
+                    });
+                }
             } else if spec.IsExtern {
                 addDecl(p, Decl.{
                     Kind       = .Var,

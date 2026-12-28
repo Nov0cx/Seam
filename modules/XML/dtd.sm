@@ -8,6 +8,7 @@ EntityDecl :: struct {
     Notation:    string;
     IsExternal:  bool;
     Active:      bool;  // its replacement text is being expanded; a reference to it is a cycle
+    HasMarkup:   u8;    // 0 = unknown, 1 = no, 2 = yes
 }
 
 AttrType :: enum u8 {
@@ -177,6 +178,82 @@ parseCharRef :: (body: string) -> cp: u32, ok: bool {
     cp := cast(u32) val;
     if !isXMLChar(cp)  return 0, false;
     return cp, true;
+}
+
+// Returns true when an internal general entity's replacement text (or any entity it references)
+// contains XML markup ('<'). Iterative so deep entity chains do not use the call stack.
+entityHasMarkup :: (dtd: *DTD, root: *EntityDecl) -> bool {
+    if root.HasMarkup != 0  return root.HasMarkup == 2;
+    if Str.contains(root.Value, #char "<") {
+        root.HasMarkup = 2;
+        return true;
+    }
+    if !Str.contains(root.Value, #char "&") {
+        root.HasMarkup = 1;
+        return false;
+    }
+
+    mark := tempMark();
+    defer tempRewind(mark);
+    work: [..] *EntityDecl;
+    work.Allocator = TEMP;
+    seen := HM.create(string, bool, 16, TEMP);
+    visited: [..] *EntityDecl;
+    visited.Allocator = TEMP;
+
+    arrayAdd(*work, root);
+    HM.set(seen, root.Name, true);
+    found := false;
+
+    for work.Count > 0 {
+        cur := work[work.Count - 1];
+        work.Count -= 1;
+        arrayAdd(*visited, cur);
+
+        if cur.HasMarkup == 2 || Str.contains(cur.Value, #char "<") {
+            found = true;
+            break;
+        }
+        if cur.HasMarkup == 1  continue;
+
+        s := cur.Value;
+        i: s64 = 0;
+        for i < s.Count {
+            if s[i] != #char "&" {
+                i += 1;
+                continue;
+            }
+            semi := Str.indexOf(s[i + 1..<s.Count], #char ";");
+            if semi <= 0 {
+                i += 1;
+                continue;
+            }
+            ref := s[i + 1..<i + 1 + semi];
+            i += semi + 2;
+            if ref[0] == #char "#"  continue;
+            _, isPre := predefinedEntity(ref);
+            if isPre  continue;
+            sub := dtdFindEntity(dtd, ref);
+            if sub == null || sub.IsExternal  continue;
+            if sub.HasMarkup == 2 {
+                found = true;
+                break;
+            }
+            if sub.HasMarkup == 1  continue;
+            if !HM.contains(seen, sub.Name) {
+                HM.set(seen, sub.Name, true);
+                arrayAdd(*work, sub);
+            }
+        }
+        if found  break;
+    }
+
+    if found {
+        root.HasMarkup = 2;
+        return true;
+    }
+    for v: visited  v.HasMarkup = 1;
+    return false;
 }
 
 predefinedEntity :: (name: string) -> u8, bool {

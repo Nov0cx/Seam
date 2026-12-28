@@ -3,9 +3,11 @@
 // and compile a workspace that loads the generated bindings and passes all #assert checks.
 #import "Core";
 #import "Compiler";
-Str  :: #import "Strings";
-OSFS :: #import "FileSystem"(impl = "OS");
-CB   :: #import "CBindings";
+Str   :: #import "Strings";
+OSFS  :: #import "FileSystem"(impl = "OS");
+MemFS :: #import "FileSystem"(impl = "Memory");
+OSProc :: #import "Process"(impl = "OS");
+CB    :: #import "CBindings";
 
 DEMO_HEADER :: #string END
 #include <stdint.h>
@@ -210,6 +212,44 @@ END, sdkOutFile), w2);
     compilerEndIntercept(w2);
     print("sdk consumer failed: %\n", sdkFailed);
 
+    // 3. Test top-level `#insert #run CB.cBindings(...)` directly.
+    w3 := compilerCreateWorkspace("cb_inline_consumer");
+    w3Opts := getBuildOptions(w3);
+    w3Opts.OutputType = .NoOutput;
+    setBuildOptions(w3Opts, w3);
+
+    compilerBeginIntercept(w3);
+    addBuildString(tprint(#string END
+#import "Core";
+CB :: #import "CBindings";
+
+#insert #run CB.cBindings("%", .{ StripPrefixes = string.["demo_", "DEMO_"], SeamNaming = true });
+
+main :: () {
+    r := Record.{ Tag = 1, Timestamp = 2, Value = 3 };
+    _ = r;
+    _ = API_VER;
+}
+END, hdrPath), w3);
+
+    inlineFailed := false;
+    for true {
+        msg := compilerWaitForMessage();
+        if msg == null  break;
+        if msg.Kind == .Complete {
+            inlineFailed = (cast(*MessageComplete) msg).Failed;
+            break;
+        }
+    }
+    compilerEndIntercept(w3);
+    print("inline cBindings failed: %\n", inlineFailed);
+
+    // 4. Test generateBindingsWith error when OutDir is a regular file.
+    _ = MemFS.writeEntireFile("existing_file", cast([] u8) "x");
+    badSpec := spec;
+    badSpec.OutDir = "existing_file";
+    print("bad outDir: %\n", CB.generateBindingsWith(MemFS, OSProc, badSpec));
+
     // Cleanup.
     _ = OSFS.remove(hdrPath);
     _ = OSFS.remove(tprint("%/demo.sm", genDir));
@@ -232,4 +272,7 @@ clang -E generated: true
 sdk has Event assert: true
 sdk has Packet assert: true
 sdk consumer failed: false
+inline cBindings failed: false
+CBindings: 'existing_file' is not a directory
+bad outDir: false
 */

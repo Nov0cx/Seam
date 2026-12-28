@@ -75,6 +75,15 @@ OpenElement :: struct {
     NSStart:      s64;
 }
 
+InputFrame :: struct {
+    Src:        string;
+    Pos:        s64;
+    Line:       s64;
+    Column:     s64;
+    Entity:     *EntityDecl;
+    StackDepth: s64;
+}
+
 Parser :: struct {
     Src:             string;
     Pos:             s64;
@@ -85,6 +94,7 @@ Parser :: struct {
     DTD:             DTD;
     Stack:           [..] OpenElement;
     NSBindings:      [..] NSBinding;
+    InputFrames:     [..] InputFrame;
     SeenRoot:        bool;
     RootClosed:      bool;
     SeenDocType:     bool;
@@ -110,6 +120,7 @@ parserInit :: (p: *Parser, src: string, options: ParseOptions, allocator: Alloca
     dtdInit(*p.DTD, allocator);
     p.Stack.Allocator = allocator;
     p.NSBindings.Allocator = allocator;
+    p.InputFrames.Allocator = allocator;
     return .{};
 }
 
@@ -203,6 +214,19 @@ parserNext :: (p: *Parser) -> ev: Event, ok: bool {
 
     for true {
         if p.Pos >= p.Src.Count {
+            if p.InputFrames.Count > 0 {
+                frame := p.InputFrames[p.InputFrames.Count - 1];
+                p.InputFrames.Count -= 1;
+                frame.Entity.Active = false;
+                if p.Stack.Count != frame.StackDepth {
+                    return emitError(p, parserError(p, .UnclosedTag, "unclosed XML element in entity replacement text"));
+                }
+                p.Src = frame.Src;
+                p.Pos = frame.Pos;
+                p.Line = frame.Line;
+                p.Column = frame.Column;
+                continue;
+            }
             if p.Stack.Count > 0 {
                 return emitError(p, parserError(p, .UnclosedTag, "unclosed XML element at end of input"));
             }
@@ -313,13 +337,58 @@ parserNext :: (p: *Parser) -> ev: Event, ok: bool {
             return ev, true;
         }
 
-        // Character data (text).
+        // Character data (text), stopping at '<' or a custom entity whose replacement text contains markup.
         evLine := p.Line;
         evCol := p.Column;
         evOff := p.Pos;
         start := p.Pos;
-        for p.Pos < p.Src.Count && p.Src[p.Pos] != #char "<"  advance(p, 1);
-        raw := p.Src[start..<p.Pos];
+        markupEntity: *EntityDecl = null;
+        markupRefLen: s64 = 0;
+        scan := start;
+        for scan < p.Src.Count && p.Src[scan] != #char "<" {
+            if p.Stack.Count > 0 && p.Src[scan] == #char "&" {
+                semi := Str.indexOf(p.Src[scan + 1..<p.Src.Count], #char ";");
+                if semi > 0 {
+                    ref := p.Src[scan + 1..<scan + 1 + semi];
+                    if ref[0] != #char "#" {
+                        _, isPre := predefinedEntity(ref);
+                        if !isPre {
+                            decl := dtdFindEntity(*p.DTD, ref);
+                            if decl != null && !decl.IsExternal && entityHasMarkup(*p.DTD, decl) {
+                                markupEntity = decl;
+                                markupRefLen = semi + 2;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            scan += 1;
+        }
+        if scan == start && markupEntity != null {
+            if markupEntity.Active {
+                return emitError(p, parserError(p, .EntityCycle, "recursive entity reference"));
+            }
+            limit := chargeExpansion(*p.DTD, *p.Options, markupEntity.Value.Count);
+            if limit.Count > 0 {
+                return emitError(p, parserError(p, .EntityExpansionLimit, limit));
+            }
+            advance(p, markupRefLen);
+            arrayAdd(*p.InputFrames, InputFrame.{
+                Src = p.Src,
+                Pos = p.Pos,
+                Line = p.Line,
+                Column = p.Column,
+                Entity = markupEntity,
+                StackDepth = p.Stack.Count,
+            });
+            markupEntity.Active = true;
+            p.Src = markupEntity.Value;
+            p.Pos = 0;
+            continue;
+        }
+        advance(p, scan - start);
+        raw := p.Src[start..<scan];
 
         // Outside the root element, only XML whitespace is permitted.
         if p.Stack.Count == 0 {
@@ -774,6 +843,9 @@ parseEndTag :: (p: *Parser, evLine: s64, evCol: s64) -> ev: Event, err: ParseErr
 
     if p.Stack.Count == 0 {
         return .{}, parserError(p, .UnexpectedCloseTag, "unexpected closing tag");
+    }
+    if p.InputFrames.Count > 0 && p.Stack.Count <= p.InputFrames[p.InputFrames.Count - 1].StackDepth {
+        return .{}, parserError(p, .UnexpectedCloseTag, "cannot close element opened outside entity");
     }
     top := p.Stack[p.Stack.Count - 1];
     if top.Name != name {

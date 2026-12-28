@@ -11,12 +11,13 @@ WriteOptions :: struct {
 writeDocument :: (b: *StringBuilder, doc: *Document, options := WriteOptions.{}) {
     if b == null || doc == null  return;
 
-    if doc.Declaration.Present {
-        ver := ifx doc.Declaration.Version.Count > 0 then doc.Declaration.Version else "1.0";
-        writeDeclaration(b, ver, doc.Declaration.Encoding, doc.Declaration.Standalone);
-        if options.Pretty  builderAppendByte(b, 0x0A);
-    } else if options.WriteDeclaration {
-        writeDeclaration(b, "1.0", "UTF-8", .Unspecified);
+    if options.WriteDeclaration {
+        if doc.Declaration.Present {
+            ver := ifx doc.Declaration.Version.Count > 0 then doc.Declaration.Version else "1.0";
+            writeDeclaration(b, ver, doc.Declaration.Encoding, doc.Declaration.Standalone);
+        } else {
+            writeDeclaration(b, "1.0", "UTF-8", .Unspecified);
+        }
         if options.Pretty  builderAppendByte(b, 0x0A);
     }
 
@@ -58,6 +59,7 @@ Writer :: struct {
     Options:     WriteOptions;
     Stack:       [..] string;
     HasChild:    [..] bool;
+    HasText:     [..] bool;
     InOpenTag:   bool;
     Allocator:   Allocator;
 }
@@ -70,12 +72,14 @@ writerInit :: (w: *Writer, b: *StringBuilder, options := WriteOptions.{}, alloca
     };
     w.Stack.Allocator = allocator;
     w.HasChild.Allocator = allocator;
+    w.HasText.Allocator = allocator;
 }
 
 writerFree :: (w: *Writer) {
     if w == null  return;
     arrayFree(*w.Stack);
     arrayFree(*w.HasChild);
+    arrayFree(*w.HasText);
     w.* = .{};
 }
 
@@ -85,17 +89,19 @@ writerDeclaration :: (w: *Writer, version := "1.0", encoding := "UTF-8", standal
 }
 
 writerOpen :: (w: *Writer, name: string) {
-    finishOpenTag(w, true);
+    inMixed := w.Stack.Count > 0 && w.HasText[w.Stack.Count - 1];
+    finishOpenTag(w, !inMixed);
     if w.Stack.Count > 0 {
         w.HasChild[w.HasChild.Count - 1] = true;
     }
-    if w.Options.Pretty && w.Stack.Count > 0 {
+    if w.Options.Pretty && w.Stack.Count > 0 && !inMixed {
         writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
     }
     builderAppendByte(w.Builder, #char "<");
     builderAppend(w.Builder, name);
     arrayAdd(*w.Stack, name);
     arrayAdd(*w.HasChild, false);
+    arrayAdd(*w.HasText, false);
     w.InOpenTag = true;
 }
 
@@ -112,8 +118,11 @@ writerClose :: (w: *Writer) {
     if w.Stack.Count == 0  return;
     name := w.Stack[w.Stack.Count - 1];
     hadChild := w.HasChild[w.HasChild.Count - 1];
+    hadText := w.HasText[w.HasText.Count - 1];
     w.Stack.Count -= 1;
     w.HasChild.Count -= 1;
+    w.HasText.Count -= 1;
+    parentMixed := w.Stack.Count > 0 && w.HasText[w.Stack.Count - 1];
 
     if w.InOpenTag {
         w.InOpenTag = false;
@@ -124,17 +133,17 @@ writerClose :: (w: *Writer) {
             builderAppend(w.Builder, name);
             builderAppendByte(w.Builder, #char ">");
         }
-        if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+        if w.Options.Pretty && !parentMixed  builderAppendByte(w.Builder, 0x0A);
         return;
     }
 
-    if w.Options.Pretty && hadChild {
+    if w.Options.Pretty && hadChild && !hadText {
         writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
     }
     builderAppend(w.Builder, "</");
     builderAppend(w.Builder, name);
     builderAppendByte(w.Builder, #char ">");
-    if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+    if w.Options.Pretty && !parentMixed  builderAppendByte(w.Builder, 0x0A);
 }
 
 writerText :: (w: *Writer, text: string) {
@@ -142,6 +151,7 @@ writerText :: (w: *Writer, text: string) {
         builderAppendByte(w.Builder, #char ">");
         w.InOpenTag = false;
     }
+    if w.Stack.Count > 0  w.HasText[w.HasText.Count - 1] = true;
     writeEscapedText(w.Builder, text);
 }
 
@@ -150,25 +160,28 @@ writerCDATA :: (w: *Writer, text: string) {
         builderAppendByte(w.Builder, #char ">");
         w.InOpenTag = false;
     }
+    if w.Stack.Count > 0  w.HasText[w.HasText.Count - 1] = true;
     writeCDATA(w.Builder, text);
 }
 
 writerComment :: (w: *Writer, text: string) {
-    finishOpenTag(w, true);
+    inMixed := w.Stack.Count > 0 && w.HasText[w.Stack.Count - 1];
+    finishOpenTag(w, !inMixed);
     if w.Stack.Count > 0  w.HasChild[w.HasChild.Count - 1] = true;
-    if w.Options.Pretty && w.Stack.Count > 0 {
+    if w.Options.Pretty && w.Stack.Count > 0 && !inMixed {
         writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
     }
     builderAppend(w.Builder, "<!--");
-    builderAppend(w.Builder, text);
+    writeCommentBody(w.Builder, text);
     builderAppend(w.Builder, "-->");
-    if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+    if w.Options.Pretty && !inMixed  builderAppendByte(w.Builder, 0x0A);
 }
 
 writerPI :: (w: *Writer, target: string, data := "") {
-    finishOpenTag(w, true);
+    inMixed := w.Stack.Count > 0 && w.HasText[w.Stack.Count - 1];
+    finishOpenTag(w, !inMixed);
     if w.Stack.Count > 0  w.HasChild[w.HasChild.Count - 1] = true;
-    if w.Options.Pretty && w.Stack.Count > 0 {
+    if w.Options.Pretty && w.Stack.Count > 0 && !inMixed {
         writeIndent(w.Builder, w.Stack.Count, w.Options.Indent);
     }
     builderAppend(w.Builder, "<?");
@@ -178,7 +191,7 @@ writerPI :: (w: *Writer, target: string, data := "") {
         builderAppend(w.Builder, data);
     }
     builderAppend(w.Builder, "?>");
-    if w.Options.Pretty  builderAppendByte(w.Builder, 0x0A);
+    if w.Options.Pretty && !inMixed  builderAppendByte(w.Builder, 0x0A);
 }
 
 #scope_file
@@ -204,19 +217,24 @@ writeDeclaration :: (b: *StringBuilder, version: string, encoding: string, stand
     builderAppend(b, "?>");
 }
 
+writeDocTypeLiteral :: (b: *StringBuilder, s: string) {
+    q: u8 = ifx Str.contains(s, #char "\"") then cast(u8) #char "'" else cast(u8) #char "\"";
+    builderAppendByte(b, q);
+    builderAppend(b, s);
+    builderAppendByte(b, q);
+}
+
 writeDocType :: (b: *StringBuilder, dt: *DocType) {
     builderAppend(b, "<!DOCTYPE ");
     builderAppend(b, dt.Name);
     if dt.PublicId.Count > 0 {
-        builderAppend(b, " PUBLIC \"");
-        builderAppend(b, dt.PublicId);
-        builderAppend(b, "\" \"");
-        builderAppend(b, dt.SystemId);
-        builderAppendByte(b, #char "\"");
+        builderAppend(b, " PUBLIC ");
+        writeDocTypeLiteral(b, dt.PublicId);
+        builderAppendByte(b, #char " ");
+        writeDocTypeLiteral(b, dt.SystemId);
     } else if dt.SystemId.Count > 0 {
-        builderAppend(b, " SYSTEM \"");
-        builderAppend(b, dt.SystemId);
-        builderAppendByte(b, #char "\"");
+        builderAppend(b, " SYSTEM ");
+        writeDocTypeLiteral(b, dt.SystemId);
     }
     if dt.RawSubset.Count > 0 {
         builderAppend(b, " [");
@@ -224,6 +242,20 @@ writeDocType :: (b: *StringBuilder, dt: *DocType) {
         builderAppendByte(b, #char "]");
     }
     builderAppendByte(b, #char ">");
+}
+
+// Sanitizes comment text so it does not contain "--" or end with "-" (XML 1.0 §2.5).
+writeCommentBody :: (b: *StringBuilder, s: string) {
+    for i: 0..<s.Count {
+        c := s[i];
+        if c == #char "-" && i > 0 && s[i - 1] == #char "-" {
+            builderAppendByte(b, #char " ");
+        }
+        builderAppendByte(b, c);
+    }
+    if s.Count > 0 && s[s.Count - 1] == #char "-" {
+        builderAppendByte(b, #char " ");
+    }
 }
 
 writeIndent :: (b: *StringBuilder, depth: s64, indent: string) {
@@ -241,7 +273,7 @@ writeNodeIndented :: (b: *StringBuilder, node: *Node, depth: s64, options: Write
         case .Comment;
             if options.Pretty  writeIndent(b, depth, options.Indent);
             builderAppend(b, "<!--");
-            builderAppend(b, node.Value);
+            writeCommentBody(b, node.Value);
             builderAppend(b, "-->");
 
         case .ProcessingInstruction;
@@ -329,6 +361,7 @@ writeEscapedText :: (b: *StringBuilder, s: string) {
         if c == #char "&"       builderAppend(b, "&amp;");
         else if c == #char "<"  builderAppend(b, "&lt;");
         else if c == #char ">"  builderAppend(b, "&gt;");
+        else if c == 0x0D       builderAppend(b, "&#13;");
         else                    builderAppendByte(b, c);
     }
 }

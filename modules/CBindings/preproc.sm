@@ -57,12 +57,12 @@ preprocInit :: (pp: *Preprocessor, u: *Unit, opts: ParseOptions) {
     // Built-in target macros.
     defineSimple(pp, "__STDC__", "1");
     defineSimple(pp, "__STDC_VERSION__", "201112L");
-    if opts.Target.OS == .Windows {
+    if u.Target.OS == .Windows {
         defineSimple(pp, "_WIN32", "1");
         defineSimple(pp, "_WIN64", "1");
         defineSimple(pp, "_M_X64", "100");
         defineSimple(pp, "_MSC_VER", "1930");
-    } else if opts.Target.OS == .Linux {
+    } else if u.Target.OS == .Linux {
         defineSimple(pp, "__linux__", "1");
         defineSimple(pp, "__unix__", "1");
         defineSimple(pp, "__x86_64__", "1");
@@ -501,6 +501,7 @@ handleInclude :: (pp: *Preprocessor, rest: [] Token, curFile: string, line: s64)
         if hasStub {
             stubFile := aprint(pp.Alloc, "<std:%>", incName);
             preprocProcess(pp, stub, stubFile);
+            _ = HMap.set(pp.PragmaOnce, stubFile, true);
             return;
         }
     }
@@ -538,6 +539,7 @@ handleInclude :: (pp: *Preprocessor, rest: [] Token, curFile: string, line: s64)
     if hasStub {
         stubFile := aprint(pp.Alloc, "<std:%>", incName);
         preprocProcess(pp, stub, stubFile);
+        _ = HMap.set(pp.PragmaOnce, stubFile, true);
         return;
     }
 
@@ -609,6 +611,7 @@ expandTokens :: (pp: *Preprocessor, toks: [] Token, hideSet: [] string) -> [..] 
         j := i + 2;
         depth: s64 = 0;
         argStart := j;
+        foundClose := false;
         for j < toks.Count {
             if toks[j].Kind == .LParen {
                 depth += 1;
@@ -616,6 +619,7 @@ expandTokens :: (pp: *Preprocessor, toks: [] Token, hideSet: [] string) -> [..] 
                 if depth == 0 {
                     if j > argStart || args.Count > 0  arrayAdd(*args, toks[argStart..<j]);
                     j += 1;
+                    foundClose = true;
                     break;
                 }
                 depth -= 1;
@@ -624,6 +628,11 @@ expandTokens :: (pp: *Preprocessor, toks: [] Token, hideSet: [] string) -> [..] 
                 argStart = j + 1;
             }
             j += 1;
+        }
+        if !foundClose {
+            arrayAdd(*out, t);
+            i += 1;
+            continue;
         }
 
         // Substitute parameters into macro body.
@@ -657,6 +666,15 @@ expandTokens :: (pp: *Preprocessor, toks: [] Token, hideSet: [] string) -> [..] 
                 continue;
             }
             if bt.Kind == .Ident {
+                if m.IsVariadic && bt.Text == "__VA_ARGS__" {
+                    for vi: m.Params.Count..<args.Count {
+                        if vi > m.Params.Count  arrayAdd(*sub, Token.{ Kind = .Comma, Text = ",", File = t.File, Line = t.Line });
+                        expArg := expandTokens(pp, args[vi], hideSet);
+                        for ea: expArg  arrayAdd(*sub, ea);
+                    }
+                    bi += 1;
+                    continue;
+                }
                 pIdx := paramIndex(m.Params, bt.Text);
                 if pIdx >= 0 {
                     if pIdx < args.Count {
@@ -690,7 +708,10 @@ paramIndex :: (params: [] string, name: string) -> s64 {
 pasteText :: (tok: Token, params: [] string, args: [..] [] Token) -> string {
     if tok.Kind == .Ident {
         pIdx := paramIndex(params, tok.Text);
-        if pIdx >= 0 && pIdx < args.Count && args[pIdx].Count > 0  return args[pIdx][0].Text;
+        if pIdx >= 0 {
+            if pIdx < args.Count && args[pIdx].Count > 0  return args[pIdx][0].Text;
+            return "";
+        }
     }
     return tok.Text;
 }

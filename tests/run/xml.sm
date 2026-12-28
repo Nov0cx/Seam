@@ -262,6 +262,66 @@ testWriterAndFileRoundTrip :: () {
     assert(err3.Kind == .None, err3.Message);
     defer XML.freeDocument(*doc3);
     print("writer msg: %\n", XML.innerText(XML.child(doc3.Root, "msg"), TEMP));
+
+    // WriteDeclaration = false suppresses declaration even when doc.Declaration.Present is true.
+    declDoc, declErr := XML.parse("<?xml version=\"1.0\"?><r/>");
+    assert(declErr.Kind == .None);
+    defer XML.freeDocument(*declDoc);
+    noDecl := XML.toString(*declDoc, .{ WriteDeclaration = false, Pretty = false }, TEMP);
+    print("no decl: %\n", noDecl == "<r/>");
+
+    // Comments with "--" and trailing "-", DOCTYPE SystemId with '"', and '\r' in text round-trip.
+    edgeDoc := XML.createDocument();
+    defer XML.freeDocument(*edgeDoc);
+    edgeDoc.DocType = .{ Present = true, Name = "r", SystemId = "a\"b.dtd" };
+    edgeRoot := XML.createElement(*edgeDoc, "r");
+    XML.appendDocChild(*edgeDoc, edgeRoot);
+    XML.appendChild(edgeRoot, XML.createComment(*edgeDoc, "a--b-"));
+    XML.appendChild(edgeRoot, XML.createText(*edgeDoc, "x\ry"));
+    edgeOut := XML.toString(*edgeDoc, .{ WriteDeclaration = false, Pretty = false }, TEMP);
+    edgeBack, edgeErr := XML.parse(edgeOut);
+    assert(edgeErr.Kind == .None, edgeErr.Message);
+    defer XML.freeDocument(*edgeBack);
+    print("edge roundtrip: % %\n", edgeBack.DocType.SystemId == "a\"b.dtd", XML.innerText(edgeBack.Root, TEMP) == "x\ry");
+
+    // Streaming Writer mixed content and comment sanitization.
+    mb: StringBuilder;
+    defer builderFree(*mb);
+    mw: XML.Writer;
+    XML.writerInit(*mw, *mb);
+    defer XML.writerFree(*mw);
+    XML.writerOpen(*mw, "p");
+    XML.writerText(*mw, "hi ");
+    XML.writerOpen(*mw, "b");
+    XML.writerText(*mw, "there");
+    XML.writerClose(*mw);
+    XML.writerComment(*mw, "x--y-");
+    XML.writerClose(*mw);
+    mDoc, mErr := XML.parse(builderStringView(*mb));
+    assert(mErr.Kind == .None, mErr.Message);
+    defer XML.freeDocument(*mDoc);
+    print("mixed writer: '%'\n", XML.innerText(mDoc.Root, TEMP));
+
+    // General entity containing markup is parsed as XML markup, not literal text.
+    MARKUP_ENT :: #string END
+<!DOCTYPE root [
+  <!ENTITY item "<child id='1'>hello</child>">
+  <!ENTITY wrap "pre &item; post">
+]>
+<root>&wrap;</root>
+END;
+    meDoc, meErr := XML.parse(MARKUP_ENT);
+    assert(meErr.Kind == .None, meErr.Message);
+    defer XML.freeDocument(*meDoc);
+    meChild := XML.child(meDoc.Root, "child");
+    print("entity markup: % % %\n",
+        meChild != null,
+        XML.attrOr(meChild, "id", ""),
+        XML.innerText(meDoc.Root, TEMP));
+
+    expectError("ent unclosed", "<!DOCTYPE r [<!ENTITY bad '<a>'>]><r>&bad;</r>", .UnclosedTag);
+    expectError("ent close outer", "<!DOCTYPE r [<!ENTITY bad '</r>'>]><r>&bad;</r>", .UnexpectedCloseTag);
+    expectError("ent markup cycle", "<!DOCTYPE r [<!ENTITY a '<x>&b;</x>'><!ENTITY b '<y>&a;</y>'>]><r>&a;</r>", .EntityCycle);
 }
 
 testErrors :: () {
@@ -361,6 +421,13 @@ ev end a
 roundtrip attr: true
 roundtrip cdata: true
 writer msg: x < y & z
+no decl: true
+edge roundtrip: true true
+mixed writer: 'hi there'
+entity markup: true 1 pre hello post
+err ent unclosed: ok
+err ent close outer: ok
+err ent markup cycle: ok
 err empty: ok
 err two roots: ok
 err mismatch: ok
