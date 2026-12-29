@@ -1,0 +1,732 @@
+// Iterative linear solvers (CG, BiCGSTAB, GMRES) and preconditioners (Jacobi, ILU0)
+// (zlib license, see LICENSE-ZLIB).
+
+#scope_export
+
+denseMatVecF32 :: (userData: *void, x: [] f32, y: [] f32) {
+    a := cast(*DenseMatrix(f32)) userData;
+    denseMatVec(a.*, x, y);
+}
+
+denseMatVecF64 :: (userData: *void, x: [] f64, y: [] f64) {
+    a := cast(*DenseMatrix(f64)) userData;
+    denseMatVec(a.*, x, y);
+}
+
+jacobiPrecondF32 :: (userData: *void, r: [] f32, z: [] f32) {
+    p := cast(*JacobiPreconditioner(f32)) userData;
+    jacobiApply(p, r, z);
+}
+
+jacobiPrecondF64 :: (userData: *void, r: [] f64, z: [] f64) {
+    p := cast(*JacobiPreconditioner(f64)) userData;
+    jacobiApply(p, r, z);
+}
+
+denseILU0PrecondF32 :: (userData: *void, r: [] f32, z: [] f32) {
+    p := cast(*DenseILU0(f32)) userData;
+    denseILU0Apply(p, r, z);
+}
+
+denseILU0PrecondF64 :: (userData: *void, r: [] f64, z: [] f64) {
+    p := cast(*DenseILU0(f64)) userData;
+    denseILU0Apply(p, r, z);
+}
+
+#scope_file
+#no_warnings("unused_private", "unused_import");
+
+Math :: #import "Math";
+
+givensRotation :: (a: $T, b: T) -> c: T, s: T {
+    if b == cast(T) 0.0  return cast(T) 1.0, cast(T) 0.0;
+    if a == cast(T) 0.0  return cast(T) 0.0, Math.copySign(cast(T) 1.0, b);
+    r := Math.hypot(a, b);
+    return a / r, b / r;
+}
+
+#scope_export
+
+PreconditionerKind :: enum u8 {
+    None;
+    Jacobi;
+    ILU0;
+}
+
+IterativeOptions :: struct ($T: Type) {
+    MaxIterations:     s64  = 0;        // 0 => default max(200, 2 * n)
+    Tolerance:         T    = cast(T) 0.0; // <= 0 => defaultTol(T)
+    RelativeTolerance: bool = true;
+    Restart:           s64  = 30;       // GMRES restart parameter
+}
+
+IterativeResult :: struct ($T: Type) {
+    Status:           Status;
+    Iterations:       s64;
+    ResidualNorm:     T;
+    RelativeResidual: T;
+}
+
+// Jacobi (diagonal) preconditioner: M = diag(A), applies z = diag(A)^-1 * r.
+JacobiPreconditioner :: struct ($T: Type) {
+    N:       s64;
+    InvDiag: [] T;
+}
+
+jacobiCreate :: (n: s64, $T: Type, allocator := context.Allocator) -> JacobiPreconditioner(T) {
+    if n <= 0  return .{};
+    invDiag := newArray(n, T, allocator);
+    if invDiag.Count != n  return .{};
+    return .{ N = n, InvDiag = invDiag };
+}
+
+jacobiFree :: (p: *JacobiPreconditioner($T), allocator := context.Allocator) {
+    if p.InvDiag.Data != null  free(p.InvDiag.Data, p.InvDiag.Count * sizeOf(T), allocator);
+    p.* = .{};
+}
+
+jacobiBuildDenseInto :: (a: DenseMatrix($T), p: *JacobiPreconditioner(T)) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0 || p.N != a.Rows || p.InvDiag.Count < a.Rows {
+        return .InvalidDimensions;
+    }
+    for i: 0..<a.Rows {
+        d := a.Data[i * a.Stride + i];
+        p.InvDiag[i] = ifx d != cast(T) 0.0 then cast(T) 1.0 / d else cast(T) 1.0;
+    }
+    return .Ok;
+}
+
+jacobiBuildDense :: (a: DenseMatrix($T), allocator := context.Allocator) -> p: JacobiPreconditioner(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    p := jacobiCreate(a.Rows, T, allocator);
+    if p.N == 0  return .{}, .OutOfMemory;
+    st := jacobiBuildDenseInto(a, *p);
+    return p, st;
+}
+
+// Applies Jacobi preconditioner: z[i] = InvDiag[i] * r[i]. Zero allocations; z may alias r.
+jacobiApply :: (p: *JacobiPreconditioner($T), r: [] T, z: [] T) {
+    vecMulElem(p.InvDiag[0..<p.N], r[0..<p.N], z[0..<p.N]);
+}
+
+// Dense ILU(0) preconditioner: incomplete LU on the nonzero pattern of A.
+DenseILU0 :: struct ($T: Type) {
+    N:       s64;
+    Factors: DenseMatrix(T);
+}
+
+denseILU0Create :: (n: s64, $T: Type, allocator := context.Allocator) -> DenseILU0(T) {
+    if n <= 0  return .{};
+    factors := denseCreate(n, n, T, allocator);
+    if factors.Data.Count == 0  return .{};
+    return .{ N = n, Factors = factors };
+}
+
+denseILU0Free :: (p: *DenseILU0($T), allocator := context.Allocator) {
+    denseFree(*p.Factors, allocator);
+    p.* = .{};
+}
+
+denseILU0FactorizeInto :: (a: DenseMatrix($T), p: *DenseILU0(T)) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0 || p.N != a.Rows || p.Factors.Rows != a.Rows || p.Factors.Cols != a.Rows {
+        return .InvalidDimensions;
+    }
+    n := a.Rows;
+    denseCopy(*p.Factors, a);
+    f := *p.Factors;
+    pivTol := machineEps(T) * denseFrobeniusNorm(a);
+
+    for i: 1..<n {
+        rowI := denseRow(f.*, i);
+        for k: 0..<i {
+            aik := rowI[k];
+            if aik == cast(T) 0.0  continue;
+            diagK := f.Data[k * f.Stride + k];
+            if Math.abs(diagK) <= pivTol || !Math.isFinite(diagK)  return .Singular;
+            lik := aik / diagK;
+            rowI[k] = lik;
+            rowK := denseRow(f.*, k);
+            for j: k + 1..<n {
+                if rowI[j] != cast(T) 0.0 && rowK[j] != cast(T) 0.0 {
+                    rowI[j] -= lik * rowK[j];
+                }
+            }
+        }
+    }
+    for i: 0..<n {
+        d := f.Data[i * f.Stride + i];
+        if Math.abs(d) <= pivTol || !Math.isFinite(d)  return .Singular;
+    }
+    return .Ok;
+}
+
+denseILU0Factorize :: (a: DenseMatrix($T), allocator := context.Allocator) -> p: DenseILU0(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    p := denseILU0Create(a.Rows, T, allocator);
+    if p.N == 0  return .{}, .OutOfMemory;
+    st := denseILU0FactorizeInto(a, *p);
+    return p, st;
+}
+
+// Applies dense ILU(0) preconditioner: solves L * U * z = r. Zero allocations; z may alias r.
+denseILU0Apply :: (p: *DenseILU0($T), r: [] T, z: [] T) {
+    n := p.N;
+    if z.Data != r.Data  vecCopy(z[0..<n], r[0..<n]);
+    f := p.Factors;
+    for i: 1..<n {
+        row := denseRow(f, i);
+        z[i] -= vecDot(row[0..<i], z[0..<i]);
+    }
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        row := denseRow(f, i);
+        if i + 1 < n  z[i] -= vecDot(row[i + 1..<n], z[i + 1..<n]);
+        diag := row[i];
+        if diag != cast(T) 0.0  z[i] /= diag;
+    }
+}
+
+cgWorkspaceSize :: (n: s64) -> s64 {
+    return 4 * n;
+}
+
+// Preconditioned Conjugate Gradient for SPD systems A * x = b.
+// x holds initial guess on entry and solution on exit. work must have length >= cgWorkspaceSize(n).
+// Zero allocations.
+solveCGWithWorkspace :: (
+    n: s64,
+    matVec: (userData: *void, x: [] $T, y: [] T),
+    matData: *void,
+    b: [] T,
+    x: [] T,
+    work: [] T,
+    opts: IterativeOptions(T) = .{},
+    precond: (userData: *void, r: [] T, z: [] T) = null,
+    precondData: *void = null,
+) -> IterativeResult(T) {
+    if n <= 0 || b.Count < n || x.Count < n || work.Count < cgWorkspaceSize(n) {
+        return .{ Status = .InvalidDimensions };
+    }
+
+    maxIter := ifx opts.MaxIterations > 0 then opts.MaxIterations else Math.max(200, 2 * n);
+    tol := ifx opts.Tolerance > cast(T) 0.0 then opts.Tolerance else defaultTol(T);
+
+    r  := work[0..<n];
+    z  := work[n..<2 * n];
+    p  := work[2 * n..<3 * n];
+    ap := work[3 * n..<4 * n];
+
+    bNorm := vecNorm2(b[0..<n]);
+    if bNorm == cast(T) 0.0 {
+        vecZero(x[0..<n]);
+        return .{ Status = .Ok, Iterations = 0, ResidualNorm = cast(T) 0.0, RelativeResidual = cast(T) 0.0 };
+    }
+    target := ifx opts.RelativeTolerance then tol * bNorm else tol;
+
+    // r = b - A * x
+    matVec(matData, x[0..<n], ap);
+    for i: 0..<n  r[i] = b[i] - ap[i];
+
+    rNorm := vecNorm2(r);
+    if rNorm <= target {
+        return .{ Status = .Ok, Iterations = 0, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+    }
+
+    if precond != null {
+        precond(precondData, r, z);
+    } else {
+        vecCopy(z, r);
+    }
+    vecCopy(p, z);
+    rzOld := vecDot(r, z);
+    if !(rzOld > cast(T) 0.0) || !Math.isFinite(rzOld) {
+        return .{ Status = .NotPositiveDefinite, Iterations = 0, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+    }
+
+    for iter: 1..=maxIter {
+        matVec(matData, p, ap);
+        pAp := vecDot(p, ap);
+        if !(pAp > cast(T) 0.0) || !Math.isFinite(pAp) {
+            return .{ Status = .NotPositiveDefinite, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+
+        alpha := rzOld / pAp;
+        vecAxpy(alpha, p, x[0..<n]);
+        vecAxpy(-alpha, ap, r);
+
+        rNorm = vecNorm2(r);
+        if !Math.isFinite(rNorm) {
+            return .{ Status = .NotConverged, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+        if rNorm <= target {
+            return .{ Status = .Ok, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+
+        if precond != null {
+            precond(precondData, r, z);
+        } else {
+            vecCopy(z, r);
+        }
+        rzNew := vecDot(r, z);
+        if !(rzNew > cast(T) 0.0) || !Math.isFinite(rzNew) {
+            return .{ Status = .NotPositiveDefinite, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+
+        beta := rzNew / rzOld;
+        for i: 0..<n  p[i] = z[i] + beta * p[i];
+        rzOld = rzNew;
+    }
+
+    return .{ Status = .NotConverged, Iterations = maxIter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+}
+
+solveCG :: (
+    n: s64,
+    matVec: (userData: *void, x: [] $T, y: [] T),
+    matData: *void,
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precond: (userData: *void, r: [] T, z: [] T) = null,
+    precondData: *void = null,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if n <= 0  return .{ Status = .InvalidDimensions };
+    work := newArray(cgWorkspaceSize(n), T, allocator);
+    if work.Count != cgWorkspaceSize(n)  return .{ Status = .OutOfMemory };
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    return solveCGWithWorkspace(n, matVec, matData, b, x, work, opts, precond, precondData);
+}
+
+bicgstabWorkspaceSize :: (n: s64) -> s64 {
+    return 8 * n;
+}
+
+// Right-preconditioned BiCGSTAB for general nonsymmetric linear systems A * x = b.
+// work must have length >= bicgstabWorkspaceSize(n). Zero allocations.
+solveBiCGSTABWithWorkspace :: (
+    n: s64,
+    matVec: (userData: *void, x: [] $T, y: [] T),
+    matData: *void,
+    b: [] T,
+    x: [] T,
+    work: [] T,
+    opts: IterativeOptions(T) = .{},
+    precond: (userData: *void, r: [] T, z: [] T) = null,
+    precondData: *void = null,
+) -> IterativeResult(T) {
+    if n <= 0 || b.Count < n || x.Count < n || work.Count < bicgstabWorkspaceSize(n) {
+        return .{ Status = .InvalidDimensions };
+    }
+
+    maxIter := ifx opts.MaxIterations > 0 then opts.MaxIterations else Math.max(200, 2 * n);
+    tol := ifx opts.Tolerance > cast(T) 0.0 then opts.Tolerance else defaultTol(T);
+    eps := machineEps(T);
+
+    r    := work[0..<n];
+    rHat := work[n..<2 * n];
+    p    := work[2 * n..<3 * n];
+    v    := work[3 * n..<4 * n];
+    s    := work[4 * n..<5 * n];
+    t    := work[5 * n..<6 * n];
+    pHat := work[6 * n..<7 * n];
+    sHat := work[7 * n..<8 * n];
+
+    bNorm := vecNorm2(b[0..<n]);
+    if bNorm == cast(T) 0.0 {
+        vecZero(x[0..<n]);
+        return .{ Status = .Ok, Iterations = 0, ResidualNorm = cast(T) 0.0, RelativeResidual = cast(T) 0.0 };
+    }
+    target := ifx opts.RelativeTolerance then tol * bNorm else tol;
+
+    // r = b - A * x
+    matVec(matData, x[0..<n], v);
+    for i: 0..<n  r[i] = b[i] - v[i];
+
+    rNorm := vecNorm2(r);
+    if rNorm <= target {
+        return .{ Status = .Ok, Iterations = 0, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+    }
+
+    vecCopy(rHat, r);
+    vecZero(p);
+    vecZero(v);
+
+    rhoOld: T = cast(T) 1.0;
+    alpha: T  = cast(T) 1.0;
+    omega: T  = cast(T) 1.0;
+
+    for iter: 1..=maxIter {
+        rho := vecDot(rHat, r);
+        if Math.abs(rho) <= eps * eps * bNorm * bNorm || !Math.isFinite(rho) {
+            return .{ Status = .NotConverged, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+
+        if iter == 1 {
+            vecCopy(p, r);
+        } else {
+            if omega == cast(T) 0.0 {
+                return .{ Status = .NotConverged, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+            }
+            beta := (rho / rhoOld) * (alpha / omega);
+            for i: 0..<n  p[i] = r[i] + beta * (p[i] - omega * v[i]);
+        }
+
+        if precond != null {
+            precond(precondData, p, pHat);
+        } else {
+            vecCopy(pHat, p);
+        }
+
+        matVec(matData, pHat, v);
+        rHatV := vecDot(rHat, v);
+        if rHatV == cast(T) 0.0 || !Math.isFinite(rHatV) {
+            return .{ Status = .NotConverged, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+        alpha = rho / rHatV;
+
+        vecCopy(s, r);
+        vecAxpy(-alpha, v, s);
+        sNorm := vecNorm2(s);
+        if sNorm <= target {
+            vecAxpy(alpha, pHat, x[0..<n]);
+            return .{ Status = .Ok, Iterations = iter, ResidualNorm = sNorm, RelativeResidual = sNorm / bNorm };
+        }
+
+        if precond != null {
+            precond(precondData, s, sHat);
+        } else {
+            vecCopy(sHat, s);
+        }
+
+        matVec(matData, sHat, t);
+        tt := vecDot(t, t);
+        if tt == cast(T) 0.0 || !Math.isFinite(tt) {
+            vecAxpy(alpha, pHat, x[0..<n]);
+            return .{ Status = .NotConverged, Iterations = iter, ResidualNorm = sNorm, RelativeResidual = sNorm / bNorm };
+        }
+        omega = vecDot(t, s) / tt;
+
+        vecAxpy(alpha, pHat, x[0..<n]);
+        vecAxpy(omega, sHat, x[0..<n]);
+
+        vecCopy(r, s);
+        vecAxpy(-omega, t, r);
+        rNorm = vecNorm2(r);
+        if !Math.isFinite(rNorm) {
+            return .{ Status = .NotConverged, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+        if rNorm <= target {
+            return .{ Status = .Ok, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+        if omega == cast(T) 0.0 {
+            return .{ Status = .NotConverged, Iterations = iter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+        }
+        rhoOld = rho;
+    }
+
+    return .{ Status = .NotConverged, Iterations = maxIter, ResidualNorm = rNorm, RelativeResidual = rNorm / bNorm };
+}
+
+solveBiCGSTAB :: (
+    n: s64,
+    matVec: (userData: *void, x: [] $T, y: [] T),
+    matData: *void,
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precond: (userData: *void, r: [] T, z: [] T) = null,
+    precondData: *void = null,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if n <= 0  return .{ Status = .InvalidDimensions };
+    work := newArray(bicgstabWorkspaceSize(n), T, allocator);
+    if work.Count != bicgstabWorkspaceSize(n)  return .{ Status = .OutOfMemory };
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    return solveBiCGSTABWithWorkspace(n, matVec, matData, b, x, work, opts, precond, precondData);
+}
+
+gmresWorkspaceSize :: (n: s64, restart: s64 = 30) -> s64 {
+    m := ifx restart > 0 then Math.min(restart, n) else Math.min(30, n);
+    if m <= 0  return 0;
+    // V: (m+1)*n, H: (m+1)*m, cs: m, sn: m, g: m+1, y: m, w: n, z: n
+    return (m + 1) * n + (m + 1) * m + 4 * m + 1 + 2 * n;
+}
+
+// Right-preconditioned restarted GMRES(m) for general nonsymmetric systems A * x = b.
+// work must have length >= gmresWorkspaceSize(n, opts.Restart). Zero allocations.
+solveGMRESWithWorkspace :: (
+    n: s64,
+    matVec: (userData: *void, x: [] $T, y: [] T),
+    matData: *void,
+    b: [] T,
+    x: [] T,
+    work: [] T,
+    opts: IterativeOptions(T) = .{},
+    precond: (userData: *void, r: [] T, z: [] T) = null,
+    precondData: *void = null,
+) -> IterativeResult(T) {
+    if n <= 0 || b.Count < n || x.Count < n  return .{ Status = .InvalidDimensions };
+    m := ifx opts.Restart > 0 then Math.min(opts.Restart, n) else Math.min(30, n);
+    req := gmresWorkspaceSize(n, m);
+    if work.Count < req  return .{ Status = .InvalidDimensions };
+
+    maxIter := ifx opts.MaxIterations > 0 then opts.MaxIterations else Math.max(200, 2 * n);
+    tol := ifx opts.Tolerance > cast(T) 0.0 then opts.Tolerance else defaultTol(T);
+    eps := machineEps(T);
+
+    // Slice workspace.
+    off: s64 = 0;
+    vBuf := work[off..<off + (m + 1) * n]; off += (m + 1) * n;
+    hBuf := work[off..<off + (m + 1) * m]; off += (m + 1) * m;
+    cs   := work[off..<off + m];           off += m;
+    sn   := work[off..<off + m];           off += m;
+    g    := work[off..<off + (m + 1)];     off += (m + 1);
+    y    := work[off..<off + m];           off += m;
+    w    := work[off..<off + n];           off += n;
+    z    := work[off..<off + n];
+
+    bNorm := vecNorm2(b[0..<n]);
+    if bNorm == cast(T) 0.0 {
+        vecZero(x[0..<n]);
+        return .{ Status = .Ok, Iterations = 0, ResidualNorm = cast(T) 0.0, RelativeResidual = cast(T) 0.0 };
+    }
+    target := ifx opts.RelativeTolerance then tol * bNorm else tol;
+
+    totalIter: s64 = 0;
+    resNorm: T = bNorm;
+
+    for totalIter < maxIter {
+        // w = b - A * x
+        matVec(matData, x[0..<n], z);
+        for i: 0..<n  w[i] = b[i] - z[i];
+        beta := vecNorm2(w);
+        resNorm = beta;
+        if !Math.isFinite(beta) {
+            return .{ Status = .NotConverged, Iterations = totalIter, ResidualNorm = resNorm, RelativeResidual = resNorm / bNorm };
+        }
+        if beta <= target {
+            return .{ Status = .Ok, Iterations = totalIter, ResidualNorm = resNorm, RelativeResidual = resNorm / bNorm };
+        }
+
+        // v_0 = w / beta
+        v0 := vBuf[0..<n];
+        invBeta := cast(T) 1.0 / beta;
+        for i: 0..<n  v0[i] = w[i] * invBeta;
+
+        vecZero(g);
+        g[0] = beta;
+        vecZero(hBuf);
+
+        k: s64 = 0;
+        converged := false;
+
+        for j: 0..<m {
+            if totalIter >= maxIter  break;
+            totalIter += 1;
+            k = j + 1;
+
+            vj := vBuf[j * n..<(j + 1) * n];
+            if precond != null {
+                precond(precondData, vj, z);
+            } else {
+                vecCopy(z, vj);
+            }
+            matVec(matData, z, w);
+
+            // Modified Gram-Schmidt with one reorthogonalization pass.
+            for 0..<2 {
+                for i: 0..=j {
+                    vi := vBuf[i * n..<(i + 1) * n];
+                    hij := vecDot(w, vi);
+                    hBuf[i * m + j] += hij;
+                    vecAxpy(-hij, vi, w);
+                }
+            }
+
+            hNext := vecNorm2(w);
+            hBuf[(j + 1) * m + j] = hNext;
+            if hNext > eps * beta {
+                vNext := vBuf[(j + 1) * n..<(j + 2) * n];
+                invH := cast(T) 1.0 / hNext;
+                for i: 0..<n  vNext[i] = w[i] * invH;
+            }
+
+            // Apply previous Givens rotations to column j of H.
+            for i: 0..<j {
+                h0 := hBuf[i * m + j];
+                h1 := hBuf[(i + 1) * m + j];
+                hBuf[i * m + j]       =  cs[i] * h0 + sn[i] * h1;
+                hBuf[(i + 1) * m + j] = -sn[i] * h0 + cs[i] * h1;
+            }
+
+            // New Givens rotation for (j, j+1).
+            cj, sj := givensRotation(hBuf[j * m + j], hBuf[(j + 1) * m + j]);
+            cs[j] = cj;
+            sn[j] = sj;
+            hBuf[j * m + j]       = cj * hBuf[j * m + j] + sj * hBuf[(j + 1) * m + j];
+            hBuf[(j + 1) * m + j] = cast(T) 0.0;
+
+            g0 := g[j];
+            g[j]     =  cj * g0;
+            g[j + 1] = -sj * g0;
+
+            resNorm = Math.abs(g[j + 1]);
+            if resNorm <= target {
+                converged = true;
+                break;
+            }
+            if hNext <= eps * beta  break;
+        }
+
+        // Back-substitute H[0..<k, 0..<k] * y = g[0..<k].
+        for ii: 0..<k {
+            i := k - 1 - ii;
+            sum := g[i];
+            for col: i + 1..<k  sum -= hBuf[i * m + col] * y[col];
+            diag := hBuf[i * m + i];
+            if Math.abs(diag) <= eps * beta {
+                y[i] = cast(T) 0.0;
+            } else {
+                y[i] = sum / diag;
+            }
+        }
+
+        // Update x += M^-1 * (V[:, 0..<k] * y).
+        vecZero(w);
+        for j: 0..<k {
+            vj := vBuf[j * n..<(j + 1) * n];
+            vecAxpy(y[j], vj, w);
+        }
+        if precond != null {
+            precond(precondData, w, z);
+            vecAxpy(cast(T) 1.0, z, x[0..<n]);
+        } else {
+            vecAxpy(cast(T) 1.0, w, x[0..<n]);
+        }
+
+        if converged {
+            // Verify true residual.
+            matVec(matData, x[0..<n], z);
+            for i: 0..<n  w[i] = b[i] - z[i];
+            resNorm = vecNorm2(w);
+            if resNorm <= target {
+                return .{ Status = .Ok, Iterations = totalIter, ResidualNorm = resNorm, RelativeResidual = resNorm / bNorm };
+            }
+        }
+    }
+
+    return .{ Status = .NotConverged, Iterations = totalIter, ResidualNorm = resNorm, RelativeResidual = resNorm / bNorm };
+}
+
+solveGMRES :: (
+    n: s64,
+    matVec: (userData: *void, x: [] $T, y: [] T),
+    matData: *void,
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precond: (userData: *void, r: [] T, z: [] T) = null,
+    precondData: *void = null,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if n <= 0  return .{ Status = .InvalidDimensions };
+    req := gmresWorkspaceSize(n, opts.Restart);
+    work := newArray(req, T, allocator);
+    if work.Count != req  return .{ Status = .OutOfMemory };
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    return solveGMRESWithWorkspace(n, matVec, matData, b, x, work, opts, precond, precondData);
+}
+
+// Dense convenience wrappers supporting None, Jacobi, and ILU0 preconditioners.
+denseSolveCG :: (
+    a: DenseMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .Jacobi,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := denseMatVecF32;
+        jp := jacobiPrecondF32;
+    } else {
+        mv := denseMatVecF64;
+        jp := jacobiPrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildDense(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveCG(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    }
+    return solveCG(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+denseSolveBiCGSTAB :: (
+    a: DenseMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .Jacobi,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := denseMatVecF32;
+        jp := jacobiPrecondF32;
+        ip := denseILU0PrecondF32;
+    } else {
+        mv := denseMatVecF64;
+        jp := jacobiPrecondF64;
+        ip := denseILU0PrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildDense(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    } else if precondKind == .ILU0 {
+        p, st := denseILU0Factorize(aCopy, allocator);
+        defer denseILU0Free(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, ip, *p, allocator);
+    }
+    return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+denseSolveGMRES :: (
+    a: DenseMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .Jacobi,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := denseMatVecF32;
+        jp := jacobiPrecondF32;
+        ip := denseILU0PrecondF32;
+    } else {
+        mv := denseMatVecF64;
+        jp := jacobiPrecondF64;
+        ip := denseILU0PrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildDense(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    } else if precondKind == .ILU0 {
+        p, st := denseILU0Factorize(aCopy, allocator);
+        defer denseILU0Free(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, ip, *p, allocator);
+    }
+    return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}

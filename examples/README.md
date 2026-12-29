@@ -151,6 +151,7 @@ seam build examples/10_build/Build.sm - test
 | `utf8.sm` | UTF-8 code points |
 | `hash_map.sm` | The HashMap module |
 | `math.sm` | Vectors, matrices, quaternions |
+| `solver.sm` | The Solver module: dense and sparse linear solvers, eigenvalues and nonlinear least squares |
 | `command_line.sm` | The arguments of the process, command-line parsing from a struct |
 | `files.sm` | The FileSystem module |
 | `ini.sm` | The INI module: read and write configuration text |

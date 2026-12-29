@@ -1,0 +1,536 @@
+// Nonlinear solvers: Newton's method, Gauss-Newton, and Levenberg-Marquardt
+// (zlib license, see LICENSE-ZLIB).
+
+#scope_file
+#no_warnings("unused_private", "unused_import");
+
+Math :: #import "Math";
+
+computeFiniteDiffJacobian :: (
+    n: s64,
+    m: s64,
+    residual: (userData: *void, x: [] $T, r: [] T),
+    userData: *void,
+    x: [] T,
+    rBase: [] T,
+    rPert: [] T,
+    jac: *DenseMatrix(T),
+    step: T,
+) {
+    hBase := ifx step > cast(T) 0.0 then step else Math.sqrt(machineEps(T));
+    for j: 0..<n {
+        xj := x[j];
+        h := hBase * Math.max(cast(T) 1.0, Math.abs(xj));
+        x[j] = xj + h;
+        actualH := x[j] - xj;
+        residual(userData, x[0..<n], rPert[0..<m]);
+        x[j] = xj;
+
+        invH := cast(T) 1.0 / actualH;
+        for i: 0..<m {
+            jac.Data[i * jac.Stride + j] = (rPert[i] - rBase[i]) * invH;
+        }
+    }
+}
+
+#scope_export
+
+NonlinearOptions :: struct ($T: Type) {
+    MaxIterations:     s64 = 100;
+    ResidualTolerance: T   = cast(T) 0.0; // <= 0 => defaultTol(T)
+    StepTolerance:     T   = cast(T) 0.0; // <= 0 => defaultTol(T)
+    GradTolerance:     T   = cast(T) 0.0; // <= 0 => defaultTol(T)
+    FiniteDiffStep:    T   = cast(T) 0.0; // <= 0 => sqrt(machineEps(T))
+    InitialDamping:    T   = cast(T) 1.0e-3;
+}
+
+NonlinearResult :: struct ($T: Type) {
+    Status:       Status;
+    Iterations:   s64;
+    Evaluations:  s64;
+    ResidualNorm: T;
+    StepNorm:     T;
+}
+
+// Reusable workspace for Newton's method (F: R^n -> R^n).
+NewtonWorkspace :: struct ($T: Type) {
+    N:      s64;
+    Jac:    DenseMatrix(T);
+    LU:     LU(T);
+    R:      [] T;
+    RTrial: [] T;
+    Dx:     [] T;
+    XTrial: [] T;
+}
+
+newtonWorkspaceCreate :: (n: s64, $T: Type, allocator := context.Allocator) -> NewtonWorkspace(T) {
+    if n <= 0  return .{};
+    ws: NewtonWorkspace(T);
+    ws.N      = n;
+    ws.Jac    = denseCreate(n, n, T, allocator);
+    ws.LU     = luCreate(n, T, allocator);
+    ws.R      = newArray(n, T, allocator);
+    ws.RTrial = newArray(n, T, allocator);
+    ws.Dx     = newArray(n, T, allocator);
+    ws.XTrial = newArray(n, T, allocator);
+    if ws.Jac.Data.Count == 0 || ws.LU.N == 0 || ws.R.Count != n || ws.RTrial.Count != n || ws.Dx.Count != n || ws.XTrial.Count != n {
+        newtonWorkspaceFree(*ws, allocator);
+        return .{};
+    }
+    return ws;
+}
+
+newtonWorkspaceFree :: (ws: *NewtonWorkspace($T), allocator := context.Allocator) {
+    denseFree(*ws.Jac, allocator);
+    luFree(*ws.LU, allocator);
+    if ws.R.Data != null       free(ws.R.Data, ws.R.Count * sizeOf(T), allocator);
+    if ws.RTrial.Data != null  free(ws.RTrial.Data, ws.RTrial.Count * sizeOf(T), allocator);
+    if ws.Dx.Data != null      free(ws.Dx.Data, ws.Dx.Count * sizeOf(T), allocator);
+    if ws.XTrial.Data != null  free(ws.XTrial.Data, ws.XTrial.Count * sizeOf(T), allocator);
+    ws.* = .{};
+}
+
+// Solves F(x) = 0 using Newton's method with Armijo backtracking line search.
+// If jacobian is null, J(x) is approximated by finite differences. Zero allocations.
+solveNewtonWithWorkspace :: (
+    n: s64,
+    residual: (userData: *void, x: [] $T, r: [] T),
+    jacobian: (userData: *void, x: [] T, j: *DenseMatrix(T)),
+    userData: *void,
+    x: [] T,
+    ws: *NewtonWorkspace(T),
+    opts: NonlinearOptions(T) = .{},
+) -> NonlinearResult(T) {
+    if n <= 0 || x.Count < n || ws.N != n  return .{ Status = .InvalidDimensions };
+
+    maxIter := ifx opts.MaxIterations > 0 then opts.MaxIterations else 100;
+    resTol  := ifx opts.ResidualTolerance > cast(T) 0.0 then opts.ResidualTolerance else defaultTol(T);
+    stepTol := ifx opts.StepTolerance > cast(T) 0.0 then opts.StepTolerance else defaultTol(T);
+
+    evals: s64 = 0;
+    residual(userData, x[0..<n], ws.R[0..<n]);
+    evals += 1;
+    rNorm := vecNorm2(ws.R[0..<n]);
+    if !Math.isFinite(rNorm)  return .{ Status = .InvalidInput, Evaluations = evals, ResidualNorm = rNorm };
+    if rNorm <= resTol  return .{ Status = .Ok, Iterations = 0, Evaluations = evals, ResidualNorm = rNorm };
+
+    for iter: 1..=maxIter {
+        if jacobian != null {
+            jacobian(userData, x[0..<n], *ws.Jac);
+        } else {
+            computeFiniteDiffJacobian(n, n, residual, userData, x[0..<n], ws.R[0..<n], ws.RTrial[0..<n], *ws.Jac, opts.FiniteDiffStep);
+            evals += n;
+        }
+
+        st := luFactorizeInto(ws.Jac, *ws.LU);
+        if st != .Ok  return .{ Status = st, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm };
+
+        for i: 0..<n  ws.Dx[i] = -ws.R[i];
+        st = luSolve(*ws.LU, ws.Dx[0..<n], ws.Dx[0..<n]);
+        if st != .Ok  return .{ Status = st, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm };
+
+        // Armijo backtracking line search on merit 0.5 * ||F(x)||^2.
+        alpha: T = cast(T) 1.0;
+        accepted := false;
+        rTrialNorm := rNorm;
+        for 0..<20 {
+            for i: 0..<n  ws.XTrial[i] = x[i] + alpha * ws.Dx[i];
+            residual(userData, ws.XTrial[0..<n], ws.RTrial[0..<n]);
+            evals += 1;
+            rTrialNorm = vecNorm2(ws.RTrial[0..<n]);
+            if Math.isFinite(rTrialNorm) && rTrialNorm <= (cast(T) 1.0 - cast(T) 1.0e-4 * alpha) * rNorm {
+                accepted = true;
+                break;
+            }
+            alpha *= cast(T) 0.5;
+        }
+
+        if !accepted {
+            // Take smallest trial step if it did not produce NaN/Inf.
+            if !Math.isFinite(rTrialNorm) {
+                return .{ Status = .NotConverged, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm };
+            }
+        }
+
+        stepNorm := alpha * vecNorm2(ws.Dx[0..<n]);
+        xNorm := vecNorm2(x[0..<n]);
+        vecCopy(x[0..<n], ws.XTrial[0..<n]);
+        vecCopy(ws.R[0..<n], ws.RTrial[0..<n]);
+        rNorm = rTrialNorm;
+
+        if rNorm <= resTol {
+            return .{ Status = .Ok, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm, StepNorm = stepNorm };
+        }
+        if stepNorm <= stepTol * (cast(T) 1.0 + xNorm) {
+            status := ifx rNorm <= resTol * cast(T) 100.0 then Status.Ok else Status.NotConverged;
+            return .{ Status = status, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm, StepNorm = stepNorm };
+        }
+    }
+
+    return .{ Status = .NotConverged, Iterations = maxIter, Evaluations = evals, ResidualNorm = rNorm };
+}
+
+solveNewton :: (
+    n: s64,
+    residual: (userData: *void, x: [] $T, r: [] T),
+    jacobian: (userData: *void, x: [] T, j: *DenseMatrix(T)),
+    userData: *void,
+    x: [] T,
+    opts: NonlinearOptions(T) = .{},
+    allocator := context.Allocator,
+) -> NonlinearResult(T) {
+    ws := newtonWorkspaceCreate(n, T, allocator);
+    defer newtonWorkspaceFree(*ws, allocator);
+    if ws.N == 0  return .{ Status = .OutOfMemory };
+    return solveNewtonWithWorkspace(n, residual, jacobian, userData, x, *ws, opts);
+}
+
+// Reusable workspace for Gauss-Newton nonlinear least squares (r: R^n -> R^m, m >= n).
+GaussNewtonWorkspace :: struct ($T: Type) {
+    M:      s64;
+    N:      s64;
+    Jac:    DenseMatrix(T);
+    QR:     QR(T);
+    QRWork: [] T;
+    R:      [] T;
+    RTrial: [] T;
+    Grad:   [] T;
+    Dx:     [] T;
+    XTrial: [] T;
+}
+
+gaussNewtonWorkspaceCreate :: (m: s64, n: s64, $T: Type, allocator := context.Allocator) -> GaussNewtonWorkspace(T) {
+    if m < n || n <= 0  return .{};
+    ws: GaussNewtonWorkspace(T);
+    ws.M      = m;
+    ws.N      = n;
+    ws.Jac    = denseCreate(m, n, T, allocator);
+    ws.QR     = qrCreate(m, n, T, allocator);
+    ws.QRWork = newArray(m, T, allocator);
+    ws.R      = newArray(m, T, allocator);
+    ws.RTrial = newArray(m, T, allocator);
+    ws.Grad   = newArray(n, T, allocator);
+    ws.Dx     = newArray(n, T, allocator);
+    ws.XTrial = newArray(n, T, allocator);
+    if ws.Jac.Data.Count == 0 || ws.QR.Rows == 0 || ws.QRWork.Count != m || ws.R.Count != m || ws.RTrial.Count != m || ws.Grad.Count != n || ws.Dx.Count != n || ws.XTrial.Count != n {
+        gaussNewtonWorkspaceFree(*ws, allocator);
+        return .{};
+    }
+    return ws;
+}
+
+gaussNewtonWorkspaceFree :: (ws: *GaussNewtonWorkspace($T), allocator := context.Allocator) {
+    denseFree(*ws.Jac, allocator);
+    qrFree(*ws.QR, allocator);
+    if ws.QRWork.Data != null  free(ws.QRWork.Data, ws.QRWork.Count * sizeOf(T), allocator);
+    if ws.R.Data != null       free(ws.R.Data, ws.R.Count * sizeOf(T), allocator);
+    if ws.RTrial.Data != null  free(ws.RTrial.Data, ws.RTrial.Count * sizeOf(T), allocator);
+    if ws.Grad.Data != null    free(ws.Grad.Data, ws.Grad.Count * sizeOf(T), allocator);
+    if ws.Dx.Data != null      free(ws.Dx.Data, ws.Dx.Count * sizeOf(T), allocator);
+    if ws.XTrial.Data != null  free(ws.XTrial.Data, ws.XTrial.Count * sizeOf(T), allocator);
+    ws.* = .{};
+}
+
+// Minimizes 0.5 * ||r(x)||_2^2 using Gauss-Newton with QR step and Armijo backtracking. Zero allocations.
+solveGaussNewtonWithWorkspace :: (
+    m: s64,
+    n: s64,
+    residual: (userData: *void, x: [] $T, r: [] T),
+    jacobian: (userData: *void, x: [] T, j: *DenseMatrix(T)),
+    userData: *void,
+    x: [] T,
+    ws: *GaussNewtonWorkspace(T),
+    opts: NonlinearOptions(T) = .{},
+) -> NonlinearResult(T) {
+    if m < n || n <= 0 || x.Count < n || ws.M != m || ws.N != n  return .{ Status = .InvalidDimensions };
+
+    maxIter := ifx opts.MaxIterations > 0 then opts.MaxIterations else 100;
+    resTol  := ifx opts.ResidualTolerance > cast(T) 0.0 then opts.ResidualTolerance else defaultTol(T);
+    stepTol := ifx opts.StepTolerance > cast(T) 0.0 then opts.StepTolerance else defaultTol(T);
+    gradTol := ifx opts.GradTolerance > cast(T) 0.0 then opts.GradTolerance else defaultTol(T);
+
+    evals: s64 = 0;
+    residual(userData, x[0..<n], ws.R[0..<m]);
+    evals += 1;
+    rNorm := vecNorm2(ws.R[0..<m]);
+    if !Math.isFinite(rNorm)  return .{ Status = .InvalidInput, Evaluations = evals, ResidualNorm = rNorm };
+    if rNorm <= resTol  return .{ Status = .Ok, Iterations = 0, Evaluations = evals, ResidualNorm = rNorm };
+
+    for iter: 1..=maxIter {
+        if jacobian != null {
+            jacobian(userData, x[0..<n], *ws.Jac);
+        } else {
+            computeFiniteDiffJacobian(n, m, residual, userData, x[0..<n], ws.R[0..<m], ws.RTrial[0..<m], *ws.Jac, opts.FiniteDiffStep);
+            evals += n;
+        }
+
+        // Gradient g = J^T * r.
+        denseMatVecTranspose(ws.Jac, ws.R[0..<m], ws.Grad[0..<n]);
+        if vecNormInf(ws.Grad[0..<n]) <= gradTol {
+            return .{ Status = .Ok, Iterations = iter - 1, Evaluations = evals, ResidualNorm = rNorm };
+        }
+
+        st := qrFactorizeInto(ws.Jac, *ws.QR);
+        if st != .Ok  return .{ Status = st, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm };
+
+        for i: 0..<m  ws.RTrial[i] = -ws.R[i];
+        st = qrSolve(*ws.QR, ws.RTrial[0..<m], ws.Dx[0..<n], ws.QRWork[0..<m]);
+        if st != .Ok  return .{ Status = st, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm };
+
+        // Directional derivative g^T * dx.
+        slope := vecDot(ws.Grad[0..<n], ws.Dx[0..<n]);
+        cost := cast(T) 0.5 * rNorm * rNorm;
+
+        alpha: T = cast(T) 1.0;
+        rTrialNorm := rNorm;
+        for 0..<20 {
+            for i: 0..<n  ws.XTrial[i] = x[i] + alpha * ws.Dx[i];
+            residual(userData, ws.XTrial[0..<n], ws.RTrial[0..<m]);
+            evals += 1;
+            rTrialNorm = vecNorm2(ws.RTrial[0..<m]);
+            trialCost := cast(T) 0.5 * rTrialNorm * rTrialNorm;
+            if Math.isFinite(trialCost) && trialCost <= cost + cast(T) 1.0e-4 * alpha * slope {
+                break;
+            }
+            alpha *= cast(T) 0.5;
+        }
+
+        stepNorm := alpha * vecNorm2(ws.Dx[0..<n]);
+        xNorm := vecNorm2(x[0..<n]);
+        vecCopy(x[0..<n], ws.XTrial[0..<n]);
+        vecCopy(ws.R[0..<m], ws.RTrial[0..<m]);
+        rNorm = rTrialNorm;
+
+        if rNorm <= resTol || stepNorm <= stepTol * (cast(T) 1.0 + xNorm) {
+            return .{ Status = .Ok, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm, StepNorm = stepNorm };
+        }
+    }
+
+    return .{ Status = .NotConverged, Iterations = maxIter, Evaluations = evals, ResidualNorm = rNorm };
+}
+
+solveGaussNewton :: (
+    m: s64,
+    n: s64,
+    residual: (userData: *void, x: [] $T, r: [] T),
+    jacobian: (userData: *void, x: [] T, j: *DenseMatrix(T)),
+    userData: *void,
+    x: [] T,
+    opts: NonlinearOptions(T) = .{},
+    allocator := context.Allocator,
+) -> NonlinearResult(T) {
+    ws := gaussNewtonWorkspaceCreate(m, n, T, allocator);
+    defer gaussNewtonWorkspaceFree(*ws, allocator);
+    if ws.N == 0  return .{ Status = .OutOfMemory };
+    return solveGaussNewtonWithWorkspace(m, n, residual, jacobian, userData, x, *ws, opts);
+}
+
+// Reusable workspace for Levenberg-Marquardt nonlinear least squares (r: R^n -> R^m).
+LMWorkspace :: struct ($T: Type) {
+    M:      s64;
+    N:      s64;
+    Jac:    DenseMatrix(T);
+    JtJ:    DenseMatrix(T);
+    Damped: DenseMatrix(T);
+    Chol:   Cholesky(T);
+    R:      [] T;
+    RTrial: [] T;
+    Grad:   [] T;
+    Dx:     [] T;
+    XTrial: [] T;
+}
+
+lmWorkspaceCreate :: (m: s64, n: s64, $T: Type, allocator := context.Allocator) -> LMWorkspace(T) {
+    if m <= 0 || n <= 0  return .{};
+    ws: LMWorkspace(T);
+    ws.M      = m;
+    ws.N      = n;
+    ws.Jac    = denseCreate(m, n, T, allocator);
+    ws.JtJ    = denseCreate(n, n, T, allocator);
+    ws.Damped = denseCreate(n, n, T, allocator);
+    ws.Chol   = choleskyCreate(n, T, allocator);
+    ws.R      = newArray(m, T, allocator);
+    ws.RTrial = newArray(m, T, allocator);
+    ws.Grad   = newArray(n, T, allocator);
+    ws.Dx     = newArray(n, T, allocator);
+    ws.XTrial = newArray(n, T, allocator);
+    if ws.Jac.Data.Count == 0 || ws.JtJ.Data.Count == 0 || ws.Damped.Data.Count == 0 || ws.Chol.N == 0 || ws.R.Count != m || ws.RTrial.Count != m || ws.Grad.Count != n || ws.Dx.Count != n || ws.XTrial.Count != n {
+        lmWorkspaceFree(*ws, allocator);
+        return .{};
+    }
+    return ws;
+}
+
+lmWorkspaceFree :: (ws: *LMWorkspace($T), allocator := context.Allocator) {
+    denseFree(*ws.Jac, allocator);
+    denseFree(*ws.JtJ, allocator);
+    denseFree(*ws.Damped, allocator);
+    choleskyFree(*ws.Chol, allocator);
+    if ws.R.Data != null       free(ws.R.Data, ws.R.Count * sizeOf(T), allocator);
+    if ws.RTrial.Data != null  free(ws.RTrial.Data, ws.RTrial.Count * sizeOf(T), allocator);
+    if ws.Grad.Data != null    free(ws.Grad.Data, ws.Grad.Count * sizeOf(T), allocator);
+    if ws.Dx.Data != null      free(ws.Dx.Data, ws.Dx.Count * sizeOf(T), allocator);
+    if ws.XTrial.Data != null  free(ws.XTrial.Data, ws.XTrial.Count * sizeOf(T), allocator);
+    ws.* = .{};
+}
+
+// Minimizes 0.5 * ||r(x)||_2^2 using Levenberg-Marquardt with Marquardt diagonal scaling
+// and Nielsen's damping update. Zero allocations.
+solveLevenbergMarquardtWithWorkspace :: (
+    m: s64,
+    n: s64,
+    residual: (userData: *void, x: [] $T, r: [] T),
+    jacobian: (userData: *void, x: [] T, j: *DenseMatrix(T)),
+    userData: *void,
+    x: [] T,
+    ws: *LMWorkspace(T),
+    opts: NonlinearOptions(T) = .{},
+) -> NonlinearResult(T) {
+    if m <= 0 || n <= 0 || x.Count < n || ws.M != m || ws.N != n  return .{ Status = .InvalidDimensions };
+
+    maxIter := ifx opts.MaxIterations > 0 then opts.MaxIterations else 200;
+    resTol  := ifx opts.ResidualTolerance > cast(T) 0.0 then opts.ResidualTolerance else defaultTol(T);
+    stepTol := ifx opts.StepTolerance > cast(T) 0.0 then opts.StepTolerance else defaultTol(T);
+    gradTol := ifx opts.GradTolerance > cast(T) 0.0 then opts.GradTolerance else defaultTol(T);
+    tau     := ifx opts.InitialDamping > cast(T) 0.0 then opts.InitialDamping else cast(T) 1.0e-3;
+
+    evals: s64 = 0;
+    residual(userData, x[0..<n], ws.R[0..<m]);
+    evals += 1;
+    rNorm := vecNorm2(ws.R[0..<m]);
+    if !Math.isFinite(rNorm)  return .{ Status = .InvalidInput, Evaluations = evals, ResidualNorm = rNorm };
+    if rNorm <= resTol  return .{ Status = .Ok, Iterations = 0, Evaluations = evals, ResidualNorm = rNorm };
+
+    cost := cast(T) 0.5 * rNorm * rNorm;
+    lambda: T = cast(T) 0.0;
+    nu: T = cast(T) 2.0;
+    needJac := true;
+
+    for iter: 1..=maxIter {
+        if needJac {
+            if jacobian != null {
+                jacobian(userData, x[0..<n], *ws.Jac);
+            } else {
+                computeFiniteDiffJacobian(n, m, residual, userData, x[0..<n], ws.R[0..<m], ws.RTrial[0..<m], *ws.Jac, opts.FiniteDiffStep);
+                evals += n;
+            }
+
+            // Form J^T * J (lower triangle) and g = J^T * r.
+            denseZero(*ws.JtJ);
+            for r: 0..<m {
+                jRow := denseRow(ws.Jac, r);
+                for i: 0..<n {
+                    ji := jRow[i];
+                    if ji == cast(T) 0.0  continue;
+                    for j: 0..=i {
+                        ws.JtJ.Data[i * ws.JtJ.Stride + j] += ji * jRow[j];
+                    }
+                }
+            }
+            for i: 0..<n {
+                for j: 0..<i  ws.JtJ.Data[j * ws.JtJ.Stride + i] = ws.JtJ.Data[i * ws.JtJ.Stride + j];
+            }
+
+            denseMatVecTranspose(ws.Jac, ws.R[0..<m], ws.Grad[0..<n]);
+            if vecNormInf(ws.Grad[0..<n]) <= gradTol {
+                return .{ Status = .Ok, Iterations = iter - 1, Evaluations = evals, ResidualNorm = rNorm };
+            }
+
+            if iter == 1 {
+                maxDiag: T = cast(T) 0.0;
+                for i: 0..<n {
+                    d := ws.JtJ.Data[i * ws.JtJ.Stride + i];
+                    if d > maxDiag  maxDiag = d;
+                }
+                lambda = tau * Math.max(maxDiag, cast(T) 1.0);
+            }
+            needJac = false;
+        }
+
+        // Solve (J^T J + lambda * diag(max(diag(J^T J), 1))) * dx = -g via Cholesky.
+        denseCopy(*ws.Damped, ws.JtJ);
+        for i: 0..<n {
+            d := Math.max(ws.JtJ.Data[i * ws.JtJ.Stride + i], cast(T) 1.0);
+            ws.Damped.Data[i * ws.Damped.Stride + i] += lambda * d;
+        }
+
+        st := choleskyFactorizeInto(ws.Damped, *ws.Chol);
+        if st != .Ok {
+            lambda *= nu;
+            nu *= cast(T) 2.0;
+            continue;
+        }
+
+        for i: 0..<n  ws.Dx[i] = -ws.Grad[i];
+        st = choleskySolve(*ws.Chol, ws.Dx[0..<n], ws.Dx[0..<n]);
+        if st != .Ok {
+            lambda *= nu;
+            nu *= cast(T) 2.0;
+            continue;
+        }
+
+        stepNorm := vecNorm2(ws.Dx[0..<n]);
+        xNorm := vecNorm2(x[0..<n]);
+        if stepNorm <= stepTol * (cast(T) 1.0 + xNorm) {
+            return .{ Status = .Ok, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm, StepNorm = stepNorm };
+        }
+
+        for i: 0..<n  ws.XTrial[i] = x[i] + ws.Dx[i];
+        residual(userData, ws.XTrial[0..<n], ws.RTrial[0..<m]);
+        evals += 1;
+        rTrialNorm := vecNorm2(ws.RTrial[0..<m]);
+        trialCost := cast(T) 0.5 * rTrialNorm * rTrialNorm;
+
+        // Predicted reduction: 0.5 * dx^T * (lambda * D * dx - g).
+        pred: T = cast(T) 0.0;
+        for i: 0..<n {
+            d := Math.max(ws.JtJ.Data[i * ws.JtJ.Stride + i], cast(T) 1.0);
+            pred += ws.Dx[i] * (lambda * d * ws.Dx[i] - ws.Grad[i]);
+        }
+        pred *= cast(T) 0.5;
+
+        rho := ifx Math.isFinite(trialCost) && pred > cast(T) 0.0 then (cost - trialCost) / pred else cast(T) -1.0;
+
+        if rho > cast(T) 0.0 {
+            vecCopy(x[0..<n], ws.XTrial[0..<n]);
+            vecCopy(ws.R[0..<m], ws.RTrial[0..<m]);
+            rNorm = rTrialNorm;
+            cost = trialCost;
+            needJac = true;
+
+            // Nielsen damping decrease.
+            t := cast(T) 2.0 * rho - cast(T) 1.0;
+            fac := Math.max(cast(T) 1.0 / cast(T) 3.0, cast(T) 1.0 - t * t * t);
+            lambda *= fac;
+            nu = cast(T) 2.0;
+
+            if rNorm <= resTol {
+                return .{ Status = .Ok, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm, StepNorm = stepNorm };
+            }
+        } else {
+            lambda *= nu;
+            nu *= cast(T) 2.0;
+            if !Math.isFinite(lambda) {
+                return .{ Status = .NotConverged, Iterations = iter, Evaluations = evals, ResidualNorm = rNorm, StepNorm = stepNorm };
+            }
+        }
+    }
+
+    return .{ Status = .NotConverged, Iterations = maxIter, Evaluations = evals, ResidualNorm = rNorm };
+}
+
+solveLevenbergMarquardt :: (
+    m: s64,
+    n: s64,
+    residual: (userData: *void, x: [] $T, r: [] T),
+    jacobian: (userData: *void, x: [] T, j: *DenseMatrix(T)),
+    userData: *void,
+    x: [] T,
+    opts: NonlinearOptions(T) = .{},
+    allocator := context.Allocator,
+) -> NonlinearResult(T) {
+    ws := lmWorkspaceCreate(m, n, T, allocator);
+    defer lmWorkspaceFree(*ws, allocator);
+    if ws.N == 0  return .{ Status = .OutOfMemory };
+    return solveLevenbergMarquardtWithWorkspace(m, n, residual, jacobian, userData, x, *ws, opts);
+}

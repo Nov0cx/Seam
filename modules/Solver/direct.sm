@@ -1,0 +1,1194 @@
+// Direct linear solvers and factorizations: LU, Cholesky (LL^T, LDL^T), QR, SVD, least squares
+// (zlib license, see LICENSE-ZLIB).
+
+#scope_file
+#no_warnings("unused_private", "unused_import");
+
+Math :: #import "Math";
+
+svdCore :: (u: *DenseMatrix($T), s: [] T, v: *DenseMatrix(T), e: [] T) -> Status {
+    // Golub-Reinsch thin SVD for m >= n.
+    // On entry u holds A (m x n). On exit A = u * diag(s) * v^T, s sorted descending.
+    m := u.Rows;
+    n := u.Cols;
+    eps := machineEps(T);
+
+    g: T = cast(T) 0.0;
+    scale: T = cast(T) 0.0;
+    anorm: T = cast(T) 0.0;
+
+    // Householder reduction to bidiagonal form.
+    for i: 0..<n {
+        l := i + 1;
+        e[i] = scale * g;
+        g = cast(T) 0.0;
+        sum: T = cast(T) 0.0;
+        scale = cast(T) 0.0;
+
+        if i < m {
+            for k: i..<m  scale += Math.abs(u.Data[k * u.Stride + i]);
+            if scale != cast(T) 0.0 {
+                invScale := cast(T) 1.0 / scale;
+                for k: i..<m {
+                    val := u.Data[k * u.Stride + i] * invScale;
+                    u.Data[k * u.Stride + i] = val;
+                    sum += val * val;
+                }
+                f := u.Data[i * u.Stride + i];
+                g = -Math.copySign(Math.sqrt(sum), f);
+                h := f * g - sum;
+                u.Data[i * u.Stride + i] = f - g;
+                for j: l..<n {
+                    dotSum: T = cast(T) 0.0;
+                    for k: i..<m  dotSum += u.Data[k * u.Stride + i] * u.Data[k * u.Stride + j];
+                    fac := dotSum / h;
+                    for k: i..<m  u.Data[k * u.Stride + j] += fac * u.Data[k * u.Stride + i];
+                }
+                for k: i..<m  u.Data[k * u.Stride + i] *= scale;
+            }
+        }
+        s[i] = scale * g;
+        g = cast(T) 0.0;
+        sum = cast(T) 0.0;
+        scale = cast(T) 0.0;
+
+        if i < m && i != n - 1 {
+            rowBase := i * u.Stride;
+            for k: l..<n  scale += Math.abs(u.Data[rowBase + k]);
+            if scale != cast(T) 0.0 {
+                invScale := cast(T) 1.0 / scale;
+                for k: l..<n {
+                    val := u.Data[rowBase + k] * invScale;
+                    u.Data[rowBase + k] = val;
+                    sum += val * val;
+                }
+                f := u.Data[rowBase + l];
+                g = -Math.copySign(Math.sqrt(sum), f);
+                h := f * g - sum;
+                u.Data[rowBase + l] = f - g;
+                for k: l..<n  e[k] = u.Data[rowBase + k] / h;
+                for j: l..<m {
+                    jBase := j * u.Stride;
+                    dotSum: T = cast(T) 0.0;
+                    for k: l..<n  dotSum += u.Data[jBase + k] * u.Data[rowBase + k];
+                    for k: l..<n  u.Data[jBase + k] += dotSum * e[k];
+                }
+                for k: l..<n  u.Data[rowBase + k] *= scale;
+            }
+        }
+        anorm = Math.max(anorm, Math.abs(s[i]) + Math.abs(e[i]));
+    }
+
+    // Accumulate right-hand transformations into V.
+    l: s64 = n;
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        rowBase := i * u.Stride;
+        if i < n - 1 {
+            if g != cast(T) 0.0 {
+                for j: l..<n {
+                    v.Data[j * v.Stride + i] = (u.Data[rowBase + j] / u.Data[rowBase + l]) / g;
+                }
+                for j: l..<n {
+                    dotSum: T = cast(T) 0.0;
+                    for k: l..<n  dotSum += u.Data[rowBase + k] * v.Data[k * v.Stride + j];
+                    for k: l..<n  v.Data[k * v.Stride + j] += dotSum * v.Data[k * v.Stride + i];
+                }
+            }
+            for j: l..<n {
+                v.Data[i * v.Stride + j] = cast(T) 0.0;
+                v.Data[j * v.Stride + i] = cast(T) 0.0;
+            }
+        }
+        v.Data[i * v.Stride + i] = cast(T) 1.0;
+        g = e[i];
+        l = i;
+    }
+
+    // Accumulate left-hand transformations into U.
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        l = i + 1;
+        g = s[i];
+        for j: l..<n  u.Data[i * u.Stride + j] = cast(T) 0.0;
+        if g != cast(T) 0.0 {
+            invG := cast(T) 1.0 / g;
+            for j: l..<n {
+                dotSum: T = cast(T) 0.0;
+                for k: l..<m  dotSum += u.Data[k * u.Stride + i] * u.Data[k * u.Stride + j];
+                fac := (dotSum / u.Data[i * u.Stride + i]) * invG;
+                for k: i..<m  u.Data[k * u.Stride + j] += fac * u.Data[k * u.Stride + i];
+            }
+            for j: i..<m  u.Data[j * u.Stride + i] *= invG;
+        } else {
+            for j: i..<m  u.Data[j * u.Stride + i] = cast(T) 0.0;
+        }
+        u.Data[i * u.Stride + i] += cast(T) 1.0;
+    }
+
+    // Diagonalization of the bidiagonal form via implicit QR.
+    tol := eps * anorm;
+    for kk: 0..<n {
+        k := n - 1 - kk;
+        converged := false;
+        for its: 0..<80 {
+            flag := true;
+            nm: s64 = 0;
+            splitL: s64 = 0;
+            for ll: 0..=k {
+                idx := k - ll;
+                nm = idx - 1;
+                if idx == 0 || Math.abs(e[idx]) <= tol {
+                    flag = false;
+                    splitL = idx;
+                    break;
+                }
+                if Math.abs(s[nm]) <= tol {
+                    splitL = idx;
+                    break;
+                }
+            }
+            if flag {
+                c: T = cast(T) 0.0;
+                sn: T = cast(T) 1.0;
+                for i: splitL..=k {
+                    f := sn * e[i];
+                    e[i] = c * e[i];
+                    if Math.abs(f) <= tol  break;
+                    gv := s[i];
+                    h := Math.hypot(f, gv);
+                    s[i] = h;
+                    invH := cast(T) 1.0 / h;
+                    c = gv * invH;
+                    sn = -f * invH;
+                    for j: 0..<m {
+                        y := u.Data[j * u.Stride + nm];
+                        z := u.Data[j * u.Stride + i];
+                        u.Data[j * u.Stride + nm] = y * c + z * sn;
+                        u.Data[j * u.Stride + i]  = z * c - y * sn;
+                    }
+                }
+                continue;
+            }
+
+            z := s[k];
+            if splitL == k {
+                if z < cast(T) 0.0 {
+                    s[k] = -z;
+                    for j: 0..<n  v.Data[j * v.Stride + k] = -v.Data[j * v.Stride + k];
+                }
+                converged = true;
+                break;
+            }
+
+            if its == 79  return .NotConverged;
+
+            // Shift from bottom 2x2 minor.
+            x := s[splitL];
+            nm = k - 1;
+            y := s[nm];
+            gv := e[nm];
+            h := e[k];
+            f := ((y - z) * (y + z) + (gv - h) * (gv + h)) / (cast(T) 2.0 * h * y);
+            gv = Math.hypot(f, cast(T) 1.0);
+            if x == cast(T) 0.0  continue;
+            f = ((x - z) * (x + z) + h * ((y / (f + Math.copySign(gv, f))) - h)) / x;
+
+            c: T = cast(T) 1.0;
+            sn: T = cast(T) 1.0;
+            for j: splitL..=nm {
+                i := j + 1;
+                gv = e[i];
+                y = s[i];
+                h = sn * gv;
+                gv = c * gv;
+                z = Math.hypot(f, h);
+                e[j] = z;
+                if z != cast(T) 0.0 {
+                    c = f / z;
+                    sn = h / z;
+                } else {
+                    c = cast(T) 1.0;
+                    sn = cast(T) 0.0;
+                }
+                f = x * c + gv * sn;
+                gv = gv * c - x * sn;
+                h = y * sn;
+                y *= c;
+                for jj: 0..<n {
+                    vx := v.Data[jj * v.Stride + j];
+                    vz := v.Data[jj * v.Stride + i];
+                    v.Data[jj * v.Stride + j] = vx * c + vz * sn;
+                    v.Data[jj * v.Stride + i] = vz * c - vx * sn;
+                }
+                z = Math.hypot(f, h);
+                s[j] = z;
+                if z != cast(T) 0.0 {
+                    invZ := cast(T) 1.0 / z;
+                    c = f * invZ;
+                    sn = h * invZ;
+                }
+                f = c * gv + sn * y;
+                x = c * y - sn * gv;
+                for jj: 0..<m {
+                    uy := u.Data[jj * u.Stride + j];
+                    uz := u.Data[jj * u.Stride + i];
+                    u.Data[jj * u.Stride + j] = uy * c + uz * sn;
+                    u.Data[jj * u.Stride + i] = uz * c - uy * sn;
+                }
+            }
+            e[splitL] = cast(T) 0.0;
+            e[k] = f;
+            s[k] = x;
+        }
+        if !converged  return .NotConverged;
+    }
+
+    // Sort singular values descending (selection sort, n is small relative to O(mn^2)).
+    for i: 0..<n {
+        best := i;
+        for j: i + 1..<n {
+            if s[j] > s[best]  best = j;
+        }
+        if best != i {
+            tmp := s[i];
+            s[i] = s[best];
+            s[best] = tmp;
+            for r: 0..<m {
+                tu := u.Data[r * u.Stride + i];
+                u.Data[r * u.Stride + i] = u.Data[r * u.Stride + best];
+                u.Data[r * u.Stride + best] = tu;
+            }
+            for r: 0..<n {
+                tv := v.Data[r * v.Stride + i];
+                v.Data[r * v.Stride + i] = v.Data[r * v.Stride + best];
+                v.Data[r * v.Stride + best] = tv;
+            }
+        }
+    }
+
+    return .Ok;
+}
+
+#scope_export
+
+// LU factorization with partial pivoting: P * A = L * U.
+LU :: struct ($T: Type) {
+    N:         s64;
+    Sign:      s64;       // +1 or -1 for determinant sign
+    Factors:   DenseMatrix(T);
+    Pivots:    [] s64;    // Pivots[k] = row swapped with k at step k
+}
+
+luCreate :: (n: s64, $T: Type, allocator := context.Allocator) -> LU(T) {
+    if n <= 0  return .{};
+    factors := denseCreate(n, n, T, allocator);
+    if factors.Data.Count == 0  return .{};
+    pivots := newArray(n, s64, allocator);
+    if pivots.Count != n {
+        denseFree(*factors, allocator);
+        return .{};
+    }
+    return .{ N = n, Sign = 1, Factors = factors, Pivots = pivots };
+}
+
+luFree :: (lu: *LU($T), allocator := context.Allocator) {
+    denseFree(*lu.Factors, allocator);
+    if lu.Pivots.Data != null  free(lu.Pivots.Data, lu.Pivots.Count * sizeOf(s64), allocator);
+    lu.* = .{};
+}
+
+// Factorizes A into pre-allocated lu with zero allocations.
+luFactorizeInto :: (a: DenseMatrix($T), lu: *LU(T)) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .InvalidDimensions;
+    n := a.Rows;
+    if lu.N != n || lu.Factors.Rows != n || lu.Factors.Cols != n || lu.Pivots.Count < n {
+        return .InvalidDimensions;
+    }
+
+    denseCopy(*lu.Factors, a);
+    lu.Sign = 1;
+    f := *lu.Factors;
+    eps := machineEps(T);
+
+    for k: 0..<n {
+        // Column scale from original A so diagonally scaled systems are not falsely rejected.
+        aColNorm: T = cast(T) 0.0;
+        for i: 0..<n {
+            v := Math.abs(a.Data[i * a.Stride + k]);
+            if v > aColNorm  aColNorm = v;
+        }
+        pivTol := eps * aColNorm;
+
+        // Partial pivoting: select row p >= k with largest |f[p, k]|.
+        pivRow := k;
+        pivMax := Math.abs(f.Data[k * f.Stride + k]);
+        for i: k + 1..<n {
+            v := Math.abs(f.Data[i * f.Stride + k]);
+            if v > pivMax {
+                pivMax = v;
+                pivRow = i;
+            }
+        }
+
+        lu.Pivots[k] = pivRow;
+        if pivMax == cast(T) 0.0 || !Math.isFinite(pivMax) || pivMax <= pivTol {
+            return .Singular;
+        }
+
+        if pivRow != k {
+            lu.Sign = -lu.Sign;
+            rowK := denseRow(f.*, k);
+            rowP := denseRow(f.*, pivRow);
+            for j: 0..<n {
+                tmp := rowK[j];
+                rowK[j] = rowP[j];
+                rowP[j] = tmp;
+            }
+        }
+
+        diag := f.Data[k * f.Stride + k];
+        invDiag := cast(T) 1.0 / diag;
+        rowK := denseRow(f.*, k);
+        tailLen := n - (k + 1);
+
+        for i: k + 1..<n {
+            mult := f.Data[i * f.Stride + k] * invDiag;
+            f.Data[i * f.Stride + k] = mult;
+            if tailLen > 0 && mult != cast(T) 0.0 {
+                rowI := denseRow(f.*, i);
+                vecAxpy(-mult, rowK[k + 1..<n], rowI[k + 1..<n]);
+            }
+        }
+    }
+
+    return .Ok;
+}
+
+luFactorize :: (a: DenseMatrix($T), allocator := context.Allocator) -> lu: LU(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    lu := luCreate(a.Rows, T, allocator);
+    if lu.N == 0  return .{}, .OutOfMemory;
+    st := luFactorizeInto(a, *lu);
+    return lu, st;
+}
+
+// Solves A * x = b using a precomputed LU factorization. Zero allocations; x may alias b.
+luSolve :: (lu: *LU($T), b: [] T, x: [] T) -> Status {
+    n := lu.N;
+    if n <= 0 || b.Count < n || x.Count < n  return .InvalidDimensions;
+    if x.Data != b.Data  vecCopy(x[0..<n], b[0..<n]);
+
+    // Apply row permutations P * b in-place.
+    for k: 0..<n {
+        p := lu.Pivots[k];
+        if p != k {
+            tmp := x[k];
+            x[k] = x[p];
+            x[p] = tmp;
+        }
+    }
+
+    f := lu.Factors;
+    // Forward substitution: L * y = P * b (L has unit diagonal).
+    for i: 1..<n {
+        row := denseRow(f, i);
+        x[i] -= vecDot(row[0..<i], x[0..<i]);
+    }
+
+    // Back substitution: U * x = y.
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        row := denseRow(f, i);
+        if i + 1 < n {
+            x[i] -= vecDot(row[i + 1..<n], x[i + 1..<n]);
+        }
+        diag := row[i];
+        if diag == cast(T) 0.0  return .Singular;
+        x[i] /= diag;
+    }
+
+    return .Ok;
+}
+
+luDeterminant :: (lu: *LU($T)) -> T {
+    if lu.N <= 0  return cast(T) 0.0;
+    det := cast(T) lu.Sign;
+    for i: 0..<lu.N  det *= lu.Factors.Data[i * lu.Factors.Stride + i];
+    return det;
+}
+
+// Computes A^-1 into inv using precomputed LU and caller-provided scratch vector work (len >= N).
+luInverseInto :: (lu: *LU($T), inv: *DenseMatrix(T), work: [] T) -> Status {
+    n := lu.N;
+    if n <= 0 || inv.Rows != n || inv.Cols != n || work.Count < n  return .InvalidDimensions;
+    for col: 0..<n {
+        vecZero(work[0..<n]);
+        work[col] = cast(T) 1.0;
+        st := luSolve(lu, work[0..<n], work[0..<n]);
+        if st != .Ok  return st;
+        for row: 0..<n  inv.Data[row * inv.Stride + col] = work[row];
+    }
+    return .Ok;
+}
+
+solveLU :: (a: DenseMatrix($T), b: [] T, x: [] T, allocator := context.Allocator) -> Status {
+    lu, st := luFactorize(a, allocator);
+    defer luFree(*lu, allocator);
+    if st != .Ok  return st;
+    return luSolve(*lu, b, x);
+}
+
+// Cholesky factorization A = L * L^T for symmetric positive definite matrices.
+Cholesky :: struct ($T: Type) {
+    N: s64;
+    L: DenseMatrix(T);
+}
+
+choleskyCreate :: (n: s64, $T: Type, allocator := context.Allocator) -> Cholesky(T) {
+    if n <= 0  return .{};
+    l := denseCreate(n, n, T, allocator);
+    if l.Data.Count == 0  return .{};
+    return .{ N = n, L = l };
+}
+
+choleskyFree :: (chol: *Cholesky($T), allocator := context.Allocator) {
+    denseFree(*chol.L, allocator);
+    chol.* = .{};
+}
+
+// Factorizes SPD matrix A (reads lower triangle) into pre-allocated chol with zero allocations.
+choleskyFactorizeInto :: (a: DenseMatrix($T), chol: *Cholesky(T)) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .InvalidDimensions;
+    n := a.Rows;
+    if chol.N != n || chol.L.Rows != n || chol.L.Cols != n  return .InvalidDimensions;
+
+    denseZero(*chol.L);
+    l := *chol.L;
+    for j: 0..<n {
+        rowJ := denseRow(l.*, j);
+        sum := ifx j > 0 then vecDot(rowJ[0..<j], rowJ[0..<j]) else cast(T) 0.0;
+        diag := a.Data[j * a.Stride + j] - sum;
+        if !(diag > cast(T) 0.0) || !Math.isFinite(diag)  return .NotPositiveDefinite;
+        ljj := Math.sqrt(diag);
+        l.Data[j * l.Stride + j] = ljj;
+        invLjj := cast(T) 1.0 / ljj;
+
+        for i: j + 1..<n {
+            rowI := denseRow(l.*, i);
+            dotSum := ifx j > 0 then vecDot(rowI[0..<j], rowJ[0..<j]) else cast(T) 0.0;
+            l.Data[i * l.Stride + j] = (a.Data[i * a.Stride + j] - dotSum) * invLjj;
+        }
+    }
+    return .Ok;
+}
+
+choleskyFactorize :: (a: DenseMatrix($T), allocator := context.Allocator) -> chol: Cholesky(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    chol := choleskyCreate(a.Rows, T, allocator);
+    if chol.N == 0  return .{}, .OutOfMemory;
+    st := choleskyFactorizeInto(a, *chol);
+    return chol, st;
+}
+
+// Solves A * x = b using precomputed Cholesky L * L^T. Zero allocations; x may alias b.
+choleskySolve :: (chol: *Cholesky($T), b: [] T, x: [] T) -> Status {
+    n := chol.N;
+    if n <= 0 || b.Count < n || x.Count < n  return .InvalidDimensions;
+    if x.Data != b.Data  vecCopy(x[0..<n], b[0..<n]);
+
+    l := chol.L;
+    // Forward substitution: L * y = b.
+    for i: 0..<n {
+        row := denseRow(l, i);
+        if i > 0  x[i] -= vecDot(row[0..<i], x[0..<i]);
+        diag := row[i];
+        if diag == cast(T) 0.0  return .Singular;
+        x[i] /= diag;
+    }
+
+    // Back substitution: L^T * x = y.
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        sum := x[i];
+        for k: i + 1..<n  sum -= l.Data[k * l.Stride + i] * x[k];
+        diag := l.Data[i * l.Stride + i];
+        if diag == cast(T) 0.0  return .Singular;
+        x[i] = sum / diag;
+    }
+
+    return .Ok;
+}
+
+choleskyDeterminant :: (chol: *Cholesky($T)) -> T {
+    if chol.N <= 0  return cast(T) 0.0;
+    det: T = cast(T) 1.0;
+    for i: 0..<chol.N {
+        d := chol.L.Data[i * chol.L.Stride + i];
+        det *= d * d;
+    }
+    return det;
+}
+
+solveCholesky :: (a: DenseMatrix($T), b: [] T, x: [] T, allocator := context.Allocator) -> Status {
+    chol, st := choleskyFactorize(a, allocator);
+    defer choleskyFree(*chol, allocator);
+    if st != .Ok  return st;
+    return choleskySolve(*chol, b, x);
+}
+
+// Symmetric Bunch-Kaufman LDL^T factorization: P * A * P^T = L * D * L^T,
+// where D is block-diagonal with 1x1 and 2x2 blocks (handles zero diagonals and indefinite matrices).
+LDLT :: struct ($T: Type) {
+    N:         s64;
+    L:         DenseMatrix(T);  // unit lower triangular
+    D:         [] T;            // diagonal entries of D
+    DSub:      [] T;            // DSub[k] = D[k+1, k] for 2x2 pivot blocks starting at k
+    BlockSize: [] u8;           // 1 for 1x1 block, 2 for start of 2x2 block, 0 for second index of 2x2 block
+    Pivots:    [] s64;          // Pivots[k] = row/col symmetrically swapped with k
+}
+
+ldltCreate :: (n: s64, $T: Type, allocator := context.Allocator) -> LDLT(T) {
+    if n <= 0  return .{};
+    l := denseCreate(n, n, T, allocator);
+    if l.Data.Count == 0  return .{};
+    d := newArray(n, T, allocator);
+    dSub := newArray(n, T, allocator);
+    blk := newArray(n, u8, allocator);
+    pivots := newArray(n, s64, allocator);
+    if d.Count != n || dSub.Count != n || blk.Count != n || pivots.Count != n {
+        denseFree(*l, allocator);
+        if d.Data != null       free(d.Data, d.Count * sizeOf(T), allocator);
+        if dSub.Data != null    free(dSub.Data, dSub.Count * sizeOf(T), allocator);
+        if blk.Data != null     free(blk.Data, blk.Count * sizeOf(u8), allocator);
+        if pivots.Data != null  free(pivots.Data, pivots.Count * sizeOf(s64), allocator);
+        return .{};
+    }
+    return .{ N = n, L = l, D = d, DSub = dSub, BlockSize = blk, Pivots = pivots };
+}
+
+ldltFree :: (f: *LDLT($T), allocator := context.Allocator) {
+    denseFree(*f.L, allocator);
+    if f.D.Data != null          free(f.D.Data, f.D.Count * sizeOf(T), allocator);
+    if f.DSub.Data != null       free(f.DSub.Data, f.DSub.Count * sizeOf(T), allocator);
+    if f.BlockSize.Data != null  free(f.BlockSize.Data, f.BlockSize.Count * sizeOf(u8), allocator);
+    if f.Pivots.Data != null     free(f.Pivots.Data, f.Pivots.Count * sizeOf(s64), allocator);
+    f.* = .{};
+}
+
+// Factorizes symmetric matrix A into pre-allocated LDLT using Bunch-Kaufman pivoting. Zero allocations.
+ldltFactorizeInto :: (a: DenseMatrix($T), f: *LDLT(T)) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .InvalidDimensions;
+    n := a.Rows;
+    if f.N != n || f.L.Rows != n || f.L.Cols != n || f.D.Count < n || f.DSub.Count < n || f.BlockSize.Count < n || f.Pivots.Count < n {
+        return .InvalidDimensions;
+    }
+
+    // Copy A into f.L as working storage (symmetrized from lower triangle).
+    l := *f.L;
+    for i: 0..<n {
+        for j: 0..=i {
+            v := a.Data[i * a.Stride + j];
+            l.Data[i * l.Stride + j] = v;
+            l.Data[j * l.Stride + i] = v;
+        }
+    }
+
+    // Bunch-Kaufman threshold alpha = (1 + sqrt(17)) / 8.
+    bkAlpha := cast(T) 0.6403882032022076;
+    eps := machineEps(T);
+    scale := denseFrobeniusNorm(l.*);
+    pivTol := eps * scale;
+
+    k: s64 = 0;
+    for k < n {
+        absAkk := Math.abs(l.Data[k * l.Stride + k]);
+        omega1: T = cast(T) 0.0;
+        r := k;
+        for i: k + 1..<n {
+            v := Math.abs(l.Data[i * l.Stride + k]);
+            if v > omega1 {
+                omega1 = v;
+                r = i;
+            }
+        }
+
+        maxK := Math.max(absAkk, omega1);
+        if maxK == cast(T) 0.0 || !Math.isFinite(maxK) || maxK <= pivTol {
+            return .Singular;
+        }
+
+        // Decide between 1x1 pivot and 2x2 pivot.
+        step: s64 = 1;
+        kp := k;
+        if absAkk < bkAlpha * omega1 {
+            sigma: T = cast(T) 0.0;
+            for i: k..<n {
+                if i == r  continue;
+                v := Math.abs(l.Data[i * l.Stride + r]);
+                if v > sigma  sigma = v;
+            }
+            if absAkk * sigma >= bkAlpha * omega1 * omega1 {
+                step = 1;
+                kp = k;
+            } else if Math.abs(l.Data[r * l.Stride + r]) >= bkAlpha * sigma {
+                step = 1;
+                kp = r;
+            } else {
+                step = 2;
+                kp = r;
+            }
+        }
+
+        if step == 1 {
+            f.Pivots[k] = kp;
+            f.BlockSize[k] = 1;
+            if kp != k {
+                for j: 0..<n {
+                    tmp := l.Data[k * l.Stride + j];
+                    l.Data[k * l.Stride + j] = l.Data[kp * l.Stride + j];
+                    l.Data[kp * l.Stride + j] = tmp;
+                }
+                for i: 0..<n {
+                    tmp := l.Data[i * l.Stride + k];
+                    l.Data[i * l.Stride + k] = l.Data[i * l.Stride + kp];
+                    l.Data[i * l.Stride + kp] = tmp;
+                }
+            }
+
+            dk := l.Data[k * l.Stride + k];
+            if Math.abs(dk) <= pivTol || !Math.isFinite(dk)  return .Singular;
+            f.D[k] = dk;
+            f.DSub[k] = cast(T) 0.0;
+            l.Data[k * l.Stride + k] = cast(T) 1.0;
+            invDk := cast(T) 1.0 / dk;
+
+            for i: k + 1..<n  l.Data[i * l.Stride + k] *= invDk;
+
+            for i: k + 1..<n {
+                lik := l.Data[i * l.Stride + k];
+                if lik == cast(T) 0.0  continue;
+                scaled := lik * dk;
+                for j: k + 1..=i {
+                    val := l.Data[i * l.Stride + j] - scaled * l.Data[j * l.Stride + k];
+                    l.Data[i * l.Stride + j] = val;
+                    l.Data[j * l.Stride + i] = val;
+                }
+            }
+            k += 1;
+        } else {
+            // 2x2 pivot block at (k, k+1) after symmetrically swapping k+1 and kp.
+            f.Pivots[k] = k;
+            f.Pivots[k + 1] = kp;
+            f.BlockSize[k] = 2;
+            f.BlockSize[k + 1] = 0;
+
+            if kp != k + 1 {
+                for j: 0..<n {
+                    tmp := l.Data[(k + 1) * l.Stride + j];
+                    l.Data[(k + 1) * l.Stride + j] = l.Data[kp * l.Stride + j];
+                    l.Data[kp * l.Stride + j] = tmp;
+                }
+                for i: 0..<n {
+                    tmp := l.Data[i * l.Stride + (k + 1)];
+                    l.Data[i * l.Stride + (k + 1)] = l.Data[i * l.Stride + kp];
+                    l.Data[i * l.Stride + kp] = tmp;
+                }
+            }
+
+            d11 := l.Data[k * l.Stride + k];
+            d21 := l.Data[(k + 1) * l.Stride + k];
+            d22 := l.Data[(k + 1) * l.Stride + (k + 1)];
+            det := d11 * d22 - d21 * d21;
+            if Math.abs(det) <= pivTol * pivTol || !Math.isFinite(det)  return .Singular;
+            invDet := cast(T) 1.0 / det;
+
+            f.D[k] = d11;
+            f.DSub[k] = d21;
+            f.D[k + 1] = d22;
+            f.DSub[k + 1] = cast(T) 0.0;
+
+            l.Data[k * l.Stride + k] = cast(T) 1.0;
+            l.Data[(k + 1) * l.Stride + k] = cast(T) 0.0;
+            l.Data[(k + 1) * l.Stride + (k + 1)] = cast(T) 1.0;
+
+            for i: k + 2..<n {
+                a1 := l.Data[i * l.Stride + k];
+                a2 := l.Data[i * l.Stride + (k + 1)];
+                l.Data[i * l.Stride + k]       = ( d22 * a1 - d21 * a2) * invDet;
+                l.Data[i * l.Stride + (k + 1)] = (-d21 * a1 + d11 * a2) * invDet;
+            }
+
+            for i: k + 2..<n {
+                l1 := l.Data[i * l.Stride + k];
+                l2 := l.Data[i * l.Stride + (k + 1)];
+                w1 := d11 * l1 + d21 * l2;
+                w2 := d21 * l1 + d22 * l2;
+                for j: k + 2..=i {
+                    val := l.Data[i * l.Stride + j] - (w1 * l.Data[j * l.Stride + k] + w2 * l.Data[j * l.Stride + (k + 1)]);
+                    l.Data[i * l.Stride + j] = val;
+                    l.Data[j * l.Stride + i] = val;
+                }
+            }
+            k += 2;
+        }
+    }
+
+    // Zero strict upper triangle of L.
+    for i: 0..<n {
+        for j: i + 1..<n  l.Data[i * l.Stride + j] = cast(T) 0.0;
+    }
+
+    return .Ok;
+}
+
+ldltFactorize :: (a: DenseMatrix($T), allocator := context.Allocator) -> f: LDLT(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    f := ldltCreate(a.Rows, T, allocator);
+    if f.N == 0  return .{}, .OutOfMemory;
+    st := ldltFactorizeInto(a, *f);
+    return f, st;
+}
+
+// Solves A * x = b using precomputed Bunch-Kaufman LDL^T. Zero allocations; x may alias b.
+ldltSolve :: (f: *LDLT($T), b: [] T, x: [] T) -> Status {
+    n := f.N;
+    if n <= 0 || b.Count < n || x.Count < n  return .InvalidDimensions;
+    if x.Data != b.Data  vecCopy(x[0..<n], b[0..<n]);
+
+    // Apply P * b in-place.
+    for k: 0..<n {
+        p := f.Pivots[k];
+        if p != k {
+            tmp := x[k];
+            x[k] = x[p];
+            x[p] = tmp;
+        }
+    }
+
+    l := f.L;
+    // Forward substitution: L * y = P * b (unit diagonal).
+    for i: 1..<n {
+        row := denseRow(l, i);
+        x[i] -= vecDot(row[0..<i], x[0..<i]);
+    }
+
+    // Block-diagonal solve: D * z = y (1x1 and 2x2 blocks).
+    k: s64 = 0;
+    for k < n {
+        if f.BlockSize[k] == 1 {
+            if f.D[k] == cast(T) 0.0  return .Singular;
+            x[k] /= f.D[k];
+            k += 1;
+        } else {
+            d11 := f.D[k];
+            d21 := f.DSub[k];
+            d22 := f.D[k + 1];
+            det := d11 * d22 - d21 * d21;
+            if det == cast(T) 0.0  return .Singular;
+            invDet := cast(T) 1.0 / det;
+            y0 := x[k];
+            y1 := x[k + 1];
+            x[k]     = ( d22 * y0 - d21 * y1) * invDet;
+            x[k + 1] = (-d21 * y0 + d11 * y1) * invDet;
+            k += 2;
+        }
+    }
+
+    // Back substitution: L^T * w = z (unit diagonal).
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        sum := x[i];
+        for col: i + 1..<n  sum -= l.Data[col * l.Stride + i] * x[col];
+        x[i] = sum;
+    }
+
+    // Apply P^T * w in-place (reverse swap order).
+    for kk: 0..<n {
+        k := n - 1 - kk;
+        p := f.Pivots[k];
+        if p != k {
+            tmp := x[k];
+            x[k] = x[p];
+            x[p] = tmp;
+        }
+    }
+
+    return .Ok;
+}
+
+ldltDeterminant :: (f: *LDLT($T)) -> T {
+    if f.N <= 0  return cast(T) 0.0;
+    det: T = cast(T) 1.0;
+    k: s64 = 0;
+    for k < f.N {
+        if f.BlockSize[k] == 1 {
+            det *= f.D[k];
+            k += 1;
+        } else {
+            det *= f.D[k] * f.D[k + 1] - f.DSub[k] * f.DSub[k];
+            k += 2;
+        }
+    }
+    return det;
+}
+
+solveLDLT :: (a: DenseMatrix($T), b: [] T, x: [] T, allocator := context.Allocator) -> Status {
+    f, st := ldltFactorize(a, allocator);
+    defer ldltFree(*f, allocator);
+    if st != .Ok  return st;
+    return ldltSolve(*f, b, x);
+}
+
+// Householder QR factorization for m x n matrices (A = Q * R).
+// Upper triangle of Factors holds R; lower triangle holds Householder vectors with scales Tau.
+QR :: struct ($T: Type) {
+    Rows:    s64;
+    Cols:    s64;
+    Factors: DenseMatrix(T);
+    Tau:     [] T;
+}
+
+qrCreate :: (rows: s64, cols: s64, $T: Type, allocator := context.Allocator) -> QR(T) {
+    if rows <= 0 || cols <= 0  return .{};
+    factors := denseCreate(rows, cols, T, allocator);
+    if factors.Data.Count == 0  return .{};
+    k := Math.min(rows, cols);
+    tau := newArray(k, T, allocator);
+    if tau.Count != k {
+        denseFree(*factors, allocator);
+        return .{};
+    }
+    return .{ Rows = rows, Cols = cols, Factors = factors, Tau = tau };
+}
+
+qrFree :: (qr: *QR($T), allocator := context.Allocator) {
+    denseFree(*qr.Factors, allocator);
+    if qr.Tau.Data != null  free(qr.Tau.Data, qr.Tau.Count * sizeOf(T), allocator);
+    qr.* = .{};
+}
+
+// Factorizes A (m x n) into pre-allocated qr with zero allocations.
+qrFactorizeInto :: (a: DenseMatrix($T), qr: *QR(T)) -> Status {
+    if a.Rows <= 0 || a.Cols <= 0  return .InvalidDimensions;
+    m := a.Rows;
+    n := a.Cols;
+    k := Math.min(m, n);
+    if qr.Rows != m || qr.Cols != n || qr.Factors.Rows != m || qr.Factors.Cols != n || qr.Tau.Count < k {
+        return .InvalidDimensions;
+    }
+
+    denseCopy(*qr.Factors, a);
+    f := *qr.Factors;
+
+    for j: 0..<k {
+        // Compute scaled norm of subdiagonal and full column j..m-1 (overflow/underflow safe).
+        subMax: T = cast(T) 0.0;
+        for i: j + 1..<m {
+            v := Math.abs(f.Data[i * f.Stride + j]);
+            if v > subMax  subMax = v;
+        }
+        if subMax == cast(T) 0.0 {
+            qr.Tau[j] = cast(T) 0.0;
+            continue;
+        }
+
+        alpha := f.Data[j * f.Stride + j];
+        colMax := Math.max(Math.abs(alpha), subMax);
+        invColMax := cast(T) 1.0 / colMax;
+        normSq: T = cast(T) 0.0;
+        for i: j..<m {
+            v := f.Data[i * f.Stride + j] * invColMax;
+            normSq += v * v;
+        }
+        norm := colMax * Math.sqrt(normSq);
+        beta := -Math.copySign(norm, alpha);
+        tau := (beta - alpha) / beta;
+        qr.Tau[j] = tau;
+
+        v0 := alpha - beta;
+        invV0 := cast(T) 1.0 / v0;
+        f.Data[j * f.Stride + j] = beta;
+        for i: j + 1..<m  f.Data[i * f.Stride + j] *= invV0;
+
+        // Apply H_j = I - tau * v * v^T to trailing columns j+1..<n.
+        for col: j + 1..<n {
+            dot := f.Data[j * f.Stride + col];
+            for i: j + 1..<m  dot += f.Data[i * f.Stride + j] * f.Data[i * f.Stride + col];
+            fac := tau * dot;
+            f.Data[j * f.Stride + col] -= fac;
+            for i: j + 1..<m  f.Data[i * f.Stride + col] -= fac * f.Data[i * f.Stride + j];
+        }
+    }
+
+    return .Ok;
+}
+
+qrFactorize :: (a: DenseMatrix($T), allocator := context.Allocator) -> qr: QR(T), status: Status {
+    if a.Rows <= 0 || a.Cols <= 0  return .{}, .InvalidDimensions;
+    qr := qrCreate(a.Rows, a.Cols, T, allocator);
+    if qr.Rows == 0  return .{}, .OutOfMemory;
+    st := qrFactorizeInto(a, *qr);
+    return qr, st;
+}
+
+// Applies Q^T in-place to vector y (length >= qr.Rows). Zero allocations.
+qrApplyQTranspose :: (qr: *QR($T), y: [] T) {
+    m := qr.Rows;
+    k := Math.min(qr.Rows, qr.Cols);
+    f := qr.Factors;
+    for j: 0..<k {
+        tau := qr.Tau[j];
+        if tau == cast(T) 0.0  continue;
+        dot := y[j];
+        for i: j + 1..<m  dot += f.Data[i * f.Stride + j] * y[i];
+        fac := tau * dot;
+        y[j] -= fac;
+        for i: j + 1..<m  y[i] -= fac * f.Data[i * f.Stride + j];
+    }
+}
+
+// Applies Q in-place to vector y (length >= qr.Rows). Zero allocations.
+qrApplyQ :: (qr: *QR($T), y: [] T) {
+    m := qr.Rows;
+    k := Math.min(qr.Rows, qr.Cols);
+    f := qr.Factors;
+    for jj: 0..<k {
+        j := k - 1 - jj;
+        tau := qr.Tau[j];
+        if tau == cast(T) 0.0  continue;
+        dot := y[j];
+        for i: j + 1..<m  dot += f.Data[i * f.Stride + j] * y[i];
+        fac := tau * dot;
+        y[j] -= fac;
+        for i: j + 1..<m  y[i] -= fac * f.Data[i * f.Stride + j];
+    }
+}
+
+// Forms explicit Q (m x cols, where cols is min(m, n) for thin Q or m for full Q). Zero allocations.
+qrFormQ :: (qr: *QR($T), q: *DenseMatrix(T)) -> Status {
+    m := qr.Rows;
+    k := Math.min(qr.Rows, qr.Cols);
+    if q.Rows != m || (q.Cols != k && q.Cols != m)  return .InvalidDimensions;
+
+    denseSetIdentity(q);
+    f := qr.Factors;
+    for jj: 0..<k {
+        j := k - 1 - jj;
+        tau := qr.Tau[j];
+        if tau == cast(T) 0.0  continue;
+        for col: j..<q.Cols {
+            dot := q.Data[j * q.Stride + col];
+            for i: j + 1..<m  dot += f.Data[i * f.Stride + j] * q.Data[i * q.Stride + col];
+            fac := tau * dot;
+            q.Data[j * q.Stride + col] -= fac;
+            for i: j + 1..<m  q.Data[i * q.Stride + col] -= fac * f.Data[i * f.Stride + j];
+        }
+    }
+    return .Ok;
+}
+
+// Extracts upper triangular R into r (k x n for thin R or m x n for full R). Zero allocations.
+qrExtractR :: (qr: *QR($T), r: *DenseMatrix(T)) -> Status {
+    k := Math.min(qr.Rows, qr.Cols);
+    if r.Cols != qr.Cols || (r.Rows != k && r.Rows != qr.Rows)  return .InvalidDimensions;
+    denseZero(r);
+    for i: 0..<k {
+        for j: i..<qr.Cols {
+            r.Data[i * r.Stride + j] = qr.Factors.Data[i * qr.Factors.Stride + j];
+        }
+    }
+    return .Ok;
+}
+
+// Solves square A*x = b or overdetermined least squares min ||A*x - b||_2 (m >= n).
+// work must have length >= qr.Rows. Zero allocations.
+qrSolve :: (qr: *QR($T), b: [] T, x: [] T, work: [] T) -> Status {
+    m := qr.Rows;
+    n := qr.Cols;
+    if m < n || m <= 0 || n <= 0 || b.Count < m || x.Count < n || work.Count < m {
+        return .InvalidDimensions;
+    }
+
+    vecCopy(work[0..<m], b[0..<m]);
+    qrApplyQTranspose(qr, work[0..<m]);
+
+    f := qr.Factors;
+    maxDiag: T = cast(T) 0.0;
+    for i: 0..<n {
+        d := Math.abs(f.Data[i * f.Stride + i]);
+        if d > maxDiag  maxDiag = d;
+    }
+    tol := machineEps(T) * maxDiag * cast(T) Math.max(m, n);
+    if maxDiag == cast(T) 0.0  return .Singular;
+
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        sum := work[i];
+        row := denseRow(f, i);
+        if i + 1 < n  sum -= vecDot(row[i + 1..<n], x[i + 1..<n]);
+        diag := row[i];
+        if Math.abs(diag) <= tol  return .Singular;
+        x[i] = sum / diag;
+    }
+
+    return .Ok;
+}
+
+solveLeastSquaresQR :: (a: DenseMatrix($T), b: [] T, x: [] T, allocator := context.Allocator) -> Status {
+    if a.Rows < a.Cols || a.Rows <= 0 || a.Cols <= 0  return .InvalidDimensions;
+    qr, st := qrFactorize(a, allocator);
+    defer qrFree(*qr, allocator);
+    if st != .Ok  return st;
+    work := newArray(a.Rows, T, allocator);
+    if work.Count != a.Rows  return .OutOfMemory;
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    return qrSolve(*qr, b, x, work);
+}
+
+// Thin SVD: A (m x n) = U (m x k) * diag(S[0..<k]) * V^T (k x n), where k = min(m, n).
+SVD :: struct ($T: Type) {
+    Rows: s64;
+    Cols: s64;
+    K:    s64;
+    U:    DenseMatrix(T);  // m x k
+    S:    [] T;            // k (sorted descending, >= 0)
+    V:    DenseMatrix(T);  // n x k
+}
+
+svdWorkspaceSize :: (rows: s64, cols: s64) -> s64 {
+    k := Math.min(rows, cols);
+    return k;
+}
+
+svdCreate :: (rows: s64, cols: s64, $T: Type, allocator := context.Allocator) -> SVD(T) {
+    if rows <= 0 || cols <= 0  return .{};
+    k := Math.min(rows, cols);
+    u := denseCreate(rows, k, T, allocator);
+    s := newArray(k, T, allocator);
+    v := denseCreate(cols, k, T, allocator);
+    if u.Data.Count == 0 || s.Count != k || v.Data.Count == 0 {
+        denseFree(*u, allocator);
+        if s.Data != null  free(s.Data, s.Count * sizeOf(T), allocator);
+        denseFree(*v, allocator);
+        return .{};
+    }
+    return .{ Rows = rows, Cols = cols, K = k, U = u, S = s, V = v };
+}
+
+svdFree :: (svd: *SVD($T), allocator := context.Allocator) {
+    denseFree(*svd.U, allocator);
+    if svd.S.Data != null  free(svd.S.Data, svd.S.Count * sizeOf(T), allocator);
+    denseFree(*svd.V, allocator);
+    svd.* = .{};
+}
+
+// Computes thin SVD of A into pre-allocated svd using caller-provided work (len >= svdWorkspaceSize).
+// Zero allocations.
+svdComputeInto :: (a: DenseMatrix($T), svd: *SVD(T), work: [] T) -> Status {
+    m := a.Rows;
+    n := a.Cols;
+    if m <= 0 || n <= 0  return .InvalidDimensions;
+    k := Math.min(m, n);
+    if svd.Rows != m || svd.Cols != n || svd.K != k || svd.U.Rows != m || svd.U.Cols != k || svd.V.Rows != n || svd.V.Cols != k || svd.S.Count < k || work.Count < k {
+        return .InvalidDimensions;
+    }
+
+    if m >= n {
+        denseCopy(*svd.U, a);
+        return svdCore(*svd.U, svd.S[0..<k], *svd.V, work[0..<k]);
+    } else {
+        // Compute SVD of A^T = V * diag(S) * U^T.
+        denseTranspose(a, *svd.V);
+        return svdCore(*svd.V, svd.S[0..<k], *svd.U, work[0..<k]);
+    }
+}
+
+svdCompute :: (a: DenseMatrix($T), allocator := context.Allocator) -> svd: SVD(T), status: Status {
+    if a.Rows <= 0 || a.Cols <= 0  return .{}, .InvalidDimensions;
+    svd := svdCreate(a.Rows, a.Cols, T, allocator);
+    if svd.K == 0  return .{}, .OutOfMemory;
+    workLen := svdWorkspaceSize(a.Rows, a.Cols);
+    work := newArray(workLen, T, allocator);
+    if work.Count != workLen {
+        svdFree(*svd, allocator);
+        return .{}, .OutOfMemory;
+    }
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    st := svdComputeInto(a, *svd, work);
+    return svd, st;
+}
+
+svdRank :: (svd: *SVD($T), rcond: T = cast(T) -1.0) -> s64 {
+    if svd.K <= 0  return 0;
+    s0 := svd.S[0];
+    if s0 == cast(T) 0.0  return 0;
+    rc := ifx rcond >= cast(T) 0.0 then rcond else machineEps(T) * cast(T) Math.max(svd.Rows, svd.Cols);
+    thresh := rc * s0;
+    rank: s64 = 0;
+    for i: 0..<svd.K {
+        if svd.S[i] > thresh  rank += 1;
+    }
+    return rank;
+}
+
+svdConditionNumber :: (svd: *SVD($T)) -> T {
+    if svd.K <= 0  return cast(T) 0.0;
+    sMin := svd.S[svd.K - 1];
+    if sMin == cast(T) 0.0 {
+        #if T == f32 {
+            return Math.infF32();
+        } else {
+            return Math.infF64();
+        }
+    }
+    return svd.S[0] / sMin;
+}
+
+// Minimum-norm least squares solve using precomputed SVD: x = V * S^+ * U^T * b.
+// Handles square, overdetermined (m > n), underdetermined (m < n), and rank-deficient matrices.
+// work must have length >= svd.K. Zero allocations.
+svdSolve :: (svd: *SVD($T), b: [] T, x: [] T, work: [] T, rcond: T = cast(T) -1.0) -> Status {
+    m := svd.Rows;
+    n := svd.Cols;
+    k := svd.K;
+    if k <= 0 || b.Count < m || x.Count < n || work.Count < k  return .InvalidDimensions;
+
+    s0 := svd.S[0];
+    if s0 == cast(T) 0.0 {
+        vecZero(x[0..<n]);
+        return .Ok;
+    }
+
+    rc := ifx rcond >= cast(T) 0.0 then rcond else machineEps(T) * cast(T) Math.max(m, n);
+    thresh := rc * s0;
+
+    // work[j] = (U[:, j]^T * b) / S[j] for S[j] > thresh.
+    for j: 0..<k {
+        if svd.S[j] > thresh {
+            dot: T = cast(T) 0.0;
+            for i: 0..<m  dot += svd.U.Data[i * svd.U.Stride + j] * b[i];
+            work[j] = dot / svd.S[j];
+        } else {
+            work[j] = cast(T) 0.0;
+        }
+    }
+
+    // x = V * work.
+    for i: 0..<n {
+        x[i] = vecDot(denseRow(svd.V, i), work[0..<k]);
+    }
+
+    return .Ok;
+}
+
+solveLeastSquaresSVD :: (a: DenseMatrix($T), b: [] T, x: [] T, rcond: T = cast(T) -1.0, allocator := context.Allocator) -> Status {
+    if a.Rows <= 0 || a.Cols <= 0  return .InvalidDimensions;
+    svd, st := svdCompute(a, allocator);
+    defer svdFree(*svd, allocator);
+    if st != .Ok  return st;
+    work := newArray(svd.K, T, allocator);
+    if work.Count != svd.K  return .OutOfMemory;
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    return svdSolve(*svd, b, x, work, rcond);
+}

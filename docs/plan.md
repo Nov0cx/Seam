@@ -697,13 +697,13 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
 
 ### Solver (standard modules)
 
-- [ ] `Solver` standard module (`zlib`): dense and sparse numerical solvers (`f32`, `f64`), built on `Math` and `Simd`
-- [ ] Direct linear solvers and factorizations: LU with partial pivoting, Cholesky (`LL^T`, `LDL^T`), QR, SVD and linear least squares
-- [ ] Iterative linear solvers: Conjugate Gradient (CG), BiCGSTAB and GMRES with preconditioners (Jacobi, incomplete LU)
-- [ ] Eigenvalue solvers and nonlinear solvers (Newton, Gauss-Newton, Levenberg-Marquardt)
-- [ ] Sparse matrix storage (CSR, CSC) with sparse direct and iterative solves
-- [ ] Memory rules: procedures that allocate take `allocator := context.Allocator`; repeated solves accept caller-provided workspace buffers with no hidden allocations
-- [ ] Tests: residual checks, singular and ill-conditioned matrices, non-square systems, and comparison against reference results
+- [x] `Solver` standard module (`zlib`): dense and sparse numerical solvers (`f32`, `f64`), built on `Math` and `Simd` (`modules/Solver/`)
+- [x] Direct linear solvers and factorizations: LU with partial pivoting, Cholesky (`LL^T`, `LDL^T`), QR, SVD and linear least squares (`modules/Solver/direct.sm`)
+- [x] Iterative linear solvers: Conjugate Gradient (CG), BiCGSTAB and GMRES with preconditioners (Jacobi, incomplete LU) (`modules/Solver/iterative.sm`)
+- [x] Eigenvalue solvers and nonlinear solvers (Newton, Gauss-Newton, Levenberg-Marquardt) (`modules/Solver/eigen.sm`, `modules/Solver/nonlinear.sm`)
+- [x] Sparse matrix storage (CSR, CSC) with sparse direct and iterative solves (`modules/Solver/sparse.sm`)
+- [x] Memory rules: procedures that allocate take `allocator := context.Allocator`; repeated solves accept caller-provided workspace buffers with no hidden allocations
+- [x] Tests: residual checks, singular and ill-conditioned matrices, non-square systems, and comparison against reference results (`tests/run/solver.sm`, `examples/14_modules/solver.sm`)
 
 ## Stage E: Seam backend
 

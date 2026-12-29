@@ -1,0 +1,608 @@
+// Eigenvalue solvers: symmetric (Householder + implicit QR), general (Hessenberg + Francis QR),
+// and matrix-free power iteration (zlib license, see LICENSE-ZLIB).
+
+#scope_file
+#no_warnings("unused_private", "unused_import");
+
+Math :: #import "Math";
+
+// Householder reduction of symmetric n x n matrix z to tridiagonal form (d, e).
+// Accumulates orthogonal transformation matrix in z (EISPACK tred2).
+symmetricTridiagonalize :: (z: *DenseMatrix($T), d: [] T, e: [] T) {
+    n := z.Rows;
+    for ii: 0..<n - 1 {
+        i := n - 1 - ii;
+        l := i - 1;
+        h: T = cast(T) 0.0;
+        scale: T = cast(T) 0.0;
+
+        if l > 0 {
+            for k: 0..=l  scale += Math.abs(z.Data[i * z.Stride + k]);
+            if scale == cast(T) 0.0 {
+                e[i] = z.Data[i * z.Stride + l];
+            } else {
+                invScale := cast(T) 1.0 / scale;
+                for k: 0..=l {
+                    val := z.Data[i * z.Stride + k] * invScale;
+                    z.Data[i * z.Stride + k] = val;
+                    h += val * val;
+                }
+                f := z.Data[i * z.Stride + l];
+                g := ifx f >= cast(T) 0.0 then -Math.sqrt(h) else Math.sqrt(h);
+                e[i] = scale * g;
+                h -= f * g;
+                z.Data[i * z.Stride + l] = f - g;
+                f = cast(T) 0.0;
+
+                for j: 0..=l {
+                    z.Data[j * z.Stride + i] = z.Data[i * z.Stride + j] / h;
+                    g = cast(T) 0.0;
+                    for k: 0..=j  g += z.Data[j * z.Stride + k] * z.Data[i * z.Stride + k];
+                    for k: j + 1..=l  g += z.Data[k * z.Stride + j] * z.Data[i * z.Stride + k];
+                    e[j] = g / h;
+                    f += e[j] * z.Data[i * z.Stride + j];
+                }
+
+                hh := f / (h + h);
+                for j: 0..=l {
+                    f = z.Data[i * z.Stride + j];
+                    g = e[j] - hh * f;
+                    e[j] = g;
+                    for k: 0..=j {
+                        z.Data[j * z.Stride + k] -= (f * e[k] + g * z.Data[i * z.Stride + k]);
+                    }
+                }
+            }
+        } else {
+            e[i] = z.Data[i * z.Stride + l];
+        }
+        d[i] = h;
+    }
+
+    d[0] = cast(T) 0.0;
+    e[0] = cast(T) 0.0;
+
+    // Accumulate eigenvectors in z.
+    for i: 0..<n {
+        l := i - 1;
+        if d[i] != cast(T) 0.0 {
+            for j: 0..=l {
+                g: T = cast(T) 0.0;
+                for k: 0..=l  g += z.Data[i * z.Stride + k] * z.Data[k * z.Stride + j];
+                for k: 0..=l  z.Data[k * z.Stride + j] -= g * z.Data[k * z.Stride + i];
+            }
+        }
+        d[i] = z.Data[i * z.Stride + i];
+        z.Data[i * z.Stride + i] = cast(T) 1.0;
+        for j: 0..=l {
+            z.Data[j * z.Stride + i] = cast(T) 0.0;
+            z.Data[i * z.Stride + j] = cast(T) 0.0;
+        }
+    }
+}
+
+// Implicit QL algorithm with Wilkinson shift on symmetric tridiagonal (d, e) (EISPACK tql2).
+symmetricTQL2 :: (z: *DenseMatrix($T), d: [] T, e: [] T) -> Status {
+    n := z.Rows;
+    eps := machineEps(T);
+
+    for i: 1..<n  e[i - 1] = e[i];
+    e[n - 1] = cast(T) 0.0;
+
+    for l: 0..<n {
+        iter: s64 = 0;
+        for true {
+            m := l;
+            for m < n - 1 {
+                dd := Math.abs(d[m]) + Math.abs(d[m + 1]);
+                if Math.abs(e[m]) <= eps * dd  break;
+                m += 1;
+            }
+            if m == l  break;
+
+            iter += 1;
+            if iter > 60  return .NotConverged;
+
+            g := (d[l + 1] - d[l]) / (cast(T) 2.0 * e[l]);
+            r := Math.hypot(g, cast(T) 1.0);
+            g = d[m] - d[l] + e[l] / (g + Math.copySign(r, g));
+            s: T = cast(T) 1.0;
+            c: T = cast(T) 1.0;
+            p: T = cast(T) 0.0;
+
+            for ii: 0..<(m - l) {
+                i := m - 1 - ii;
+                f := s * e[i];
+                b := c * e[i];
+                r = Math.hypot(f, g);
+                e[i + 1] = r;
+                if r == cast(T) 0.0 {
+                    d[i + 1] -= p;
+                    e[m] = cast(T) 0.0;
+                    break;
+                }
+                s = f / r;
+                c = g / r;
+                g = d[i + 1] - p;
+                r = (d[i] - g) * s + cast(T) 2.0 * c * b;
+                p = s * r;
+                d[i + 1] = g + p;
+                g = c * r - b;
+
+                for k: 0..<n {
+                    zk1 := z.Data[k * z.Stride + (i + 1)];
+                    zk0 := z.Data[k * z.Stride + i];
+                    z.Data[k * z.Stride + (i + 1)] = s * zk0 + c * zk1;
+                    z.Data[k * z.Stride + i]       = c * zk0 - s * zk1;
+                }
+            }
+            d[l] -= p;
+            e[l] = g;
+            e[m] = cast(T) 0.0;
+        }
+    }
+
+    // Sort eigenvalues ascending and reorder columns of z.
+    for i: 0..<n - 1 {
+        best := i;
+        for j: i + 1..<n {
+            if d[j] < d[best]  best = j;
+        }
+        if best != i {
+            tmp := d[i];
+            d[i] = d[best];
+            d[best] = tmp;
+            for r: 0..<n {
+                tz := z.Data[r * z.Stride + i];
+                z.Data[r * z.Stride + i] = z.Data[r * z.Stride + best];
+                z.Data[r * z.Stride + best] = tz;
+            }
+        }
+    }
+
+    return .Ok;
+}
+
+// Exact power-of-2 diagonal similarity balancing D^-1 * A * D (EISPACK balanc).
+// Preserves eigenvalues with zero rounding error and improves accuracy on badly-scaled matrices.
+balanceMatrix :: (a: *DenseMatrix($T)) {
+    n := a.Rows;
+    radix := cast(T) 2.0;
+    sqrdx := radix * radix;
+
+    for true {
+        converged := true;
+        for i: 0..<n {
+            r: T = cast(T) 0.0;
+            c: T = cast(T) 0.0;
+            for j: 0..<n {
+                if j == i  continue;
+                c += Math.abs(a.Data[j * a.Stride + i]);
+                r += Math.abs(a.Data[i * a.Stride + j]);
+            }
+            if c == cast(T) 0.0 || r == cast(T) 0.0  continue;
+            g := r / radix;
+            f := cast(T) 1.0;
+            s := c + r;
+            for c < g {
+                f *= radix;
+                c *= sqrdx;
+            }
+            g = r * radix;
+            for c > g {
+                f /= radix;
+                c /= sqrdx;
+            }
+            if (c + r) / f < cast(T) 0.95 * s {
+                converged = false;
+                invF := cast(T) 1.0 / f;
+                for j: 0..<n  a.Data[i * a.Stride + j] *= invF;
+                for j: 0..<n  a.Data[j * a.Stride + i] *= f;
+            }
+        }
+        if converged  break;
+    }
+}
+
+// Householder reduction of general n x n matrix h to upper Hessenberg form.
+hessenbergReduce :: (h: *DenseMatrix($T)) {
+    n := h.Rows;
+    for k: 0..<n - 2 {
+        scale: T = cast(T) 0.0;
+        for i: k + 1..<n  scale += Math.abs(h.Data[i * h.Stride + k]);
+        if scale == cast(T) 0.0  continue;
+
+        invScale := cast(T) 1.0 / scale;
+        normSq: T = cast(T) 0.0;
+        for i: k + 1..<n {
+            v := h.Data[i * h.Stride + k] * invScale;
+            h.Data[i * h.Stride + k] = v;
+            normSq += v * v;
+        }
+        f := h.Data[(k + 1) * h.Stride + k];
+        g := -Math.copySign(Math.sqrt(normSq), f);
+        beta := normSq - f * g;
+        h.Data[(k + 1) * h.Stride + k] = f - g;
+
+        // Left multiply: H = (I - (1/beta) * v * v^T) * H on rows k+1..n-1, cols k+1..n-1.
+        for j: k + 1..<n {
+            dot: T = cast(T) 0.0;
+            for i: k + 1..<n  dot += h.Data[i * h.Stride + k] * h.Data[i * h.Stride + j];
+            fac := dot / beta;
+            for i: k + 1..<n  h.Data[i * h.Stride + j] -= fac * h.Data[i * h.Stride + k];
+        }
+
+        // Right multiply: H = H * (I - (1/beta) * v * v^T) on rows 0..n-1, cols k+1..n-1.
+        for i: 0..<n {
+            dot: T = cast(T) 0.0;
+            for j: k + 1..<n  dot += h.Data[i * h.Stride + j] * h.Data[j * h.Stride + k];
+            fac := dot / beta;
+            for j: k + 1..<n  h.Data[i * h.Stride + j] -= fac * h.Data[j * h.Stride + k];
+        }
+
+        h.Data[(k + 1) * h.Stride + k] = scale * g;
+        for i: k + 2..<n  h.Data[i * h.Stride + k] = cast(T) 0.0;
+    }
+}
+
+// Francis double-shift QR algorithm on upper Hessenberg matrix h (EISPACK hqr).
+hessenbergQR :: (h: *DenseMatrix($T), wr: [] T, wi: [] T) -> Status {
+    n := h.Rows;
+    eps := machineEps(T);
+
+    // Compute matrix 1-norm for convergence checks.
+    norm: T = cast(T) 0.0;
+    for i: 0..<n {
+        start := Math.max(cast(s64) 0, i - 1);
+        for j: start..<n  norm += Math.abs(h.Data[i * h.Stride + j]);
+    }
+    if norm == cast(T) 0.0 {
+        for i: 0..<n {
+            wr[i] = cast(T) 0.0;
+            wi[i] = cast(T) 0.0;
+        }
+        return .Ok;
+    }
+
+    nn := n - 1;
+    t: T = cast(T) 0.0;
+
+    for nn >= 0 {
+        its: s64 = 0;
+        for true {
+            // Find smallest index l such that H[l, l-1] is negligible.
+            l := nn;
+            for l > 0 {
+                s := Math.abs(h.Data[(l - 1) * h.Stride + (l - 1)]) + Math.abs(h.Data[l * h.Stride + l]);
+                if s == cast(T) 0.0  s = norm;
+                if Math.abs(h.Data[l * h.Stride + (l - 1)]) <= eps * s  break;
+                l -= 1;
+            }
+
+            x := h.Data[nn * h.Stride + nn];
+            if l == nn {
+                // Single real eigenvalue.
+                wr[nn] = x + t;
+                wi[nn] = cast(T) 0.0;
+                nn -= 1;
+                break;
+            }
+
+            y := h.Data[(nn - 1) * h.Stride + (nn - 1)];
+            w := h.Data[nn * h.Stride + (nn - 1)] * h.Data[(nn - 1) * h.Stride + nn];
+            if l == nn - 1 {
+                // 2x2 block: two real or complex conjugate eigenvalues.
+                p := cast(T) 0.5 * (y - x);
+                q := p * p + w;
+                z := Math.sqrt(Math.abs(q));
+                x += t;
+                if q >= cast(T) 0.0 {
+                    z = p + Math.copySign(z, p);
+                    wr[nn - 1] = x + z;
+                    wr[nn] = ifx z != cast(T) 0.0 then x - w / z else x + z;
+                    wi[nn - 1] = cast(T) 0.0;
+                    wi[nn] = cast(T) 0.0;
+                } else {
+                    wr[nn - 1] = x + p;
+                    wr[nn]     = x + p;
+                    wi[nn - 1] =  z;
+                    wi[nn]     = -z;
+                }
+                nn -= 2;
+                break;
+            }
+
+            if its >= 60  return .NotConverged;
+
+            if its == 10 || its == 20 || its == 30 || its == 40 {
+                // Exceptional shift.
+                t += x;
+                for i: 0..=nn  h.Data[i * h.Stride + i] -= x;
+                s := Math.abs(h.Data[nn * h.Stride + (nn - 1)]) + Math.abs(h.Data[(nn - 1) * h.Stride + (nn - 2)]);
+                x = cast(T) 0.75 * s;
+                y = x;
+                w = cast(T) -0.4375 * s * s;
+            }
+            its += 1;
+
+            // Find two consecutive small subdiagonal elements.
+            m := nn - 2;
+            p: T = cast(T) 0.0;
+            q: T = cast(T) 0.0;
+            r: T = cast(T) 0.0;
+            for m >= l {
+                z := h.Data[m * h.Stride + m];
+                r = x - z;
+                s := y - z;
+                p = (r * s - w) / h.Data[(m + 1) * h.Stride + m] + h.Data[m * h.Stride + (m + 1)];
+                q = h.Data[(m + 1) * h.Stride + (m + 1)] - z - r - s;
+                r = h.Data[(m + 2) * h.Stride + (m + 1)];
+                s = Math.abs(p) + Math.abs(q) + Math.abs(r);
+                if s != cast(T) 0.0 {
+                    p /= s;
+                    q /= s;
+                    r /= s;
+                }
+                if m == l  break;
+                u := Math.abs(h.Data[m * h.Stride + (m - 1)]) * (Math.abs(q) + Math.abs(r));
+                v := Math.abs(p) * (Math.abs(h.Data[(m - 1) * h.Stride + (m - 1)]) + Math.abs(z) + Math.abs(h.Data[(m + 1) * h.Stride + (m + 1)]));
+                if u <= eps * v  break;
+                m -= 1;
+            }
+
+            for i: m + 2..=nn {
+                h.Data[i * h.Stride + (i - 2)] = cast(T) 0.0;
+                if i != m + 2  h.Data[i * h.Stride + (i - 3)] = cast(T) 0.0;
+            }
+
+            // Double QR step on rows l..nn and columns m..nn.
+            for k: m..=nn - 1 {
+                notLast := k != nn - 1;
+                if k != m {
+                    p = h.Data[k * h.Stride + (k - 1)];
+                    q = h.Data[(k + 1) * h.Stride + (k - 1)];
+                    r = ifx notLast then h.Data[(k + 2) * h.Stride + (k - 1)] else cast(T) 0.0;
+                    x = Math.abs(p) + Math.abs(q) + Math.abs(r);
+                    if x != cast(T) 0.0 {
+                        p /= x;
+                        q /= x;
+                        r /= x;
+                    }
+                }
+                if x == cast(T) 0.0  continue;
+                s := Math.copySign(Math.sqrt(p * p + q * q + r * r), p);
+                if s != cast(T) 0.0 {
+                    if k != m {
+                        h.Data[k * h.Stride + (k - 1)] = -s * x;
+                    } else if l != m {
+                        h.Data[k * h.Stride + (k - 1)] = -h.Data[k * h.Stride + (k - 1)];
+                    }
+                    p += s;
+                    x = p / s;
+                    y = q / s;
+                    z := r / s;
+                    q /= p;
+                    r /= p;
+
+                    // Row modification.
+                    for j: k..=nn {
+                        p = h.Data[k * h.Stride + j] + q * h.Data[(k + 1) * h.Stride + j];
+                        if notLast {
+                            p += r * h.Data[(k + 2) * h.Stride + j];
+                            h.Data[(k + 2) * h.Stride + j] -= p * z;
+                        }
+                        h.Data[(k + 1) * h.Stride + j] -= p * y;
+                        h.Data[k * h.Stride + j]       -= p * x;
+                    }
+
+                    // Column modification.
+                    mmin := Math.min(nn, k + 3);
+                    for i: l..=mmin {
+                        p = x * h.Data[i * h.Stride + k] + y * h.Data[i * h.Stride + (k + 1)];
+                        if notLast {
+                            p += z * h.Data[i * h.Stride + (k + 2)];
+                            h.Data[i * h.Stride + (k + 2)] -= p * r;
+                        }
+                        h.Data[i * h.Stride + (k + 1)] -= p * q;
+                        h.Data[i * h.Stride + k]       -= p;
+                    }
+                }
+            }
+        }
+    }
+
+    return .Ok;
+}
+
+#scope_export
+
+// Symmetric eigendecomposition: A = Vectors * diag(Values) * Vectors^T.
+// Values are sorted in ascending order; columns of Vectors are orthonormal eigenvectors.
+SymmetricEigen :: struct ($T: Type) {
+    N:       s64;
+    Values:  [] T;
+    Vectors: DenseMatrix(T);
+}
+
+eigenSymmetricWorkspaceSize :: (n: s64) -> s64 {
+    return n;
+}
+
+eigenSymmetricCreate :: (n: s64, $T: Type, allocator := context.Allocator) -> SymmetricEigen(T) {
+    if n <= 0  return .{};
+    vals := newArray(n, T, allocator);
+    vecs := denseCreate(n, n, T, allocator);
+    if vals.Count != n || vecs.Data.Count == 0 {
+        if vals.Data != null  free(vals.Data, vals.Count * sizeOf(T), allocator);
+        denseFree(*vecs, allocator);
+        return .{};
+    }
+    return .{ N = n, Values = vals, Vectors = vecs };
+}
+
+eigenSymmetricFree :: (eig: *SymmetricEigen($T), allocator := context.Allocator) {
+    if eig.Values.Data != null  free(eig.Values.Data, eig.Values.Count * sizeOf(T), allocator);
+    denseFree(*eig.Vectors, allocator);
+    eig.* = .{};
+}
+
+// Computes eigendecomposition of symmetric matrix A (reads lower triangle) into pre-allocated eig.
+// work must have length >= eigenSymmetricWorkspaceSize(n). Zero allocations.
+eigenSymmetricInto :: (a: DenseMatrix($T), eig: *SymmetricEigen(T), work: [] T) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .InvalidDimensions;
+    n := a.Rows;
+    if eig.N != n || eig.Values.Count < n || eig.Vectors.Rows != n || eig.Vectors.Cols != n || work.Count < n {
+        return .InvalidDimensions;
+    }
+
+    // Symmetrize lower triangle into Vectors.
+    for i: 0..<n {
+        for j: 0..=i {
+            v := a.Data[i * a.Stride + j];
+            eig.Vectors.Data[i * eig.Vectors.Stride + j] = v;
+            eig.Vectors.Data[j * eig.Vectors.Stride + i] = v;
+        }
+    }
+
+    if n == 1 {
+        eig.Values[0] = eig.Vectors.Data[0];
+        eig.Vectors.Data[0] = cast(T) 1.0;
+        return .Ok;
+    }
+
+    symmetricTridiagonalize(*eig.Vectors, eig.Values[0..<n], work[0..<n]);
+    return symmetricTQL2(*eig.Vectors, eig.Values[0..<n], work[0..<n]);
+}
+
+eigenSymmetric :: (a: DenseMatrix($T), allocator := context.Allocator) -> eig: SymmetricEigen(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    eig := eigenSymmetricCreate(a.Rows, T, allocator);
+    if eig.N == 0  return .{}, .OutOfMemory;
+    work := newArray(a.Rows, T, allocator);
+    if work.Count != a.Rows {
+        eigenSymmetricFree(*eig, allocator);
+        return .{}, .OutOfMemory;
+    }
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    st := eigenSymmetricInto(a, *eig, work);
+    return eig, st;
+}
+
+// Eigenvalues of a general (possibly nonsymmetric) real matrix: Real[i] + i * Imag[i].
+GeneralEigen :: struct ($T: Type) {
+    N:    s64;
+    Real: [] T;
+    Imag: [] T;
+}
+
+eigenGeneralWorkspaceSize :: (n: s64) -> s64 {
+    return n * n;
+}
+
+eigenGeneralCreate :: (n: s64, $T: Type, allocator := context.Allocator) -> GeneralEigen(T) {
+    if n <= 0  return .{};
+    re := newArray(n, T, allocator);
+    im := newArray(n, T, allocator);
+    if re.Count != n || im.Count != n {
+        if re.Data != null  free(re.Data, re.Count * sizeOf(T), allocator);
+        if im.Data != null  free(im.Data, im.Count * sizeOf(T), allocator);
+        return .{};
+    }
+    return .{ N = n, Real = re, Imag = im };
+}
+
+eigenGeneralFree :: (eig: *GeneralEigen($T), allocator := context.Allocator) {
+    if eig.Real.Data != null  free(eig.Real.Data, eig.Real.Count * sizeOf(T), allocator);
+    if eig.Imag.Data != null  free(eig.Imag.Data, eig.Imag.Count * sizeOf(T), allocator);
+    eig.* = .{};
+}
+
+// Computes all eigenvalues of general n x n matrix A into pre-allocated eig.
+// work must have length >= eigenGeneralWorkspaceSize(n) = n * n. Zero allocations.
+eigenGeneralInto :: (a: DenseMatrix($T), eig: *GeneralEigen(T), work: [] T) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .InvalidDimensions;
+    n := a.Rows;
+    if eig.N != n || eig.Real.Count < n || eig.Imag.Count < n || work.Count < n * n {
+        return .InvalidDimensions;
+    }
+
+    h := denseView(n, n, work[0..<n * n], n);
+    denseCopy(*h, a);
+    if n == 1 {
+        eig.Real[0] = h.Data[0];
+        eig.Imag[0] = cast(T) 0.0;
+        return .Ok;
+    }
+
+    balanceMatrix(*h);
+    hessenbergReduce(*h);
+    return hessenbergQR(*h, eig.Real[0..<n], eig.Imag[0..<n]);
+}
+
+eigenGeneral :: (a: DenseMatrix($T), allocator := context.Allocator) -> eig: GeneralEigen(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    eig := eigenGeneralCreate(a.Rows, T, allocator);
+    if eig.N == 0  return .{}, .OutOfMemory;
+    workLen := eigenGeneralWorkspaceSize(a.Rows);
+    work := newArray(workLen, T, allocator);
+    if work.Count != workLen {
+        eigenGeneralFree(*eig, allocator);
+        return .{}, .OutOfMemory;
+    }
+    defer free(work.Data, work.Count * sizeOf(T), allocator);
+    st := eigenGeneralInto(a, *eig, work);
+    return eig, st;
+}
+
+// Power iteration for dominant eigenvalue and unit eigenvector of any linear operator.
+// vec holds initial guess on entry (if zero, initialized to [1, 1, ...]) and eigenvector on exit.
+// work must have length >= n. Zero allocations.
+eigenDominantWithWorkspace :: (
+    n: s64,
+    matVec: (userData: *void, x: [] $T, y: [] T),
+    matData: *void,
+    vec: [] T,
+    work: [] T,
+    maxIterations: s64 = 500,
+    tol: T = cast(T) 0.0,
+) -> value: T, iterations: s64, status: Status {
+    if n <= 0 || vec.Count < n || work.Count < n  return cast(T) 0.0, 0, .InvalidDimensions;
+
+    eps := ifx tol > cast(T) 0.0 then tol else defaultTol(T);
+    norm := vecNorm2(vec[0..<n]);
+    if norm == cast(T) 0.0 {
+        for i: 0..<n  vec[i] = cast(T) 1.0;
+        norm = vecNorm2(vec[0..<n]);
+    }
+    vecScale(cast(T) 1.0 / norm, vec[0..<n]);
+
+    lambdaOld: T = cast(T) 0.0;
+    for iter: 1..=maxIterations {
+        matVec(matData, vec[0..<n], work[0..<n]);
+        lambda := vecDot(vec[0..<n], work[0..<n]);
+        wNorm := vecNorm2(work[0..<n]);
+        if wNorm == cast(T) 0.0 {
+            return cast(T) 0.0, iter, .Ok;
+        }
+
+        // Compute true residual ||A * v - lambda * v||_2 before overwriting vec.
+        resSq: T = cast(T) 0.0;
+        for i: 0..<n {
+            diff := work[i] - lambda * vec[i];
+            resSq += diff * diff;
+        }
+        res := Math.sqrt(resSq);
+
+        // Normalize work into vec, preserving sign when lambda < 0 to avoid sign oscillation.
+        invNorm := ifx lambda < cast(T) 0.0 then cast(T) -1.0 / wNorm else cast(T) 1.0 / wNorm;
+        for i: 0..<n  vec[i] = work[i] * invNorm;
+
+        scale := Math.max(cast(T) 1.0, Math.abs(lambda));
+        if iter > 1 && Math.abs(lambda - lambdaOld) <= eps * scale && res <= eps * scale {
+            return lambda, iter, .Ok;
+        }
+        lambdaOld = lambda;
+    }
+
+    return lambdaOld, maxIterations, .NotConverged;
+}

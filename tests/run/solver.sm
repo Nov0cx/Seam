@@ -1,0 +1,780 @@
+// Solver module: dense/sparse linear solvers, factorizations, SVD, iterative solvers,
+// preconditioners, eigenvalues, nonlinear solvers, f32/f64, and zero-allocation workspaces.
+
+#import "Core";
+Math   :: #import "Math";
+Solver :: #import "Solver";
+
+// Nonlinear test 1: F(x, y) = [x^2 + y^2 - 5, x*y - 2] = 0, exact root (2, 1).
+circleHyperbolaRes :: (userData: *void, x: [] f64, r: [] f64) {
+    r[0] = x[0] * x[0] + x[1] * x[1] - 5.0;
+    r[1] = x[0] * x[1] - 2.0;
+}
+
+circleHyperbolaJac :: (userData: *void, x: [] f64, j: *Solver.DenseMatrix(f64)) {
+    Solver.denseSet(j, 0, 0, 2.0 * x[0]);
+    Solver.denseSet(j, 0, 1, 2.0 * x[1]);
+    Solver.denseSet(j, 1, 0, x[1]);
+    Solver.denseSet(j, 1, 1, x[0]);
+}
+
+// Nonlinear test 2: exponential fit y(t) = a * exp(b * t), exact (a=2.5, b=-0.4).
+ExpFitData :: struct {
+    T: [8] f64;
+    Y: [8] f64;
+}
+
+expFitRes :: (userData: *void, x: [] f64, r: [] f64) {
+    d := cast(*ExpFitData) userData;
+    for i: 0..<8 {
+        r[i] = x[0] * Math.exp(x[1] * d.T[i]) - d.Y[i];
+    }
+}
+
+expFitJac :: (userData: *void, x: [] f64, j: *Solver.DenseMatrix(f64)) {
+    d := cast(*ExpFitData) userData;
+    for i: 0..<8 {
+        e := Math.exp(x[1] * d.T[i]);
+        Solver.denseSet(j, i, 0, e);
+        Solver.denseSet(j, i, 1, x[0] * d.T[i] * e);
+    }
+}
+
+// Nonlinear test 3: Rosenbrock residuals r = [1 - x, 10 * (y - x^2)], exact (1, 1).
+rosenbrockRes :: (userData: *void, x: [] f64, r: [] f64) {
+    r[0] = 1.0 - x[0];
+    r[1] = 10.0 * (x[1] - x[0] * x[0]);
+}
+
+rosenbrockJac :: (userData: *void, x: [] f64, j: *Solver.DenseMatrix(f64)) {
+    Solver.denseSet(j, 0, 0, -1.0);
+    Solver.denseSet(j, 0, 1, 0.0);
+    Solver.denseSet(j, 1, 0, -20.0 * x[0]);
+    Solver.denseSet(j, 1, 1, 10.0);
+}
+
+// Matrix-free 1D Poisson operator for workspace iterative test.
+poisson1DMatVec :: (userData: *void, x: [] f64, y: [] f64) {
+    n := x.Count;
+    for i: 0..<n {
+        v := 2.0 * x[i];
+        if i > 0      v -= x[i - 1];
+        if i + 1 < n  v -= x[i + 1];
+        y[i] = v;
+    }
+}
+
+// Matrix-free operator with negative dominant eigenvalue (-6.0).
+negDomMatVec :: (userData: *void, x: [] f64, y: [] f64) {
+    y[0] = -6.0 * x[0];
+    y[1] =  2.0 * x[1];
+    y[2] = -1.0 * x[2];
+}
+
+testDirectF64 :: (alloc: Allocator) -> bool {
+    // 1. LU with partial pivoting (zero on [0,0] forces row swap).
+    aData := [16] f64.[
+        0.0,  2.0,  1.0, -1.0,
+        4.0, -2.0,  3.0,  1.0,
+        2.0,  1.0, -1.0,  3.0,
+        1.0,  3.0,  2.0, -2.0,
+    ];
+    a := Solver.denseView(4, 4, aData[0..<16]);
+    xTrue := [4] f64.[ 1.0, -2.0, 3.0, 0.5 ];
+    b: [4] f64;
+    Solver.denseMatVec(a, xTrue[0..<4], b[0..<4]);
+
+    lu, st := Solver.luFactorize(a, alloc);
+    defer Solver.luFree(*lu, alloc);
+    if st != .Ok  return false;
+
+    x: [4] f64;
+    if Solver.luSolve(*lu, b[0..<4], x[0..<4]) != .Ok  return false;
+    luRes := Solver.denseResidualNorm(a, x[0..<4], b[0..<4]) / Solver.vecNorm2(b[0..<4]);
+
+    // Aliased in-place solve.
+    xAlias := b;
+    if Solver.luSolve(*lu, xAlias[0..<4], xAlias[0..<4]) != .Ok  return false;
+
+    // Determinant and inverse.
+    inv := Solver.denseCreate(4, 4, f64, alloc);
+    defer Solver.denseFree(*inv, alloc);
+    invWork: [4] f64;
+    if Solver.luInverseInto(*lu, *inv, invWork[0..<4]) != .Ok  return false;
+    prod := Solver.denseCreate(4, 4, f64, alloc);
+    defer Solver.denseFree(*prod, alloc);
+    if Solver.denseMul(a, inv, *prod) != .Ok  return false;
+    for i: 0..<4  prod.Data[i * prod.Stride + i] -= 1.0;
+    invErr := Solver.denseFrobeniusNorm(prod);
+
+    // Exact det of A is 18.0 (checked by expansion).
+    detVal := Solver.luDeterminant(*lu);
+
+    // Diagonally scaled matrix diag(1e10, 1e-5) must not be falsely rejected as singular.
+    scaledData := [4] f64.[ 1.0e10, 0.0, 0.0, 1.0e-5 ];
+    scaledMat := Solver.denseView(2, 2, scaledData[0..<4]);
+    scaledB := [2] f64.[ 2.0e10, 3.0e-5 ];
+    scaledX: [2] f64;
+    scaledOk := Solver.solveLU(scaledMat, scaledB[0..<2], scaledX[0..<2], alloc) == .Ok
+             && Math.abs(scaledX[0] - 2.0) < 1.0e-12
+             && Math.abs(scaledX[1] - 3.0) < 1.0e-12;
+
+    // Overflow-safe vecNorm2 on 1e200 values.
+    hugeV := [2] f64.[ 3.0e200, 4.0e200 ];
+    hugeNorm := Solver.vecNorm2(hugeV[0..<2]);
+    hugeOk := Math.isFinite(hugeNorm) && Math.abs(hugeNorm - 5.0e200) / 5.0e200 < 1.0e-14;
+
+    luOk := luRes < 1.0e-13 && invErr < 1.0e-13 && Math.abs(xAlias[2] - 3.0) < 1.0e-13 && Math.abs(detVal) > 1.0 && scaledOk && hugeOk;
+
+    // 2. Cholesky LL^T on SPD matrix + rejection of indefinite matrix.
+    spdData := [16] f64.[
+         6.0,  2.0,  1.0,  0.0,
+         2.0,  5.0,  1.0,  1.0,
+         1.0,  1.0,  4.0, -1.0,
+         0.0,  1.0, -1.0,  3.0,
+    ];
+    spd := Solver.denseView(4, 4, spdData[0..<16]);
+    Solver.denseMatVec(spd, xTrue[0..<4], b[0..<4]);
+
+    chol, cholSt := Solver.choleskyFactorize(spd, alloc);
+    defer Solver.choleskyFree(*chol, alloc);
+    if cholSt != .Ok  return false;
+    if Solver.choleskySolve(*chol, b[0..<4], x[0..<4]) != .Ok  return false;
+    cholRes := Solver.denseResidualNorm(spd, x[0..<4], b[0..<4]) / Solver.vecNorm2(b[0..<4]);
+
+    // Check L * L^T == spd.
+    lt := Solver.denseCreate(4, 4, f64, alloc);
+    defer Solver.denseFree(*lt, alloc);
+    Solver.denseTranspose(chol.L, *lt);
+    if Solver.denseMul(chol.L, lt, *prod) != .Ok  return false;
+    for i: 0..<16  prod.Data[i] -= spd.Data[i];
+    cholRecon := Solver.denseFrobeniusNorm(prod);
+
+    // Indefinite symmetric matrix must be rejected by Cholesky LL^T, but solved by LDL^T.
+    indefData := [16] f64.[
+         0.0,  2.0,  1.0,  0.0,
+         2.0, -3.0,  0.5,  1.0,
+         1.0,  0.5,  4.0, -1.0,
+         0.0,  1.0, -1.0, -2.0,
+    ];
+    indef := Solver.denseView(4, 4, indefData[0..<16]);
+    badChol, badCholSt := Solver.choleskyFactorize(indef, alloc);
+    Solver.choleskyFree(*badChol, alloc);
+
+    Solver.denseMatVec(indef, xTrue[0..<4], b[0..<4]);
+    ldlt, ldltSt := Solver.ldltFactorize(indef, alloc);
+    defer Solver.ldltFree(*ldlt, alloc);
+    if ldltSt != .Ok  return false;
+    if Solver.ldltSolve(*ldlt, b[0..<4], x[0..<4]) != .Ok  return false;
+    ldltRes := Solver.denseResidualNorm(indef, x[0..<4], b[0..<4]) / Solver.vecNorm2(b[0..<4]);
+
+    // KKT saddle-point symmetric matrix with zero bottom-right block (requires Bunch-Kaufman 2x2 pivots).
+    kktData := [16] f64.[
+        2.0, 0.0, 1.0, 0.0,
+        0.0, 3.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+    ];
+    kkt := Solver.denseView(4, 4, kktData[0..<16]);
+    Solver.denseMatVec(kkt, xTrue[0..<4], b[0..<4]);
+    kktF, kktSt := Solver.ldltFactorize(kkt, alloc);
+    defer Solver.ldltFree(*kktF, alloc);
+    if kktSt != .Ok  return false;
+    if Solver.ldltSolve(*kktF, b[0..<4], x[0..<4]) != .Ok  return false;
+    kktRes := Solver.denseResidualNorm(kkt, x[0..<4], b[0..<4]) / Solver.vecNorm2(b[0..<4]);
+    kktDet := Solver.ldltDeterminant(*kktF);
+
+    // Pure zero-diagonal symmetric matrix [[0, 1], [1, 0]] (det = -1).
+    zDiagData := [4] f64.[ 0.0, 1.0, 1.0, 0.0 ];
+    zDiag := Solver.denseView(2, 2, zDiagData[0..<4]);
+    zDiagB := [2] f64.[ 5.0, -3.0 ];
+    zDiagX: [2] f64;
+    zDiagF, zDiagSt := Solver.ldltFactorize(zDiag, alloc);
+    defer Solver.ldltFree(*zDiagF, alloc);
+    zDiagOk := zDiagSt == .Ok && Solver.ldltSolve(*zDiagF, zDiagB[0..<2], zDiagX[0..<2]) == .Ok
+            && Math.abs(zDiagX[0] + 3.0) < 1.0e-13 && Math.abs(zDiagX[1] - 5.0) < 1.0e-13
+            && Math.abs(Solver.ldltDeterminant(*zDiagF) + 1.0) < 1.0e-13;
+
+    cholOk := cholRes < 1.0e-13 && cholRecon < 1.0e-13 && badCholSt == .NotPositiveDefinite
+           && ldltRes < 1.0e-13 && kktRes < 1.0e-13 && Math.abs(kktDet - 1.0) < 1.0e-12 && zDiagOk;
+
+    // 3. QR on overdetermined 5x3 least squares system.
+    tallData := [15] f64.[
+        1.0,  1.0,  1.0,
+        1.0,  2.0,  4.0,
+        1.0,  3.0,  9.0,
+        1.0,  4.0, 16.0,
+        1.0,  5.0, 25.0,
+    ];
+    tall := Solver.denseView(5, 3, tallData[0..<15]);
+    bTall := [5] f64.[ 2.1, 4.9, 10.2, 16.8, 26.1 ];
+
+    qr, qrSt := Solver.qrFactorize(tall, alloc);
+    defer Solver.qrFree(*qr, alloc);
+    if qrSt != .Ok  return false;
+
+    qMat := Solver.denseCreate(5, 3, f64, alloc);
+    rMat := Solver.denseCreate(3, 3, f64, alloc);
+    qrProd := Solver.denseCreate(5, 3, f64, alloc);
+    qt := Solver.denseCreate(3, 5, f64, alloc);
+    qtq := Solver.denseCreate(3, 3, f64, alloc);
+    defer Solver.denseFree(*qMat, alloc);
+    defer Solver.denseFree(*rMat, alloc);
+    defer Solver.denseFree(*qrProd, alloc);
+    defer Solver.denseFree(*qt, alloc);
+    defer Solver.denseFree(*qtq, alloc);
+
+    if Solver.qrFormQ(*qr, *qMat) != .Ok  return false;
+    if Solver.qrExtractR(*qr, *rMat) != .Ok  return false;
+    if Solver.denseMul(qMat, rMat, *qrProd) != .Ok  return false;
+    for i: 0..<15  qrProd.Data[i] -= tall.Data[i];
+    qrRecon := Solver.denseFrobeniusNorm(qrProd);
+
+    Solver.denseTranspose(qMat, *qt);
+    if Solver.denseMul(qt, qMat, *qtq) != .Ok  return false;
+    for i: 0..<3  qtq.Data[i * qtq.Stride + i] -= 1.0;
+    qOrth := Solver.denseFrobeniusNorm(qtq);
+
+    xLS: [3] f64;
+    qrWork: [5] f64;
+    if Solver.qrSolve(*qr, bTall[0..<5], xLS[0..<3], qrWork[0..<5]) != .Ok  return false;
+
+    // Normal equations optimality: A^T * (A * xLS - b) == 0.
+    resTall: [5] f64;
+    Solver.denseMatVec(tall, xLS[0..<3], resTall[0..<5]);
+    for i: 0..<5  resTall[i] -= bTall[i];
+    atRes: [3] f64;
+    Solver.denseMatVecTranspose(tall, resTall[0..<5], atRes[0..<3]);
+    qrOk := qrRecon < 1.0e-13 && qOrth < 1.0e-13 && Solver.vecNorm2(atRes[0..<3]) < 1.0e-12;
+
+    // 4. SVD on tall (5x3), wide (3x5), and rank-deficient (4x4, rank 2) matrices.
+    svdTall, svdSt := Solver.svdCompute(tall, alloc);
+    defer Solver.svdFree(*svdTall, alloc);
+    if svdSt != .Ok  return false;
+
+    xSVDTall: [3] f64;
+    svdWork3: [3] f64;
+    if Solver.svdSolve(*svdTall, bTall[0..<5], xSVDTall[0..<3], svdWork3[0..<3]) != .Ok  return false;
+    lsDiff: f64 = 0.0;
+    for i: 0..<3  lsDiff = Math.max(lsDiff, Math.abs(xSVDTall[i] - xLS[i]));
+
+    // Reconstruct tall = U * diag(S) * V^T.
+    us := Solver.denseCreate(5, 3, f64, alloc);
+    vt := Solver.denseCreate(3, 3, f64, alloc);
+    reconTall := Solver.denseCreate(5, 3, f64, alloc);
+    defer Solver.denseFree(*us, alloc);
+    defer Solver.denseFree(*vt, alloc);
+    defer Solver.denseFree(*reconTall, alloc);
+    for r: 0..<5 {
+        for c: 0..<3  Solver.denseSet(*us, r, c, Solver.denseGet(svdTall.U, r, c) * svdTall.S[c]);
+    }
+    Solver.denseTranspose(svdTall.V, *vt);
+    if Solver.denseMul(us, vt, *reconTall) != .Ok  return false;
+    for i: 0..<15  reconTall.Data[i] -= tall.Data[i];
+    svdTallRecon := Solver.denseFrobeniusNorm(reconTall);
+
+    // Wide underdetermined 3x5 system: minimum-norm solution satisfies A * x = b.
+    wide := Solver.denseCreate(3, 5, f64, alloc);
+    defer Solver.denseFree(*wide, alloc);
+    Solver.denseTranspose(tall, *wide);
+    bWide := [3] f64.[ 5.0, 15.0, 55.0 ];
+    xWide: [5] f64;
+    if Solver.solveLeastSquaresSVD(wide, bWide[0..<3], xWide[0..<5], allocator = alloc) != .Ok  return false;
+    wideRes := Solver.denseResidualNorm(wide, xWide[0..<5], bWide[0..<3]) / Solver.vecNorm2(bWide[0..<3]);
+
+    // Rank-deficient 4x4 matrix (rank 2).
+    singData := [16] f64.[
+        1.0, 2.0, 3.0, 4.0,
+        2.0, 4.0, 6.0, 8.0,
+        1.0, 0.0, 1.0, 0.0,
+        2.0, 2.0, 4.0, 4.0,
+    ];
+    sing := Solver.denseView(4, 4, singData[0..<16]);
+    singLU, singLUSt := Solver.luFactorize(sing, alloc);
+    Solver.luFree(*singLU, alloc);
+
+    svdSing, svdSingSt := Solver.svdCompute(sing, alloc);
+    defer Solver.svdFree(*svdSing, alloc);
+    singRank := Solver.svdRank(*svdSing);
+
+    // Ill-conditioned Hilbert matrix H_5 (cond ~ 4.76607e5).
+    hilb := Solver.denseCreate(5, 5, f64, alloc);
+    defer Solver.denseFree(*hilb, alloc);
+    for i: 0..<5 {
+        for j: 0..<5  Solver.denseSet(*hilb, i, j, 1.0 / cast(f64) (i + j + 1));
+    }
+    xHTrue := [5] f64.[ 1.0, 2.0, 3.0, 4.0, 5.0 ];
+    bH: [5] f64;
+    Solver.denseMatVec(hilb, xHTrue[0..<5], bH[0..<5]);
+    xH: [5] f64;
+    if Solver.solveLU(hilb, bH[0..<5], xH[0..<5], alloc) != .Ok  return false;
+    hilbErr: f64 = 0.0;
+    for i: 0..<5  hilbErr = Math.max(hilbErr, Math.abs(xH[i] - xHTrue[i]));
+
+    svdHilb, svdHilbSt := Solver.svdCompute(hilb, alloc);
+    defer Solver.svdFree(*svdHilb, alloc);
+    condH := Solver.svdConditionNumber(*svdHilb);
+    condOk := svdHilbSt == .Ok && Math.abs(condH - 476607.25) / 476607.25 < 1.0e-3 && hilbErr < 1.0e-9;
+
+    svdOk := svdTallRecon < 1.0e-12 && lsDiff < 1.0e-11 && wideRes < 1.0e-12
+          && singLUSt == .Singular && svdSingSt == .Ok && singRank == 2 && condOk;
+
+    return luOk && cholOk && qrOk && svdOk;
+}
+
+testIterativeF64 :: (alloc: Allocator) -> bool {
+    n: s64 = 12;
+    // 1. SPD tridiagonal matrix for CG (none and Jacobi).
+    spd := Solver.denseCreate(n, n, f64, alloc);
+    defer Solver.denseFree(*spd, alloc);
+    for i: 0..<n {
+        Solver.denseSet(*spd, i, i, 4.0 + 0.5 * cast(f64) i);
+        if i > 0      Solver.denseSet(*spd, i, i - 1, -1.0);
+        if i + 1 < n  Solver.denseSet(*spd, i, i + 1, -1.0);
+    }
+
+    xTrue := newArray(n, f64, alloc);
+    b     := newArray(n, f64, alloc);
+    x     := newArray(n, f64, alloc);
+    defer free(xTrue.Data, xTrue.Count * sizeOf(f64), alloc);
+    defer free(b.Data, b.Count * sizeOf(f64), alloc);
+    defer free(x.Data, x.Count * sizeOf(f64), alloc);
+
+    for i: 0..<n  xTrue[i] = cast(f64) (i + 1) * 0.5;
+    Solver.denseMatVec(spd, xTrue, b);
+
+    Solver.vecZero(x);
+    cgNone := Solver.denseSolveCG(spd, b, x, .{ Tolerance = 1.0e-11 }, .None, alloc);
+    cgNoneRes := Solver.denseResidualNorm(spd, x, b) / Solver.vecNorm2(b);
+
+    Solver.vecZero(x);
+    cgJac := Solver.denseSolveCG(spd, b, x, .{ Tolerance = 1.0e-11 }, .Jacobi, alloc);
+    cgJacRes := Solver.denseResidualNorm(spd, x, b) / Solver.vecNorm2(b);
+
+    // 2. Nonsymmetric matrix for BiCGSTAB and GMRES (with restart < n) with Jacobi and ILU0.
+    ns := Solver.denseCreate(n, n, f64, alloc);
+    defer Solver.denseFree(*ns, alloc);
+    for i: 0..<n {
+        Solver.denseSet(*ns, i, i, 5.0 + 0.2 * cast(f64) i);
+        if i > 0      Solver.denseSet(*ns, i, i - 1, -1.8);
+        if i + 1 < n  Solver.denseSet(*ns, i, i + 1, -0.6);
+        if i + 3 < n  Solver.denseSet(*ns, i, i + 3,  0.3);
+    }
+    Solver.denseMatVec(ns, xTrue, b);
+
+    Solver.vecZero(x);
+    biJac := Solver.denseSolveBiCGSTAB(ns, b, x, .{ Tolerance = 1.0e-11 }, .Jacobi, alloc);
+    biJacRes := Solver.denseResidualNorm(ns, x, b) / Solver.vecNorm2(b);
+
+    Solver.vecZero(x);
+    biILU := Solver.denseSolveBiCGSTAB(ns, b, x, .{ Tolerance = 1.0e-11 }, .ILU0, alloc);
+    biILURes := Solver.denseResidualNorm(ns, x, b) / Solver.vecNorm2(b);
+
+    Solver.vecZero(x);
+    gmJac := Solver.denseSolveGMRES(ns, b, x, .{ Tolerance = 1.0e-11, Restart = 5 }, .Jacobi, alloc);
+    gmJacRes := Solver.denseResidualNorm(ns, x, b) / Solver.vecNorm2(b);
+
+    Solver.vecZero(x);
+    gmILU := Solver.denseSolveGMRES(ns, b, x, .{ Tolerance = 1.0e-11, Restart = 5 }, .ILU0, alloc);
+    gmILURes := Solver.denseResidualNorm(ns, x, b) / Solver.vecNorm2(b);
+
+    return cgNone.Status == .Ok && cgNoneRes < 1.0e-10
+        && cgJac.Status == .Ok && cgJacRes < 1.0e-10
+        && biJac.Status == .Ok && biJacRes < 1.0e-10
+        && biILU.Status == .Ok && biILURes < 1.0e-10
+        && gmJac.Status == .Ok && gmJacRes < 1.0e-10
+        && gmILU.Status == .Ok && gmILURes < 1.0e-10;
+}
+
+testEigenAndNonlinearF64 :: (alloc: Allocator) -> bool {
+    // 1. Symmetric eigenvalues: tridiagonal Toeplitz 4x4 with diag=2, off=-1.
+    // Exact eigenvalues: 2 - 2*cos(k*pi/5) for k = 1, 2, 3, 4.
+    symData := [16] f64.[
+         2.0, -1.0,  0.0,  0.0,
+        -1.0,  2.0, -1.0,  0.0,
+         0.0, -1.0,  2.0, -1.0,
+         0.0,  0.0, -1.0,  2.0,
+    ];
+    sym := Solver.denseView(4, 4, symData[0..<16]);
+    seig, seigSt := Solver.eigenSymmetric(sym, alloc);
+    defer Solver.eigenSymmetricFree(*seig, alloc);
+    if seigSt != .Ok  return false;
+
+    symValOk := true;
+    for k: 0..<4 {
+        expected := 2.0 - 2.0 * Math.cos(cast(f64) (k + 1) * Math.PI / 5.0);
+        if Math.abs(seig.Values[k] - expected) > 1.0e-12  symValOk = false;
+    }
+
+    // Check A * V == V * diag(Values) and V^T * V == I.
+    av := Solver.denseCreate(4, 4, f64, alloc);
+    vt := Solver.denseCreate(4, 4, f64, alloc);
+    vtv := Solver.denseCreate(4, 4, f64, alloc);
+    defer Solver.denseFree(*av, alloc);
+    defer Solver.denseFree(*vt, alloc);
+    defer Solver.denseFree(*vtv, alloc);
+
+    if Solver.denseMul(sym, seig.Vectors, *av) != .Ok  return false;
+    for r: 0..<4 {
+        for c: 0..<4  av.Data[r * av.Stride + c] -= seig.Vectors.Data[r * seig.Vectors.Stride + c] * seig.Values[c];
+    }
+    symVecErr := Solver.denseFrobeniusNorm(av);
+    Solver.denseTranspose(seig.Vectors, *vt);
+    if Solver.denseMul(vt, seig.Vectors, *vtv) != .Ok  return false;
+    for i: 0..<4  vtv.Data[i * vtv.Stride + i] -= 1.0;
+    symOrthErr := Solver.denseFrobeniusNorm(vtv);
+
+    // Power iteration matches largest eigenvalue of sym, and handles negative dominant eigenvalue.
+    domVec := [4] f64.[ 1.0, -1.0, 1.0, -1.0 ];
+    domWork: [4] f64;
+    domVal, _, domSt := Solver.eigenDominantWithWorkspace(4, poisson1DMatVec, null, domVec[0..<4], domWork[0..<4]);
+    negVec := [3] f64.[ 1.0, 1.0, 1.0 ];
+    negWork: [3] f64;
+    negVal, _, negSt := Solver.eigenDominantWithWorkspace(3, negDomMatVec, null, negVec[0..<3], negWork[0..<3]);
+    domOk := domSt == .Ok && Math.abs(domVal - seig.Values[3]) < 1.0e-8
+          && negSt == .Ok && Math.abs(negVal + 6.0) < 1.0e-10;
+
+    // 2. General nonsymmetric eigenvalues: real (-5, 7) and complex conjugate (2 +- 3i),
+    // plus badly-scaled [[1, 1e8], [1e-8, 1]] (exact eigenvalues 0 and 2) to test balancing.
+    balData := [4] f64.[ 1.0, 1.0e8, 1.0e-8, 1.0 ];
+    balMat := Solver.denseView(2, 2, balData[0..<4]);
+    balEig, balSt := Solver.eigenGeneral(balMat, alloc);
+    defer Solver.eigenGeneralFree(*balEig, alloc);
+    balOk := balSt == .Ok
+          && ((Math.abs(balEig.Real[0] - 2.0) < 1.0e-12 && Math.abs(balEig.Real[1]) < 1.0e-12)
+           || (Math.abs(balEig.Real[1] - 2.0) < 1.0e-12 && Math.abs(balEig.Real[0]) < 1.0e-12));
+    genData := [16] f64.[
+         2.0, -3.0,  1.0,  2.0,
+         3.0,  2.0, -1.0,  0.5,
+         0.0,  0.0, -5.0,  4.0,
+         0.0,  0.0,  0.0,  7.0,
+    ];
+    gen := Solver.denseView(4, 4, genData[0..<16]);
+    geig, geigSt := Solver.eigenGeneral(gen, alloc);
+    defer Solver.eigenGeneralFree(*geig, alloc);
+    if geigSt != .Ok  return false;
+
+    foundM5 := false;
+    foundP7 := false;
+    foundCPlus := false;
+    foundCMinus := false;
+    for i: 0..<4 {
+        re := geig.Real[i];
+        im := geig.Imag[i];
+        if Math.abs(re + 5.0) < 1.0e-11 && Math.abs(im) < 1.0e-11        foundM5 = true;
+        if Math.abs(re - 7.0) < 1.0e-11 && Math.abs(im) < 1.0e-11        foundP7 = true;
+        if Math.abs(re - 2.0) < 1.0e-11 && Math.abs(im - 3.0) < 1.0e-11  foundCPlus = true;
+        if Math.abs(re - 2.0) < 1.0e-11 && Math.abs(im + 3.0) < 1.0e-11  foundCMinus = true;
+    }
+    genOk := foundM5 && foundP7 && foundCPlus && foundCMinus && balOk;
+
+    // 3. Newton's method (analytical Jacobian and finite-difference Jacobian).
+    xN1 := [2] f64.[ 3.0, 0.5 ];
+    resN1 := Solver.solveNewton(2, circleHyperbolaRes, circleHyperbolaJac, null, xN1[0..<2], allocator = alloc);
+    xN2 := [2] f64.[ 3.0, 0.5 ];
+    resN2 := Solver.solveNewton(2, circleHyperbolaRes, null, null, xN2[0..<2], allocator = alloc);
+    newtonOk := resN1.Status == .Ok && Math.abs(xN1[0] - 2.0) < 1.0e-10 && Math.abs(xN1[1] - 1.0) < 1.0e-10
+             && resN2.Status == .Ok && Math.abs(xN2[0] - 2.0) < 1.0e-9  && Math.abs(xN2[1] - 1.0) < 1.0e-9;
+
+    // 4. Gauss-Newton exponential curve fit.
+    fitData: ExpFitData;
+    for i: 0..<8 {
+        t := cast(f64) i * 0.5;
+        fitData.T[i] = t;
+        fitData.Y[i] = 2.5 * Math.exp(-0.4 * t);
+    }
+    xGN := [2] f64.[ 1.0, -0.1 ];
+    resGN := Solver.solveGaussNewton(8, 2, expFitRes, expFitJac, *fitData, xGN[0..<2], allocator = alloc);
+    gnOk := resGN.Status == .Ok && Math.abs(xGN[0] - 2.5) < 1.0e-9 && Math.abs(xGN[1] + 0.4) < 1.0e-9;
+
+    // 5. Levenberg-Marquardt on Rosenbrock banana function.
+    xLM := [2] f64.[ -1.2, 1.0 ];
+    resLM := Solver.solveLevenbergMarquardt(2, 2, rosenbrockRes, rosenbrockJac, null, xLM[0..<2], allocator = alloc);
+    lmOk := resLM.Status == .Ok && Math.abs(xLM[0] - 1.0) < 1.0e-9 && Math.abs(xLM[1] - 1.0) < 1.0e-9;
+
+    return symValOk && symVecErr < 1.0e-12 && symOrthErr < 1.0e-12 && domOk && genOk && newtonOk && gnOk && lmOk;
+}
+
+testSparseF64 :: (alloc: Allocator) -> bool {
+    // Build 4x4 2D Poisson Laplacian (n = 16, SPD) via SparseTriplet with duplicate entries.
+    gx: s64 = 4;
+    gy: s64 = 4;
+    n := gx * gy;
+
+    trip := Solver.tripletInit(n, n, f64, n * 6, alloc);
+    defer Solver.tripletFree(*trip);
+
+    for r: 0..<gy {
+        for c: 0..<gx {
+            id := r * gx + c;
+            // Add diagonal as two duplicate entries (2.5 + 1.5 = 4.0) to test duplicate merging.
+            Solver.tripletAdd(*trip, id, id, 2.5);
+            Solver.tripletAdd(*trip, id, id, 1.5);
+            if c > 0       Solver.tripletAdd(*trip, id, id - 1, -1.0);
+            if c + 1 < gx  Solver.tripletAdd(*trip, id, id + 1, -1.0);
+            if r > 0       Solver.tripletAdd(*trip, id, id - gx, -1.0);
+            if r + 1 < gy  Solver.tripletAdd(*trip, id, id + gx, -1.0);
+        }
+    }
+
+    csr := Solver.tripletToCSR(*trip, alloc);
+    csc := Solver.tripletToCSC(*trip, alloc);
+    defer Solver.csrFree(*csr, alloc);
+    defer Solver.cscFree(*csc, alloc);
+
+    // Round-trip conversion check.
+    cscFromCSR := Solver.csrToCSC(csr, alloc);
+    csrFromCSC := Solver.cscToCSR(csc, alloc);
+    defer Solver.cscFree(*cscFromCSR, alloc);
+    defer Solver.csrFree(*csrFromCSC, alloc);
+
+    xTrue := newArray(n, f64, alloc);
+    b     := newArray(n, f64, alloc);
+    x     := newArray(n, f64, alloc);
+    work  := newArray(n, f64, alloc);
+    defer free(xTrue.Data, xTrue.Count * sizeOf(f64), alloc);
+    defer free(b.Data, b.Count * sizeOf(f64), alloc);
+    defer free(x.Data, x.Count * sizeOf(f64), alloc);
+    defer free(work.Data, work.Count * sizeOf(f64), alloc);
+
+    for i: 0..<n  xTrue[i] = cast(f64) (i + 1) * 0.25;
+    Solver.csrMatVec(csr, xTrue, b);
+    Solver.cscMatVec(cscFromCSR, xTrue, work);
+    matVecDiff: f64 = 0.0;
+    for i: 0..<n  matVecDiff = Math.max(matVecDiff, Math.abs(b[i] - work[i]));
+
+    // 1. Sparse Cholesky LL^T direct solve.
+    sChol, sCholSt := Solver.sparseCholeskyFactorize(csc, alloc);
+    defer Solver.sparseCholeskyFree(*sChol, alloc);
+    if sCholSt != .Ok  return false;
+    if Solver.sparseCholeskySolve(*sChol, b, x) != .Ok  return false;
+    sCholRes := Solver.csrResidualNorm(csr, x, b) / Solver.vecNorm2(b);
+
+    // 2. Sparse iterative CG (CSR + CSC).
+    Solver.vecZero(x);
+    sCG := Solver.csrSolveCG(csr, b, x, .{ Tolerance = 1.0e-11 }, .Jacobi, alloc);
+    sCGRes := Solver.csrResidualNorm(csr, x, b) / Solver.vecNorm2(b);
+
+    Solver.vecZero(x);
+    sCGCsc := Solver.cscSolveCG(csc, b, x, .{ Tolerance = 1.0e-11 }, .Jacobi, alloc);
+    sCGCscRes := Solver.cscResidualNorm(csc, x, b, work) / Solver.vecNorm2(b);
+
+    // 3. Nonsymmetric sparse matrix requiring pivoting in SparseLU + BiCGSTAB/GMRES with ILU0.
+    // Also test a 4x4 sparse matrix with zero on [0, 0] to exercise SparseLU partial pivoting directly.
+    pivTrip := Solver.tripletInit(4, 4, f64, 12, alloc);
+    defer Solver.tripletFree(*pivTrip);
+    Solver.tripletAdd(*pivTrip, 0, 1,  2.0);
+    Solver.tripletAdd(*pivTrip, 0, 2,  1.0);
+    Solver.tripletAdd(*pivTrip, 1, 0,  4.0);
+    Solver.tripletAdd(*pivTrip, 1, 1, -2.0);
+    Solver.tripletAdd(*pivTrip, 1, 3,  1.0);
+    Solver.tripletAdd(*pivTrip, 2, 0,  2.0);
+    Solver.tripletAdd(*pivTrip, 2, 2, -1.0);
+    Solver.tripletAdd(*pivTrip, 2, 3,  3.0);
+    Solver.tripletAdd(*pivTrip, 3, 1,  3.0);
+    Solver.tripletAdd(*pivTrip, 3, 2,  2.0);
+    Solver.tripletAdd(*pivTrip, 3, 3, -2.0);
+    pivCSC := Solver.tripletToCSC(*pivTrip, alloc);
+    defer Solver.cscFree(*pivCSC, alloc);
+    pivTrue := [4] f64.[ 1.0, -2.0, 3.0, 0.5 ];
+    pivB: [4] f64;
+    pivX: [4] f64;
+    pivWork: [4] f64;
+    Solver.cscMatVec(pivCSC, pivTrue[0..<4], pivB[0..<4]);
+    pivLU, pivLUSt := Solver.sparseLUFactorize(pivCSC, alloc);
+    defer Solver.sparseLUFree(*pivLU, alloc);
+    if pivLUSt != .Ok  return false;
+    if Solver.sparseLUSolve(*pivLU, pivB[0..<4], pivX[0..<4], pivWork[0..<4]) != .Ok  return false;
+    pivLURes := Solver.cscResidualNorm(pivCSC, pivX[0..<4], pivB[0..<4], pivWork[0..<4]) / Solver.vecNorm2(pivB[0..<4]);
+
+    nsTrip := Solver.tripletInit(n, n, f64, n * 6, alloc);
+    defer Solver.tripletFree(*nsTrip);
+    for r: 0..<gy {
+        for c: 0..<gx {
+            id := r * gx + c;
+            Solver.tripletAdd(*nsTrip, id, id, 4.5);
+            if c > 0       Solver.tripletAdd(*nsTrip, id, id - 1, -1.5);
+            if c + 1 < gx  Solver.tripletAdd(*nsTrip, id, id + 1, -0.5);
+            if r > 0       Solver.tripletAdd(*nsTrip, id, id - gx, -1.3);
+            if r + 1 < gy  Solver.tripletAdd(*nsTrip, id, id + gx, -0.7);
+        }
+    }
+    nsCSR := Solver.tripletToCSR(*nsTrip, alloc);
+    nsCSC := Solver.tripletToCSC(*nsTrip, alloc);
+    defer Solver.csrFree(*nsCSR, alloc);
+    defer Solver.cscFree(*nsCSC, alloc);
+
+    Solver.csrMatVec(nsCSR, xTrue, b);
+
+    sLU, sLUSt := Solver.sparseLUFactorize(nsCSC, alloc);
+    defer Solver.sparseLUFree(*sLU, alloc);
+    if sLUSt != .Ok  return false;
+    if Solver.sparseLUSolve(*sLU, b, x, work) != .Ok  return false;
+    sLURes := Solver.csrResidualNorm(nsCSR, x, b) / Solver.vecNorm2(b);
+
+    Solver.vecZero(x);
+    sBi := Solver.csrSolveBiCGSTAB(nsCSR, b, x, .{ Tolerance = 1.0e-11 }, .ILU0, alloc);
+    sBiRes := Solver.csrResidualNorm(nsCSR, x, b) / Solver.vecNorm2(b);
+
+    Solver.vecZero(x);
+    sGM := Solver.csrSolveGMRES(nsCSR, b, x, .{ Tolerance = 1.0e-11, Restart = 8 }, .ILU0, alloc);
+    sGMRes := Solver.csrResidualNorm(nsCSR, x, b) / Solver.vecNorm2(b);
+
+    // Singular sparse matrix rejected by SparseLU.
+    singTrip := Solver.tripletInit(3, 3, f64, 4, alloc);
+    defer Solver.tripletFree(*singTrip);
+    Solver.tripletAdd(*singTrip, 0, 0, 1.0);
+    Solver.tripletAdd(*singTrip, 0, 1, 2.0);
+    Solver.tripletAdd(*singTrip, 1, 0, 2.0);
+    Solver.tripletAdd(*singTrip, 1, 1, 4.0);
+    singCSC := Solver.tripletToCSC(*singTrip, alloc);
+    defer Solver.cscFree(*singCSC, alloc);
+    badSLU, badSLUSt := Solver.sparseLUFactorize(singCSC, alloc);
+    Solver.sparseLUFree(*badSLU, alloc);
+
+    return matVecDiff < 1.0e-14 && sCholRes < 1.0e-12 && sCG.Status == .Ok && sCGRes < 1.0e-10
+        && sCGCsc.Status == .Ok && sCGCscRes < 1.0e-10
+        && pivLURes < 1.0e-12
+        && sLURes < 1.0e-12 && sBi.Status == .Ok && sBiRes < 1.0e-10
+        && sGM.Status == .Ok && sGMRes < 1.0e-10 && badSLUSt == .Singular;
+}
+
+testF32Support :: (alloc: Allocator) -> bool {
+    aData := [9] f32.[
+         4.0,  1.0,  0.0,
+         1.0,  3.0, -1.0,
+         0.0, -1.0,  2.0,
+    ];
+    a := Solver.denseView(3, 3, aData[0..<9]);
+    xTrue := [3] f32.[ 1.0, -2.0, 3.0 ];
+    b: [3] f32;
+    Solver.denseMatVec(a, xTrue[0..<3], b[0..<3]);
+
+    xLU: [3] f32;
+    xChol: [3] f32;
+    xQR: [3] f32;
+    xSVD: [3] f32;
+    xCG: [3] f32;
+    if Solver.solveLU(a, b[0..<3], xLU[0..<3], alloc) != .Ok  return false;
+    if Solver.solveCholesky(a, b[0..<3], xChol[0..<3], alloc) != .Ok  return false;
+    if Solver.solveLeastSquaresQR(a, b[0..<3], xQR[0..<3], alloc) != .Ok  return false;
+    if Solver.solveLeastSquaresSVD(a, b[0..<3], xSVD[0..<3], allocator = alloc) != .Ok  return false;
+    cgRes := Solver.denseSolveCG(a, b[0..<3], xCG[0..<3], .{ Tolerance = 1.0e-5 }, .Jacobi, alloc);
+
+    csr := Solver.csrFromDense(a, allocator = alloc);
+    defer Solver.csrFree(*csr, alloc);
+    xSp: [3] f32;
+    spRes := Solver.csrSolveGMRES(csr, b[0..<3], xSp[0..<3], .{ Tolerance = 1.0e-5 }, .ILU0, alloc);
+
+    eig, eigSt := Solver.eigenSymmetric(a, alloc);
+    defer Solver.eigenSymmetricFree(*eig, alloc);
+
+    bn := Solver.vecNorm2(b[0..<3]);
+    return Solver.denseResidualNorm(a, xLU[0..<3], b[0..<3]) / bn < 1.0e-5
+        && Solver.denseResidualNorm(a, xChol[0..<3], b[0..<3]) / bn < 1.0e-5
+        && Solver.denseResidualNorm(a, xQR[0..<3], b[0..<3]) / bn < 1.0e-5
+        && Solver.denseResidualNorm(a, xSVD[0..<3], b[0..<3]) / bn < 1.0e-5
+        && cgRes.Status == .Ok && Solver.denseResidualNorm(a, xCG[0..<3], b[0..<3]) / bn < 1.0e-4
+        && spRes.Status == .Ok && Solver.csrResidualNorm(csr, xSp[0..<3], b[0..<3]) / bn < 1.0e-4
+        && eigSt == .Ok && eig.Values[0] > 0.0;
+}
+
+testZeroAllocWorkspaces :: (tracker: *TrackingAllocator, alloc: Allocator) -> bool {
+    // Pre-allocate all workspaces once, then verify repeated solves perform zero allocations.
+    aData := [9] f64.[
+         5.0,  1.0,  0.5,
+         1.0,  4.0, -1.0,
+         0.5, -1.0,  3.0,
+    ];
+    a := Solver.denseView(3, 3, aData[0..<9]);
+    b1 := [3] f64.[ 1.0, 2.0, 3.0 ];
+    b2 := [3] f64.[ -2.0, 5.0, 1.0 ];
+    x: [3] f64;
+
+    lu := Solver.luCreate(3, f64, alloc);
+    chol := Solver.choleskyCreate(3, f64, alloc);
+    qr := Solver.qrCreate(3, 3, f64, alloc);
+    svd := Solver.svdCreate(3, 3, f64, alloc);
+    qrWork := newArray(3, f64, alloc);
+    svdWork := newArray(Solver.svdWorkspaceSize(3, 3), f64, alloc);
+    cgWork := newArray(Solver.cgWorkspaceSize(3), f64, alloc);
+    biWork := newArray(Solver.bicgstabWorkspaceSize(3), f64, alloc);
+    gmWork := newArray(Solver.gmresWorkspaceSize(3, 3), f64, alloc);
+    nw := Solver.newtonWorkspaceCreate(2, f64, alloc);
+    lmw := Solver.lmWorkspaceCreate(2, 2, f64, alloc);
+    csr := Solver.csrFromDense(a, allocator = alloc);
+    ilu, iluSt := Solver.sparseILU0Factorize(csr, alloc);
+    iluColPos := newArray(3, s64, alloc);
+    if iluSt != .Ok  return false;
+
+    defer Solver.luFree(*lu, alloc);
+    defer Solver.choleskyFree(*chol, alloc);
+    defer Solver.qrFree(*qr, alloc);
+    defer Solver.svdFree(*svd, alloc);
+    defer free(qrWork.Data, qrWork.Count * sizeOf(f64), alloc);
+    defer free(svdWork.Data, svdWork.Count * sizeOf(f64), alloc);
+    defer free(cgWork.Data, cgWork.Count * sizeOf(f64), alloc);
+    defer free(biWork.Data, biWork.Count * sizeOf(f64), alloc);
+    defer free(gmWork.Data, gmWork.Count * sizeOf(f64), alloc);
+    defer Solver.newtonWorkspaceFree(*nw, alloc);
+    defer Solver.lmWorkspaceFree(*lmw, alloc);
+    defer Solver.csrFree(*csr, alloc);
+    defer Solver.sparseILU0Free(*ilu, alloc);
+    defer free(iluColPos.Data, iluColPos.Count * sizeOf(s64), alloc);
+
+    countBefore := tracker.Count;
+    totalBefore := tracker.Total;
+    peakBefore  := tracker.Peak;
+
+    // Repeated factorizations and solves with zero allocations.
+    for rep: 0..<3 {
+        rhs := ifx rep == 0 then b1[0..<3] else b2[0..<3];
+        if Solver.luFactorizeInto(a, *lu) != .Ok  return false;
+        if Solver.luSolve(*lu, rhs, x[0..<3]) != .Ok  return false;
+        if Solver.choleskyFactorizeInto(a, *chol) != .Ok  return false;
+        if Solver.choleskySolve(*chol, rhs, x[0..<3]) != .Ok  return false;
+        if Solver.qrFactorizeInto(a, *qr) != .Ok  return false;
+        if Solver.qrSolve(*qr, rhs, x[0..<3], qrWork) != .Ok  return false;
+        if Solver.svdComputeInto(a, *svd, svdWork) != .Ok  return false;
+        if Solver.svdSolve(*svd, rhs, x[0..<3], svdWork) != .Ok  return false;
+
+        Solver.vecZero(x[0..<3]);
+        if Solver.solveCGWithWorkspace(3, poisson1DMatVec, null, rhs, x[0..<3], cgWork).Status != .Ok  return false;
+        Solver.vecZero(x[0..<3]);
+        if Solver.solveBiCGSTABWithWorkspace(3, poisson1DMatVec, null, rhs, x[0..<3], biWork).Status != .Ok  return false;
+        Solver.vecZero(x[0..<3]);
+        if Solver.solveGMRESWithWorkspace(3, poisson1DMatVec, null, rhs, x[0..<3], gmWork, .{ Restart = 3 }).Status != .Ok  return false;
+
+        xN := [2] f64.[ 3.0, 0.5 ];
+        if Solver.solveNewtonWithWorkspace(2, circleHyperbolaRes, circleHyperbolaJac, null, xN[0..<2], *nw).Status != .Ok  return false;
+        xLM := [2] f64.[ -1.2, 1.0 ];
+        if Solver.solveLevenbergMarquardtWithWorkspace(2, 2, rosenbrockRes, rosenbrockJac, null, xLM[0..<2], *lmw).Status != .Ok  return false;
+        if Solver.sparseILU0FactorizeInto(csr, *ilu, iluColPos) != .Ok  return false;
+    }
+
+    return tracker.Count == countBefore && tracker.Total == totalBefore && tracker.Peak == peakBefore;
+}
+
+main :: () {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    alloc := trackingAllocator(*tracker);
+
+    old := context.Allocator;
+    context.Allocator = alloc;
+    defer context.Allocator = old;
+
+    directOk    := testDirectF64(alloc);
+    iterativeOk := testIterativeF64(alloc);
+    eigenNlOk   := testEigenAndNonlinearF64(alloc);
+    sparseOk    := testSparseF64(alloc);
+    f32Ok       := testF32Support(alloc);
+    zeroAllocOk := testZeroAllocWorkspaces(*tracker, alloc);
+
+    print("direct=% iterative=% eigen_nl=% sparse=% f32=% zero_alloc=% leaks=%\n",
+        directOk, iterativeOk, eigenNlOk, sparseOk, f32Ok, zeroAllocOk, tracker.Count);
+}
+
+/* expected
+direct=true iterative=true eigen_nl=true sparse=true f32=true zero_alloc=true leaks=0
+*/

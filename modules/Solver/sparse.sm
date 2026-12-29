@@ -1,0 +1,1376 @@
+// Sparse matrix storage (Triplet/COO, CSR, CSC) with sparse direct (LU, Cholesky)
+// and iterative (CG, BiCGSTAB, GMRES with Jacobi and ILU0) solvers (zlib license, see LICENSE-ZLIB).
+
+#scope_file
+#no_warnings("unused_private", "unused_import");
+
+Math :: #import "Math";
+
+// Quicksort (median-of-3) with insertion sort for small slices: O(k log k) by ascending index.
+sortSparseSlice :: (indices: [] s64, values: [] $T) {
+    n := indices.Count;
+    if n <= 16 {
+        for i: 1..<n {
+            keyIdx := indices[i];
+            keyVal := values[i];
+            j := i - 1;
+            for j >= 0 && indices[j] > keyIdx {
+                indices[j + 1] = indices[j];
+                values[j + 1]  = values[j];
+                j -= 1;
+            }
+            indices[j + 1] = keyIdx;
+            values[j + 1]  = keyVal;
+        }
+        return;
+    }
+
+    // Median-of-three pivot selection.
+    mid := n >> 1;
+    hi := n - 1;
+    if indices[mid] < indices[0] {
+        ti := indices[0]; indices[0] = indices[mid]; indices[mid] = ti;
+        tv := values[0];  values[0]  = values[mid];  values[mid]  = tv;
+    }
+    if indices[hi] < indices[0] {
+        ti := indices[0]; indices[0] = indices[hi]; indices[hi] = ti;
+        tv := values[0];  values[0]  = values[hi];  values[hi]  = tv;
+    }
+    if indices[hi] < indices[mid] {
+        ti := indices[mid]; indices[mid] = indices[hi]; indices[hi] = ti;
+        tv := values[mid];  values[mid]  = values[hi];  values[hi]  = tv;
+    }
+    pivot := indices[mid];
+
+    i: s64 = 0;
+    j := hi;
+    for true {
+        for indices[i] < pivot  i += 1;
+        for indices[j] > pivot  j -= 1;
+        if i >= j  break;
+        ti := indices[i]; indices[i] = indices[j]; indices[j] = ti;
+        tv := values[i];  values[i]  = values[j];  values[j]  = tv;
+        i += 1;
+        j -= 1;
+    }
+
+    if j + 1 > 1     sortSparseSlice(indices[0..=j], values[0..=j]);
+    if n - (j + 1) > 1  sortSparseSlice(indices[j + 1..<n], values[j + 1..<n]);
+}
+
+// DFS for Gilbert-Peierls sparse triangular reach on L (with original row indices).
+sparseReachDFS :: (
+    startNode: s64,
+    lColPtr: [] s64,
+    lRowIdx: [] s64,
+    pinv: [] s64,
+    visited: [] u8,
+    xi: [] s64,
+    pstack: [] s64,
+    stack: [] s64,
+    top: *s64,
+) {
+    head: s64 = 0;
+    stack[0] = startNode;
+    for head >= 0 {
+        i := stack[head];
+        j := pinv[i];
+        if visited[i] == 0 {
+            visited[i] = 1;
+            pstack[head] = ifx j < 0 then 0 else lColPtr[j];
+        }
+        done := true;
+        if j >= 0 {
+            p2 := lColPtr[j + 1];
+            p := pstack[head];
+            for p < p2 {
+                r := lRowIdx[p];
+                p += 1;
+                if visited[r] != 0  continue;
+                pstack[head] = p;
+                head += 1;
+                stack[head] = r;
+                done = false;
+                break;
+            }
+        }
+        if done {
+            head -= 1;
+            top.* -= 1;
+            xi[top.*] = i;
+        }
+    }
+}
+
+#scope_export
+
+// Triplet (COO) builder for constructing CSR and CSC sparse matrices.
+SparseTriplet :: struct ($T: Type) {
+    Rows:   s64;
+    Cols:   s64;
+    RowIdx: [..] s64;
+    ColIdx: [..] s64;
+    Values: [..] T;
+}
+
+tripletInit :: (rows: s64, cols: s64, $T: Type, capacity: s64 = 0, allocator := context.Allocator) -> SparseTriplet(T) {
+    #assert T == f32 || T == f64;
+    t: SparseTriplet(T);
+    t.Rows = rows;
+    t.Cols = cols;
+    t.RowIdx.Allocator = allocator;
+    t.ColIdx.Allocator = allocator;
+    t.Values.Allocator = allocator;
+    if capacity > 0 {
+        arrayReserve(*t.RowIdx, capacity);
+        arrayReserve(*t.ColIdx, capacity);
+        arrayReserve(*t.Values, capacity);
+    }
+    return t;
+}
+
+tripletAdd :: (t: *SparseTriplet($T), row: s64, col: s64, val: T) {
+    if row < 0 || row >= t.Rows || col < 0 || col >= t.Cols  return;
+    arrayAdd(*t.RowIdx, row);
+    arrayAdd(*t.ColIdx, col);
+    arrayAdd(*t.Values, val);
+}
+
+tripletFree :: (t: *SparseTriplet($T)) {
+    arrayFree(*t.RowIdx);
+    arrayFree(*t.ColIdx);
+    arrayFree(*t.Values);
+    t.* = .{};
+}
+
+// Compressed Sparse Row matrix. Column indices within each row are sorted ascending.
+CSRMatrix :: struct ($T: Type) {
+    Rows:       s64;
+    Cols:       s64;
+    RowPtr:     [] s64;  // length Rows + 1
+    ColIndices: [] s64;  // length nnz
+    Values:     [] T;    // length nnz
+}
+
+// Compressed Sparse Column matrix. Row indices within each column are sorted ascending.
+CSCMatrix :: struct ($T: Type) {
+    Rows:       s64;
+    Cols:       s64;
+    ColPtr:     [] s64;  // length Cols + 1
+    RowIndices: [] s64;  // length nnz
+    Values:     [] T;    // length nnz
+}
+
+csrFree :: (m: *CSRMatrix($T), allocator := context.Allocator) {
+    if m.RowPtr.Data != null      free(m.RowPtr.Data, m.RowPtr.Count * sizeOf(s64), allocator);
+    if m.ColIndices.Data != null  free(m.ColIndices.Data, m.ColIndices.Count * sizeOf(s64), allocator);
+    if m.Values.Data != null      free(m.Values.Data, m.Values.Count * sizeOf(T), allocator);
+    m.* = .{};
+}
+
+cscFree :: (m: *CSCMatrix($T), allocator := context.Allocator) {
+    if m.ColPtr.Data != null      free(m.ColPtr.Data, m.ColPtr.Count * sizeOf(s64), allocator);
+    if m.RowIndices.Data != null  free(m.RowIndices.Data, m.RowIndices.Count * sizeOf(s64), allocator);
+    if m.Values.Data != null      free(m.Values.Data, m.Values.Count * sizeOf(T), allocator);
+    m.* = .{};
+}
+
+// Converts triplet list to CSR, sorting column indices and summing duplicate entries.
+tripletToCSR :: (t: *SparseTriplet($T), allocator := context.Allocator) -> CSRMatrix(T) {
+    rows := t.Rows;
+    cols := t.Cols;
+    if rows <= 0 || cols <= 0  return .{};
+
+    rowPtr := newArray(rows + 1, s64, allocator);
+    if rowPtr.Count != rows + 1  return .{};
+
+    nnzRaw := t.Values.Count;
+    for k: 0..<nnzRaw  rowPtr[t.RowIdx[k] + 1] += 1;
+    for r: 0..<rows    rowPtr[r + 1] += rowPtr[r];
+
+    if nnzRaw == 0 {
+        return .{ Rows = rows, Cols = cols, RowPtr = rowPtr };
+    }
+
+    colIdx := newArray(nnzRaw, s64, allocator);
+    vals   := newArray(nnzRaw, T, allocator);
+    cursor := newArray(rows, s64, allocator);
+    if colIdx.Count != nnzRaw || vals.Count != nnzRaw || cursor.Count != rows {
+        free(rowPtr.Data, rowPtr.Count * sizeOf(s64), allocator);
+        if colIdx.Data != null  free(colIdx.Data, colIdx.Count * sizeOf(s64), allocator);
+        if vals.Data != null    free(vals.Data, vals.Count * sizeOf(T), allocator);
+        if cursor.Data != null  free(cursor.Data, cursor.Count * sizeOf(s64), allocator);
+        return .{};
+    }
+    defer free(cursor.Data, cursor.Count * sizeOf(s64), allocator);
+
+    for r: 0..<rows  cursor[r] = rowPtr[r];
+    for k: 0..<nnzRaw {
+        r := t.RowIdx[k];
+        dst := cursor[r];
+        colIdx[dst] = t.ColIdx[k];
+        vals[dst]   = t.Values[k];
+        cursor[r]   = dst + 1;
+    }
+
+    // Sort each row and merge duplicates in-place.
+    writePos: s64 = 0;
+    for r: 0..<rows {
+        start := rowPtr[r];
+        end   := rowPtr[r + 1];
+        rowPtr[r] = writePos;
+        if start < end {
+            sortSparseSlice(colIdx[start..<end], vals[start..<end]);
+            k := start;
+            for k < end {
+                c := colIdx[k];
+                sum := vals[k];
+                k += 1;
+                for k < end && colIdx[k] == c {
+                    sum += vals[k];
+                    k += 1;
+                }
+                colIdx[writePos] = c;
+                vals[writePos]   = sum;
+                writePos += 1;
+            }
+        }
+    }
+    rowPtr[rows] = writePos;
+
+    // Shrink if duplicates were merged.
+    if writePos < nnzRaw {
+        finalCol := newArray(writePos, s64, allocator);
+        finalVal := newArray(writePos, T, allocator);
+        for i: 0..<writePos {
+            finalCol[i] = colIdx[i];
+            finalVal[i] = vals[i];
+        }
+        free(colIdx.Data, colIdx.Count * sizeOf(s64), allocator);
+        free(vals.Data, vals.Count * sizeOf(T), allocator);
+        colIdx = finalCol;
+        vals   = finalVal;
+    }
+
+    return .{ Rows = rows, Cols = cols, RowPtr = rowPtr, ColIndices = colIdx, Values = vals };
+}
+
+// Converts triplet list to CSC, sorting row indices and summing duplicate entries.
+tripletToCSC :: (t: *SparseTriplet($T), allocator := context.Allocator) -> CSCMatrix(T) {
+    rows := t.Rows;
+    cols := t.Cols;
+    if rows <= 0 || cols <= 0  return .{};
+
+    colPtr := newArray(cols + 1, s64, allocator);
+    if colPtr.Count != cols + 1  return .{};
+
+    nnzRaw := t.Values.Count;
+    for k: 0..<nnzRaw  colPtr[t.ColIdx[k] + 1] += 1;
+    for c: 0..<cols    colPtr[c + 1] += colPtr[c];
+
+    if nnzRaw == 0 {
+        return .{ Rows = rows, Cols = cols, ColPtr = colPtr };
+    }
+
+    rowIdx := newArray(nnzRaw, s64, allocator);
+    vals   := newArray(nnzRaw, T, allocator);
+    cursor := newArray(cols, s64, allocator);
+    if rowIdx.Count != nnzRaw || vals.Count != nnzRaw || cursor.Count != cols {
+        free(colPtr.Data, colPtr.Count * sizeOf(s64), allocator);
+        if rowIdx.Data != null  free(rowIdx.Data, rowIdx.Count * sizeOf(s64), allocator);
+        if vals.Data != null    free(vals.Data, vals.Count * sizeOf(T), allocator);
+        if cursor.Data != null  free(cursor.Data, cursor.Count * sizeOf(s64), allocator);
+        return .{};
+    }
+    defer free(cursor.Data, cursor.Count * sizeOf(s64), allocator);
+
+    for c: 0..<cols  cursor[c] = colPtr[c];
+    for k: 0..<nnzRaw {
+        c := t.ColIdx[k];
+        dst := cursor[c];
+        rowIdx[dst] = t.RowIdx[k];
+        vals[dst]   = t.Values[k];
+        cursor[c]   = dst + 1;
+    }
+
+    writePos: s64 = 0;
+    for c: 0..<cols {
+        start := colPtr[c];
+        end   := colPtr[c + 1];
+        colPtr[c] = writePos;
+        if start < end {
+            sortSparseSlice(rowIdx[start..<end], vals[start..<end]);
+            k := start;
+            for k < end {
+                r := rowIdx[k];
+                sum := vals[k];
+                k += 1;
+                for k < end && rowIdx[k] == r {
+                    sum += vals[k];
+                    k += 1;
+                }
+                rowIdx[writePos] = r;
+                vals[writePos]   = sum;
+                writePos += 1;
+            }
+        }
+    }
+    colPtr[cols] = writePos;
+
+    if writePos < nnzRaw {
+        finalRow := newArray(writePos, s64, allocator);
+        finalVal := newArray(writePos, T, allocator);
+        for i: 0..<writePos {
+            finalRow[i] = rowIdx[i];
+            finalVal[i] = vals[i];
+        }
+        free(rowIdx.Data, rowIdx.Count * sizeOf(s64), allocator);
+        free(vals.Data, vals.Count * sizeOf(T), allocator);
+        rowIdx = finalRow;
+        vals   = finalVal;
+    }
+
+    return .{ Rows = rows, Cols = cols, ColPtr = colPtr, RowIndices = rowIdx, Values = vals };
+}
+
+csrFromDense :: (a: DenseMatrix($T), tol: T = cast(T) 0.0, allocator := context.Allocator) -> CSRMatrix(T) {
+    if a.Rows <= 0 || a.Cols <= 0  return .{};
+    nnz: s64 = 0;
+    for r: 0..<a.Rows {
+        row := denseRow(a, r);
+        for c: 0..<a.Cols {
+            if Math.abs(row[c]) > tol  nnz += 1;
+        }
+    }
+    rowPtr := newArray(a.Rows + 1, s64, allocator);
+    colIdx := ifx nnz > 0 then newArray(nnz, s64, allocator) else ([] s64).{};
+    vals   := ifx nnz > 0 then newArray(nnz, T, allocator) else ([] T).{};
+    pos: s64 = 0;
+    for r: 0..<a.Rows {
+        rowPtr[r] = pos;
+        row := denseRow(a, r);
+        for c: 0..<a.Cols {
+            if Math.abs(row[c]) > tol {
+                colIdx[pos] = c;
+                vals[pos]   = row[c];
+                pos += 1;
+            }
+        }
+    }
+    rowPtr[a.Rows] = pos;
+    return .{ Rows = a.Rows, Cols = a.Cols, RowPtr = rowPtr, ColIndices = colIdx, Values = vals };
+}
+
+csrToDense :: (a: CSRMatrix($T), allocator := context.Allocator) -> DenseMatrix(T) {
+    d := denseCreate(a.Rows, a.Cols, T, allocator);
+    if d.Data.Count == 0  return d;
+    for r: 0..<a.Rows {
+        for p: a.RowPtr[r]..<a.RowPtr[r + 1] {
+            d.Data[r * d.Stride + a.ColIndices[p]] = a.Values[p];
+        }
+    }
+    return d;
+}
+
+csrToCSC :: (a: CSRMatrix($T), allocator := context.Allocator) -> CSCMatrix(T) {
+    if a.Rows <= 0 || a.Cols <= 0  return .{};
+    nnz := a.Values.Count;
+    colPtr := newArray(a.Cols + 1, s64, allocator);
+    if colPtr.Count != a.Cols + 1  return .{};
+    for p: 0..<nnz  colPtr[a.ColIndices[p] + 1] += 1;
+    for c: 0..<a.Cols  colPtr[c + 1] += colPtr[c];
+    if nnz == 0  return .{ Rows = a.Rows, Cols = a.Cols, ColPtr = colPtr };
+
+    rowIdx := newArray(nnz, s64, allocator);
+    vals   := newArray(nnz, T, allocator);
+    cursor := newArray(a.Cols, s64, allocator);
+    defer free(cursor.Data, cursor.Count * sizeOf(s64), allocator);
+
+    for c: 0..<a.Cols  cursor[c] = colPtr[c];
+    // Iterating rows in ascending order guarantees rowIdx is sorted within every column.
+    for r: 0..<a.Rows {
+        for p: a.RowPtr[r]..<a.RowPtr[r + 1] {
+            c := a.ColIndices[p];
+            dst := cursor[c];
+            rowIdx[dst] = r;
+            vals[dst]   = a.Values[p];
+            cursor[c]   = dst + 1;
+        }
+    }
+    return .{ Rows = a.Rows, Cols = a.Cols, ColPtr = colPtr, RowIndices = rowIdx, Values = vals };
+}
+
+cscToCSR :: (a: CSCMatrix($T), allocator := context.Allocator) -> CSRMatrix(T) {
+    if a.Rows <= 0 || a.Cols <= 0  return .{};
+    nnz := a.Values.Count;
+    rowPtr := newArray(a.Rows + 1, s64, allocator);
+    if rowPtr.Count != a.Rows + 1  return .{};
+    for p: 0..<nnz  rowPtr[a.RowIndices[p] + 1] += 1;
+    for r: 0..<a.Rows  rowPtr[r + 1] += rowPtr[r];
+    if nnz == 0  return .{ Rows = a.Rows, Cols = a.Cols, RowPtr = rowPtr };
+
+    colIdx := newArray(nnz, s64, allocator);
+    vals   := newArray(nnz, T, allocator);
+    cursor := newArray(a.Rows, s64, allocator);
+    defer free(cursor.Data, cursor.Count * sizeOf(s64), allocator);
+
+    for r: 0..<a.Rows  cursor[r] = rowPtr[r];
+    // Iterating cols in ascending order guarantees colIdx is sorted within every row.
+    for c: 0..<a.Cols {
+        for p: a.ColPtr[c]..<a.ColPtr[c + 1] {
+            r := a.RowIndices[p];
+            dst := cursor[r];
+            colIdx[dst] = c;
+            vals[dst]   = a.Values[p];
+            cursor[r]   = dst + 1;
+        }
+    }
+    return .{ Rows = a.Rows, Cols = a.Cols, RowPtr = rowPtr, ColIndices = colIdx, Values = vals };
+}
+
+cscFromDense :: (a: DenseMatrix($T), tol: T = cast(T) 0.0, allocator := context.Allocator) -> CSCMatrix(T) {
+    if a.Rows <= 0 || a.Cols <= 0  return .{};
+    nnz: s64 = 0;
+    for c: 0..<a.Cols {
+        for r: 0..<a.Rows {
+            if Math.abs(a.Data[r * a.Stride + c]) > tol  nnz += 1;
+        }
+    }
+    colPtr := newArray(a.Cols + 1, s64, allocator);
+    rowIdx := ifx nnz > 0 then newArray(nnz, s64, allocator) else ([] s64).{};
+    vals   := ifx nnz > 0 then newArray(nnz, T, allocator) else ([] T).{};
+    pos: s64 = 0;
+    for c: 0..<a.Cols {
+        colPtr[c] = pos;
+        for r: 0..<a.Rows {
+            v := a.Data[r * a.Stride + c];
+            if Math.abs(v) > tol {
+                rowIdx[pos] = r;
+                vals[pos]   = v;
+                pos += 1;
+            }
+        }
+    }
+    colPtr[a.Cols] = pos;
+    return .{ Rows = a.Rows, Cols = a.Cols, ColPtr = colPtr, RowIndices = rowIdx, Values = vals };
+}
+
+cscToDense :: (a: CSCMatrix($T), allocator := context.Allocator) -> DenseMatrix(T) {
+    d := denseCreate(a.Rows, a.Cols, T, allocator);
+    if d.Data.Count == 0  return d;
+    for c: 0..<a.Cols {
+        for p: a.ColPtr[c]..<a.ColPtr[c + 1] {
+            d.Data[a.RowIndices[p] * d.Stride + c] = a.Values[p];
+        }
+    }
+    return d;
+}
+
+csrGet :: (a: CSRMatrix($T), r: s64, c: s64) -> T {
+    if r < 0 || r >= a.Rows || c < 0 || c >= a.Cols  return cast(T) 0.0;
+    lo := a.RowPtr[r];
+    hi := a.RowPtr[r + 1];
+    for lo < hi {
+        mid := lo + ((hi - lo) >> 1);
+        col := a.ColIndices[mid];
+        if col == c  return a.Values[mid];
+        if col < c  lo = mid + 1;
+        else        hi = mid;
+    }
+    return cast(T) 0.0;
+}
+
+cscGet :: (a: CSCMatrix($T), r: s64, c: s64) -> T {
+    if r < 0 || r >= a.Rows || c < 0 || c >= a.Cols  return cast(T) 0.0;
+    lo := a.ColPtr[c];
+    hi := a.ColPtr[c + 1];
+    for lo < hi {
+        mid := lo + ((hi - lo) >> 1);
+        row := a.RowIndices[mid];
+        if row == r  return a.Values[mid];
+        if row < r  lo = mid + 1;
+        else        hi = mid;
+    }
+    return cast(T) 0.0;
+}
+
+// y = A * x (zero allocations).
+csrMatVec :: (a: CSRMatrix($T), x: [] T, y: [] T) {
+    for r: 0..<a.Rows {
+        sum: T = cast(T) 0.0;
+        for p: a.RowPtr[r]..<a.RowPtr[r + 1] {
+            sum += a.Values[p] * x[a.ColIndices[p]];
+        }
+        y[r] = sum;
+    }
+}
+
+// y = A^T * x (zero allocations).
+csrMatVecTranspose :: (a: CSRMatrix($T), x: [] T, y: [] T) {
+    vecZero(y[0..<a.Cols]);
+    for r: 0..<a.Rows {
+        xr := x[r];
+        if xr == cast(T) 0.0  continue;
+        for p: a.RowPtr[r]..<a.RowPtr[r + 1] {
+            y[a.ColIndices[p]] += a.Values[p] * xr;
+        }
+    }
+}
+
+// y = A * x (zero allocations).
+cscMatVec :: (a: CSCMatrix($T), x: [] T, y: [] T) {
+    vecZero(y[0..<a.Rows]);
+    for c: 0..<a.Cols {
+        xc := x[c];
+        if xc == cast(T) 0.0  continue;
+        for p: a.ColPtr[c]..<a.ColPtr[c + 1] {
+            y[a.RowIndices[p]] += a.Values[p] * xc;
+        }
+    }
+}
+
+// y = A^T * x (zero allocations).
+cscMatVecTranspose :: (a: CSCMatrix($T), x: [] T, y: [] T) {
+    for c: 0..<a.Cols {
+        sum: T = cast(T) 0.0;
+        for p: a.ColPtr[c]..<a.ColPtr[c + 1] {
+            sum += a.Values[p] * x[a.RowIndices[p]];
+        }
+        y[c] = sum;
+    }
+}
+
+csrResidualNorm :: (a: CSRMatrix($T), x: [] T, b: [] T) -> T {
+    scale: T = cast(T) 0.0;
+    ssq: T = cast(T) 1.0;
+    for r: 0..<a.Rows {
+        ax: T = cast(T) 0.0;
+        for p: a.RowPtr[r]..<a.RowPtr[r + 1]  ax += a.Values[p] * x[a.ColIndices[p]];
+        diff := Math.abs(ax - b[r]);
+        if diff == cast(T) 0.0  continue;
+        if !Math.isFinite(diff)  return diff;
+        if scale < diff {
+            ratio := scale / diff;
+            ssq = cast(T) 1.0 + ssq * ratio * ratio;
+            scale = diff;
+        } else {
+            ratio := diff / scale;
+            ssq += ratio * ratio;
+        }
+    }
+    return scale * Math.sqrt(ssq);
+}
+
+cscResidualNorm :: (a: CSCMatrix($T), x: [] T, b: [] T, work: [] T) -> T {
+    cscMatVec(a, x, work[0..<a.Rows]);
+    for i: 0..<a.Rows  work[i] -= b[i];
+    return vecNorm2(work[0..<a.Rows]);
+}
+
+// Callbacks for matrix-free iterative solvers with workspace buffers.
+csrMatVecF32 :: (userData: *void, x: [] f32, y: [] f32) {
+    a := cast(*CSRMatrix(f32)) userData;
+    csrMatVec(a.*, x, y);
+}
+
+csrMatVecF64 :: (userData: *void, x: [] f64, y: [] f64) {
+    a := cast(*CSRMatrix(f64)) userData;
+    csrMatVec(a.*, x, y);
+}
+
+cscMatVecF32 :: (userData: *void, x: [] f32, y: [] f32) {
+    a := cast(*CSCMatrix(f32)) userData;
+    cscMatVec(a.*, x, y);
+}
+
+cscMatVecF64 :: (userData: *void, x: [] f64, y: [] f64) {
+    a := cast(*CSCMatrix(f64)) userData;
+    cscMatVec(a.*, x, y);
+}
+
+// Jacobi preconditioner builders for CSR and CSC matrices.
+jacobiBuildCSRInto :: (a: CSRMatrix($T), p: *JacobiPreconditioner(T)) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0 || p.N != a.Rows || p.InvDiag.Count < a.Rows {
+        return .InvalidDimensions;
+    }
+    for i: 0..<a.Rows {
+        d := csrGet(a, i, i);
+        p.InvDiag[i] = ifx d != cast(T) 0.0 then cast(T) 1.0 / d else cast(T) 1.0;
+    }
+    return .Ok;
+}
+
+jacobiBuildCSR :: (a: CSRMatrix($T), allocator := context.Allocator) -> p: JacobiPreconditioner(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    p := jacobiCreate(a.Rows, T, allocator);
+    if p.N == 0  return .{}, .OutOfMemory;
+    st := jacobiBuildCSRInto(a, *p);
+    return p, st;
+}
+
+jacobiBuildCSCInto :: (a: CSCMatrix($T), p: *JacobiPreconditioner(T)) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0 || p.N != a.Rows || p.InvDiag.Count < a.Rows {
+        return .InvalidDimensions;
+    }
+    for i: 0..<a.Rows {
+        d := cscGet(a, i, i);
+        p.InvDiag[i] = ifx d != cast(T) 0.0 then cast(T) 1.0 / d else cast(T) 1.0;
+    }
+    return .Ok;
+}
+
+jacobiBuildCSC :: (a: CSCMatrix($T), allocator := context.Allocator) -> p: JacobiPreconditioner(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    p := jacobiCreate(a.Rows, T, allocator);
+    if p.N == 0  return .{}, .OutOfMemory;
+    st := jacobiBuildCSCInto(a, *p);
+    return p, st;
+}
+
+// Sparse ILU(0) preconditioner on CSR sparsity pattern.
+SparseILU0 :: struct ($T: Type) {
+    N:          s64;
+    RowPtr:     [] s64;
+    ColIndices: [] s64;
+    Values:     [] T;
+    DiagIndex:  [] s64;
+}
+
+sparseILU0Free :: (p: *SparseILU0($T), allocator := context.Allocator) {
+    if p.RowPtr.Data != null      free(p.RowPtr.Data, p.RowPtr.Count * sizeOf(s64), allocator);
+    if p.ColIndices.Data != null  free(p.ColIndices.Data, p.ColIndices.Count * sizeOf(s64), allocator);
+    if p.Values.Data != null      free(p.Values.Data, p.Values.Count * sizeOf(T), allocator);
+    if p.DiagIndex.Data != null   free(p.DiagIndex.Data, p.DiagIndex.Count * sizeOf(s64), allocator);
+    p.* = .{};
+}
+
+// Numerically re-factorizes CSR matrix a into an existing SparseILU0 with the same sparsity pattern.
+// colPos must have length >= a.Rows. Zero allocations.
+sparseILU0FactorizeInto :: (a: CSRMatrix($T), res: *SparseILU0(T), colPos: [] s64) -> Status {
+    if a.Rows != a.Cols || a.Rows <= 0 || res.N != a.Rows || res.Values.Count != a.Values.Count || colPos.Count < a.Rows {
+        return .InvalidDimensions;
+    }
+    n := a.Rows;
+    nnz := a.Values.Count;
+    maxVal: T = cast(T) 0.0;
+    for i: 0..<nnz {
+        v := a.Values[i];
+        res.Values[i] = v;
+        av := Math.abs(v);
+        if av > maxVal  maxVal = av;
+    }
+    pivTol := machineEps(T) * maxVal;
+
+    for i: 0..<n  colPos[i] = -1;
+
+    for i: 0..<n {
+        rowStart := res.RowPtr[i];
+        rowEnd   := res.RowPtr[i + 1];
+        for idx: rowStart..<rowEnd  colPos[res.ColIndices[idx]] = idx;
+
+        diagI := res.DiagIndex[i];
+        for idx: rowStart..<diagI {
+            k := res.ColIndices[idx];
+            diagK := res.Values[res.DiagIndex[k]];
+            if Math.abs(diagK) <= pivTol || !Math.isFinite(diagK) {
+                for j: rowStart..<rowEnd  colPos[res.ColIndices[j]] = -1;
+                return .Singular;
+            }
+            lik := res.Values[idx] / diagK;
+            res.Values[idx] = lik;
+
+            kEnd := res.RowPtr[k + 1];
+            for kIdx: res.DiagIndex[k] + 1..<kEnd {
+                col := res.ColIndices[kIdx];
+                pos := colPos[col];
+                if pos >= 0 {
+                    res.Values[pos] -= lik * res.Values[kIdx];
+                }
+            }
+        }
+
+        if Math.abs(res.Values[diagI]) <= pivTol || !Math.isFinite(res.Values[diagI]) {
+            for j: rowStart..<rowEnd  colPos[res.ColIndices[j]] = -1;
+            return .Singular;
+        }
+
+        for idx: rowStart..<rowEnd  colPos[res.ColIndices[idx]] = -1;
+    }
+
+    return .Ok;
+}
+
+sparseILU0Factorize :: (a: CSRMatrix($T), allocator := context.Allocator) -> p: SparseILU0(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    n := a.Rows;
+    nnz := a.Values.Count;
+
+    res: SparseILU0(T);
+    res.N          = n;
+    res.RowPtr     = newArray(n + 1, s64, allocator);
+    res.ColIndices = ifx nnz > 0 then newArray(nnz, s64, allocator) else ([] s64).{};
+    res.Values     = ifx nnz > 0 then newArray(nnz, T, allocator) else ([] T).{};
+    res.DiagIndex  = newArray(n, s64, allocator);
+    if res.RowPtr.Count != n + 1 || res.DiagIndex.Count != n || (nnz > 0 && (res.ColIndices.Count != nnz || res.Values.Count != nnz)) {
+        sparseILU0Free(*res, allocator);
+        return .{}, .OutOfMemory;
+    }
+
+    for i: 0..=n   res.RowPtr[i] = a.RowPtr[i];
+    for i: 0..<nnz res.ColIndices[i] = a.ColIndices[i];
+
+    // Locate diagonal index in each row.
+    for i: 0..<n {
+        res.DiagIndex[i] = -1;
+        for idx: res.RowPtr[i]..<res.RowPtr[i + 1] {
+            if res.ColIndices[idx] == i {
+                res.DiagIndex[i] = idx;
+                break;
+            }
+        }
+        if res.DiagIndex[i] < 0 {
+            sparseILU0Free(*res, allocator);
+            return .{}, .Singular;
+        }
+    }
+
+    colPos := newArray(n, s64, allocator);
+    if colPos.Count != n {
+        sparseILU0Free(*res, allocator);
+        return .{}, .OutOfMemory;
+    }
+    defer free(colPos.Data, colPos.Count * sizeOf(s64), allocator);
+
+    st := sparseILU0FactorizeInto(a, *res, colPos);
+    if st != .Ok {
+        sparseILU0Free(*res, allocator);
+        return .{}, st;
+    }
+    return res, .Ok;
+}
+
+// Applies SparseILU0: solves L * U * z = r. Zero allocations; z may alias r.
+sparseILU0Apply :: (p: *SparseILU0($T), r: [] T, z: [] T) {
+    n := p.N;
+    if z.Data != r.Data  vecCopy(z[0..<n], r[0..<n]);
+
+    // Forward solve: L * y = r (unit diagonal).
+    for i: 0..<n {
+        sum := z[i];
+        for idx: p.RowPtr[i]..<p.DiagIndex[i] {
+            sum -= p.Values[idx] * z[p.ColIndices[idx]];
+        }
+        z[i] = sum;
+    }
+
+    // Back solve: U * z = y.
+    for ii: 0..<n {
+        i := n - 1 - ii;
+        sum := z[i];
+        diagIdx := p.DiagIndex[i];
+        for idx: diagIdx + 1..<p.RowPtr[i + 1] {
+            sum -= p.Values[idx] * z[p.ColIndices[idx]];
+        }
+        z[i] = sum / p.Values[diagIdx];
+    }
+}
+
+sparseILU0PrecondF32 :: (userData: *void, r: [] f32, z: [] f32) {
+    p := cast(*SparseILU0(f32)) userData;
+    sparseILU0Apply(p, r, z);
+}
+
+sparseILU0PrecondF64 :: (userData: *void, r: [] f64, z: [] f64) {
+    p := cast(*SparseILU0(f64)) userData;
+    sparseILU0Apply(p, r, z);
+}
+
+// Sparse iterative convenience solvers for CSR and CSC.
+csrSolveCG :: (
+    a: CSRMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .Jacobi,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := csrMatVecF32;
+        jp := jacobiPrecondF32;
+    } else {
+        mv := csrMatVecF64;
+        jp := jacobiPrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildCSR(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveCG(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    }
+    return solveCG(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+csrSolveBiCGSTAB :: (
+    a: CSRMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .ILU0,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := csrMatVecF32;
+        jp := jacobiPrecondF32;
+        ip := sparseILU0PrecondF32;
+    } else {
+        mv := csrMatVecF64;
+        jp := jacobiPrecondF64;
+        ip := sparseILU0PrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildCSR(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    } else if precondKind == .ILU0 {
+        p, st := sparseILU0Factorize(aCopy, allocator);
+        defer sparseILU0Free(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, ip, *p, allocator);
+    }
+    return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+csrSolveGMRES :: (
+    a: CSRMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .ILU0,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := csrMatVecF32;
+        jp := jacobiPrecondF32;
+        ip := sparseILU0PrecondF32;
+    } else {
+        mv := csrMatVecF64;
+        jp := jacobiPrecondF64;
+        ip := sparseILU0PrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildCSR(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    } else if precondKind == .ILU0 {
+        p, st := sparseILU0Factorize(aCopy, allocator);
+        defer sparseILU0Free(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, ip, *p, allocator);
+    }
+    return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+cscSolveCG :: (
+    a: CSCMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .Jacobi,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := cscMatVecF32;
+        jp := jacobiPrecondF32;
+    } else {
+        mv := cscMatVecF64;
+        jp := jacobiPrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildCSC(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveCG(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    }
+    return solveCG(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+cscSolveBiCGSTAB :: (
+    a: CSCMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .Jacobi,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := cscMatVecF32;
+        jp := jacobiPrecondF32;
+        ip := sparseILU0PrecondF32;
+    } else {
+        mv := cscMatVecF64;
+        jp := jacobiPrecondF64;
+        ip := sparseILU0PrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildCSC(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    } else if precondKind == .ILU0 {
+        csr := cscToCSR(aCopy, allocator);
+        defer csrFree(*csr, allocator);
+        p, st := sparseILU0Factorize(csr, allocator);
+        defer sparseILU0Free(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, ip, *p, allocator);
+    }
+    return solveBiCGSTAB(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+cscSolveGMRES :: (
+    a: CSCMatrix($T),
+    b: [] T,
+    x: [] T,
+    opts: IterativeOptions(T) = .{},
+    precondKind: PreconditionerKind = .Jacobi,
+    allocator := context.Allocator,
+) -> IterativeResult(T) {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{ Status = .InvalidDimensions };
+    aCopy := a;
+    #if T == f32 {
+        mv := cscMatVecF32;
+        jp := jacobiPrecondF32;
+        ip := sparseILU0PrecondF32;
+    } else {
+        mv := cscMatVecF64;
+        jp := jacobiPrecondF64;
+        ip := sparseILU0PrecondF64;
+    }
+    if precondKind == .Jacobi {
+        p, st := jacobiBuildCSC(aCopy, allocator);
+        defer jacobiFree(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, jp, *p, allocator);
+    } else if precondKind == .ILU0 {
+        csr := cscToCSR(aCopy, allocator);
+        defer csrFree(*csr, allocator);
+        p, st := sparseILU0Factorize(csr, allocator);
+        defer sparseILU0Free(*p, allocator);
+        if st != .Ok  return .{ Status = st };
+        return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, ip, *p, allocator);
+    }
+    return solveGMRES(aCopy.Rows, mv, *aCopy, b, x, opts, null, null, allocator);
+}
+
+// Sparse LU factorization with partial pivoting (Gilbert-Peierls): P * A = L * U.
+// L is unit lower triangular (off-diagonal entries in CSC), U is upper triangular (diagonal last in each col).
+SparseLU :: struct ($T: Type) {
+    N:    s64;
+    L:    CSCMatrix(T);
+    U:    CSCMatrix(T);
+    PInv: [] s64; // PInv[origRow] = pivotedRow
+}
+
+sparseLUFree :: (lu: *SparseLU($T), allocator := context.Allocator) {
+    cscFree(*lu.L, allocator);
+    cscFree(*lu.U, allocator);
+    if lu.PInv.Data != null  free(lu.PInv.Data, lu.PInv.Count * sizeOf(s64), allocator);
+    lu.* = .{};
+}
+
+sparseLUFactorize :: (a: CSCMatrix($T), allocator := context.Allocator) -> lu: SparseLU(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    n := a.Rows;
+
+    pinv    := newArray(n, s64, allocator);
+    invPerm := newArray(n, s64, allocator);
+    x       := newArray(n, T, allocator);
+    visited := newArray(n, u8, allocator);
+    xi      := newArray(n, s64, allocator);
+    pstack  := newArray(n, s64, allocator);
+    stack   := newArray(n, s64, allocator);
+    lColPtr := newArray(n + 1, s64, allocator);
+    uColPtr := newArray(n + 1, s64, allocator);
+
+    defer free(invPerm.Data, invPerm.Count * sizeOf(s64), allocator);
+    defer free(x.Data, x.Count * sizeOf(T), allocator);
+    defer free(visited.Data, visited.Count * sizeOf(u8), allocator);
+    defer free(xi.Data, xi.Count * sizeOf(s64), allocator);
+    defer free(pstack.Data, pstack.Count * sizeOf(s64), allocator);
+    defer free(stack.Data, stack.Count * sizeOf(s64), allocator);
+
+    for i: 0..<n {
+        pinv[i] = -1;
+        invPerm[i] = -1;
+    }
+
+    lRows: [..] s64; lRows.Allocator = allocator;
+    lVals: [..] T;   lVals.Allocator = allocator;
+    uRows: [..] s64; uRows.Allocator = allocator;
+    uVals: [..] T;   uVals.Allocator = allocator;
+    initCap := Math.max(a.Values.Count * 2, n * 4);
+    arrayReserve(*lRows, initCap);
+    arrayReserve(*lVals, initCap);
+    arrayReserve(*uRows, initCap);
+    arrayReserve(*uVals, initCap);
+
+    eps := machineEps(T);
+
+    for k: 0..<n {
+        lColPtr[k] = lRows.Count;
+        uColPtr[k] = uRows.Count;
+
+        // Per-column scale so diagonally scaled systems are not falsely rejected.
+        aColNorm: T = cast(T) 0.0;
+        for p: a.ColPtr[k]..<a.ColPtr[k + 1] {
+            av := Math.abs(a.Values[p]);
+            if av > aColNorm  aColNorm = av;
+        }
+        pivTol := eps * aColNorm;
+
+        // Compute symbolic reach of column k of A in L[:, 0..<k].
+        top := n;
+        for p: a.ColPtr[k]..<a.ColPtr[k + 1] {
+            r := a.RowIndices[p];
+            if visited[r] == 0 {
+                sparseReachDFS(r, lColPtr[0..=k], lRows[0..<lRows.Count], pinv, visited, xi, pstack, stack, *top);
+            }
+        }
+
+        // Clear visited and scatter column k of A into x.
+        for px: top..<n {
+            r := xi[px];
+            visited[r] = 0;
+            x[r] = cast(T) 0.0;
+        }
+        for p: a.ColPtr[k]..<a.ColPtr[k + 1] {
+            x[a.RowIndices[p]] = a.Values[p];
+        }
+
+        // Sparse lower triangular solve L[:, 0..<k] * x = A[:, k] in topological order.
+        for px: top..<n {
+            r := xi[px];
+            j := pinv[r];
+            if j < 0  continue;
+            xj := x[r];
+            if xj == cast(T) 0.0  continue;
+            for p: lColPtr[j]..<lColPtr[j + 1] {
+                x[lRows[p]] -= lVals[p] * xj;
+            }
+        }
+
+        // Separate U entries (pivoted rows) and find max pivot among unpivoted rows.
+        pivRow: s64 = -1;
+        pivMax: T = cast(T) -1.0;
+        for px: top..<n {
+            r := xi[px];
+            j := pinv[r];
+            val := x[r];
+            if j >= 0 {
+                if val != cast(T) 0.0 {
+                    arrayAdd(*uRows, j);
+                    arrayAdd(*uVals, val);
+                }
+            } else {
+                av := Math.abs(val);
+                if av > pivMax {
+                    pivMax = av;
+                    pivRow = r;
+                }
+            }
+        }
+
+        if pivRow < 0 || pivMax == cast(T) 0.0 || !Math.isFinite(pivMax) || pivMax <= pivTol {
+            arrayFree(*lRows);
+            arrayFree(*lVals);
+            arrayFree(*uRows);
+            arrayFree(*uVals);
+            free(lColPtr.Data, lColPtr.Count * sizeOf(s64), allocator);
+            free(uColPtr.Data, uColPtr.Count * sizeOf(s64), allocator);
+            free(pinv.Data, pinv.Count * sizeOf(s64), allocator);
+            return .{}, .Singular;
+        }
+
+        pivVal := x[pivRow];
+        pinv[pivRow] = k;
+        invPerm[k] = pivRow;
+
+        // Append diagonal of U as last entry of column k.
+        arrayAdd(*uRows, k);
+        arrayAdd(*uVals, pivVal);
+
+        // Append strictly lower entries of L (still in original row indices for subsequent reaches).
+        invPiv := cast(T) 1.0 / pivVal;
+        for px: top..<n {
+            r := xi[px];
+            if pinv[r] < 0 {
+                val := x[r];
+                if val != cast(T) 0.0 {
+                    arrayAdd(*lRows, r);
+                    arrayAdd(*lVals, val * invPiv);
+                }
+            }
+        }
+    }
+    lColPtr[n] = lRows.Count;
+    uColPtr[n] = uRows.Count;
+
+    // Remap L row indices from original to pivoted order.
+    for p: 0..<lRows.Count  lRows[p] = pinv[lRows[p]];
+
+    // Copy into exact-sized CSC arrays.
+    lNnz := lRows.Count;
+    uNnz := uRows.Count;
+    lRowOut := ifx lNnz > 0 then newArray(lNnz, s64, allocator) else ([] s64).{};
+    lValOut := ifx lNnz > 0 then newArray(lNnz, T, allocator) else ([] T).{};
+    uRowOut := ifx uNnz > 0 then newArray(uNnz, s64, allocator) else ([] s64).{};
+    uValOut := ifx uNnz > 0 then newArray(uNnz, T, allocator) else ([] T).{};
+    for i: 0..<lNnz { lRowOut[i] = lRows[i]; lValOut[i] = lVals[i]; }
+    for i: 0..<uNnz { uRowOut[i] = uRows[i]; uValOut[i] = uVals[i]; }
+    arrayFree(*lRows);
+    arrayFree(*lVals);
+    arrayFree(*uRows);
+    arrayFree(*uVals);
+
+    res := SparseLU(T).{
+        N    = n,
+        L    = .{ Rows = n, Cols = n, ColPtr = lColPtr, RowIndices = lRowOut, Values = lValOut },
+        U    = .{ Rows = n, Cols = n, ColPtr = uColPtr, RowIndices = uRowOut, Values = uValOut },
+        PInv = pinv,
+    };
+    return res, .Ok;
+}
+
+// Solves A * x = b using precomputed SparseLU. work must have length >= lu.N. Zero allocations.
+sparseLUSolve :: (lu: *SparseLU($T), b: [] T, x: [] T, work: [] T) -> Status {
+    n := lu.N;
+    if n <= 0 || b.Count < n || x.Count < n || work.Count < n  return .InvalidDimensions;
+
+    // Apply P * b into work.
+    for i: 0..<n  work[lu.PInv[i]] = b[i];
+
+    // Forward solve: L * y = P * b (unit diagonal, off-diagonals in L).
+    for j: 0..<n {
+        yj := work[j];
+        if yj == cast(T) 0.0  continue;
+        for p: lu.L.ColPtr[j]..<lu.L.ColPtr[j + 1] {
+            work[lu.L.RowIndices[p]] -= lu.L.Values[p] * yj;
+        }
+    }
+
+    // Back solve: U * x = y (diagonal is the last entry of each column of U).
+    for jj: 0..<n {
+        j := n - 1 - jj;
+        start := lu.U.ColPtr[j];
+        end   := lu.U.ColPtr[j + 1];
+        if end <= start  return .Singular;
+        diag := lu.U.Values[end - 1];
+        if diag == cast(T) 0.0  return .Singular;
+        xj := work[j] / diag;
+        work[j] = xj;
+        for p: start..<end - 1 {
+            work[lu.U.RowIndices[p]] -= lu.U.Values[p] * xj;
+        }
+    }
+
+    vecCopy(x[0..<n], work[0..<n]);
+    return .Ok;
+}
+
+// Sparse Cholesky factorization A = L * L^T for SPD CSC matrices (up-looking with elimination tree).
+// Diagonal L[j, j] is stored as the first entry of column j of L.
+SparseCholesky :: struct ($T: Type) {
+    N: s64;
+    L: CSCMatrix(T);
+}
+
+sparseCholeskyFree :: (chol: *SparseCholesky($T), allocator := context.Allocator) {
+    cscFree(*chol.L, allocator);
+    chol.* = .{};
+}
+
+sparseCholeskyFactorize :: (a: CSCMatrix($T), allocator := context.Allocator) -> chol: SparseCholesky(T), status: Status {
+    if a.Rows != a.Cols || a.Rows <= 0  return .{}, .InvalidDimensions;
+    n := a.Rows;
+
+    // 1. Elimination tree of upper triangle of A.
+    parent  := newArray(n, s64, allocator);
+    ancestor := newArray(n, s64, allocator);
+    colCnt  := newArray(n, s64, allocator);
+    marked  := newArray(n, s64, allocator);
+    stack   := newArray(n, s64, allocator);
+    x       := newArray(n, T, allocator);
+
+    defer free(parent.Data, parent.Count * sizeOf(s64), allocator);
+    defer free(ancestor.Data, ancestor.Count * sizeOf(s64), allocator);
+    defer free(colCnt.Data, colCnt.Count * sizeOf(s64), allocator);
+    defer free(marked.Data, marked.Count * sizeOf(s64), allocator);
+    defer free(stack.Data, stack.Count * sizeOf(s64), allocator);
+    defer free(x.Data, x.Count * sizeOf(T), allocator);
+
+    for i: 0..<n {
+        parent[i] = -1;
+        ancestor[i] = -1;
+        colCnt[i] = 1; // diagonal entry
+        marked[i] = -1;
+    }
+
+    for k: 0..<n {
+        for p: a.ColPtr[k]..<a.ColPtr[k + 1] {
+            i := a.RowIndices[p];
+            if i >= k  continue;
+            // Walk up to root with path compression.
+            r := i;
+            for r != -1 && r < k {
+                next := ancestor[r];
+                ancestor[r] = k;
+                if next == -1 {
+                    parent[r] = k;
+                    break;
+                }
+                r = next;
+            }
+        }
+    }
+
+    // 2. Symbolic column counts of L via ereach.
+    for k: 0..<n {
+        marked[k] = k;
+        for p: a.ColPtr[k]..<a.ColPtr[k + 1] {
+            i := a.RowIndices[p];
+            if i >= k  continue;
+            r := i;
+            for r != -1 && marked[r] != k {
+                marked[r] = k;
+                colCnt[r] += 1;
+                r = parent[r];
+            }
+        }
+    }
+
+    lColPtr := newArray(n + 1, s64, allocator);
+    for c: 0..<n  lColPtr[c + 1] = lColPtr[c] + colCnt[c];
+    lNnz := lColPtr[n];
+    lRowIdx := newArray(lNnz, s64, allocator);
+    lVals   := newArray(lNnz, T, allocator);
+    cursor  := newArray(n, s64, allocator);
+    defer free(cursor.Data, cursor.Count * sizeOf(s64), allocator);
+
+    for c: 0..<n  cursor[c] = lColPtr[c];
+    for i: 0..<n  marked[i] = -1;
+
+    // 3. Up-looking numeric Cholesky factorization.
+    for k: 0..<n {
+        // Compute nonzero pattern of row k of L in topological order in stack[top..<n].
+        top := n;
+        marked[k] = k;
+        diagVal: T = cast(T) 0.0;
+        for p: a.ColPtr[k]..<a.ColPtr[k + 1] {
+            i := a.RowIndices[p];
+            if i == k {
+                diagVal = a.Values[p];
+                continue;
+            }
+            if i > k  continue;
+            x[i] = a.Values[p];
+            // Walk up etree from i until marked.
+            len: s64 = 0;
+            r := i;
+            for r != -1 && marked[r] != k {
+                marked[r] = k;
+                stack[len] = r;
+                len += 1;
+                r = parent[r];
+            }
+            for len > 0 {
+                len -= 1;
+                top -= 1;
+                stack[top] = stack[len];
+            }
+        }
+
+        // Solve L[0..<k, 0..<k] * x = a[0..<k, k] and append row k entries to L.
+        d := diagVal;
+        for px: top..<n {
+            j := stack[px];
+            ljj := lVals[lColPtr[j]];
+            lkj := x[j] / ljj;
+            x[j] = cast(T) 0.0;
+            // Subtract from downstream rows in column j of L (entries already stored for rows < k).
+            for p: lColPtr[j] + 1..<cursor[j] {
+                x[lRowIdx[p]] -= lVals[p] * lkj;
+            }
+            d -= lkj * lkj;
+            dst := cursor[j];
+            lRowIdx[dst] = k;
+            lVals[dst]   = lkj;
+            cursor[j]    = dst + 1;
+        }
+
+        if !(d > cast(T) 0.0) || !Math.isFinite(d) {
+            free(lColPtr.Data, lColPtr.Count * sizeOf(s64), allocator);
+            free(lRowIdx.Data, lRowIdx.Count * sizeOf(s64), allocator);
+            free(lVals.Data, lVals.Count * sizeOf(T), allocator);
+            return .{}, .NotPositiveDefinite;
+        }
+
+        dst := cursor[k];
+        lRowIdx[dst] = k;
+        lVals[dst]   = Math.sqrt(d);
+        cursor[k]    = dst + 1;
+    }
+
+    res := SparseCholesky(T).{
+        N = n,
+        L = .{ Rows = n, Cols = n, ColPtr = lColPtr, RowIndices = lRowIdx, Values = lVals },
+    };
+    return res, .Ok;
+}
+
+// Solves A * x = b using precomputed SparseCholesky L * L^T. Zero allocations; x may alias b.
+sparseCholeskySolve :: (chol: *SparseCholesky($T), b: [] T, x: [] T) -> Status {
+    n := chol.N;
+    if n <= 0 || b.Count < n || x.Count < n  return .InvalidDimensions;
+    if x.Data != b.Data  vecCopy(x[0..<n], b[0..<n]);
+
+    // Forward solve: L * y = b (column-oriented; diagonal is first entry of each column).
+    for j: 0..<n {
+        start := chol.L.ColPtr[j];
+        end   := chol.L.ColPtr[j + 1];
+        diag := chol.L.Values[start];
+        if diag == cast(T) 0.0  return .Singular;
+        xj := x[j] / diag;
+        x[j] = xj;
+        for p: start + 1..<end {
+            x[chol.L.RowIndices[p]] -= chol.L.Values[p] * xj;
+        }
+    }
+
+    // Back solve: L^T * x = y (row j of L^T is column j of L).
+    for jj: 0..<n {
+        j := n - 1 - jj;
+        start := chol.L.ColPtr[j];
+        end   := chol.L.ColPtr[j + 1];
+        sum := x[j];
+        for p: start + 1..<end {
+            sum -= chol.L.Values[p] * x[chol.L.RowIndices[p]];
+        }
+        diag := chol.L.Values[start];
+        if diag == cast(T) 0.0  return .Singular;
+        x[j] = sum / diag;
+    }
+
+    return .Ok;
+}

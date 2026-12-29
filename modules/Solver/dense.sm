@@ -1,0 +1,438 @@
+// Dense matrix type and SIMD-accelerated vector and matrix primitives
+// (zlib license, see LICENSE-ZLIB).
+
+#scope_file
+#no_warnings("unused_private", "unused_import");
+
+Math :: #import "Math";
+Simd :: #import "Simd";
+
+vecDotF32 :: (a: [] f32, b: [] f32, n: s64) -> f32 {
+    acc0 := #simd [4] f32.{0, 0, 0, 0};
+    acc1 := #simd [4] f32.{0, 0, 0, 0};
+    i: s64 = 0;
+    for i + 8 <= n {
+        va0 := Simd.loadUnaligned(#simd [4] f32, a.Data + i);
+        vb0 := Simd.loadUnaligned(#simd [4] f32, b.Data + i);
+        va1 := Simd.loadUnaligned(#simd [4] f32, a.Data + i + 4);
+        vb1 := Simd.loadUnaligned(#simd [4] f32, b.Data + i + 4);
+        acc0 = Simd.fma(va0, vb0, acc0);
+        acc1 = Simd.fma(va1, vb1, acc1);
+        i += 8;
+    }
+    for i + 4 <= n {
+        va := Simd.loadUnaligned(#simd [4] f32, a.Data + i);
+        vb := Simd.loadUnaligned(#simd [4] f32, b.Data + i);
+        acc0 = Simd.fma(va, vb, acc0);
+        i += 4;
+    }
+    sum := Simd.reduceAdd(acc0 + acc1);
+    for i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    return sum;
+}
+
+vecDotF64 :: (a: [] f64, b: [] f64, n: s64) -> f64 {
+    acc0 := #simd [2] f64.{0, 0};
+    acc1 := #simd [2] f64.{0, 0};
+    i: s64 = 0;
+    for i + 4 <= n {
+        va0 := Simd.loadUnaligned(#simd [2] f64, a.Data + i);
+        vb0 := Simd.loadUnaligned(#simd [2] f64, b.Data + i);
+        va1 := Simd.loadUnaligned(#simd [2] f64, a.Data + i + 2);
+        vb1 := Simd.loadUnaligned(#simd [2] f64, b.Data + i + 2);
+        acc0 = Simd.fma(va0, vb0, acc0);
+        acc1 = Simd.fma(va1, vb1, acc1);
+        i += 4;
+    }
+    for i + 2 <= n {
+        va := Simd.loadUnaligned(#simd [2] f64, a.Data + i);
+        vb := Simd.loadUnaligned(#simd [2] f64, b.Data + i);
+        acc0 = Simd.fma(va, vb, acc0);
+        i += 2;
+    }
+    sum := Simd.reduceAdd(acc0 + acc1);
+    for i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    return sum;
+}
+
+vecSumSqScaledF32 :: (x: [] f32, invScale: f32, n: s64) -> f32 {
+    vs := Simd.splat(#simd [4] f32, invScale);
+    acc := #simd [4] f32.{0, 0, 0, 0};
+    i: s64 = 0;
+    for i + 4 <= n {
+        vx := Simd.loadUnaligned(#simd [4] f32, x.Data + i) * vs;
+        acc = Simd.fma(vx, vx, acc);
+        i += 4;
+    }
+    sum := Simd.reduceAdd(acc);
+    for i < n {
+        v := x[i] * invScale;
+        sum += v * v;
+        i += 1;
+    }
+    return sum;
+}
+
+vecSumSqScaledF64 :: (x: [] f64, invScale: f64, n: s64) -> f64 {
+    vs := Simd.splat(#simd [2] f64, invScale);
+    acc := #simd [2] f64.{0, 0};
+    i: s64 = 0;
+    for i + 2 <= n {
+        vx := Simd.loadUnaligned(#simd [2] f64, x.Data + i) * vs;
+        acc = Simd.fma(vx, vx, acc);
+        i += 2;
+    }
+    sum := Simd.reduceAdd(acc);
+    for i < n {
+        v := x[i] * invScale;
+        sum += v * v;
+        i += 1;
+    }
+    return sum;
+}
+
+vecAxpyF32 :: (alpha: f32, x: [] f32, y: [] f32, n: s64) {
+    va := Simd.splat(#simd [4] f32, alpha);
+    i: s64 = 0;
+    for i + 4 <= n {
+        vx := Simd.loadUnaligned(#simd [4] f32, x.Data + i);
+        vy := Simd.loadUnaligned(#simd [4] f32, y.Data + i);
+        Simd.storeUnaligned(y.Data + i, Simd.fma(va, vx, vy));
+        i += 4;
+    }
+    for i < n {
+        y[i] += alpha * x[i];
+        i += 1;
+    }
+}
+
+vecAxpyF64 :: (alpha: f64, x: [] f64, y: [] f64, n: s64) {
+    va := Simd.splat(#simd [2] f64, alpha);
+    i: s64 = 0;
+    for i + 2 <= n {
+        vx := Simd.loadUnaligned(#simd [2] f64, x.Data + i);
+        vy := Simd.loadUnaligned(#simd [2] f64, y.Data + i);
+        Simd.storeUnaligned(y.Data + i, Simd.fma(va, vx, vy));
+        i += 2;
+    }
+    for i < n {
+        y[i] += alpha * x[i];
+        i += 1;
+    }
+}
+
+vecScaleF32 :: (alpha: f32, x: [] f32, n: s64) {
+    va := Simd.splat(#simd [4] f32, alpha);
+    i: s64 = 0;
+    for i + 4 <= n {
+        vx := Simd.loadUnaligned(#simd [4] f32, x.Data + i);
+        Simd.storeUnaligned(x.Data + i, vx * va);
+        i += 4;
+    }
+    for i < n {
+        x[i] *= alpha;
+        i += 1;
+    }
+}
+
+vecScaleF64 :: (alpha: f64, x: [] f64, n: s64) {
+    va := Simd.splat(#simd [2] f64, alpha);
+    i: s64 = 0;
+    for i + 2 <= n {
+        vx := Simd.loadUnaligned(#simd [2] f64, x.Data + i);
+        Simd.storeUnaligned(x.Data + i, vx * va);
+        i += 2;
+    }
+    for i < n {
+        x[i] *= alpha;
+        i += 1;
+    }
+}
+
+vecMulAddF32 :: (a: [] f32, b: [] f32, out: [] f32, n: s64) {
+    i: s64 = 0;
+    for i + 4 <= n {
+        va := Simd.loadUnaligned(#simd [4] f32, a.Data + i);
+        vb := Simd.loadUnaligned(#simd [4] f32, b.Data + i);
+        Simd.storeUnaligned(out.Data + i, va * vb);
+        i += 4;
+    }
+    for i < n {
+        out[i] = a[i] * b[i];
+        i += 1;
+    }
+}
+
+vecMulAddF64 :: (a: [] f64, b: [] f64, out: [] f64, n: s64) {
+    i: s64 = 0;
+    for i + 2 <= n {
+        va := Simd.loadUnaligned(#simd [2] f64, a.Data + i);
+        vb := Simd.loadUnaligned(#simd [2] f64, b.Data + i);
+        Simd.storeUnaligned(out.Data + i, va * vb);
+        i += 2;
+    }
+    for i < n {
+        out[i] = a[i] * b[i];
+        i += 1;
+    }
+}
+
+#scope_export
+
+// Row-major dense matrix. Stride >= Cols allows non-owning submatrix views.
+DenseMatrix :: struct ($T: Type) {
+    Rows:   s64;
+    Cols:   s64;
+    Stride: s64;
+    Data:   [] T;
+}
+
+denseCreate :: (rows: s64, cols: s64, $T: Type, allocator := context.Allocator) -> DenseMatrix(T) {
+    #assert T == f32 || T == f64;
+    if rows <= 0 || cols <= 0  return .{};
+    data := newArray(rows * cols, T, allocator);
+    if data.Count != rows * cols  return .{};
+    return .{ Rows = rows, Cols = cols, Stride = cols, Data = data };
+}
+
+denseIdentity :: (n: s64, $T: Type, allocator := context.Allocator) -> DenseMatrix(T) {
+    m := denseCreate(n, n, T, allocator);
+    if m.Data.Count == 0  return m;
+    for i: 0..<n {
+        m.Data[i * m.Stride + i] = cast(T) 1.0;
+    }
+    return m;
+}
+
+denseView :: (rows: s64, cols: s64, data: [] $T, stride: s64 = -1) -> DenseMatrix(T) {
+    #assert T == f32 || T == f64;
+    s := ifx stride > 0 then stride else cols;
+    return .{ Rows = rows, Cols = cols, Stride = s, Data = data };
+}
+
+denseFromSlice :: (rows: s64, cols: s64, values: [] $T, allocator := context.Allocator) -> DenseMatrix(T) {
+    m := denseCreate(rows, cols, T, allocator);
+    if m.Data.Count == 0  return m;
+    count := Math.min(rows * cols, values.Count);
+    for i: 0..<count  m.Data[i] = values[i];
+    return m;
+}
+
+denseClone :: (a: DenseMatrix($T), allocator := context.Allocator) -> DenseMatrix(T) {
+    m := denseCreate(a.Rows, a.Cols, T, allocator);
+    if m.Data.Count == 0  return m;
+    denseCopy(*m, a);
+    return m;
+}
+
+denseFree :: (m: *DenseMatrix($T), allocator := context.Allocator) {
+    if m.Data.Data != null {
+        free(m.Data.Data, m.Data.Count * sizeOf(T), allocator);
+    }
+    m.* = .{};
+}
+
+denseGet :: (m: DenseMatrix($T), r: s64, c: s64) -> T #force_inline {
+    return m.Data[r * m.Stride + c];
+}
+
+denseSet :: (m: *DenseMatrix($T), r: s64, c: s64, v: T) #force_inline {
+    m.Data[r * m.Stride + c] = v;
+}
+
+denseRow :: (m: DenseMatrix($T), r: s64) -> [] T #force_inline {
+    start := r * m.Stride;
+    return m.Data[start..<start + m.Cols];
+}
+
+denseZero :: (m: *DenseMatrix($T)) {
+    for r: 0..<m.Rows {
+        row := denseRow(m.*, r);
+        vecZero(row);
+    }
+}
+
+denseSetIdentity :: (m: *DenseMatrix($T)) {
+    denseZero(m);
+    n := Math.min(m.Rows, m.Cols);
+    for i: 0..<n  m.Data[i * m.Stride + i] = cast(T) 1.0;
+}
+
+denseCopy :: (dst: *DenseMatrix($T), src: DenseMatrix(T)) {
+    for r: 0..<src.Rows {
+        dRow := denseRow(dst.*, r);
+        sRow := denseRow(src, r);
+        vecCopy(dRow, sRow);
+    }
+}
+
+denseTranspose :: (src: DenseMatrix($T), dst: *DenseMatrix(T)) {
+    for r: 0..<src.Rows {
+        sBase := r * src.Stride;
+        for c: 0..<src.Cols {
+            dst.Data[c * dst.Stride + r] = src.Data[sBase + c];
+        }
+    }
+}
+
+vecZero :: (x: [] $T) {
+    for i: 0..<x.Count  x[i] = cast(T) 0.0;
+}
+
+vecCopy :: (dst: [] $T, src: [] T) {
+    n := Math.min(dst.Count, src.Count);
+    for i: 0..<n  dst[i] = src[i];
+}
+
+vecDot :: (a: [] $T, b: [] T) -> T {
+    #assert T == f32 || T == f64;
+    n := Math.min(a.Count, b.Count);
+    if n <= 0  return cast(T) 0.0;
+    #if T == f32 {
+        return vecDotF32(a, b, n);
+    } else {
+        return vecDotF64(a, b, n);
+    }
+}
+
+// y += alpha * x
+vecAxpy :: (alpha: $T, x: [] T, y: [] T) {
+    #assert T == f32 || T == f64;
+    n := Math.min(x.Count, y.Count);
+    if n <= 0 || alpha == cast(T) 0.0  return;
+    #if T == f32 {
+        vecAxpyF32(alpha, x, y, n);
+    } else {
+        vecAxpyF64(alpha, x, y, n);
+    }
+}
+
+// x *= alpha
+vecScale :: (alpha: $T, x: [] T) {
+    #assert T == f32 || T == f64;
+    if x.Count <= 0  return;
+    #if T == f32 {
+        vecScaleF32(alpha, x, x.Count);
+    } else {
+        vecScaleF64(alpha, x, x.Count);
+    }
+}
+
+// out[i] = a[i] * b[i]
+vecMulElem :: (a: [] $T, b: [] T, out: [] T) {
+    #assert T == f32 || T == f64;
+    n := Math.min(Math.min(a.Count, b.Count), out.Count);
+    if n <= 0  return;
+    #if T == f32 {
+        vecMulAddF32(a, b, out, n);
+    } else {
+        vecMulAddF64(a, b, out, n);
+    }
+}
+
+// Scaled Euclidean 2-norm that avoids overflow/underflow (SIMD-accelerated).
+vecNorm2 :: (x: [] $T) -> T {
+    #assert T == f32 || T == f64;
+    if x.Count == 0  return cast(T) 0.0;
+    scale := vecNormInf(x);
+    if scale == cast(T) 0.0  return cast(T) 0.0;
+    if !Math.isFinite(scale)  return scale;
+    invScale := cast(T) 1.0 / scale;
+    #if T == f32 {
+        sum := vecSumSqScaledF32(x, invScale, x.Count);
+    } else {
+        sum := vecSumSqScaledF64(x, invScale, x.Count);
+    }
+    return scale * Math.sqrt(sum);
+}
+
+vecNormInf :: (x: [] $T) -> T {
+    #assert T == f32 || T == f64;
+    best: T = cast(T) 0.0;
+    for i: 0..<x.Count {
+        v := Math.abs(x[i]);
+        if v > best || Math.isNaN(v)  best = v;
+    }
+    return best;
+}
+
+// y = A * x
+denseMatVec :: (a: DenseMatrix($T), x: [] T, y: [] T) {
+    for r: 0..<a.Rows {
+        row := denseRow(a, r);
+        y[r] = vecDot(row, x);
+    }
+}
+
+// y = A^T * x
+denseMatVecTranspose :: (a: DenseMatrix($T), x: [] T, y: [] T) {
+    vecZero(y[0..<a.Cols]);
+    for r: 0..<a.Rows {
+        xr := x[r];
+        if xr != cast(T) 0.0 {
+            vecAxpy(xr, denseRow(a, r), y[0..<a.Cols]);
+        }
+    }
+}
+
+// C = A * B (C must not alias A or B).
+denseMul :: (a: DenseMatrix($T), b: DenseMatrix(T), c: *DenseMatrix(T)) -> Status {
+    if a.Cols != b.Rows || c.Rows != a.Rows || c.Cols != b.Cols  return .InvalidDimensions;
+    denseZero(c);
+    for i: 0..<a.Rows {
+        cRow := denseRow(c.*, i);
+        aBase := i * a.Stride;
+        for k: 0..<a.Cols {
+            aik := a.Data[aBase + k];
+            if aik != cast(T) 0.0 {
+                vecAxpy(aik, denseRow(b, k), cRow);
+            }
+        }
+    }
+    return .Ok;
+}
+
+denseFrobeniusNorm :: (a: DenseMatrix($T)) -> T {
+    scale: T = cast(T) 0.0;
+    for r: 0..<a.Rows {
+        rowMax := vecNormInf(denseRow(a, r));
+        if rowMax > scale || Math.isNaN(rowMax)  scale = rowMax;
+    }
+    if scale == cast(T) 0.0 || !Math.isFinite(scale)  return scale;
+    invScale := cast(T) 1.0 / scale;
+    sum: T = cast(T) 0.0;
+    for r: 0..<a.Rows {
+        row := denseRow(a, r);
+        for c: 0..<a.Cols {
+            v := row[c] * invScale;
+            sum += v * v;
+        }
+    }
+    return scale * Math.sqrt(sum);
+}
+
+// Computes ||A * x - b||_2 without allocating, using scaled accumulation to avoid overflow.
+denseResidualNorm :: (a: DenseMatrix($T), x: [] T, b: [] T) -> T {
+    scale: T = cast(T) 0.0;
+    ssq: T = cast(T) 1.0;
+    for r: 0..<a.Rows {
+        diff := Math.abs(vecDot(denseRow(a, r), x) - b[r]);
+        if diff == cast(T) 0.0  continue;
+        if !Math.isFinite(diff)  return diff;
+        if scale < diff {
+            ratio := scale / diff;
+            ssq = cast(T) 1.0 + ssq * ratio * ratio;
+            scale = diff;
+        } else {
+            ratio := diff / scale;
+            ssq += ratio * ratio;
+        }
+    }
+    return scale * Math.sqrt(ssq);
+}
