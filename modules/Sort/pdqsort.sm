@@ -1,0 +1,216 @@
+// Pattern-Defeating Quicksort (pdqsort) (zlib license, see LICENSE-ZLIB).
+//
+// In-place, unstable, zero allocations.
+// O(n log n) average and worst case (heapsort fallback), O(n) on sorted, reverse-sorted,
+// and few-unique inputs.
+
+pdqSort :: (items: [] $T) {
+    pdqSort(items, defaultLessOf(T));
+}
+
+pdqSort :: (items: [] $T, less: (T, T) -> bool) {
+    if items.Count <= 1  return;
+    pdqLoop(items, 0, items.Count, floorLog2(items.Count), true, less);
+}
+
+PDQ_INSERTION_THRESHOLD     :: 24;
+PDQ_NINTHER_THRESHOLD       :: 128;
+PDQ_PARTIAL_INSERTION_LIMIT :: 8;
+
+pdqLoop :: (items: [] $T, beginArg: s64, end: s64, badAllowedArg: s64, leftmostArg: bool, less: (T, T) -> bool) {
+    begin      := beginArg;
+    badAllowed := badAllowedArg;
+    leftmost   := leftmostArg;
+
+    for true {
+        size := end - begin;
+
+        if size <= PDQ_INSERTION_THRESHOLD {
+            if leftmost {
+                pdqInsertionSort(items, begin, end, less);
+            } else {
+                pdqUnguardedInsertionSort(items, begin, end, less);
+            }
+            return;
+        }
+
+        // Choose pivot into items[begin].
+        s2 := size >> 1;
+        if size > PDQ_NINTHER_THRESHOLD {
+            pdqSort3(items, begin, begin + s2, end - 1, less);
+            pdqSort3(items, begin + 1, begin + (s2 - 1), end - 2, less);
+            pdqSort3(items, begin + 2, begin + (s2 + 1), end - 3, less);
+            pdqSort3(items, begin + (s2 - 1), begin + s2, begin + (s2 + 1), less);
+            swap(*items[begin], *items[begin + s2]);
+        } else {
+            pdqSort3(items, begin + s2, begin, end - 1, less);
+        }
+
+        // If the pivot equals the previous partition's pivot, group all equal elements on the left.
+        if !leftmost && !less(items[begin - 1], items[begin]) {
+            begin = pdqPartitionLeft(items, begin, end, less) + 1;
+            continue;
+        }
+
+        pivotPos, alreadyPartitioned := pdqPartitionRight(items, begin, end, less);
+
+        lSize := pivotPos - begin;
+        rSize := end - (pivotPos + 1);
+        highlyUnbalanced := lSize < (size >> 3) || rSize < (size >> 3);
+
+        if #unlikely highlyUnbalanced {
+            badAllowed -= 1;
+            if badAllowed == 0 {
+                heapSort(items[begin..<end], less);
+                return;
+            }
+
+            if lSize >= PDQ_INSERTION_THRESHOLD {
+                swap(*items[begin], *items[begin + (lSize >> 2)]);
+                swap(*items[pivotPos - 1], *items[pivotPos - (lSize >> 2)]);
+                if lSize > PDQ_NINTHER_THRESHOLD {
+                    swap(*items[begin + 1], *items[begin + (lSize >> 2) + 1]);
+                    swap(*items[begin + 2], *items[begin + (lSize >> 2) + 2]);
+                    swap(*items[pivotPos - 2], *items[pivotPos - (lSize >> 2) - 1]);
+                    swap(*items[pivotPos - 3], *items[pivotPos - (lSize >> 2) - 2]);
+                }
+            }
+
+            if rSize >= PDQ_INSERTION_THRESHOLD {
+                swap(*items[pivotPos + 1], *items[pivotPos + 1 + (rSize >> 2)]);
+                swap(*items[end - 1], *items[end - (rSize >> 2)]);
+                if rSize > PDQ_NINTHER_THRESHOLD {
+                    swap(*items[pivotPos + 2], *items[pivotPos + 2 + (rSize >> 2)]);
+                    swap(*items[pivotPos + 3], *items[pivotPos + 3 + (rSize >> 2)]);
+                    swap(*items[end - 2], *items[end - 1 - (rSize >> 2)]);
+                    swap(*items[end - 3], *items[end - 2 - (rSize >> 2)]);
+                }
+            }
+        } else {
+            if alreadyPartitioned &&
+               pdqPartialInsertionSort(items, begin, pivotPos, less) &&
+               pdqPartialInsertionSort(items, pivotPos + 1, end, less) {
+                return;
+            }
+        }
+
+        // Recurse on left partition, loop on right partition to bound stack depth.
+        pdqLoop(items, begin, pivotPos, badAllowed, leftmost, less);
+        begin = pivotPos + 1;
+        leftmost = false;
+    }
+}
+
+pdqSort2 :: (items: [] $T, a: s64, b: s64, less: (T, T) -> bool) #force_inline {
+    if less(items[b], items[a])  swap(*items[a], *items[b]);
+}
+
+pdqSort3 :: (items: [] $T, a: s64, b: s64, c: s64, less: (T, T) -> bool) #force_inline {
+    pdqSort2(items, a, b, less);
+    pdqSort2(items, b, c, less);
+    pdqSort2(items, a, b, less);
+}
+
+// Partitions [begin, end) around items[begin], placing elements equal to the pivot on the right.
+pdqPartitionRight :: (items: [] $T, begin: s64, end: s64, less: (T, T) -> bool) -> pivotPos: s64, alreadyPartitioned: bool {
+    pivot := items[begin];
+    first := begin + 1;
+    last  := end;
+
+    for first < last && less(items[first], pivot)  first += 1;
+    for first < last && !less(items[last - 1], pivot)  last -= 1;
+
+    alreadyPartitioned := first >= last;
+
+    for first < last {
+        last -= 1;
+        swap(*items[first], *items[last]);
+        first += 1;
+        for first < last && less(items[first], pivot)  first += 1;
+        for first < last && !less(items[last - 1], pivot)  last -= 1;
+    }
+
+    pivotPos := first - 1;
+    items[begin] = items[pivotPos];
+    items[pivotPos] = pivot;
+    return pivotPos, alreadyPartitioned;
+}
+
+// Partitions [begin, end) around items[begin], placing elements equal to the pivot on the left.
+pdqPartitionLeft :: (items: [] $T, begin: s64, end: s64, less: (T, T) -> bool) -> s64 {
+    pivot := items[begin];
+    first := begin;
+    last  := end - 1;
+
+    for first < last && less(pivot, items[last])  last -= 1;
+
+    for first < last {
+        first += 1;
+        for first < last && !less(pivot, items[first])  first += 1;
+        if first >= last  break;
+        swap(*items[first], *items[last]);
+        last -= 1;
+        for first < last && less(pivot, items[last])  last -= 1;
+    }
+
+    items[begin] = items[last];
+    items[last] = pivot;
+    return last;
+}
+
+pdqInsertionSort :: (items: [] $T, begin: s64, end: s64, less: (T, T) -> bool) {
+    if end - begin <= 1  return;
+    for i: begin + 1..<end {
+        val := items[i];
+        if less(val, items[begin]) {
+            j := i;
+            for j > begin {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[begin] = val;
+        } else {
+            j := i;
+            for less(val, items[j - 1]) {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = val;
+        }
+    }
+}
+
+// Assumes items[begin - 1] <= every element in [begin, end).
+pdqUnguardedInsertionSort :: (items: [] $T, begin: s64, end: s64, less: (T, T) -> bool) {
+    if end - begin <= 1  return;
+    for i: begin + 1..<end {
+        val := items[i];
+        j := i;
+        for less(val, items[j - 1]) {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = val;
+    }
+}
+
+// Attempts insertion sort on [begin, end), aborting if more than PDQ_PARTIAL_INSERTION_LIMIT
+// elements are out of place. Returns true if the range is now sorted.
+pdqPartialInsertionSort :: (items: [] $T, begin: s64, end: s64, less: (T, T) -> bool) -> bool {
+    if end - begin <= 1  return true;
+    limit: s64 = 0;
+    for i: begin + 1..<end {
+        if limit > PDQ_PARTIAL_INSERTION_LIMIT  return false;
+        if less(items[i], items[i - 1]) {
+            val := items[i];
+            j := i;
+            for j > begin && less(val, items[j - 1]) {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = val;
+            limit += i - j;
+        }
+    }
+    return true;
+}

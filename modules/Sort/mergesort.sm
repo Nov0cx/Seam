@@ -1,0 +1,212 @@
+// Adaptive Natural Merge Sort (TimSort-style) (zlib license, see LICENSE-ZLIB).
+//
+// Stable, O(n log n) average and worst case, O(n) on already-sorted and reverse-sorted runs.
+// Allocates at most n / 2 scratch elements lazily on the first merge and frees before returning.
+
+mergeSort :: (items: [] $T, allocator := context.Allocator) {
+    mergeSort(items, defaultLessOf(T), allocator);
+}
+
+mergeSort :: (items: [] $T, less: (T, T) -> bool, allocator := context.Allocator) {
+    n := items.Count;
+    if n <= 1  return;
+    if n <= MERGE_INSERTION_THRESHOLD {
+        binaryInsertionSort(items, 0, n, 1, less);
+        return;
+    }
+
+    minRun := computeMinRun(n);
+    runs: [64] MergeRun;
+    stackLen: s64 = 0;
+
+    scratch: [] T;
+    defer if scratch.Data != null  free(scratch.Data, scratch.Count * sizeOf(T), allocator);
+
+    pos: s64 = 0;
+    for pos < n {
+        runLen := detectRun(items, pos, n, less);
+        if runLen < minRun {
+            force := minRun;
+            if force > n - pos  force = n - pos;
+            binaryInsertionSort(items, pos, pos + force, pos + runLen, less);
+            runLen = force;
+        }
+
+        runs[stackLen] = MergeRun.{ Start = pos, Len = runLen };
+        stackLen += 1;
+        pos += runLen;
+
+        stackLen = mergeCollapse(items, runs[0..<64], stackLen, *scratch, allocator, less);
+    }
+
+    for stackLen > 1 {
+        idx := stackLen - 2;
+        if idx > 0 && runs[idx - 1].Len < runs[idx + 1].Len  idx -= 1;
+        mergeAt(items, runs[0..<64], idx, stackLen, *scratch, allocator, less);
+        stackLen -= 1;
+    }
+}
+
+MERGE_INSERTION_THRESHOLD :: 32;
+
+MergeRun :: struct {
+    Start: s64;
+    Len:   s64;
+}
+
+computeMinRun :: (nArg: s64) -> s64 {
+    n := nArg;
+    r: s64 = 0;
+    for n >= 32 {
+        r |= n & 1;
+        n >>= 1;
+    }
+    return n + r;
+}
+
+// Finds the length of the natural ascending or strictly descending run at start.
+// Strictly descending runs are reversed in-place without reordering equal elements.
+detectRun :: (items: [] $T, start: s64, end: s64, less: (T, T) -> bool) -> s64 {
+    if start + 1 >= end  return end - start;
+    hi := start + 2;
+    if less(items[start + 1], items[start]) {
+        for hi < end && less(items[hi], items[hi - 1])  hi += 1;
+        reverse(items[start..<hi]);
+    } else {
+        for hi < end && !less(items[hi], items[hi - 1])  hi += 1;
+    }
+    return hi - start;
+}
+
+// Stable binary insertion sort on [begin, end), assuming [begin, sortedEnd) is already sorted.
+binaryInsertionSort :: (items: [] $T, begin: s64, end: s64, sortedEnd: s64, less: (T, T) -> bool) {
+    start := sortedEnd;
+    if start <= begin  start = begin + 1;
+    for i: start..<end {
+        val := items[i];
+        lo := begin;
+        hi := i;
+        for lo < hi {
+            mid := lo + ((hi - lo) >> 1);
+            if less(val, items[mid]) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        j := i;
+        for j > lo {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[lo] = val;
+    }
+}
+
+mergeCollapse :: (items: [] $T, runs: [] MergeRun, stackLenArg: s64, scratch: *[] T, allocator: Allocator, less: (T, T) -> bool) -> s64 {
+    stackLen := stackLenArg;
+    for stackLen > 1 {
+        n := stackLen - 2;
+        if (n >= 1 && runs[n - 1].Len <= runs[n].Len + runs[n + 1].Len) ||
+           (n >= 2 && runs[n - 2].Len <= runs[n - 1].Len + runs[n].Len) {
+            if runs[n - 1].Len < runs[n + 1].Len  n -= 1;
+            mergeAt(items, runs, n, stackLen, scratch, allocator, less);
+            stackLen -= 1;
+        } else if runs[n].Len <= runs[n + 1].Len {
+            mergeAt(items, runs, n, stackLen, scratch, allocator, less);
+            stackLen -= 1;
+        } else {
+            break;
+        }
+    }
+    return stackLen;
+}
+
+mergeAt :: (items: [] $T, runs: [] MergeRun, idx: s64, stackLen: s64, scratch: *[] T, allocator: Allocator, less: (T, T) -> bool) {
+    aStart := runs[idx].Start;
+    aLen   := runs[idx].Len;
+    bStart := runs[idx + 1].Start;
+    bLen   := runs[idx + 1].Len;
+
+    runs[idx].Len = aLen + bLen;
+    if idx == stackLen - 3  runs[idx + 1] = runs[idx + 2];
+
+    // Skip elements at the start of A that are already <= B[0].
+    k := upperBound(items[aStart..<aStart + aLen], items[bStart], less);
+    aStart += k;
+    aLen   -= k;
+    if aLen == 0  return;
+
+    // Skip elements at the end of B that are already >= A[last].
+    bLen = lowerBound(items[bStart..<bStart + bLen], items[aStart + aLen - 1], less);
+    if bLen == 0  return;
+
+    need := ifx aLen <= bLen then aLen else bLen;
+    ensureScratch(scratch, need, items.Count >> 1, allocator);
+
+    if aLen <= bLen {
+        mergeLo(items, aStart, aLen, bStart, bLen, scratch.*, less);
+    } else {
+        mergeHi(items, aStart, aLen, bStart, bLen, scratch.*, less);
+    }
+}
+
+ensureScratch :: (scratch: *[] $T, need: s64, capHint: s64, allocator: Allocator) {
+    if scratch.*.Count >= need  return;
+    if scratch.*.Data != null  free(scratch.*.Data, scratch.*.Count * sizeOf(T), allocator);
+    target := ifx capHint > need then capHint else need;
+    scratch.* = newArray(target, T, allocator);
+}
+
+// Merges A and B forward using scratch for A (aLen <= bLen). Stable: equal elements take A first.
+mergeLo :: (items: [] $T, aStart: s64, aLen: s64, bStart: s64, bLen: s64, scratch: [] T, less: (T, T) -> bool) {
+    for i: 0..<aLen  scratch[i] = items[aStart + i];
+
+    ai: s64 = 0;
+    bi: s64 = bStart;
+    bEnd := bStart + bLen;
+    out := aStart;
+
+    for ai < aLen && bi < bEnd {
+        if less(items[bi], scratch[ai]) {
+            items[out] = items[bi];
+            bi += 1;
+        } else {
+            items[out] = scratch[ai];
+            ai += 1;
+        }
+        out += 1;
+    }
+
+    for ai < aLen {
+        items[out] = scratch[ai];
+        ai += 1;
+        out += 1;
+    }
+}
+
+// Merges A and B backward using scratch for B (bLen < aLen). Stable: equal elements take B last.
+mergeHi :: (items: [] $T, aStart: s64, aLen: s64, bStart: s64, bLen: s64, scratch: [] T, less: (T, T) -> bool) {
+    for i: 0..<bLen  scratch[i] = items[bStart + i];
+
+    ai := aStart + aLen - 1;
+    bi := bLen - 1;
+    out := bStart + bLen - 1;
+
+    for ai >= aStart && bi >= 0 {
+        if less(scratch[bi], items[ai]) {
+            items[out] = items[ai];
+            ai -= 1;
+        } else {
+            items[out] = scratch[bi];
+            bi -= 1;
+        }
+        out -= 1;
+    }
+
+    for bi >= 0 {
+        items[out] = scratch[bi];
+        bi -= 1;
+        out -= 1;
+    }
+}
