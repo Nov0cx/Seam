@@ -30,6 +30,12 @@ build/stage1/seam.exe build compiler/Build.sm - test
 build/stage1/seam.exe test-suite
 ```
 
+For fast local iteration when `-O2` coverage is not needed (changes outside `Lower`, `Codegen`, and `Backend`), use `-no-release` to skip the release builds of `tests/run`:
+
+```powershell
+build/stage1/seam.exe test-suite -no-release
+```
+
 Check the output for `skipping the builds of executables`. If it is there, `clang` or LLVM is not available on PATH and the run is incomplete.
 
 ## 4. Check the examples
