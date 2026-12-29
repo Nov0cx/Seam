@@ -158,6 +158,7 @@ sessionCopyCallSite :: (s: *Session, original: *Ast.Node, clone: *Ast.Node) {
 
 // Checks the code of a TypedCode argument in a new scope of the call.
 // The types of its nodes stay in NodeTypes. Runs no #run and makes no instances.
+// Yields until the bodies of the procedures in the code are checked.
 checkTypedCode :: (c: *Checker, cv: CodeValue) -> bool {
     savedScope := c.Scope;
     c.Scope = newScope(c, c.Scope);
@@ -174,7 +175,8 @@ checkTypedCode :: (c: *Checker, cv: CodeValue) -> bool {
         }
     }
     c.Speculative -= 1;
-    record := Ast.CloneHook.{ Cloned = recordNodeType, Data = cast(*void) c };
+    recorder := TypeRecorder.{ C = c };
+    record := Ast.CloneHook.{ Cloned = recordNodeType, Data = cast(*void) *recorder };
     _ = Ast.cloneNode(cv.Node, TEMP, *record);
     for i: convMark..<c.SpecConverts.Count {
         outRemove(c, c.Out.Converts, c.Base.Converts, c.SpecConverts[i]);
@@ -184,22 +186,48 @@ checkTypedCode :: (c: *Checker, cv: CodeValue) -> bool {
         c.ProcInfo.Locals.Count = locals;
     }
     c.Scope = savedScope;
-    return !c.Yielded && c.Diags.ErrorCount == errors;
+    if c.Yielded || c.Diags.ErrorCount != errors  return false;
+    if recorder.Unchecked != null {
+        // The error is in the body, or the body waits for this code.
+        if recorder.Unchecked.BodyState == .Failed {
+            if c.ProcInfo != null  c.ProcInfo.UsesFailed = true;
+        } else if c.FinalPass {
+            checkError(c, recorder.Unchecked.Lit.Span, "the body of '%' waits for the code that it is in", procDisplayName(c, recorder.Unchecked));
+        } else {
+            yieldProcBody(c, recorder.Unchecked);
+        }
+        return false;
+    }
+    return true;
+}
+
+TypeRecorder :: struct {
+    C:         *Checker;
+    Unchecked: *ProcInfo; // the first procedure in the code whose body has no types
 }
 
 recordNodeType :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     _ = clone;
-    c := cast(*Checker) data;
+    r := cast(*TypeRecorder) data;
+    c := r.C;
+    if original.Kind == .ProcLit && r.Unchecked == null {
+        info, found := outGet(c.Out.Lits, c.Base.Lits, cast(*Ast.ProcLit) original);
+        if found && info.BodyState != .Done  r.Unchecked = info;
+    }
     t, ok := nodeType(c, original);
     if ok && t != null  HM.set(c.NodeTypes, original, t);
 }
 
-// Gives a node of inserted code the type of its original and, for a call or a 'for', its call site.
+// Gives a node of inserted code the type and the file of its original and, for a call or a 'for', its call site.
 markNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     m := cast(*Materializer) data;
     c := m.C;
     t, ok := HM.get(c.NodeTypes, original);
     if ok  HM.set(c.NodeTypes, clone, t);
+    if outAny(c.Out.NodeFiles, c.Base.NodeFiles) {
+        nf, hasNf := outGet(c.Out.NodeFiles, c.Base.NodeFiles, original);
+        if hasNf && nf != null  HM.set(c.Out.NodeFiles, clone, nf);
+    }
     if original.Kind != .Directive && HM.count(c.InsertExits) > 0 {
         exits, hasExits := HM.get(c.InsertExits, original);
         if hasExits  keepReplacement(c, original, clone, exits);
