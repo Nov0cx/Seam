@@ -1,6 +1,8 @@
 // Compile-time execution (Apache 2.0 license, see LICENSE). The checker calls evaluate for each
 // #run. The #runs of a check are lowered into one IR module and run in one VM machine, which starts
-// each run with the initial globals. The result is copied out before the next run.
+// each run with the initial globals. The result is copied out before the next run. A #run that starts
+// inside another one (a #compiler call of a build metaprogram that checks a workspace) uses the module
+// and the machine of its depth.
 
 #import "Core";
 Source  :: #import "Source";
@@ -33,6 +35,16 @@ OSFS    :: #import "FileSystem"(impl = "OS");
 DEFAULT_MAX_STEPS  :: 250_000_000;
 DEFAULT_MAX_MEMORY :: 1 << 30;
 
+// What the #runs at one depth share, for the check of the last one.
+RunSpace :: struct {
+    Lowering:      Lower.Session;
+    Machine:       VM.Machine;
+    MachineSerial: u64;   // the Serial of the module of Machine; 0: Machine must be made again
+    Scratch:       Arena; // the memory of one #run; keeps its chunks for the next one
+    ContextSerial: u64;   // the Serial of the module of ContextHash
+    ContextHash:   u64;   // of the default context, for the keys of the #run cache
+}
+
 State :: struct {
     // The cache and the records. They live longer than the memory of a #run or of a workspace.
     // Empty: the context.Allocator of the first install.
@@ -50,15 +62,7 @@ State :: struct {
     CompilerPath: string; // the executable of the compiler; without it nothing is cached
     CompilerHash: u64;
     CompilerHashed: bool;
-    DefaultContextModule: *IR.Module;
-    DefaultContextHash:   u64;
-    // The module that the #runs of the check share (Lower.Session), its machine, and the memory of
-    // one #run. The arena keeps its chunks from one #run to the next. A #run inside another one (a
-    // #compiler call that starts a workspace) has a module, a machine and an arena of its own.
-    Lowering:      *Lower.Session;
-    Machine:       *VM.Machine;
-    MachineSerial: u64; // the Serial of the module of Machine; 0: Machine must be made again
-    Scratch:       Arena;
+    Spaces:         [..] *RunSpace; // by the number of #runs that run around the #run
 }
 
 // Sets the #run callback of opts. Files come from FS. state must live until the check returns;
@@ -76,6 +80,7 @@ installHooks :: (fs: Check.FsHooks, opts: *Check.Options, state: *State) {
         state.Ready = true;
         state.Runs.Allocator    = state.Allocator;
         state.Records.Allocator = state.Allocator;
+        state.Spaces.Allocator  = state.Allocator;
         state.Cache.Libs = HM.create(string, *void, 8, state.Allocator);
     }
     state.FS = fs;
@@ -90,42 +95,18 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     state   := cast(*State) data;
     checked := Check.sessionOutput(s);
 
-    // The outermost #run uses the module and the arena of the state; a nested one has its own.
-    shared := state.Runs.Count == 0;
-    own: Arena;
-    scratchMark: ArenaMark;
-    if shared {
-        if state.Scratch.ChunkSize == 0  arenaInit(*state.Scratch, 64 * KiB, state.Allocator);
-        scratchMark = arenaMark(*state.Scratch);
-    } else {
-        arenaInit(*own, 64 * KiB);
-    }
-    defer endScratch(state, shared, scratchMark, *own);
-    a := arenaAllocator(ifx shared then *state.Scratch else *own);
+    space := runSpace(state);
+    defer arenaReset(*space.Scratch);
+    a := arenaAllocator(*space.Scratch);
 
-    scratchModule: IR.Module;
-    defer IR.destroy(*scratchModule);
-    m: *IR.Module;
     timer := s.Checker.Opts.Timer;
     prevPhase := Timing.enter(timer, .Lower);
-    rm: Lower.RunModule;
-    if shared {
-        if state.Lowering == null {
-            state.Lowering = cast(*Lower.Session) alloc(sizeOf(Lower.Session), alignOf(Lower.Session), state.Allocator);
-            zeroBytes(cast(*u8) state.Lowering, sizeOf(Lower.Session));
-            state.Lowering.Allocator = state.Allocator;
-        }
-        rm = Lower.lowerRunIn(state.Lowering, checked, run, a, state.Lower);
-        m = *state.Lowering.M;
-    } else {
-        IR.init(*scratchModule, run.File, a);
-        rm = Lower.lowerRun(*scratchModule, checked, run, state.Lower);
-        m = *scratchModule;
-    }
+    rm := Lower.lowerRunIn(*space.Lowering, checked, run, a, state.Lower);
+    m  := *space.Lowering.M;
     Timing.leave(timer, prevPhase);
     if rm.Missing != null  return .{ Missing = rm.Missing };
 
-    cachePath := runCachePath(state, m, rm.Ref, run);
+    cachePath := runCachePath(state, space, rm.Ref, run);
     if cachePath.Count > 0 && loadRun(state, s, run, cachePath)  return .{ Ok = true };
 
     t0 := Clock.now();
@@ -140,11 +121,7 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     }
     outStart := builderLength(out);
 
-    ownVM: VM.Machine;
-    vm := *ownVM;
-    fresh := true;
-    if shared  vm, fresh = sharedMachine(state);
-    defer if !shared  VM.destroy(vm);
+    vm, fresh := spaceMachine(space);
     opts := state.Opts;
     if opts.Compiler.Call == null  opts.Compiler = .{ Call = callWithoutWorkspaces, Data = cast(*void) state };
     opts.Files = .{ Find = findFile, Data = cast(*void) s };
@@ -152,9 +129,9 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     active := ActiveRun.{ Machine = vm, RM = *rm, Session = s, File = run.File, Allocator = a, Inner = opts.Compiler };
     opts.Compiler = .{ Call = trackCompilerCall, Data = cast(*void) *active };
     ok: bool;
-    if fresh  ok = VM.init(vm, m, diags, out, opts, ifx shared then state.Allocator else a);
+    if fresh  ok = VM.init(vm, m, diags, out, opts, state.Allocator);
     else      ok = VM.begin(vm, diags, out, opts);
-    if shared && !ok  state.MachineSerial = 0;
+    if !ok  space.MachineSerial = 0;
 
     active.CodeNodes = HM.create(u64, CodeOrigin, 16, a);
     active.Inputs.Allocator = a;
@@ -200,42 +177,38 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
     return .{ Ok = ok };
 }
 
-// The machine of the shared module, and true when it must be made with VM.init: at the first #run
-// of the module.
-sharedMachine :: (state: *State) -> *VM.Machine, bool {
-    if state.Machine == null {
-        state.Machine = cast(*VM.Machine) alloc(sizeOf(VM.Machine), alignOf(VM.Machine), state.Allocator);
-        zeroBytes(cast(*u8) state.Machine, sizeOf(VM.Machine));
-        state.MachineSerial = 0;
+// The space of a #run that starts now.
+runSpace :: (state: *State) -> *RunSpace {
+    depth := state.Runs.Count;
+    for state.Spaces.Count <= depth {
+        space := new(RunSpace, state.Allocator);
+        space.Lowering.Allocator = state.Allocator;
+        arenaInit(*space.Scratch, 64 * KiB, state.Allocator);
+        arrayAdd(*state.Spaces, space);
     }
-    serial := state.Lowering.Serial;
-    if state.MachineSerial == serial  return state.Machine, false;
-    VM.destroy(state.Machine);
-    state.MachineSerial = serial;
-    return state.Machine, true;
+    return state.Spaces[depth];
 }
 
-// Gives the memory of a #run back: the arena of the state is rewound and keeps its chunks.
-endScratch :: (state: *State, shared: bool, mark: ArenaMark, own: *Arena) {
-    if shared  arenaRewind(*state.Scratch, mark);
-    else       arenaFree(own);
+// The machine of the module of space, and true when it must be made with VM.init: at the first #run
+// of the module.
+spaceMachine :: (space: *RunSpace) -> *VM.Machine, bool {
+    serial := space.Lowering.Serial;
+    if space.MachineSerial == serial  return *space.Machine, false;
+    VM.destroy(*space.Machine);
+    space.MachineSerial = serial;
+    return *space.Machine, true;
 }
 
 // Frees the records and unloads the libraries that #run code loaded.
 destroy :: (state: *State) {
     if !state.Ready  return;
-    if state.Machine != null {
-        VM.destroy(state.Machine);
-        free(state.Machine, sizeOf(VM.Machine), state.Allocator);
-        state.Machine = null;
-        state.MachineSerial = 0;
+    for space: state.Spaces {
+        VM.destroy(*space.Machine);
+        Lower.destroySession(*space.Lowering);
+        arenaFree(*space.Scratch);
+        free(space, sizeOf(RunSpace), state.Allocator);
     }
-    if state.Lowering != null {
-        Lower.destroySession(state.Lowering);
-        free(state.Lowering, sizeOf(Lower.Session), state.Allocator);
-        state.Lowering = null;
-    }
-    arenaFree(*state.Scratch);
+    arrayFree(*state.Spaces);
     a := state.Allocator;
     slot: s64 = 0;
     for true {
