@@ -16,6 +16,9 @@
 // remark, as the standard says, unless SchemaOptions.AssertFormats is set; "idn-hostname" and the Punycode in
 // "hostname" are not checked. Numbers are compared exactly, also those that fit in no 64-bit integer (number.sm).
 // A set belongs to one thread, also in validate, because the regular expressions have a cache.
+//
+// A "pattern" can have lookahead, lookbehind and back references. The time of a search with them can be exponential,
+// so it has a limit of steps. A value that needs more steps, or more than DEPTH_MAX levels of schemas, is not valid.
 
 SchemaVersion :: enum u8 {
     Draft6;
@@ -189,7 +192,7 @@ validate :: (schema: *Schema, v: *Value) -> bool {
     arenaInit(*arena);
     defer arenaFree(*arena);
     x := Validator.{ Scratch = arenaAllocator(*arena) };
-    return validateNode(*x, schema, v, null, null, .{});
+    return validateNode(*x, schema, v, null, null, .{}) && !x.Stopped;
 }
 
 // All errors of v; empty when v is correct. The slice and its strings are in allocator: use an arena. For
@@ -202,6 +205,7 @@ validateErrors :: (schema: *Schema, v: *Value, allocator := context.Allocator) -
     errors.Allocator = allocator;
     x := Validator.{ Scratch = arenaAllocator(*arena), Errors = *errors, Allocator = allocator };
     validateNode(*x, schema, v, null, null, .{});
+    if x.Stopped  arrayAdd(*errors, x.StopError);
     return errors;
 }
 
@@ -531,10 +535,20 @@ regexOf :: (set: *SchemaSet, at: *Value, pattern: string) -> *Regex.Regex {
     if found  return known;
     r := new(Regex.Regex, set.Allocator);
     err: Regex.Error;
-    r.*, err = Regex.compile(pattern, .{}, set.Allocator);
+    r.*, err = compilePattern(pattern, set.Allocator);
     if err.Message.Count > 0  schemaError(set, at, .InvalidRegex, err.Message);
     HashMap.set(set.Regexes, pattern, r);
     return r;
+}
+
+compilePattern :: (pattern: string, allocator := context.Allocator) -> regex: Regex.Regex, err: Regex.Error {
+    r, err := Regex.compile(pattern, .{ Backtrack = true }, allocator);
+    for r.Code {
+        if it.Kind != .Atomic  continue;
+        Regex.freeRegex(*r);
+        return .{}, .{ Message = "ECMA-262 has no atomic groups and no possessive quantifiers" };
+    }
+    return r, err;
 }
 
 // Finds the schema of a URI reference in node. anchor is the anchor that the fragment names.
@@ -611,9 +625,11 @@ Validator :: struct {
     Errors:    *[..] ValidationError;  // null: only the result is necessary
     Allocator: Allocator;
     Depth:     s64;
+    Stopped:   bool;             // a limit ended a part of the validation, so the result is not known
+    StopError: ValidationError;  // when Errors is not null at the start
 }
 
-DEPTH_MAX :: 2000;
+DEPTH_MAX :: 500;  // fits in a stack of 1 MiB in a debug build
 
 // The resources that the validation went through, the last one first.
 Scope :: struct {
@@ -629,7 +645,19 @@ Step :: struct {
 }
 
 report :: (x: *Validator, node: *Schema, keyword: string, at: *Step, message: string) -> bool #cold {
-    if x.Errors == null  return false;
+    if x.Errors != null && !x.Stopped  arrayAdd(x.Errors, makeError(x, node, keyword, at, message));
+    return false;
+}
+
+// Ends the validation because of a limit. "not" and "anyOf" cannot hide it, and no more errors are reported.
+reportStop :: (x: *Validator, node: *Schema, keyword: string, at: *Step, message: string) -> bool #cold {
+    // Without an allocator, only the result is necessary.
+    if !x.Stopped && x.Allocator.Proc != null  x.StopError = makeError(x, node, keyword, at, message);
+    x.Stopped = true;
+    return false;
+}
+
+makeError :: (x: *Validator, node: *Schema, keyword: string, at: *Step, message: string) -> ValidationError {
     b: StringBuilder;
     builderInit(*b, 0, x.Allocator);
     appendSteps(*b, at);
@@ -637,8 +665,7 @@ report :: (x: *Validator, node: *Schema, keyword: string, at: *Step, message: st
     builderInit(*path, 0, x.Allocator);
     builderAppend(*path, node.Path);
     if keyword.Count > 0  pointerAppend(*path, keyword);
-    arrayAdd(x.Errors, ValidationError.{ builderTakeString(*b), builderTakeString(*path), message });
-    return false;
+    return .{ builderTakeString(*b), builderTakeString(*path), message };
 }
 
 appendSteps :: (b: *StringBuilder, at: *Step) {
@@ -676,7 +703,8 @@ apply :: (x: *Validator, node: *Schema, v: *Value, scope: *Scope, at: *Step, see
 validateNode :: (x: *Validator, node: *Schema, v: *Value, outer: *Scope, at: *Step, seenAround: [] bool) -> bool {
     if node.Kind == .True   return true;
     if node.Kind == .False  return report(x, node, "", at, "no value is allowed here");
-    if x.Depth >= DEPTH_MAX  return report(x, node, "", at, "the validation has too many levels");
+    if x.Stopped             return false;
+    if x.Depth >= DEPTH_MAX  return reportStop(x, node, "", at, "the validation has too many levels");
     x.Depth += 1;
     defer x.Depth -= 1;
 
@@ -764,6 +792,13 @@ validateNumber :: (x: *Validator, node: *Schema, v: *Value, at: *Step) -> bool {
     return ok;
 }
 
+// Looks for the pattern of a keyword in s. A search that reaches the limit of steps has no result.
+matchPattern :: (x: *Validator, node: *Schema, keyword: string, regex: *Regex.Regex, s: string, at: *Step) -> bool {
+    found := Regex.isMatch(regex, s);
+    if regex.StepLimitReached  return reportStop(x, node, keyword, at, "the search for the pattern needs too many steps");
+    return found;
+}
+
 validateString :: (x: *Validator, node: *Schema, s: string, at: *Step) -> bool {
     ok := true;
     if node.MaxLength >= 0 || node.MinLength > 0 {
@@ -771,8 +806,8 @@ validateString :: (x: *Validator, node: *Schema, s: string, at: *Step) -> bool {
         if node.MaxLength >= 0 && n > node.MaxLength  ok = report(x, node, "maxLength", at, "the string is too long");
         if n < node.MinLength                         ok = report(x, node, "minLength", at, "the string is too short");
     }
-    if node.Pattern != null && !Regex.isMatch(node.Pattern, s)  ok = report(x, node, "pattern", at, "the string does not match \"pattern\"");
-    if node.Format != .None && !checkFormat(node, s)            ok = report(x, node, "format", at, "the string does not have the format of \"format\"");
+    if node.Pattern != null && !matchPattern(x, node, "pattern", node.Pattern, s, at)  ok = report(x, node, "pattern", at, "the string does not match \"pattern\"");
+    if node.Format != .None && !checkFormat(node, s)                                    ok = report(x, node, "format", at, "the string does not have the format of \"format\"");
     return ok;
 }
 
@@ -863,7 +898,7 @@ validateObject :: (x: *Validator, node: *Schema, v: *Value, scope: *Scope, at: *
                 if found && !validateNode(x, schema, *m.Value, scope, *step, .{})  ok = false;
             }
             for * node.PatternProperties {
-                if !Regex.isMatch(it.Regex, m.Key)  continue;
+                if !matchPattern(x, node, "patternProperties", it.Regex, m.Key, *step)  continue;
                 known = true;
                 if !validateNode(x, it.Schema, *m.Value, scope, *step, .{})  ok = false;
             }
@@ -949,18 +984,14 @@ selectFormat :: (set: *SchemaSet, node: *Schema) {
 
 checkFormat :: (node: *Schema, s: string) -> bool {
     if node.Format == {
-        case .Pattern;    return Regex.isMatch(node.FormatRegex, s);
-        case .Hostname;   return s.Count <= 253 && Regex.isMatch(node.FormatRegex, s);
-        case .Date;       return isDate(s);
-        case .Time;       return isTime(s);
-        case .DateTime;   return s.Count > 11 && (s[10] | 32) == #char "t" && isDate(s[0..<10]) && isTime(s[11..<s.Count]);
-        case .IPv4;       return isIPv4(s);
-        case .IPv6;       return isIPv6(s);
-        case .RegexText;
-            r, err := Regex.compile(s);
-            if err.Message.Count > 0  return false;
-            Regex.freeRegex(*r);
-            return true;
+        case .Pattern;      return Regex.isMatch(node.FormatRegex, s);
+        case .Hostname;     return s.Count <= 253 && Regex.isMatch(node.FormatRegex, s);
+        case .Date;         return isDate(s);
+        case .Time;         return isTime(s);
+        case .DateTime;     return s.Count > 11 && (s[10] | 32) == #char "t" && isDate(s[0..<10]) && isTime(s[11..<s.Count]);
+        case .IPv4;         return isIPv4(s);
+        case .IPv6;         return isIPv6(s);
+        case .RegexText;    return isPattern(s);
         case .URI, .Email;
             groups: [5] Regex.Match;
             if !Regex.captures(node.FormatRegex, s, groups)  return false;
@@ -971,6 +1002,14 @@ checkFormat :: (node: *Schema, s: string) -> bool {
             for i: 1..<5  if groups[i].Start >= 0 && !isIPv6(Regex.slice(s, groups[i]))  return false;
         case;
     }
+    return true;
+}
+
+// #cold: not a part of the frame of validateNode, which is recursive. A Regex is large.
+isPattern :: (s: string) -> bool #cold {
+    r, err := compilePattern(s);
+    if err.Message.Count > 0  return false;
+    Regex.freeRegex(*r);
     return true;
 }
 
