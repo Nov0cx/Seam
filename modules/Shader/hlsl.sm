@@ -1,0 +1,158 @@
+// HLSL for shader model 6.0, and 6.5 for mesh shaders (zlib license, see LICENSE-ZLIB). Vertex inputs
+// and the values between stages have the semantic LOC<location>.
+
+// The entry procedure as HLSL. The entry point has the name of the procedure.
+emitHLSL :: (module: ShaderModule, entry: string) -> ShaderText {
+    m := module;
+    w := newTextWriter(*m, entry, .HLSL);
+    if w.Error.Count > 0  return finishText(w);
+    f := w.Entry;
+    isMesh := f.Stage == .Mesh;
+
+    put(w, "#pragma pack_matrix(row_major)\n");
+    writeTypes(w);
+    for f.Resources  writeHLSLResource(w, it);
+
+    if f.ParameterCount > 0   writeHLSLStage(w, "EntryInput", m.Types[f.Locals[0].Type], f.Stage, false);
+    if f.Result != TYPE_VOID  writeHLSLStage(w, "EntryOutput", m.Types[f.Result], f.Stage, true);
+    vertex, primitive: ShaderType;
+    if isMesh {
+        vertex    = meshElement(w, .MeshVertices);
+        primitive = meshElement(w, .MeshPrimitives);
+        writeHLSLStage(w, "EntryVertex", vertex, .Vertex, true);
+        if primitive.Fields.Count > 0  writeHLSLStage(w, "EntryPrimitive", primitive, .Vertex, true);
+    }
+    writeFunctions(w, isMesh);
+
+    w.F = f;
+    if f.Stage == .Compute || isMesh  putLine(w, "[numthreads(%, %, %)]", f.WorkgroupSize[0], f.WorkgroupSize[1], f.WorkgroupSize[2]);
+    if isMesh  putLine(w, "[outputtopology(\"triangle\")]");
+    put(w, "% %(", ifx f.Result == TYPE_VOID then "void" else "EntryOutput", f.Name);
+    if f.ParameterCount > 0  put(w, "EntryInput entryInput");
+    if isMesh {
+        put(w, "%out vertices EntryVertex outputVertices[%], out indices uint3 outputTriangles[%]", ifx f.ParameterCount > 0 then ", " else "", f.MaxVertices, f.MaxPrimitives);
+        if primitive.Fields.Count > 0  put(w, ", out primitives EntryPrimitive outputPrimitives[%]", f.MaxPrimitives);
+    }
+    put(w, ") {\n");
+    w.Indent = 1;
+    argument := "";
+    if f.ParameterCount > 0 {
+        input := m.Types[f.Locals[0].Type];
+        argument = localName(w, 0);
+        putLine(w, "% %;", textTypeName(w, f.Locals[0].Type), argument);
+        for field, i: input.Fields {
+            putLine(w, "%.% = entryInput.v%;", argument, fieldName(input, i), i);
+            // SV_Position has the W of the clip space.
+            if field.Builtin == .Position  putLine(w, "%.%.w = 1.0 / %.%.w;", argument, fieldName(input, i), argument, fieldName(input, i));
+        }
+    }
+    call := tprint("%(%)", functionName(w, entryIndex(w)), argument);
+    if isMesh {
+        writeStatements(w, f.Body);
+    } else if f.Result == TYPE_VOID {
+        putLine(w, "%;", call);
+    } else {
+        output := m.Types[f.Result];
+        putLine(w, "% result = %;", textTypeName(w, f.Result), call);
+        putLine(w, "EntryOutput entryOutput;");
+        for i: 0..<output.Fields.Count  putLine(w, "entryOutput.v% = result.%;", i, fieldName(output, i));
+        putLine(w, "return entryOutput;");
+    }
+    w.Indent = 0;
+    putLine(w, "}");
+    return finishText(w);
+}
+
+// The struct of the inputs or outputs of a stage. The locations are in order and before the built-in
+// values, so that the signatures of two stages agree.
+writeHLSLStage :: (w: *TextWriter, name: string, t: ShaderType, stage: ShaderStage, isOutput: bool) {
+    putLine(w, "struct % {", name);
+    w.Indent = 1;
+    order: [..] s64;
+    for f, i: t.Fields {
+        if f.Location < 0  continue;
+        at := order.Count;
+        for at > 0 && t.Fields[order[at - 1]].Location > f.Location  at -= 1;
+        arrayAdd(*order, i);
+        for < k: at..<order.Count - 1 {
+            order[k + 1] = order[k];
+        }
+        order[at] = i;
+    }
+    for f, i: t.Fields  if f.Location < 0  arrayAdd(*order, i);
+
+    isVarying := stage == .Vertex && isOutput || stage == .Fragment && !isOutput;
+    for i: order {
+        f := t.Fields[i];
+        semantic := tprint("LOC%", f.Location);
+        if stage == .Fragment && isOutput  semantic = tprint("SV_Target%", f.Location);
+        if f.Builtin == {
+            case .Position;             semantic = "SV_Position";
+            case .VertexIndex;          semantic = "SV_VertexID";
+            case .InstanceIndex;        semantic = "SV_InstanceID";
+            case .FrontFacing;          semantic = "SV_IsFrontFace";
+            case .SampleIndex;          semantic = "SV_SampleIndex";
+            case .PrimitiveIndex;       semantic = "SV_PrimitiveID";
+            case .FragDepth;            semantic = "SV_Depth";
+            case .GlobalInvocationID;   semantic = "SV_DispatchThreadID";
+            case .LocalInvocationID;    semantic = "SV_GroupThreadID";
+            case .WorkgroupID;          semantic = "SV_GroupID";
+            case .LocalInvocationIndex; semantic = "SV_GroupIndex";
+            case .PointSize;            w.Error  = "Direct3D has no point size";
+        }
+        qualifier := "";
+        if isVarying && f.Location >= 0 && !f.IsPerPrimitive {
+            if isFlat(w.M, f)                   qualifier = "nointerpolation ";
+            else if f.Interpolation == .Linear  qualifier = "noperspective ";
+        }
+        putLine(w, "%% v% : %;", qualifier, textTypeName(w, f.Type), i, semantic);
+    }
+    w.Indent = 0;
+    putLine(w, "};");
+}
+
+writeHLSLResource :: (w: *TextWriter, index: s32) {
+    r := w.M.Resources[index];
+    name := resourceName(w, index);
+    t := w.M.Types[r.Type];
+    type := textTypeName(w, r.Type);
+    if r.Class == {
+        case .Uniform, .PushConstant;
+            // A constant buffer has the array strides of std140.
+            problem := layoutProblem(w.M.Types, r.Type, .Std140, checksSize = false);
+            if problem.Count > 0  w.Error = tprint("a push constant of Direct3D needs the std140 layout: %", problem);
+            putLine(w, "ConstantBuffer<%> % : register(b%, space%);", type, name, r.Binding, r.Set);
+        case .Storage;
+            putLine(w, "%StructuredBuffer<%> % : register(%%, space%);", ifx r.IsWritable then "RW" else "", textTypeName(w, t.Element), name, ifx r.IsWritable then "u" else "t", r.Binding, r.Set);
+            putLine(w, "uint count_%() { uint count, stride; %.GetDimensions(count, stride); return count; }", name, name);
+        case .Workgroup;
+            putLine(w, "groupshared % %;", type, name);
+        case .StorageTexture;
+            putLine(w, "RWTexture2D<%> % : register(u%, space%);", ifx r.Format == .R32F then "float" else ifx r.Format == .RGBA8 then "unorm float4" else "float4", name, r.Binding, r.Set);
+            putLine(w, "int2 size_%() { uint x, y; %.GetDimensions(x, y); return int2(x, y); }", name, name);
+        case .Texture;
+            kind := "Texture2D";
+            if t.Kind == {
+                case .Texture2DArray; kind = "Texture2DArray";
+                case .Texture3D;      kind = "Texture3D";
+                case .TextureCube;    kind = "TextureCube";
+            }
+            isDepth := t.Kind == .DepthTexture2D;
+            putLine(w, "%<%> % : register(t%, space%);", kind, ifx isDepth then "float" else "float4", name, r.Binding, r.Set);
+            putLine(w, "% %_sampler : register(s%, space%);", ifx isDepth then "SamplerComparisonState" else "SamplerState", name, r.Binding, r.Set);
+            if t.Kind == .Texture2D  putLine(w, "int2 size_%(int level) { uint x, y, levels; %.GetDimensions(level, x, y, levels); return int2(x, y); }", name, name);
+    }
+}
+
+hlslAtomic :: (op: ShaderOp) -> string {
+    if op == {
+        case .AtomicAdd;      return "InterlockedAdd";
+        case .AtomicMin;      return "InterlockedMin";
+        case .AtomicMax;      return "InterlockedMax";
+        case .AtomicAnd;      return "InterlockedAnd";
+        case .AtomicOr;       return "InterlockedOr";
+        case .AtomicXor;      return "InterlockedXor";
+        case .AtomicExchange; return "InterlockedExchange";
+    }
+    return "InterlockedCompareExchange";
+}

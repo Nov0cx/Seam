@@ -1,0 +1,991 @@
+// SPIR-V 1.5 for Vulkan 1.2 and later (zlib license, see LICENSE-ZLIB).
+
+SPIRVPointerType :: struct { Storage: u32; Type: u32; Id: u32; }
+SPIRVConstant    :: struct { Type: u32; Value: u64; Id: u32; }
+
+// The variables of one input or output struct: one for each field.
+SPIRVStage :: struct {
+    Ids:   [..] u32;
+    Types: [..] u32; // of the values
+}
+
+SPIRVWriter :: struct {
+    M:            *ShaderModule;
+    F:            *ShaderFunction;
+    Entry:        *ShaderFunction;
+    Error:        string;
+    NextId:       u32;
+    Capabilities: [..] u32;
+    Names:        [..] u32;
+    Decorations:  [..] u32;
+    Globals:      [..] u32; // types, constants and global variables
+    Functions:    [..] u32;
+    Variables:    [..] u32; // of the active function
+    Code:         [..] u32;
+    Interface:    [..] u32;
+    TypeIds:      [] u32;
+    LayoutIds:    [] u32; // the types with the decorations of a memory layout
+    FunctionType: u32;
+    FunctionIds:  [] u32;
+    ResourceIds:  [] u32;
+    LocalIds:     [] u32;
+    Pointers:     [..] SPIRVPointerType;
+    Constants:    [..] SPIRVConstant;
+    GLSL:         u32; // the extended instructions
+    IsTerminated: bool;
+    BreakLabel:   u32;
+    ContinueLabel: u32;
+    VertexOutputs:    SPIRVStage;
+    PrimitiveOutputs: SPIRVStage;
+    TriangleOutput:   u32;
+}
+
+STORAGE_UNIFORM_CONSTANT :: 0;
+STORAGE_INPUT            :: 1;
+STORAGE_UNIFORM          :: 2;
+STORAGE_OUTPUT           :: 3;
+STORAGE_WORKGROUP        :: 4;
+STORAGE_FUNCTION         :: 7;
+STORAGE_PUSH_CONSTANT    :: 9;
+STORAGE_BUFFER           :: 12;
+
+DECORATION_BLOCK         :: 2;
+DECORATION_COL_MAJOR     :: 5;
+DECORATION_ARRAY_STRIDE  :: 6;
+DECORATION_MATRIX_STRIDE :: 7;
+DECORATION_BUILTIN       :: 11;
+DECORATION_NO_PERSPECTIVE :: 13;
+DECORATION_FLAT          :: 14;
+DECORATION_NON_WRITABLE  :: 24;
+DECORATION_LOCATION      :: 30;
+DECORATION_BINDING       :: 33;
+DECORATION_SET           :: 34;
+DECORATION_OFFSET        :: 35;
+DECORATION_PER_PRIMITIVE :: 5271;
+
+op :: (list: *[..] u32, opcode: u32, words: ..u32) {
+    arrayAdd(list, cast(u32) (words.Count + 1) << 16 | opcode);
+    for words  arrayAdd(list, it);
+}
+
+// An instruction whose last operands are a list.
+opList :: (list: *[..] u32, opcode: u32, first: [] u32, rest: [] u32) {
+    arrayAdd(list, cast(u32) (first.Count + rest.Count + 1) << 16 | opcode);
+    for first  arrayAdd(list, it);
+    for rest   arrayAdd(list, it);
+}
+
+// An instruction with a text after its first operands.
+opText :: (list: *[..] u32, opcode: u32, first: [] u32, text: string, rest: [] u32) {
+    words := newArray(text.Count / 4 + 1, u32);
+    for i: 0..<text.Count  words[i / 4] |= cast(u32) text[i] << cast(u32) (i % 4 * 8);
+    arrayAdd(list, cast(u32) (first.Count + words.Count + rest.Count + 1) << 16 | opcode);
+    for first  arrayAdd(list, it);
+    for words  arrayAdd(list, it);
+    for rest   arrayAdd(list, it);
+}
+
+newId :: (w: *SPIRVWriter) -> u32 {
+    w.NextId += 1;
+    return w.NextId - 1;
+}
+
+addCapability :: (w: *SPIRVWriter, capability: u32) {
+    for w.Capabilities  if it == capability  return;
+    arrayAdd(*w.Capabilities, capability);
+}
+
+nameId :: (w: *SPIRVWriter, id: u32, name: string) {
+    none: [] u32;
+    opText(*w.Names, 5, .[id], name, none);
+}
+
+// An instruction with a result. The result type and the new id come first.
+result :: (w: *SPIRVWriter, opcode: u32, type: u32, operands: ..u32) -> u32 {
+    id := newId(w);
+    opList(*w.Code, opcode, .[type, id], operands);
+    return id;
+}
+
+resultList :: (w: *SPIRVWriter, opcode: u32, type: u32, operands: [] u32) -> u32 {
+    id := newId(w);
+    opList(*w.Code, opcode, .[type, id], operands);
+    return id;
+}
+
+extended :: (w: *SPIRVWriter, instruction: u32, type: u32, operands: [] u32) -> u32 {
+    id := newId(w);
+    opList(*w.Code, 12, .[type, id, w.GLSL, instruction], operands);
+    return id;
+}
+
+typeId :: (w: *SPIRVWriter, type: s32) -> u32 {
+    return spirvType(w, type, false);
+}
+
+// Memory that the host writes needs types with a layout, and other memory cannot have them.
+spirvType :: (w: *SPIRVWriter, type: s32, hasLayout: bool) -> u32 {
+    t := w.M.Types[type];
+    needsLayout := hasLayout && (t.Kind == .Struct || t.Kind == .Array || t.Kind == .Slice);
+    known := ifx needsLayout then w.LayoutIds[type] else w.TypeIds[type];
+    if known != 0  return known;
+
+    g := *w.Globals;
+    id: u32;
+    if t.Kind == {
+        case .Void;  id = newId(w); op(g, 19, id);
+        case .Bool;  id = newId(w); op(g, 20, id);
+        case .Int;
+            if t.Bits == 64  addCapability(w, 11);
+            id = newId(w);
+            op(g, 21, id, cast(u32) t.Bits, ifx t.IsSigned then cast(u32) 1 else 0);
+        case .Float;
+            if t.Bits == 64  addCapability(w, 10);
+            id = newId(w);
+            op(g, 22, id, cast(u32) t.Bits);
+        case .Vector, .Matrix;
+            element := spirvType(w, t.Element, false);
+            id = newId(w);
+            op(g, ifx t.Kind == .Vector then cast(u32) 23 else 24, id, element, cast(u32) t.Count);
+        case .Array;
+            element := spirvType(w, t.Element, hasLayout);
+            count := constantId(w, TYPE_U32, cast(u64) t.Count);
+            id = newId(w);
+            op(g, 28, id, element, count);
+            if hasLayout  op(*w.Decorations, 71, id, DECORATION_ARRAY_STRIDE, cast(u32) w.M.Types[t.Element].Size);
+        case .Slice;
+            element := spirvType(w, t.Element, hasLayout);
+            id = newId(w);
+            op(g, 29, id, element);
+            op(*w.Decorations, 71, id, DECORATION_ARRAY_STRIDE, cast(u32) w.M.Types[t.Element].Size);
+        case .Struct;
+            members: [..] u32;
+            for t.Fields  arrayAdd(*members, spirvType(w, it.Type, hasLayout));
+            id = newId(w);
+            opList(g, 30, .[id], members);
+            none: [] u32;
+            opText(*w.Names, 5, .[id], t.Name, none);
+            for t.Fields {
+                opText(*w.Names, 6, .[id, cast(u32) itIndex], it.Name, none);
+                if hasLayout  decorateMember(w, id, cast(u32) itIndex, it.Type, it.Offset);
+            }
+        case .Texture2D, .Texture2DArray, .Texture3D, .TextureCube, .DepthTexture2D;
+            image := imageType(w, type);
+            id = newId(w);
+            op(g, 27, id, image);
+        case .StorageTexture2D;
+            assert(false, "a storage texture has the type of its resource");
+    }
+    if needsLayout  w.LayoutIds[type] = id;
+    else            w.TypeIds[type]   = id;
+    return id;
+}
+
+decorateMember :: (w: *SPIRVWriter, id: u32, member: u32, type: s32, offset: s64) {
+    op(*w.Decorations, 72, id, member, DECORATION_OFFSET, cast(u32) offset);
+    t := w.M.Types[type];
+    for t.Kind == .Array || t.Kind == .Slice  t = w.M.Types[t.Element];
+    if t.Kind == .Matrix {
+        op(*w.Decorations, 72, id, member, DECORATION_COL_MAJOR);
+        op(*w.Decorations, 72, id, member, DECORATION_MATRIX_STRIDE, cast(u32) w.M.Types[t.Element].Size);
+    }
+}
+
+// The image of a sampled texture. Equal image types must have one id.
+imageType :: (w: *SPIRVWriter, type: s32) -> u32 {
+    if w.LayoutIds[type] != 0  return w.LayoutIds[type];
+    kind := w.M.Types[type].Kind;
+    dimension: u32 = 1;
+    if kind == .Texture3D    dimension = 2;
+    if kind == .TextureCube  dimension = 3;
+    float := typeId(w, TYPE_F32);
+    id := newId(w);
+    op(*w.Globals, 25, id, float, dimension, ifx kind == .DepthTexture2D then cast(u32) 1 else 0, ifx kind == .Texture2DArray then cast(u32) 1 else 0, 0, 1, 0);
+    w.LayoutIds[type] = id;
+    return id;
+}
+
+pointerType :: (w: *SPIRVWriter, storage: u32, type: u32) -> u32 {
+    for w.Pointers  if it.Storage == storage && it.Type == type  return it.Id;
+    id := newId(w);
+    op(*w.Globals, 32, id, storage, type);
+    arrayAdd(*w.Pointers, SPIRVPointerType.{ storage, type, id });
+    return id;
+}
+
+// value: the bits of the type in the module.
+constantId :: (w: *SPIRVWriter, type: s32, value: u64) -> u32 {
+    t := w.M.Types[type];
+    bits := value;
+    if t.Kind == .Float && t.Bits == 32  bits = cast(u64) floatBits(cast(f32) floatFromBits(value));
+    if t.Kind == .Int && t.Bits == 32    bits = value & 0xFFFF_FFFF;
+    tid := typeId(w, type);
+    for w.Constants  if it.Type == tid && it.Value == bits  return it.Id;
+    id := newId(w);
+    if t.Kind == .Bool        op(*w.Globals, ifx bits != 0 then cast(u32) 41 else 42, tid, id);
+    else if t.Bits == 32      op(*w.Globals, 43, tid, id, cast(u32) bits);
+    else                      op(*w.Globals, 43, tid, id, cast(u32) (bits & 0xFFFF_FFFF), cast(u32) (bits >> 32));
+    arrayAdd(*w.Constants, SPIRVConstant.{ tid, bits, id });
+    return id;
+}
+
+unsignedId :: (w: *SPIRVWriter, value: s64) -> u32 {
+    return constantId(w, TYPE_U32, cast(u64) value);
+}
+
+NULL_CONSTANT :: 0xFFFF_FFFF_0000_0001; // no other constant with a composite type has it
+
+nullId :: (w: *SPIRVWriter, type: s32) -> u32 {
+    if isScalar(w.M.Types[type])  return constantId(w, type, 0);
+    tid := typeId(w, type);
+    for w.Constants  if it.Type == tid && it.Value == NULL_CONSTANT  return it.Id;
+    id := newId(w);
+    op(*w.Globals, 46, tid, id);
+    arrayAdd(*w.Constants, SPIRVConstant.{ tid, NULL_CONSTANT, id });
+    return id;
+}
+
+globalVariable :: (w: *SPIRVWriter, storage: u32, type: u32) -> u32 {
+    pointer := pointerType(w, storage, type);
+    id := newId(w);
+    op(*w.Globals, 59, pointer, id, storage);
+    arrayAdd(*w.Interface, id);
+    return id;
+}
+
+resourceStorage :: (r: ShaderResource) -> u32 {
+    if r.Class == {
+        case .Uniform;      return STORAGE_UNIFORM;
+        case .Storage;      return STORAGE_BUFFER;
+        case .PushConstant; return STORAGE_PUSH_CONSTANT;
+        case .Workgroup;    return STORAGE_WORKGROUP;
+    }
+    return STORAGE_UNIFORM_CONSTANT;
+}
+
+writeSPIRVResource :: (w: *SPIRVWriter, index: s32) {
+    r := w.M.Resources[index];
+    if r.Class == {
+        case .MeshVertices, .MeshPrimitives;
+            isVertex := r.Class == .MeshVertices;
+            element := w.M.Types[w.M.Types[r.Type].Element];
+            stage := writeMeshVariables(w, element, ifx isVertex then w.Entry.MaxVertices else w.Entry.MaxPrimitives, !isVertex);
+            if isVertex  w.VertexOutputs = stage;
+            else         w.PrimitiveOutputs = stage;
+            return;
+        case .MeshTriangles;
+            element := typeId(w, w.M.Types[r.Type].Element);
+            count := unsignedId(w, cast(s64) w.Entry.MaxPrimitives);
+            array := newId(w);
+            op(*w.Globals, 28, array, element, count);
+            w.TriangleOutput = globalVariable(w, STORAGE_OUTPUT, array);
+            op(*w.Decorations, 71, w.TriangleOutput, DECORATION_BUILTIN, 5296);
+            return;
+    }
+    type: u32;
+    if r.Class == {
+        case .Uniform, .Storage, .PushConstant;
+            // A block with the resource as its one member.
+            inner := spirvType(w, r.Type, true);
+            type = newId(w);
+            op(*w.Globals, 30, type, inner);
+            op(*w.Decorations, 71, type, DECORATION_BLOCK);
+            decorateMember(w, type, 0, r.Type, 0);
+            if r.Class == .Storage && !r.IsWritable  op(*w.Decorations, 72, type, 0, DECORATION_NON_WRITABLE);
+        case .StorageTexture;
+            formats := u32.[0, 4, 2, 1, 3];
+            float := typeId(w, TYPE_F32);
+            format := formats[cast(s64) r.Format];
+            for w.Pointers  if it.Storage == STORAGE_IMAGE_KEY && it.Type == format  type = it.Id;
+            if type == 0 {
+                type = newId(w);
+                op(*w.Globals, 25, type, float, 1, 0, 0, 0, 2, format);
+                arrayAdd(*w.Pointers, SPIRVPointerType.{ STORAGE_IMAGE_KEY, format, type });
+            }
+        case;
+            type = typeId(w, r.Type);
+    }
+    id := globalVariable(w, resourceStorage(r), type);
+    w.ResourceIds[index] = id;
+    nameId(w, id, r.Name);
+    if r.Class != .PushConstant && r.Class != .Workgroup {
+        op(*w.Decorations, 71, id, DECORATION_SET, cast(u32) r.Set);
+        op(*w.Decorations, 71, id, DECORATION_BINDING, cast(u32) r.Binding);
+    }
+}
+
+// In Pointers, an entry with this storage is the storage image type with the format Type.
+STORAGE_IMAGE_KEY :: 0xFFFF_FFFF;
+
+spirvBuiltin :: (b: Builtin, stage: ShaderStage, isOutput: bool) -> u32 {
+    if b == {
+        case .Position;             return ifx stage == .Fragment && !isOutput then cast(u32) 15 else 0;
+        case .PointSize;            return 1;
+        case .VertexIndex;          return 42;
+        case .InstanceIndex;        return 43;
+        case .FrontFacing;          return 17;
+        case .SampleIndex;          return 18;
+        case .PrimitiveIndex;       return 7;
+        case .FragDepth;            return 22;
+        case .GlobalInvocationID;   return 28;
+        case .LocalInvocationID;    return 27;
+        case .WorkgroupID;          return 26;
+        case .LocalInvocationIndex; return 29;
+    }
+    return 0;
+}
+
+// One variable for each field of an input or output struct.
+writeStageVariables :: (w: *SPIRVWriter, type: s32, isOutput: bool) -> SPIRVStage {
+    r: SPIRVStage;
+    stage := w.Entry.Stage;
+    for f: w.M.Types[type].Fields {
+        value := typeId(w, f.Type);
+        id := globalVariable(w, ifx isOutput then cast(u32) STORAGE_OUTPUT else STORAGE_INPUT, value);
+        nameId(w, id, f.Name);
+        if f.Location >= 0  op(*w.Decorations, 71, id, DECORATION_LOCATION, cast(u32) f.Location);
+        else                op(*w.Decorations, 71, id, DECORATION_BUILTIN, spirvBuiltin(f.Builtin, stage, isOutput));
+        isVarying := stage == .Vertex && isOutput && f.Location >= 0 || stage == .Fragment && !isOutput;
+        if isVarying && f.Builtin != .FrontFacing {
+            if f.IsPerPrimitive {
+                addCapability(w, 5283);
+                op(*w.Decorations, 71, id, DECORATION_PER_PRIMITIVE);
+            }
+            if isFlat(w.M, f)                                          op(*w.Decorations, 71, id, DECORATION_FLAT);
+            else if f.Location >= 0 && f.Interpolation == .Linear      op(*w.Decorations, 71, id, DECORATION_NO_PERSPECTIVE);
+        }
+        if f.Builtin == .SampleIndex     addCapability(w, 35);
+        if f.Builtin == .PrimitiveIndex  addCapability(w, 2);
+        arrayAdd(*r.Ids, id);
+        arrayAdd(*r.Types, value);
+    }
+    return r;
+}
+
+// The output arrays of a mesh. A built-in value is in an array of blocks.
+writeMeshVariables :: (w: *SPIRVWriter, t: ShaderType, count: s32, isPrimitive: bool) -> SPIRVStage {
+    r: SPIRVStage;
+    length := unsignedId(w, cast(s64) count);
+    for f: t.Fields {
+        value := typeId(w, f.Type);
+        element := value;
+        if f.Builtin != .None {
+            element = newId(w);
+            op(*w.Globals, 30, element, value);
+            op(*w.Decorations, 71, element, DECORATION_BLOCK);
+            op(*w.Decorations, 72, element, 0, DECORATION_BUILTIN, spirvBuiltin(f.Builtin, .Mesh, true));
+            if isPrimitive  op(*w.Decorations, 72, element, 0, DECORATION_PER_PRIMITIVE);
+        }
+        array := newId(w);
+        op(*w.Globals, 28, array, element, length);
+        id := globalVariable(w, STORAGE_OUTPUT, array);
+        nameId(w, id, f.Name);
+        if f.Builtin == .None {
+            op(*w.Decorations, 71, id, DECORATION_LOCATION, cast(u32) f.Location);
+            if isPrimitive           op(*w.Decorations, 71, id, DECORATION_PER_PRIMITIVE);
+            else if isFlat(w.M, f)   op(*w.Decorations, 71, id, DECORATION_FLAT);
+            else if f.Interpolation == .Linear  op(*w.Decorations, 71, id, DECORATION_NO_PERSPECTIVE);
+        }
+        arrayAdd(*r.Ids, id);
+        arrayAdd(*r.Types, value);
+    }
+    return r;
+}
+
+label :: (w: *SPIRVWriter, id: u32) {
+    op(*w.Code, 248, id);
+    w.IsTerminated = false;
+}
+
+branch :: (w: *SPIRVWriter, target: u32) {
+    if w.IsTerminated  return;
+    op(*w.Code, 249, target);
+    w.IsTerminated = true;
+}
+
+functionVariable :: (w: *SPIRVWriter, type: s32) -> u32 {
+    pointer := pointerType(w, STORAGE_FUNCTION, typeId(w, type));
+    id := newId(w);
+    op(*w.Variables, 59, pointer, id, STORAGE_FUNCTION);
+    return id;
+}
+
+functionTypeId :: (w: *SPIRVWriter, f: *ShaderFunction) -> u32 {
+    // OpTypeFunction must be unique, so functions with one signature share it.
+    types: [..] u32;
+    arrayAdd(*types, typeId(w, f.Result));
+    for i: 0..<f.ParameterCount  arrayAdd(*types, typeId(w, f.Locals[i].Type));
+    return spirvFunctionType(w, types);
+}
+
+// types: the result, then the parameters.
+spirvFunctionType :: (w: *SPIRVWriter, types: [] u32) -> u32 {
+    g := w.Globals;
+    i := 0;
+    for i < g.Count {
+        count := cast(s64) (g[i] >> 16);
+        if (g[i] & 0xFFFF) == 33 && count == types.Count + 2 {
+            isSame := true;
+            for t, k: types  if g[i + 2 + k] != t  isSame = false;
+            if isSame  return g[i + 1];
+        }
+        i += count;
+    }
+    id := newId(w);
+    opList(*w.Globals, 33, .[id], types);
+    return id;
+}
+
+writeSPIRVFunction :: (w: *SPIRVWriter, index: s32) {
+    f := *w.M.Functions[index];
+    w.F = f;
+    w.Code.Count      = 0;
+    w.Variables.Count = 0;
+    w.LocalIds = newArray(f.Locals.Count, u32);
+
+    type := functionTypeId(w, f);
+    id := newId(w);
+    w.FunctionIds[index] = id;
+    nameId(w, id, f.Name);
+    op(*w.Functions, 54, typeId(w, f.Result), id, 0, type);
+    parameters: [..] u32;
+    for i: 0..<f.ParameterCount {
+        p := newId(w);
+        op(*w.Functions, 55, typeId(w, f.Locals[i].Type), p);
+        arrayAdd(*parameters, p);
+    }
+    for local, i: f.Locals {
+        w.LocalIds[i] = functionVariable(w, local.Type);
+        nameId(w, w.LocalIds[i], local.Name);
+    }
+    w.IsTerminated = false;
+    for parameters  op(*w.Code, 62, w.LocalIds[itIndex], it);
+    spirvStatements(w, f.Body);
+    if !w.IsTerminated  op(*w.Code, ifx f.Result == TYPE_VOID then cast(u32) 253 else 255);
+    finishSPIRVFunction(w);
+}
+
+// The first block starts with all variables of the function.
+finishSPIRVFunction :: (w: *SPIRVWriter) {
+    op(*w.Functions, 248, newId(w));
+    for w.Variables  arrayAdd(*w.Functions, it);
+    for w.Code       arrayAdd(*w.Functions, it);
+    op(*w.Functions, 56);
+}
+
+spirvStatements :: (w: *SPIRVWriter, body: [] s32) {
+    for body {
+        // The code after a jump cannot run.
+        if w.IsTerminated  return;
+        spirvStatement(w, w.M.Statements[it]);
+    }
+}
+
+spirvStatement :: (w: *SPIRVWriter, s: ShaderStatement) {
+    if s.Kind == {
+        case .Declare;  op(*w.Code, 62, w.LocalIds[s.Index], spirvValue(w, s.A));
+        case .Assign;
+            value := spirvValue(w, s.B);
+            place, hasLayout := spirvPlace(w, s.A);
+            type := w.M.Expressions[s.A].Type;
+            if hasLayout && isAggregate(w, type)  value = result(w, 400, spirvType(w, type, true), value);
+            op(*w.Code, 62, place, value);
+        case .Evaluate; _ = spirvValue(w, s.A);
+        case .Break;    branch(w, w.BreakLabel);
+        case .Continue; branch(w, w.ContinueLabel);
+        case .Return;
+            if s.A >= 0 {
+                value := spirvValue(w, s.A);
+                op(*w.Code, 254, value);
+            } else {
+                op(*w.Code, 253);
+            }
+            w.IsTerminated = true;
+        case .If;
+            condition := spirvValue(w, s.A);
+            thenLabel, elseLabel, end := newId(w), newId(w), newId(w);
+            hasElse := s.Else.Count > 0;
+            op(*w.Code, 247, end, 0);
+            op(*w.Code, 250, condition, thenLabel, ifx hasElse then elseLabel else end);
+            label(w, thenLabel);
+            spirvStatements(w, s.Body);
+            isEndReached := !w.IsTerminated || !hasElse;
+            branch(w, end);
+            if hasElse {
+                label(w, elseLabel);
+                spirvStatements(w, s.Else);
+                isEndReached = isEndReached || !w.IsTerminated;
+                branch(w, end);
+            }
+            label(w, end);
+            if !isEndReached {
+                op(*w.Code, 255);
+                w.IsTerminated = true;
+            }
+        case .Loop;
+            savedBreak, savedContinue := w.BreakLabel, w.ContinueLabel;
+            header, test, body, next, end := newId(w), newId(w), newId(w), newId(w), newId(w);
+            branch(w, header);
+            label(w, header);
+            op(*w.Code, 246, end, next, 0);
+            branch(w, test);
+            label(w, test);
+            spirvStatements(w, s.Before);
+            if s.A >= 0 {
+                condition := spirvValue(w, s.A);
+                op(*w.Code, 250, condition, body, end);
+                w.IsTerminated = true;
+            } else {
+                branch(w, body);
+            }
+            w.BreakLabel    = end;
+            w.ContinueLabel = next;
+            label(w, body);
+            spirvStatements(w, s.Body);
+            branch(w, next);
+            label(w, next);
+            spirvStatements(w, s.Step);
+            branch(w, header);
+            label(w, end);
+            w.BreakLabel    = savedBreak;
+            w.ContinueLabel = savedContinue;
+    }
+}
+
+isAggregate :: (w: *SPIRVWriter, type: s32) -> bool {
+    kind := w.M.Types[type].Kind;
+    return kind == .Struct || kind == .Array;
+}
+
+isSPIRVPlace :: (w: *SPIRVWriter, index: s32) -> bool {
+    e := w.M.Expressions[index];
+    if e.Kind == .Field || e.Kind == .Element  return isSPIRVPlace(w, e.A);
+    return e.Kind == .Local || e.Kind == .Resource;
+}
+
+// The pointer to a place, and whether its type has a memory layout.
+spirvPlace :: (w: *SPIRVWriter, index: s32) -> u32, bool {
+    indices: [..] u32;
+    root := spirvIndices(w, index, *indices);
+    e := w.M.Expressions[root];
+    if e.Kind == .Local {
+        if indices.Count == 0  return w.LocalIds[e.Index], false;
+        pointer := pointerType(w, STORAGE_FUNCTION, typeId(w, w.M.Expressions[index].Type));
+        return resultChain(w, pointer, w.LocalIds[e.Index], indices), false;
+    }
+    r := w.M.Resources[e.Index];
+    storage := resourceStorage(r);
+    hasLayout := storage != STORAGE_WORKGROUP;
+    if !hasLayout && indices.Count == 0  return w.ResourceIds[e.Index], false;
+    pointer := pointerType(w, storage, spirvType(w, w.M.Expressions[index].Type, hasLayout));
+    return resultChain(w, pointer, w.ResourceIds[e.Index], indices), hasLayout;
+}
+
+resultChain :: (w: *SPIRVWriter, pointer: u32, base: u32, indices: [] u32) -> u32 {
+    id := newId(w);
+    opList(*w.Code, 65, .[pointer, id, base], indices);
+    return id;
+}
+
+// Adds the indices from the root of a place to the place. Gives the expression of the root.
+spirvIndices :: (w: *SPIRVWriter, index: s32, indices: *[..] u32) -> s32 {
+    e := w.M.Expressions[index];
+    if e.Kind == .Field {
+        root := spirvIndices(w, e.A, indices);
+        arrayAdd(indices, unsignedId(w, cast(s64) e.Index));
+        return root;
+    }
+    if e.Kind == .Element {
+        root := spirvIndices(w, e.A, indices);
+        arrayAdd(indices, spirvValue(w, e.B));
+        return root;
+    }
+    if e.Kind == .Resource && w.M.Resources[e.Index].Class != .Workgroup  arrayAdd(indices, unsignedId(w, 0));
+    return index;
+}
+
+spirvValues :: (w: *SPIRVWriter, args: [] s32) -> [] u32 {
+    out: [..] u32;
+    for args  arrayAdd(*out, spirvValue(w, it));
+    return out;
+}
+
+spirvValue :: (w: *SPIRVWriter, index: s32) -> u32 {
+    e := w.M.Expressions[index];
+    t := w.M.Types[e.Type];
+    if e.Kind == {
+        case .Constant; return constantId(w, e.Type, e.Value);
+        case .Zero;     return nullId(w, e.Type);
+        case .Local, .Field, .Element, .Resource;
+            if e.Kind == .Resource && isTexture(t.Kind)  return result(w, 61, typeId(w, e.Type), w.ResourceIds[e.Index]);
+            if isSPIRVPlace(w, index) {
+                place, hasLayout := spirvPlace(w, index);
+                value := result(w, 61, spirvType(w, e.Type, hasLayout), place);
+                if hasLayout && isAggregate(w, e.Type)  value = result(w, 400, typeId(w, e.Type), value);
+                return value;
+            }
+            base := spirvValue(w, e.A);
+            if e.Kind == .Field  return result(w, 81, typeId(w, e.Type), base, cast(u32) e.Index);
+            i := w.M.Expressions[e.B];
+            if i.Kind == .Constant  return result(w, 81, typeId(w, e.Type), base, cast(u32) i.Value);
+            // A variable index needs a variable.
+            variable := functionVariable(w, w.M.Expressions[e.A].Type);
+            op(*w.Code, 62, variable, base);
+            pointer := pointerType(w, STORAGE_FUNCTION, typeId(w, e.Type));
+            place := resultChain(w, pointer, variable, .[spirvValue(w, e.B)]);
+            return result(w, 61, typeId(w, e.Type), place);
+        case .Count;
+            return result(w, 68, typeId(w, TYPE_U32), w.ResourceIds[w.M.Expressions[e.A].Index], 0);
+        case .Unary;
+            a := spirvValue(w, e.A);
+            scalar := ifx t.Kind == .Vector then w.M.Types[t.Element] else t;
+            opcode: u32 = ifx scalar.Kind == .Float then 127 else 126;
+            if e.Op == .Not     opcode = 168;
+            if e.Op == .BitNot  opcode = 200;
+            return result(w, opcode, typeId(w, e.Type), a);
+        case .Binary;
+            a := spirvValue(w, e.A);
+            b := spirvValue(w, e.B);
+            return spirvBinary(w, e, a, b);
+        case .Select;
+            condition := spirvValue(w, e.A);
+            a := spirvValue(w, e.B);
+            b := spirvValue(w, e.C);
+            return result(w, 169, typeId(w, e.Type), condition, a, b);
+        case .Cast;
+            return spirvCast(w, spirvValue(w, e.A), w.M.Expressions[e.A].Type, e.Type);
+        case .Construct;
+            return resultList(w, 80, typeId(w, e.Type), spirvValues(w, e.Args));
+        case .Call;
+            args := spirvValues(w, e.Args);
+            id := newId(w);
+            opList(*w.Code, 57, .[typeId(w, e.Type), id, w.FunctionIds[e.Index]], args);
+            return id;
+        case .Builtin;
+            return spirvBuiltinCall(w, e);
+    }
+    return 0;
+}
+
+spirvCast :: (w: *SPIRVWriter, value: u32, fromType: s32, toType: s32) -> u32 {
+    from, to := w.M.Types[fromType], w.M.Types[toType];
+    target := typeId(w, toType);
+    if from.Kind == .Float && to.Kind == .Float  return result(w, 115, target, value);
+    if from.Kind == .Float                       return result(w, ifx to.IsSigned then cast(u32) 110 else 109, target, value);
+    if to.Kind == .Float                         return result(w, ifx from.IsSigned then cast(u32) 111 else 112, target, value);
+    if from.Bits == to.Bits                      return result(w, 124, target, value);
+    // A widening keeps the sign of the source; the conversion of an unsigned integer gives an unsigned one.
+    if from.Bits < to.Bits && from.IsSigned {
+        wide := result(w, 114, typeId(w, TYPE_S64), value);
+        return ifx to.IsSigned then wide else result(w, 124, target, wide);
+    }
+    middle: s32 = ifx to.Bits == 64 then TYPE_U64 else TYPE_U32;
+    converted := result(w, 113, typeId(w, middle), value);
+    return ifx to.IsSigned then result(w, 124, target, converted) else converted;
+}
+
+spirvBinary :: (w: *SPIRVWriter, e: ShaderExpression, a: u32, b: u32) -> u32 {
+    operand := w.M.Types[w.M.Expressions[e.A].Type];
+    if operand.Kind == .Vector  operand = w.M.Types[operand.Element];
+    isFloat, isSigned, isBool := operand.Kind == .Float, operand.IsSigned, operand.Kind == .Bool;
+    if e.Op == .VectorEqual {
+        t := w.M.Types[w.M.Expressions[e.A].Type];
+        bools: u32 = boolVector(w, t.Count);
+        same := result(w, ifx isFloat then cast(u32) 180 else 170, bools, a, b);
+        return result(w, 155, typeId(w, TYPE_BOOL), same);
+    }
+    pick :: (isFloat: bool, isSigned: bool, float: u32, signed: u32, unsigned: u32) -> u32 {
+        return ifx isFloat then float else ifx isSigned then signed else unsigned;
+    }
+    opcode: u32;
+    if e.Op == {
+        case .Add;               opcode = pick(isFloat, isSigned, 129, 128, 128);
+        case .Subtract;          opcode = pick(isFloat, isSigned, 131, 130, 130);
+        case .Multiply;          opcode = pick(isFloat, isSigned, 133, 132, 132);
+        case .Divide;            opcode = pick(isFloat, isSigned, 136, 135, 134);
+        case .Remainder;         opcode = pick(isFloat, isSigned, 140, 138, 137);
+        case .BitAnd;            opcode = 199;
+        case .BitOr;             opcode = 197;
+        case .BitXor;            opcode = 198;
+        case .ShiftLeft;         opcode = 196;
+        case .ShiftRight;        opcode = ifx isSigned then 195 else 194;
+        case .Equal;             opcode = ifx isBool then cast(u32) 164 else pick(isFloat, isSigned, 180, 170, 170);
+        case .NotEqual;          opcode = ifx isBool then cast(u32) 165 else pick(isFloat, isSigned, 183, 171, 171);
+        case .Less;              opcode = pick(isFloat, isSigned, 184, 177, 176);
+        case .LessEqual;         opcode = pick(isFloat, isSigned, 188, 179, 178);
+        case .Greater;           opcode = pick(isFloat, isSigned, 186, 173, 172);
+        case .GreaterEqual;      opcode = pick(isFloat, isSigned, 190, 175, 174);
+        case .And;               opcode = 167;
+        case .Or;                opcode = 166;
+        case .VectorTimesScalar; opcode = 142;
+        case .MatrixTimesVector; opcode = 145;
+        case .MatrixTimesMatrix; opcode = 146;
+    }
+    return result(w, opcode, typeId(w, e.Type), a, b);
+}
+
+boolVector :: (w: *SPIRVWriter, count: s64) -> u32 {
+    bool_ := typeId(w, TYPE_BOOL);
+    key := cast(u32) count;
+    for w.Pointers  if it.Storage == BOOL_VECTOR_KEY && it.Type == key  return it.Id;
+    id := newId(w);
+    op(*w.Globals, 23, id, bool_, key);
+    arrayAdd(*w.Pointers, SPIRVPointerType.{ BOOL_VECTOR_KEY, key, id });
+    return id;
+}
+
+// In Pointers, an entry with this storage is the vector of Type bools.
+BOOL_VECTOR_KEY :: 0xFFFF_FFFE;
+
+spirvBuiltinCall :: (w: *SPIRVWriter, e: ShaderExpression) -> u32 {
+    if e.Op >= .Sample && e.Op <= .StoreStorage  return spirvTexture(w, e);
+    type := typeId(w, e.Type);
+    if isAtomic(e.Op) {
+        place, _ := spirvPlace(w, e.Args[0]);
+        isWorkgroup := false;
+        root := w.M.Expressions[e.Args[0]];
+        for root.Kind == .Field || root.Kind == .Element  root = w.M.Expressions[root.A];
+        if w.M.Resources[root.Index].Class == .Workgroup  isWorkgroup = true;
+        scope := unsignedId(w, ifx isWorkgroup then 2 else 1);
+        relaxed := unsignedId(w, 0);
+        first := spirvValue(w, e.Args[1]);
+        isSigned := e.Type == TYPE_S32;
+        opcode: u32;
+        if e.Op == {
+            case .AtomicCompareExchange;
+                second := spirvValue(w, e.Args[2]);
+                return result(w, 230, type, place, scope, relaxed, relaxed, second, first);
+            case .AtomicExchange; opcode = 229;
+            case .AtomicAdd;      opcode = 234;
+            case .AtomicMin;      opcode = ifx isSigned then 236 else 237;
+            case .AtomicMax;      opcode = ifx isSigned then 238 else 239;
+            case .AtomicAnd;      opcode = 240;
+            case .AtomicOr;       opcode = 241;
+            case .AtomicXor;      opcode = 242;
+        }
+        return result(w, opcode, type, place, scope, relaxed, first);
+    }
+
+    if e.Op == {
+        case .Discard;
+            // OpKill ends the block; the code after it cannot run.
+            op(*w.Code, 252);
+            w.IsTerminated = true;
+            return 0;
+        case .WorkgroupBarrier, .StorageBarrier;
+            workgroup := unsignedId(w, 2);
+            semantics := unsignedId(w, ifx e.Op == .WorkgroupBarrier then 0x108 else 0x48);
+            op(*w.Code, 224, workgroup, workgroup, semantics);
+            return 0;
+        case .SetMeshVertex;    spirvMeshWrite(w, e, w.VertexOutputs); return 0;
+        case .SetMeshPrimitive; spirvMeshWrite(w, e, w.PrimitiveOutputs); return 0;
+        case .SetMeshTriangle;
+            at := spirvValue(w, e.Args[0]);
+            value := spirvValue(w, e.Args[1]);
+            pointer := pointerType(w, STORAGE_OUTPUT, typeId(w, w.M.Expressions[e.Args[1]].Type));
+            op(*w.Code, 62, resultChain(w, pointer, w.TriangleOutput, .[at]), value);
+            return 0;
+    }
+
+    args := spirvValues(w, e.Args);
+    if e.Op == {
+        case .SetMeshCounts; op(*w.Code, 5295, args[0], args[1]); return 0;
+        case .Dot;           return resultList(w, 148, type, args);
+        case .Transpose;     return resultList(w, 84, type, args);
+        case .FloatBits, .FloatFromBits; return resultList(w, 124, type, args);
+        case .DerivativeX;   return resultList(w, 207, type, args);
+        case .DerivativeY;   return resultList(w, 208, type, args);
+    }
+    t := w.M.Types[e.Type];
+    scalar := ifx t.Kind == .Vector then w.M.Types[t.Element] else t;
+    isInteger := scalar.Kind == .Int;
+    instruction: u32;
+    if e.Op == {
+        case .Abs;         instruction = ifx isInteger then 5 else 4;
+        case .Min;         instruction = ifx isInteger then (ifx scalar.IsSigned then cast(u32) 39 else 38) else 37;
+        case .Max;         instruction = ifx isInteger then (ifx scalar.IsSigned then cast(u32) 42 else 41) else 40;
+        case .Floor;       instruction = 8;
+        case .Ceil;        instruction = 9;
+        case .Trunc;       instruction = 3;
+        case .Fract;       instruction = 10;
+        case .Sign;        instruction = 6;
+        case .Sqrt;        instruction = 31;
+        case .InverseSqrt; instruction = 32;
+        case .Sin;         instruction = 13;
+        case .Cos;         instruction = 14;
+        case .Tan;         instruction = 15;
+        case .Asin;        instruction = 16;
+        case .Acos;        instruction = 17;
+        case .Atan;        instruction = 18;
+        case .Atan2;       instruction = 25;
+        case .Pow;         instruction = 26;
+        case .Exp;         instruction = 27;
+        case .Log;         instruction = 28;
+        case .Log2;        instruction = 30;
+        case .Determinant; instruction = 33;
+        case .Fma;         instruction = 50;
+        case .Length;      instruction = 66;
+        case .Cross;       instruction = 68;
+    }
+    return extended(w, instruction, type, args);
+}
+
+spirvMeshWrite :: (w: *SPIRVWriter, e: ShaderExpression, stage: SPIRVStage) {
+    if stage.Ids.Count == 0  return;
+    at := spirvValue(w, e.Args[0]);
+    value := spirvValue(w, e.Args[1]);
+    fields := w.M.Types[w.M.Expressions[e.Args[1]].Type].Fields;
+    for f, i: fields {
+        part := result(w, 81, stage.Types[i], value, cast(u32) i);
+        pointer := pointerType(w, STORAGE_OUTPUT, stage.Types[i]);
+        indices: [..] u32;
+        arrayAdd(*indices, at);
+        if f.Builtin != .None  arrayAdd(*indices, unsignedId(w, 0));
+        op(*w.Code, 62, resultChain(w, pointer, stage.Ids[i], indices), part);
+    }
+}
+
+spirvTexture :: (w: *SPIRVWriter, e: ShaderExpression) -> u32 {
+    resource := w.M.Expressions[e.Args[0]];
+    r := w.M.Resources[resource.Index];
+    kind := w.M.Types[r.Type].Kind;
+    type := typeId(w, e.Type);
+    texture: u32;
+    if r.Class == .StorageTexture {
+        format := u32.[0, 4, 2, 1, 3][cast(s64) r.Format];
+        image: u32;
+        for w.Pointers  if it.Storage == STORAGE_IMAGE_KEY && it.Type == format  image = it.Id;
+        texture = result(w, 61, image, w.ResourceIds[resource.Index]);
+    } else {
+        texture = spirvValue(w, e.Args[0]);
+    }
+    args := spirvValues(w, e.Args[1..<e.Args.Count]);
+    if e.Op == .Sample || e.Op == .SampleLevel {
+        at := args[0];
+        level: u32;
+        if e.Op == .SampleLevel  level = args[args.Count - 1];
+        if kind == .Texture2DArray {
+            float := typeId(w, TYPE_F32);
+            x := result(w, 81, float, at, 0);
+            y := result(w, 81, float, at, 1);
+            at = result(w, 80, floatVector(w, 3), x, y, args[1]);
+        }
+        if e.Op == .Sample  return result(w, 87, type, texture, at);
+        return result(w, 88, type, texture, at, 2, level);
+    }
+    if e.Op == {
+        case .SampleCompare;
+            zero := constantId(w, TYPE_F32, 0);
+            return result(w, 90, type, texture, args[0], args[1], 2, zero);
+        case .LoadTexel;
+            image := result(w, 100, imageType(w, r.Type), texture);
+            return result(w, 95, type, image, args[0], 2, args[1]);
+        case .TextureSize;
+            addCapability(w, 50);
+            if r.Class == .StorageTexture  return result(w, 104, type, texture);
+            image := result(w, 100, imageType(w, r.Type), texture);
+            return result(w, 103, type, image, args[0]);
+        case .LoadStorage;
+            return result(w, 98, type, texture, args[0]);
+        case .StoreStorage;
+            op(*w.Code, 99, texture, args[0], args[1]);
+    }
+    return 0;
+}
+
+floatVector :: (w: *SPIRVWriter, count: s64) -> u32 {
+    for t, i: w.M.Types  if t.Kind == .Vector && t.Element == TYPE_F32 && t.Count == count  return typeId(w, cast(s32) i);
+    return 0;
+}
+
+// The entry procedure as SPIR-V. The entry point has the name of the procedure.
+emitSPIRV :: (module: ShaderModule, entry: string) -> ShaderWords {
+    m := module;
+    index := findEntry(*m, entry);
+    if index < 0  return .{ Error = tprint("the shader module has no entry procedure '%'", entry) };
+    w: SPIRVWriter;
+    w.M           = *m;
+    w.Entry       = *m.Functions[index];
+    w.NextId      = 1;
+    w.TypeIds     = newArray(m.Types.Count, u32);
+    w.LayoutIds   = newArray(m.Types.Count, u32);
+    w.FunctionIds = newArray(m.Functions.Count, u32);
+    w.ResourceIds = newArray(m.Resources.Count, u32);
+    w.GLSL        = newId(*w);
+    f := w.Entry;
+    addCapability(*w, 1);
+    if f.Stage == .Mesh  addCapability(*w, 5283);
+
+    for f.Resources  writeSPIRVResource(*w, it);
+    input, output: SPIRVStage;
+    if f.ParameterCount > 0   input  = writeStageVariables(*w, f.Locals[0].Type, false);
+    if f.Result != TYPE_VOID  output = writeStageVariables(*w, f.Result, true);
+    for i: 0..<m.Functions.Count {
+        isCalled := false;
+        for f.Calls  if it == cast(s32) i  isCalled = true;
+        if isCalled  writeSPIRVFunction(*w, cast(s32) i);
+    }
+    writeSPIRVFunction(*w, cast(s32) index);
+
+    // The entry point reads the inputs, calls the procedure and writes the outputs.
+    w.Code.Count      = 0;
+    w.Variables.Count = 0;
+    void := typeId(*w, TYPE_VOID);
+    mainType := spirvFunctionType(*w, .[void]);
+    main := newId(*w);
+    op(*w.Functions, 54, void, main, 0, mainType);
+    args: [..] u32;
+    if f.ParameterCount > 0 {
+        values: [..] u32;
+        for id, i: input.Ids  arrayAdd(*values, result(*w, 61, input.Types[i], id));
+        arrayAdd(*args, resultList(*w, 80, typeId(*w, f.Locals[0].Type), values));
+    }
+    value := newId(*w);
+    opList(*w.Code, 57, .[typeId(*w, f.Result), value, w.FunctionIds[index]], args);
+    for id, i: output.Ids  op(*w.Code, 62, id, result(*w, 81, output.Types[i], value, cast(u32) i));
+    op(*w.Code, 253);
+    finishSPIRVFunction(*w);
+    if w.Error.Count > 0  return .{ Error = w.Error };
+
+    out: [..] u32;
+    arrayAdd(*out, 0x0723_0203);
+    arrayAdd(*out, 0x0001_0500);
+    arrayAdd(*out, 0);
+    arrayAdd(*out, w.NextId);
+    arrayAdd(*out, 0);
+    usesMesh := false;
+    for w.Capabilities {
+        op(*out, 17, it);
+        if it == 5283  usesMesh = true;
+    }
+    none: [] u32;
+    if usesMesh  opText(*out, 10, none, "SPV_EXT_mesh_shader", none);
+    opText(*out, 11, .[w.GLSL], "GLSL.std.450", none);
+    op(*out, 14, 0, 1);
+    model: u32;
+    if f.Stage == {
+        case .Fragment; model = 4;
+        case .Compute;  model = 5;
+        case .Mesh;     model = 5365;
+    }
+    opText(*out, 15, .[model, main], f.Name, w.Interface);
+    if f.Stage == .Fragment {
+        op(*out, 16, main, 7);
+        if f.Result != TYPE_VOID {
+            for m.Types[f.Result].Fields  if it.Builtin == .FragDepth  op(*out, 16, main, 12);
+        }
+    }
+    if f.Stage == .Compute || f.Stage == .Mesh {
+        op(*out, 16, main, 17, cast(u32) f.WorkgroupSize[0], cast(u32) f.WorkgroupSize[1], cast(u32) f.WorkgroupSize[2]);
+    }
+    if f.Stage == .Mesh {
+        op(*out, 16, main, 26, cast(u32) f.MaxVertices);
+        op(*out, 16, main, 5270, cast(u32) f.MaxPrimitives);
+        op(*out, 16, main, 5298);
+    }
+    for w.Names        arrayAdd(*out, it);
+    for w.Decorations  arrayAdd(*out, it);
+    for w.Globals      arrayAdd(*out, it);
+    for w.Functions    arrayAdd(*out, it);
+    return .{ Words = out };
+}

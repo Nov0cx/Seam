@@ -1,0 +1,134 @@
+// GLSL (zlib license, see LICENSE-ZLIB): 4.60 for OpenGL 4.6, or for Vulkan.
+
+GLSLTarget :: enum u32 { OpenGL; Vulkan; }
+
+// The entry procedure as GLSL. The entry point of the text is main. OpenGL has no sets, so all resources
+// must be in set 0; a @pushConstant is a uniform struct at location 0.
+emitGLSL :: (module: ShaderModule, entry: string, target := GLSLTarget.OpenGL) -> ShaderText {
+    m := module;
+    w := newTextWriter(*m, entry, .GLSL);
+    if w.Error.Count > 0  return finishText(w);
+    w.IsVulkan = target == .Vulkan;
+    f := w.Entry;
+    isMesh := f.Stage == .Mesh;
+    if isMesh && !w.IsVulkan  return .{ Error = "OpenGL has no mesh shaders" };
+
+    usesPrimitives := false;
+    if f.ParameterCount > 0  for m.Types[f.Locals[0].Type].Fields  usesPrimitives = usesPrimitives || it.IsPerPrimitive;
+    if usesPrimitives && !w.IsVulkan  return .{ Error = "OpenGL has no mesh shaders" };
+    put(w, "#version 460\n");
+    if isMesh || usesPrimitives  put(w, "#extension GL_EXT_mesh_shader : require\n");
+    if w.Types[TYPE_S64] || w.Types[TYPE_U64]  put(w, "#extension %_gpu_shader_int64 : require\n", "GL_ARB");
+    if f.Stage == .Compute || isMesh {
+        putLine(w, "layout(local_size_x = %, local_size_y = %, local_size_z = %) in;", f.WorkgroupSize[0], f.WorkgroupSize[1], f.WorkgroupSize[2]);
+    }
+    if isMesh  putLine(w, "layout(triangles, max_vertices = %, max_primitives = %) out;", f.MaxVertices, f.MaxPrimitives);
+    writeTypes(w);
+    for f.Resources  writeGLSLResource(w, it);
+
+    input, output: ShaderType;
+    if f.ParameterCount > 0  input = m.Types[f.Locals[0].Type];
+    if f.Result != TYPE_VOID  output = m.Types[f.Result];
+    for field, i: input.Fields  writeGLSLVariable(w, field, "in", tprint("in_%", i), f.Stage == .Fragment);
+    for field, i: output.Fields  writeGLSLVariable(w, field, "out", tprint("out_%", i), f.Stage == .Vertex);
+    if isMesh {
+        for field, i: meshElement(w, .MeshVertices).Fields    writeGLSLVariable(w, field, "out", tprint("out_%[]", i), true);
+        for field, i: meshElement(w, .MeshPrimitives).Fields  writeGLSLVariable(w, perPrimitive(field), "out", tprint("primitive_%[]", i), false);
+    }
+    writeFunctions(w, false);
+
+    put(w, "void main() {\n");
+    w.Indent = 1;
+    w.F = f;
+    call := tprint("%(", functionName(w, entryIndex(w)));
+    if f.ParameterCount > 0 {
+        type := textTypeName(w, f.Locals[0].Type);
+        startLine(w);
+        put(w, "% entryInput = %(", type, type);
+        for field, i: input.Fields  put(w, "%%", ifx i > 0 then ", " else "", glslInput(w, field, i));
+        put(w, ");\n");
+        call = tprint("%entryInput", call);
+    }
+    if f.Result == TYPE_VOID {
+        putLine(w, "%);", call);
+    } else {
+        putLine(w, "% entryOutput = %);", textTypeName(w, f.Result), call);
+        for field, i: output.Fields {
+            place := tprint("out_%", i);
+            if field.Builtin == {
+                case .Position;  place = "gl_Position";
+                case .PointSize; place = "gl_PointSize";
+                case .FragDepth; place = "gl_FragDepth";
+            }
+            putLine(w, "% = entryOutput.%;", place, fieldName(output, i));
+        }
+    }
+    w.Indent = 0;
+    putLine(w, "}");
+    return finishText(w);
+}
+
+perPrimitive :: (f: ShaderField) -> ShaderField {
+    r := f;
+    r.IsPerPrimitive = true;
+    return r;
+}
+
+writeGLSLVariable :: (w: *TextWriter, f: ShaderField, direction: string, name: string, isVarying: bool) {
+    if f.Location < 0  return;
+    qualifier := "";
+    if isVarying {
+        if isFlat(w.M, f)                      qualifier = "flat ";
+        else if f.Interpolation == .Linear     qualifier = "noperspective ";
+    }
+    if f.IsPerPrimitive  qualifier = "perprimitiveEXT ";
+    putLine(w, "layout(location = %) %% % %;", f.Location, qualifier, direction, textTypeName(w, f.Type), name);
+}
+
+glslInput :: (w: *TextWriter, f: ShaderField, index: s64) -> string {
+    if f.Builtin == {
+        case .Position;             return "gl_FragCoord";
+        case .VertexIndex;          return ifx w.IsVulkan then "uint(gl_VertexIndex)" else "uint(gl_VertexID)";
+        case .InstanceIndex;        return ifx w.IsVulkan then "uint(gl_InstanceIndex)" else "uint(gl_InstanceID)";
+        case .FrontFacing;          return "gl_FrontFacing";
+        case .SampleIndex;          return "uint(gl_SampleID)";
+        case .PrimitiveIndex;       return "uint(gl_PrimitiveID)";
+        case .GlobalInvocationID;   return "gl_GlobalInvocationID";
+        case .LocalInvocationID;    return "gl_LocalInvocationID";
+        case .WorkgroupID;          return "gl_WorkGroupID";
+        case .LocalInvocationIndex; return "gl_LocalInvocationIndex";
+    }
+    return tprint("in_%", index);
+}
+
+writeGLSLResource :: (w: *TextWriter, index: s32) {
+    r := w.M.Resources[index];
+    name := resourceName(w, index);
+    t := w.M.Types[r.Type];
+    at := tprint("binding = %", r.Binding);
+    if w.IsVulkan  at = tprint("set = %, %", r.Set, at);
+    else if r.Set != 0 && r.Class != .PushConstant  w.Error = tprint("OpenGL has no sets, but % is in set %", r.Name, r.Set);
+    if r.Class == {
+        case .Uniform;
+            putLine(w, "layout(std140, %) uniform Block_% { % %; };", at, name, textTypeName(w, r.Type), name);
+        case .Storage;
+            putLine(w, "layout(std430, %) %buffer Block_% { % %[]; };", at, ifx r.IsWritable then "" else "readonly ", name, textTypeName(w, t.Element), name);
+        case .PushConstant;
+            if w.IsVulkan  putLine(w, "layout(push_constant, std430) uniform Block_% { % %; };", name, textTypeName(w, r.Type), name);
+            else           putLine(w, "layout(location = 0) uniform % %;", textTypeName(w, r.Type), name);
+        case .Workgroup;
+            putLine(w, "shared % %;", textTypeName(w, r.Type), name);
+        case .StorageTexture;
+            formats := string.["", "rgba8", "rgba16f", "rgba32f", "r32f"];
+            putLine(w, "layout(%, %) uniform image2D %;", at, formats[cast(s64) r.Format], name);
+        case .Texture;
+            sampler := "sampler2D";
+            if t.Kind == {
+                case .Texture2DArray; sampler = "sampler2DArray";
+                case .Texture3D;      sampler = "sampler3D";
+                case .TextureCube;    sampler = "samplerCube";
+                case .DepthTexture2D; sampler = "sampler2DShadow";
+            }
+            putLine(w, "layout(%) uniform % %;", at, sampler, name);
+    }
+}

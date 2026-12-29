@@ -1,0 +1,200 @@
+// MSL 2.4, and 3.0 for mesh shaders (zlib license, see LICENSE-ZLIB).
+
+// The entry procedure as MSL. The entry point has the name of the procedure; 'main' becomes 'main0'.
+// The binding of a resource is its index: buffers, textures and samplers count separately, and the set
+// has no effect. A shader that uses the Count of a storage slice reads it from buffer(29), an array of u32
+// with the count of the slice with binding N at index N. The program gives the workgroup size to the dispatch call.
+emitMSL :: (module: ShaderModule, entry: string) -> ShaderText {
+    m := module;
+    w := newTextWriter(*m, entry, .MSL);
+    if w.Error.Count > 0  return finishText(w);
+    f := w.Entry;
+    isMesh := f.Stage == .Mesh;
+    if w.Types[TYPE_F64]  return .{ Error = "Metal has no f64" };
+    checkMetalBindings(w);
+
+    put(w, "#include <metal_stdlib>\nusing namespace metal;\n");
+    if w.UsesCompareExchange {
+        put(w, "%", #string END
+template<typename A, typename T> T compareExchange(A place, T expected, T value) {
+    T old = expected;
+    while (!atomic_compare_exchange_weak_explicit(place, &old, value, memory_order_relaxed, memory_order_relaxed) && old == expected) {}
+    return old;
+}
+END);
+    }
+    writeTypes(w);
+
+    // The built-in inputs are parameters; the others are in the struct of the stage.
+    parameters: [..] string;
+    input: ShaderType;
+    if f.ParameterCount > 0 {
+        input = m.Types[f.Locals[0].Type];
+        hasLocations := false;
+        for input.Fields  if it.Location >= 0  hasLocations = true;
+        if hasLocations {
+            writeMetalStage(w, "EntryInput", input, f.Stage, false);
+            arrayAdd(*parameters, "EntryInput entryInput [[stage_in]]");
+        }
+        for field, i: input.Fields {
+            if field.Location >= 0  continue;
+            attribute := "";
+            if field.Builtin == {
+                case .Position;             attribute = "position";
+                case .VertexIndex;          attribute = "vertex_id";
+                case .InstanceIndex;        attribute = "instance_id";
+                case .FrontFacing;          attribute = "front_facing";
+                case .SampleIndex;          attribute = "sample_id";
+                case .PrimitiveIndex;       attribute = "primitive_id";
+                case .GlobalInvocationID;   attribute = "thread_position_in_grid";
+                case .LocalInvocationID;    attribute = "thread_position_in_threadgroup";
+                case .WorkgroupID;          attribute = "threadgroup_position_in_grid";
+                case .LocalInvocationIndex; attribute = "thread_index_in_threadgroup";
+            }
+            arrayAdd(*parameters, tprint("% builtin_% [[%]]", textTypeName(w, field.Type), i, attribute));
+        }
+    }
+    if f.Result != TYPE_VOID  writeMetalStage(w, "EntryOutput", m.Types[f.Result], f.Stage, true);
+    if isMesh {
+        writeMetalStage(w, "EntryVertex", meshElement(w, .MeshVertices), .Vertex, true);
+        primitive := meshElement(w, .MeshPrimitives);
+        if primitive.Fields.Count > 0  writeMetalStage(w, "EntryPrimitive", primitive, .Vertex, true);
+        arrayAdd(*parameters, tprint("mesh<EntryVertex, %, %, %, topology::triangle> outputMesh", ifx primitive.Fields.Count > 0 then "EntryPrimitive" else "void", f.MaxVertices, f.MaxPrimitives));
+    }
+    for f.Resources {
+        class := m.Resources[it].Class;
+        if class != .Workgroup && class < .MeshVertices  arrayAdd(*parameters, metalParameter(w, it, true));
+    }
+    if w.UsesCounts  arrayAdd(*parameters, tprint("constant uint* sliceCounts [[buffer(%)]]", METAL_COUNTS_INDEX));
+    writeFunctions(w, isMesh);
+
+    w.F = f;
+    stage := "kernel";
+    if f.Stage == {
+        case .Vertex;   stage = "vertex";
+        case .Fragment; stage = "fragment";
+        case .Mesh;     stage = "[[mesh]]";
+    }
+    put(w, "% % %(", stage, ifx f.Result == TYPE_VOID then "void" else "EntryOutput", ifx f.Name == "main" then "main0" else f.Name);
+    for parameters  put(w, "%%", ifx itIndex > 0 then ", " else "", it);
+    put(w, ") {\n");
+    w.Indent = 1;
+    for f.Resources {
+        if m.Resources[it].Class == .Workgroup  putLine(w, "threadgroup % %;", textTypeName(w, m.Resources[it].Type), resourceName(w, it));
+    }
+    arguments := "";
+    if f.ParameterCount > 0 {
+        arguments = localName(w, 0);
+        putLine(w, "% %;", textTypeName(w, f.Locals[0].Type), arguments);
+        for field, i: input.Fields {
+            putLine(w, "%.% = %%;", arguments, fieldName(input, i), ifx field.Location >= 0 then "entryInput.v" else "builtin_", i);
+        }
+    }
+    for f.Resources {
+        if m.Resources[it].Class < .MeshVertices  arguments = tprint("%%%", arguments, ifx arguments.Count > 0 then ", " else "", metalArgument(w, it));
+    }
+    if w.UsesCounts  arguments = tprint("%%sliceCounts", arguments, ifx arguments.Count > 0 then ", " else "");
+    if isMesh {
+        writeStatements(w, f.Body);
+    } else if f.Result == TYPE_VOID {
+        putLine(w, "%(%);", functionName(w, entryIndex(w)), arguments);
+    } else {
+        output := m.Types[f.Result];
+        putLine(w, "% result = %(%);", textTypeName(w, f.Result), functionName(w, entryIndex(w)), arguments);
+        putLine(w, "EntryOutput entryOutput;");
+        for i: 0..<output.Fields.Count  putLine(w, "entryOutput.v% = result.%;", i, fieldName(output, i));
+        putLine(w, "return entryOutput;");
+    }
+    w.Indent = 0;
+    putLine(w, "}");
+    return finishText(w);
+}
+
+METAL_COUNTS_INDEX        :: 29;
+METAL_PUSH_CONSTANT_INDEX :: 30;
+
+metalBufferIndex :: (r: ShaderResource) -> s32 {
+    return ifx r.Class == .PushConstant && r.Set == PUSH_CONSTANT_SET then METAL_PUSH_CONSTANT_INDEX else r.Binding;
+}
+
+// Two resources of different sets can have one index in Metal.
+checkMetalBindings :: (w: *TextWriter) {
+    isBuffer :: (r: ShaderResource) -> bool { return r.Class == .Uniform || r.Class == .Storage || r.Class == .PushConstant; }
+    isImage :: (r: ShaderResource) -> bool { return r.Class == .Texture || r.Class == .StorageTexture; }
+    for a, i: w.Entry.Resources {
+        if w.UsesCounts && isBuffer(w.M.Resources[a]) && metalBufferIndex(w.M.Resources[a]) == METAL_COUNTS_INDEX {
+            w.Error = tprint("% has the index of the slice counts in Metal", w.M.Resources[a].Name);
+        }
+        for j: 0..<i {
+            x, y := w.M.Resources[a], w.M.Resources[w.Entry.Resources[j]];
+            if (isBuffer(x) && isBuffer(y) || isImage(x) && isImage(y)) && metalBufferIndex(x) == metalBufferIndex(y) {
+                w.Error = tprint("% and % have the same index in Metal, which has no sets", y.Name, x.Name);
+            }
+        }
+    }
+}
+
+metalArgument :: (w: *TextWriter, index: s32) -> string {
+    name := resourceName(w, index);
+    return ifx w.M.Resources[index].Class == .Texture then tprint("%, %_sampler", name, name) else name;
+}
+
+metalParameter :: (w: *TextWriter, index: s32, isEntry: bool) -> string {
+    r := w.M.Resources[index];
+    name := resourceName(w, index);
+    t := w.M.Types[r.Type];
+    at := "";
+    if r.Class == {
+        case .Uniform, .PushConstant;
+            if isEntry  at = tprint(" [[buffer(%)]]", metalBufferIndex(r));
+            return tprint("constant %& %%", textTypeName(w, r.Type), name, at);
+        case .Storage;
+            if isEntry  at = tprint(" [[buffer(%)]]", r.Binding);
+            return tprint("device %%* %%", ifx r.IsWritable then "" else "const ", textTypeName(w, t.Element), name, at);
+        case .Workgroup;
+            return tprint("threadgroup %& %", textTypeName(w, r.Type), name);
+        case .StorageTexture;
+            access := ifx r.IsRead then (ifx r.IsWritten then "read_write" else "read") else "write";
+            if isEntry  at = tprint(" [[texture(%)]]", r.Binding);
+            return tprint("texture2d<float, access::%> %%", access, name, at);
+        case .Texture;
+            kind := "texture2d";
+            if t.Kind == {
+                case .Texture2DArray; kind = "texture2d_array";
+                case .Texture3D;      kind = "texture3d";
+                case .TextureCube;    kind = "texturecube";
+                case .DepthTexture2D; kind = "depth2d";
+            }
+            samplerAt := "";
+            if isEntry {
+                at        = tprint(" [[texture(%)]]", r.Binding);
+                samplerAt = tprint(" [[sampler(%)]]", r.Binding);
+            }
+            return tprint("%<float> %%, sampler %_sampler%", kind, name, at, name, samplerAt);
+    }
+    return "";
+}
+
+writeMetalStage :: (w: *TextWriter, name: string, t: ShaderType, stage: ShaderStage, isOutput: bool) {
+    putLine(w, "struct % {", name);
+    w.Indent = 1;
+    for f, i: t.Fields {
+        if f.Location < 0 && !isOutput  continue;
+        attribute := tprint("user(locn%)", f.Location);
+        if stage == .Vertex && !isOutput    attribute = tprint("attribute(%)", f.Location);
+        if stage == .Fragment && isOutput   attribute = tprint("color(%)", f.Location);
+        if f.Builtin == {
+            case .Position;       attribute = "position";
+            case .PointSize;      attribute = "point_size";
+            case .FragDepth;      attribute = "depth(any)";
+            case .PrimitiveIndex; attribute = "primitive_id";
+        }
+        if f.Location >= 0 && stage == .Fragment && !isOutput {
+            if isFlat(w.M, f)                   attribute = tprint("%, flat", attribute);
+            else if f.Interpolation == .Linear  attribute = tprint("%, center_no_perspective", attribute);
+        }
+        putLine(w, "% v% [[%]];", textTypeName(w, f.Type), i, attribute);
+    }
+    w.Indent = 0;
+    putLine(w, "};");
+}

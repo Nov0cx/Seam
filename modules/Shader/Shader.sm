@@ -1,0 +1,80 @@
+// Shader module: vertex, fragment, compute and mesh shaders written in Seam
+// (zlib license, see LICENSE-ZLIB).
+//
+// shaderModule { ... } type checks its block as Seam code and gives a ShaderModule, which is plain
+// data. The emit procedures write one entry procedure of it as SPIR-V, HLSL, MSL or GLSL.
+//
+//     lit :: () -> ShaderModule #compile_time {
+//         return shaderModule {
+//             VertexIn  :: struct { Position: Vec3 @location(0); Color: Vec3 @location(1); }
+//             VertexOut :: struct { Position: Vec4 @builtin(Builtin.Position); Color: Vec3 @location(0); }
+//             Camera    :: struct { ViewProjection: Mat4; }
+//             Resources :: struct { Camera: Camera @uniform @binding(0); }
+//
+//             vertexMain :: (input: VertexIn, res: Resources) -> VertexOut @vertex {
+//                 return .{ res.Camera.ViewProjection * vec4(input.Position, 1), input.Color };
+//             }
+//         };
+//     }
+//     LIT_VERTEX :: #run emitSPIRV(lit(), "vertexMain");
+//
+// Notes of an entry procedure:
+//     @vertex, @fragment, @compute, @mesh
+//     @workgroupSize(x, y, z)             compute and mesh; y and z are 1 when they are absent
+//     @meshLimits(vertices, primitives)   mesh; the largest counts
+// Notes of a struct field:
+//     @location(n)                        an input or output of a stage
+//     @builtin(Builtin.Position)          a built-in input or output
+//     @interpolate(Interpolation.Flat)    integers are always flat
+//     @perPrimitive                       a fragment input that a mesh shader writes for each primitive
+//     @binding(n, set)                    set is 0 when it is absent
+//     @uniform                            a struct with the std140 layout
+//     @storage, @storage(write = true)    a slice with the std430 layout
+//     @pushConstant                       a struct with the std430 layout; HLSL binds it to b0 of
+//                                         space100 and MSL to buffer(30), or to its @binding
+//     @workgroup                          memory of a compute workgroup, without a start value
+//     @format(TextureFormat.RGBA8)        a StorageTexture2D
+//
+// A parameter of an entry procedure is a struct of stage inputs or a struct of resources. Other
+// procedures can take the struct of resources too.
+//
+// Shader code uses the vectors, matrices and procedures of the Math module, so the program and its
+// shaders share their structs and constants.
+//
+// Defined behavior that the targets do not give: x / 0 is x and x % 0 is 0, a shift count is masked,
+// a cast of a float to an integer saturates, an index of a fixed array, vector or matrix is clamped, and
+// variables start with the value of their type. An index of a storage slice is not checked: enable the
+// robust buffer access of the API when an index can be wrong. The precision of the Math procedures and
+// their results outside of their domain are those of the target.
+//
+// The emitters do not change the clip space: Y and the depth range are those of the API.
+
+// shaderModule makes a ShaderModule.
+#no_warnings("case_collision", "unused_import"); // the names in #code do not count as uses
+
+#import "Compiler";
+#import "Math";
+Strings      :: #import "Strings";
+MathModule   :: #import "Math";
+ShaderItself :: #import "Shader";
+#import "Core";
+
+#load "ir.sm";
+#load "builtins.sm";
+#load "types.sm";
+#load "lower.sm";
+#load "expressions.sm";
+#load "calls.sm";
+#load "layout.sm";
+#load "text.sm";
+#load "glsl.sm";
+#load "hlsl.sm";
+#load "msl.sm";
+#load "spirv.sm";
+
+// The shader code of body. The call must be in a #compile_time procedure. The integers and floats of
+// body have 32 bits; features allows the 64-bit types, which not every GPU has.
+shaderModule :: (features: ShaderFeatures = 0, body: TypedCode) -> ShaderModule #expand {
+    #insert #run hostCode(body);
+    return lowerShader(body, features);
+}

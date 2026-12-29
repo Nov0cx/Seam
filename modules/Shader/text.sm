@@ -1,0 +1,705 @@
+// The writer that GLSL, HLSL and MSL share (zlib license, see LICENSE-ZLIB). Each name gets a suffix
+// with its index, so no name of the shader can be a word of the target.
+
+ShaderDialect :: enum u32 { GLSL; HLSL; MSL; }
+
+TextWriter :: struct {
+    M:         *ShaderModule;
+    Dialect:   ShaderDialect;
+    IsVulkan:  bool; // GLSL
+    Out:       StringBuilder;
+    Error:     string;
+    Indent:    s64;
+    Entry:     *ShaderFunction;
+    F:         *ShaderFunction; // the function that is written
+    Types:     [] bool; // used by the entry
+    Buffers:   [] bool; // used in memory that the host writes
+    Built:     [] bool; // structs and arrays that an expression constructs
+    Functions: [..] s32;
+    UsesCompareExchange: bool;
+    UsesCounts: bool; // of storage slices
+}
+
+put :: (w: *TextWriter, format: string, args: ..Any) @format {
+    builderAppend(*w.Out, tprint(format, ..args));
+}
+
+startLine :: (w: *TextWriter) {
+    for 0..<w.Indent  builderAppend(*w.Out, "    ");
+}
+
+putLine :: (w: *TextWriter, format: string, args: ..Any) @format {
+    startLine(w);
+    builderAppend(*w.Out, tprint(format, ..args));
+    builderAppend(*w.Out, "\n");
+}
+
+// name without the characters that no target has, then the suffix.
+targetName :: (name: string, kind: string, index: s64) -> string {
+    b: StringBuilder;
+    for i: 0..<name.Count {
+        c := name[i];
+        isLetter := c >= #char "a" && c <= #char "z" || c >= #char "A" && c <= #char "Z";
+        if isLetter || c >= #char "0" && c <= #char "9" && builderLength(*b) > 0  builderAppendByte(*b, c);
+    }
+    if builderLength(*b) == 0  builderAppend(*b, "x");
+    return tprint("%_%%", builderToString(*b), kind, index);
+}
+
+localName    :: (w: *TextWriter, i: s32) -> string { return targetName(w.F.Locals[i].Name, "", cast(s64) i); }
+functionName :: (w: *TextWriter, i: s32) -> string { return targetName(w.M.Functions[i].Name, "f", cast(s64) i); }
+resourceName :: (w: *TextWriter, i: s32) -> string { return targetName(w.M.Resources[i].Name, "r", cast(s64) i); }
+fieldName    :: (t: ShaderType, i: s64) -> string  { return targetName(t.Fields[i].Name, "m", i); }
+
+textTypeName :: (w: *TextWriter, type: s32) -> string {
+    t := w.M.Types[type];
+    if t.Kind == {
+        case .Void;  return "void";
+        case .Bool;  return "bool";
+        case .Float; return ifx t.Bits == 32 then "float" else "double";
+        case .Int;
+            if t.Bits == 32         return ifx t.IsSigned then "int" else "uint";
+            if w.Dialect == .MSL    return ifx t.IsSigned then "long" else "ulong";
+            return ifx t.IsSigned then "int64_t" else "uint64_t";
+        case .Vector;
+            if w.Dialect != .GLSL  return tprint("%%", textTypeName(w, t.Element), t.Count);
+            e := w.M.Types[t.Element];
+            return tprint("%vec%", ifx e.Kind == .Float then "" else ifx e.IsSigned then "i" else "u", t.Count);
+        case .Matrix;
+            if w.Dialect == .GLSL  return tprint("mat%", t.Count);
+            return tprint("float%x%", t.Count, t.Count);
+        case .Struct; return targetName(t.Name, "t", cast(s64) type);
+        case .Array;
+            if w.Dialect == {
+                case .MSL;  return tprint("array<%, %>", textTypeName(w, t.Element), t.Count);
+                case .HLSL; return tprint("Array_t%", type);
+            }
+            // The outer count comes first: float[3][2] has 3 arrays of 2 floats.
+            counts := tprint("[%]", t.Count);
+            e := w.M.Types[t.Element];
+            element := t.Element;
+            for e.Kind == .Array {
+                counts  = tprint("%[%]", counts, e.Count);
+                element = e.Element;
+                e = w.M.Types[element];
+            }
+            return tprint("%%", textTypeName(w, element), counts);
+    }
+    return "void";
+}
+
+// Finds the types and functions that the entry uses.
+collectUses :: (w: *TextWriter) {
+    w.Types   = newArray(w.M.Types.Count, bool);
+    w.Buffers = newArray(w.M.Types.Count, bool);
+    w.Built   = newArray(w.M.Types.Count, bool);
+    for i: 0..<w.M.Functions.Count {
+        f := *w.M.Functions[i];
+        isUsed := f == w.Entry;
+        for w.Entry.Calls  if it == cast(s32) i  isUsed = true;
+        if !isUsed  continue;
+        arrayAdd(*w.Functions, cast(s32) i);
+        markType(w, w.Types, f.Result);
+        for f.Locals  markType(w, w.Types, it.Type);
+        collectStatements(w, f.Body);
+    }
+    for w.Entry.Resources {
+        r := w.M.Resources[it];
+        markType(w, w.Types, r.Type);
+        if r.Class == .Uniform || r.Class == .Storage || r.Class == .PushConstant  markType(w, w.Buffers, r.Type);
+    }
+}
+
+markType :: (w: *TextWriter, marks: [] bool, type: s32) {
+    if marks[type]  return;
+    marks[type] = true;
+    t := w.M.Types[type];
+    if t.Kind == {
+        case .Struct; for t.Fields  markType(w, marks, it.Type);
+        case .Array, .Slice, .Vector, .Matrix; markType(w, marks, t.Element);
+    }
+}
+
+collectStatements :: (w: *TextWriter, body: [] s32) {
+    for body {
+        s := w.M.Statements[it];
+        collectExpression(w, s.A);
+        if s.Kind == .Assign  collectExpression(w, s.B);
+        collectStatements(w, s.Before);
+        collectStatements(w, s.Body);
+        collectStatements(w, s.Else);
+        collectStatements(w, s.Step);
+    }
+}
+
+collectExpression :: (w: *TextWriter, index: s32) {
+    if index < 0  return;
+    e := w.M.Expressions[index];
+    markType(w, w.Types, e.Type);
+    if e.Kind == {
+        case .Field, .Unary, .Count, .Cast;
+            if e.Kind == .Count  w.UsesCounts = true;
+            collectExpression(w, e.A);
+        case .Element, .Binary; collectExpression(w, e.A); collectExpression(w, e.B);
+        case .Select; collectExpression(w, e.A); collectExpression(w, e.B); collectExpression(w, e.C);
+        case .Construct, .Call, .Builtin;
+            for e.Args  collectExpression(w, it);
+            if e.Kind == .Construct  w.Built[e.Type] = true;
+            if e.Kind == .Builtin && e.Op == .AtomicCompareExchange  w.UsesCompareExchange = true;
+    }
+}
+
+// The size and alignment that a type has in a struct of the target without padding fields.
+targetLayout :: (w: *TextWriter, type: s32) -> size: s64, align: s64 {
+    t := w.M.Types[type];
+    if t.Kind == {
+        case .Int, .Float; return cast(s64) t.Bits / 8, cast(s64) t.Bits / 8;
+        case .Vector;
+            size, align := targetLayout(w, t.Element);
+            if w.Dialect == .MSL && t.Count != 3  align *= t.Count;
+            return size * t.Count, align;
+        case .Matrix, .Array;
+            size, align := targetLayout(w, t.Element);
+            return size * t.Count, align;
+        case .Struct;
+            align: s64 = 1;
+            for t.Fields {
+                _, a := targetLayout(w, it.Type);
+                align = ifx a > align then a else align;
+            }
+            return t.Size, align;
+    }
+    return 4, 4;
+}
+
+isPacked :: (w: *TextWriter, type: s32) -> bool {
+    t := w.M.Types[type];
+    return w.Dialect == .MSL && t.Kind == .Vector && t.Count == 3;
+}
+
+writeTypes :: (w: *TextWriter) {
+    for t, i: w.M.Types {
+        if !w.Types[i]  continue;
+        name := textTypeName(w, cast(s32) i);
+        if t.Kind == .Array && w.Dialect == .HLSL {
+            putLine(w, "typedef % %[%];", textTypeName(w, t.Element), name, t.Count);
+        }
+        if t.Kind == .Struct {
+            putLine(w, "struct % {", name);
+            w.Indent += 1;
+            end: s64;
+            pads := 0;
+            for f, k: t.Fields {
+                fieldType := textTypeName(w, f.Type);
+                if isPacked(w, f.Type)  fieldType = tprint("packed_%", fieldType);
+                if w.Buffers[i] && w.Dialect != .GLSL {
+                    size, align := targetLayout(w, f.Type);
+                    for roundUp(end, align) < f.Offset {
+                        end = roundUp(end, 4) + 4;
+                        putLine(w, "uint pad_%;", pads);
+                        pads += 1;
+                    }
+                    end = f.Offset + size;
+                }
+                putLine(w, "% %;", fieldType, fieldName(t, k));
+            }
+            if w.Buffers[i] && w.Dialect != .GLSL {
+                _, align := targetLayout(w, cast(s32) i);
+                for roundUp(end, align) < t.Size {
+                    end += 4;
+                    putLine(w, "uint pad_%;", pads);
+                    pads += 1;
+                }
+            }
+            if t.Fields.Count == 0  putLine(w, "int empty;");
+            w.Indent -= 1;
+            putLine(w, "};");
+        }
+        // HLSL and MSL construct a struct with a function, which also skips the padding.
+        needsMaker := w.Built[i] && (t.Kind == .Struct && w.Dialect != .GLSL || t.Kind == .Array && w.Dialect == .HLSL);
+        if needsMaker {
+            count := ifx t.Kind == .Struct then t.Fields.Count else t.Count;
+            put(w, "% make_%(", name, name);
+            for k: 0..<count {
+                elementType := ifx t.Kind == .Struct then t.Fields[k].Type else t.Element;
+                put(w, "%% a%", ifx k > 0 then ", " else "", textTypeName(w, elementType), k);
+            }
+            put(w, ") {\n");
+            w.Indent += 1;
+            putLine(w, "% r = %;", name, ifx w.Dialect == .HLSL then tprint("(%)0", name) else tprint("%{}", name));
+            for k: 0..<count {
+                if t.Kind == .Struct  putLine(w, "r.% = a%;", fieldName(t, k), k);
+                else                  putLine(w, "r[%] = a%;", k, k);
+            }
+            putLine(w, "return r;");
+            w.Indent -= 1;
+            putLine(w, "}");
+        }
+    }
+}
+
+writeFunctions :: (w: *TextWriter, skipEntry: bool) {
+    for w.Functions {
+        f := *w.M.Functions[it];
+        if skipEntry && f == w.Entry  continue;
+        w.F = f;
+        put(w, "% %(", textTypeName(w, f.Result), functionName(w, it));
+        for i: 0..<f.ParameterCount {
+            put(w, "%% %", ifx i > 0 then ", " else "", textTypeName(w, f.Locals[i].Type), localName(w, cast(s32) i));
+        }
+        if w.Dialect == .MSL {
+            for r, i: f.Resources  put(w, "%%", ifx i > 0 || f.ParameterCount > 0 then ", " else "", metalParameter(w, r, false));
+            if w.UsesCounts  put(w, "%constant uint* sliceCounts", ifx f.Resources.Count > 0 || f.ParameterCount > 0 then ", " else "");
+        }
+        put(w, ") {\n");
+        w.Indent += 1;
+        writeStatements(w, f.Body);
+        w.Indent -= 1;
+        putLine(w, "}");
+    }
+}
+
+writeStatements :: (w: *TextWriter, body: [] s32) {
+    for body  writeStatement(w, w.M.Statements[it]);
+}
+
+writeStatement :: (w: *TextWriter, s: ShaderStatement) {
+    if s.Kind == {
+        case .Declare;
+            type := textTypeName(w, w.F.Locals[s.Index].Type);
+            name := localName(w, s.Index);
+            value := w.M.Expressions[s.A];
+            if value.Kind == .Builtin && isAtomic(value.Op) && w.Dialect == .HLSL {
+                putLine(w, "% %;", type, name);
+                startLine(w);
+                put(w, "%(%", hlslAtomic(value.Op), placeText(w, value.Args[0]));
+                for i: 1..<value.Args.Count  put(w, ", %", expressionText(w, value.Args[i]));
+                put(w, ", %);\n", name);
+                return;
+            }
+            putLine(w, "% % = %;", type, name, expressionText(w, s.A));
+        case .Assign;
+            putLine(w, "%;", assignText(w, s));
+        case .Evaluate;
+            e := w.M.Expressions[s.A];
+            if e.Kind == .Builtin && e.Op >= .SetMeshVertex  writeMeshOutput(w, e);
+            else                                              putLine(w, "%;", expressionText(w, s.A));
+        case .If;
+            putLine(w, "if (%) {", conditionText(w, s.A));
+            w.Indent += 1;
+            writeStatements(w, s.Body);
+            w.Indent -= 1;
+            if s.Else.Count > 0 {
+                putLine(w, "} else {");
+                w.Indent += 1;
+                writeStatements(w, s.Else);
+                w.Indent -= 1;
+            }
+            putLine(w, "}");
+        case .Loop;
+            startLine(w);
+            put(w, "for (; ");
+            if s.Before.Count == 0 && s.A >= 0  put(w, "%", conditionText(w, s.A));
+            put(w, "; ");
+            for s.Step  put(w, "%%", ifx itIndex > 0 then ", " else "", assignText(w, w.M.Statements[it]));
+            put(w, ") {\n");
+            w.Indent += 1;
+            if s.Before.Count > 0 {
+                writeStatements(w, s.Before);
+                putLine(w, "if (!%) break;", expressionText(w, s.A));
+            }
+            writeStatements(w, s.Body);
+            w.Indent -= 1;
+            putLine(w, "}");
+        case .Break;    putLine(w, "break;");
+        case .Continue; putLine(w, "continue;");
+        case .Return;
+            if s.A >= 0  putLine(w, "return %;", expressionText(w, s.A));
+            else         putLine(w, "return;");
+    }
+}
+
+assignText :: (w: *TextWriter, s: ShaderStatement) -> string {
+    return tprint("% = %", placeText(w, s.A), expressionText(w, s.B));
+}
+
+COMPONENTS :: string.["x", "y", "z", "w"];
+
+// A place, or the parts of a value.
+placeText :: (w: *TextWriter, index: s32) -> string {
+    e := w.M.Expressions[index];
+    if e.Kind == {
+        case .Local;    return localName(w, e.Index);
+        case .Resource; return resourceName(w, e.Index);
+        case .Element;  return tprint("%[%]", placeText(w, e.A), expressionText(w, e.B));
+        case .Field;
+            base := w.M.Expressions[e.A];
+            t := w.M.Types[base.Type];
+            if t.Kind == .Struct  return tprint("%.%", placeText(w, e.A), fieldName(t, cast(s64) e.Index));
+            // Metal selects a component of a packed vector with an index.
+            isField := base.Kind == .Field && w.M.Types[w.M.Expressions[base.A].Type].Kind == .Struct;
+            if isField && isPacked(w, base.Type)  return tprint("%[%]", placeText(w, e.A), e.Index);
+            return tprint("%.%", placeText(w, e.A), COMPONENTS[e.Index]);
+    }
+    return expressionText(w, index);
+}
+
+constantText :: (w: *TextWriter, t: ShaderType, value: u64) -> string {
+    if t.Kind == .Bool  return ifx value != 0 then "true" else "false";
+    if t.Kind == .Float {
+        x := floatFromBits(value);
+        if t.Bits == 32 {
+            single := cast(f32) x;
+            if !isFinite(single) {
+                bits := floatBits(single);
+                if w.Dialect == {
+                    case .GLSL; return tprint("uintBitsToFloat(%u)", bits);
+                    case .HLSL; return tprint("asfloat(%u)", bits);
+                }
+                return tprint("as_type<float>(%u)", bits);
+            }
+            text := decimalText(floatText(x, true));
+            if w.Dialect != .GLSL  text = tprint("%f", text);
+            return ifx x < 0 then tprint("(%)", text) else text;
+        }
+        text := decimalText(floatText(x, false));
+        return tprint("(%%)", text, ifx w.Dialect == .GLSL then "lf" else "L");
+    }
+    if !t.IsSigned {
+        if t.Bits == 32  return tprint("%u", value);
+        return tprint("%%", value, ifx w.Dialect == .HLSL then "ull" else "ul");
+    }
+    v := cast(s64) value;
+    suffix := ifx t.Bits == 32 then "" else ifx w.Dialect == .HLSL then "ll" else "l";
+    lowest: s64 = ifx t.Bits == 32 then -2147483648 else -0x7FFF_FFFF_FFFF_FFFF - 1;
+    if v == lowest  return tprint("(%% - 1%)", v + 1, suffix, suffix);
+    return ifx v < 0 then tprint("(%%)", v, suffix) else tprint("%%", v, suffix);
+}
+
+// The shortest text that gives the same value.
+floatText :: (x: f64, isSingle: bool) -> string {
+    buffer: [Strings.FLOAT_TEXT_MAX] u8;
+    text := ifx isSingle then Strings.formatF32(cast(f32) x, buffer) else Strings.formatF64(x, buffer);
+    return tprint("%", text);
+}
+
+// The text of a float with a '.', which all targets need.
+decimalText :: (text: string) -> string {
+    for i: 0..<text.Count {
+        if text[i] == #char "."  return text;
+        if text[i] == #char "e"  return tprint("%.0%", text[0..<i], text[i..<text.Count]);
+    }
+    return tprint("%.0", text);
+}
+
+zeroText :: (w: *TextWriter, type: s32) -> string {
+    t := w.M.Types[type];
+    name := textTypeName(w, type);
+    if isScalar(t)  return constantText(w, t, 0);
+    if w.Dialect == .HLSL  return tprint("((%)0)", name);
+    if w.Dialect == .MSL   return tprint("%{}", name);
+    if t.Kind == .Vector || t.Kind == .Matrix  return tprint("%(0)", name);
+    b: StringBuilder;
+    builderAppend(*b, tprint("%(", name));
+    count := ifx t.Kind == .Struct then t.Fields.Count else t.Count;
+    for i: 0..<count {
+        if i > 0  builderAppend(*b, ", ");
+        builderAppend(*b, zeroText(w, ifx t.Kind == .Struct then t.Fields[i].Type else t.Element));
+    }
+    if count == 0  builderAppend(*b, "0");
+    builderAppend(*b, ")");
+    return builderToString(*b);
+}
+
+listText :: (w: *TextWriter, args: [] s32) -> string {
+    b: StringBuilder;
+    for args {
+        if itIndex > 0  builderAppend(*b, ", ");
+        builderAppend(*b, expressionText(w, it));
+    }
+    return builderToString(*b);
+}
+
+// An expression without the parentheses around a binary operation.
+conditionText :: (w: *TextWriter, index: s32) -> string {
+    text := expressionText(w, index);
+    if w.M.Expressions[index].Kind == .Binary && text[0] == #char "("  return text[1..<text.Count - 1];
+    return text;
+}
+
+operatorText :: (op: ShaderOp) -> string {
+    if op == {
+        case .Add;               return "+";
+        case .Subtract;          return "-";
+        case .Multiply;          return "*";
+        case .Divide;            return "/";
+        case .Remainder;         return "%";
+        case .BitAnd;            return "&";
+        case .BitOr;             return "|";
+        case .BitXor;            return "^";
+        case .ShiftLeft;         return "<<";
+        case .ShiftRight;        return ">>";
+        case .Equal;             return "==";
+        case .NotEqual;          return "!=";
+        case .Less;              return "<";
+        case .LessEqual;         return "<=";
+        case .Greater;           return ">";
+        case .GreaterEqual;      return ">=";
+        case .And;               return "&&";
+        case .Or;                return "||";
+        case .VectorTimesScalar; return "*";
+    }
+    return "*";
+}
+
+expressionText :: (w: *TextWriter, index: s32) -> string {
+    e := w.M.Expressions[index];
+    t := w.M.Types[e.Type];
+    type := textTypeName(w, e.Type);
+    if e.Kind == {
+        case .Constant;                    return constantText(w, t, e.Value);
+        case .Zero;                        return zeroText(w, e.Type);
+        case .Local, .Resource, .Element;  return placeText(w, index);
+        case .Field;
+            isMember := w.M.Types[w.M.Expressions[e.A].Type].Kind == .Struct;
+            if isMember && isPacked(w, e.Type)  return tprint("%(%)", type, placeText(w, index));
+            return placeText(w, index);
+        case .Count;
+            name := resourceName(w, w.M.Expressions[e.A].Index);
+            if w.Dialect == {
+                case .GLSL; return tprint("uint(%.length())", name);
+                case .HLSL; return tprint("count_%()", name);
+            }
+            return tprint("sliceCounts[%]", w.M.Resources[w.M.Expressions[e.A].Index].Binding);
+        case .Unary;
+            a := expressionText(w, e.A);
+            if e.Op == .Not     return tprint("(!%)", a);
+            if e.Op == .BitNot  return tprint("(~%)", a);
+            isInteger := t.Kind == .Vector && w.M.Types[t.Element].Kind == .Int;
+            if isInteger && w.Dialect == .MSL  return tprint("%(0u - u%(%))", type, type, a);
+            return tprint("(-%)", a);
+        case .Binary;
+            a, b := expressionText(w, e.A), expressionText(w, e.B);
+            if e.Op == .VectorEqual  return ifx w.Dialect == .GLSL then tprint("(% == %)", a, b) else tprint("all(% == %)", a, b);
+            // HLSL keeps the columns as rows, so its products have the other order.
+            if w.Dialect == .HLSL && (e.Op == .MatrixTimesVector || e.Op == .MatrixTimesMatrix)  return tprint("mul(%, %)", b, a);
+            scalar := ifx t.Kind == .Vector then w.M.Types[t.Element] else t;
+            wraps := e.Op == .Add || e.Op == .Subtract || e.Op == .Multiply || e.Op == .ShiftLeft;
+            if w.Dialect == .MSL && scalar.Kind == .Int && scalar.IsSigned && wraps {
+                // Signed overflow is undefined in Metal.
+                right := ifx e.Op == .ShiftLeft then b else tprint("u%(%)", type, b);
+                return tprint("%(u%(%) % %)", type, type, a, operatorText(e.Op), right);
+            }
+            return tprint("(% % %)", a, operatorText(e.Op), b);
+        case .Select;
+            return tprint("(% ? % : %)", expressionText(w, e.A), expressionText(w, e.B), expressionText(w, e.C));
+        case .Cast;
+            return tprint("%(%)", type, expressionText(w, e.A));
+        case .Construct;
+            args := listText(w, e.Args);
+            if t.Kind == .Struct && w.Dialect != .GLSL || t.Kind == .Array && w.Dialect == .HLSL  return tprint("make_%(%)", type, args);
+            if t.Kind == .Array && w.Dialect == .MSL  return tprint("%{%}", type, args);
+            return tprint("%(%)", type, args);
+        case .Call;
+            args := listText(w, e.Args);
+            if w.Dialect == .MSL {
+                for r: w.M.Functions[e.Index].Resources  args = tprint("%%%", args, ifx args.Count > 0 then ", " else "", metalArgument(w, r));
+                if w.UsesCounts  args = tprint("%%sliceCounts", args, ifx args.Count > 0 then ", " else "");
+            }
+            return tprint("%(%)", functionName(w, e.Index), args);
+        case .Builtin;
+            if e.Op >= .Sample && e.Op <= .StoreStorage  return textureText(w, e);
+            return builtinText(w, e);
+    }
+    return "";
+}
+
+// The names of a procedure in GLSL, HLSL and MSL.
+ProcedureText :: struct {
+    Op:    ShaderOp;
+    Names: [3] string;
+}
+
+PROCEDURE_TEXTS :: ProcedureText.[
+    .{.Abs, .["abs", "abs", "abs"]}, .{.Floor, .["floor", "floor", "floor"]}, .{.Ceil, .["ceil", "ceil", "ceil"]},
+    .{.Trunc, .["trunc", "trunc", "trunc"]}, .{.Fract, .["fract", "frac", "fract"]},
+    .{.Min, .["min", "min", "min"]}, .{.Max, .["max", "max", "max"]}, .{.Sqrt, .["sqrt", "sqrt", "sqrt"]},
+    .{.InverseSqrt, .["inversesqrt", "rsqrt", "rsqrt"]}, .{.Sin, .["sin", "sin", "sin"]}, .{.Cos, .["cos", "cos", "cos"]},
+    .{.Tan, .["tan", "tan", "tan"]}, .{.Asin, .["asin", "asin", "asin"]}, .{.Acos, .["acos", "acos", "acos"]},
+    .{.Atan, .["atan", "atan", "atan"]}, .{.Atan2, .["atan", "atan2", "atan2"]}, .{.Exp, .["exp", "exp", "exp"]},
+    .{.Log, .["log", "log", "log"]}, .{.Log2, .["log2", "log2", "log2"]}, .{.Pow, .["pow", "pow", "pow"]},
+    .{.Fma, .["fma", "mad", "fma"]}, .{.Sign, .["sign", "(float)sign", "sign"]}, .{.Dot, .["dot", "dot", "dot"]},
+    .{.Cross, .["cross", "cross", "cross"]}, .{.Length, .["length", "length", "length"]},
+    .{.Transpose, .["transpose", "transpose", "transpose"]}, .{.Determinant, .["determinant", "determinant", "determinant"]},
+    .{.FloatBits, .["floatBitsToUint", "asuint", "as_type<uint>"]}, .{.FloatFromBits, .["uintBitsToFloat", "asfloat", "as_type<float>"]},
+    .{.DerivativeX, .["dFdx", "ddx", "dfdx"]}, .{.DerivativeY, .["dFdy", "ddy", "dfdy"]},
+    .{.SetMeshCounts, .["SetMeshOutputsEXT", "SetMeshOutputCounts", ""]},
+    .{.AtomicAdd, .["atomicAdd", "", "atomic_fetch_add_explicit"]}, .{.AtomicMin, .["atomicMin", "", "atomic_fetch_min_explicit"]},
+    .{.AtomicMax, .["atomicMax", "", "atomic_fetch_max_explicit"]}, .{.AtomicAnd, .["atomicAnd", "", "atomic_fetch_and_explicit"]},
+    .{.AtomicOr, .["atomicOr", "", "atomic_fetch_or_explicit"]}, .{.AtomicXor, .["atomicXor", "", "atomic_fetch_xor_explicit"]},
+    .{.AtomicExchange, .["atomicExchange", "", "atomic_exchange_explicit"]},
+    .{.AtomicCompareExchange, .["atomicCompSwap", "", "compareExchange"]},
+];
+
+builtinText :: (w: *TextWriter, e: ShaderExpression) -> string {
+    if e.Op == {
+        case .Discard;
+            return ifx w.Dialect == .MSL then "discard_fragment()" else "discard";
+        case .WorkgroupBarrier;
+            if w.Dialect == {
+                case .GLSL; return "memoryBarrierShared(); barrier()";
+                case .HLSL; return "GroupMemoryBarrierWithGroupSync()";
+            }
+            return "threadgroup_barrier(mem_flags::mem_threadgroup)";
+        case .StorageBarrier;
+            if w.Dialect == {
+                case .GLSL; return "memoryBarrierBuffer(); barrier()";
+                case .HLSL; return "DeviceMemoryBarrierWithGroupSync()";
+            }
+            return "threadgroup_barrier(mem_flags::mem_device)";
+    }
+    if w.Dialect == .MSL && e.Op == .SetMeshCounts  return tprint("outputMesh.set_primitive_count(%)", expressionText(w, e.Args[1]));
+
+    name := "";
+    for PROCEDURE_TEXTS  if it.Op == e.Op  name = it.Names[cast(s64) w.Dialect];
+    if isAtomic(e.Op) && w.Dialect == .MSL {
+        root := w.M.Expressions[e.Args[0]];
+        for root.Kind == .Field || root.Kind == .Element  root = w.M.Expressions[root.A];
+        space := ifx w.M.Resources[root.Index].Class == .Workgroup then "threadgroup" else "device";
+        atom := ifx e.Type == TYPE_S32 then "atomic_int" else "atomic_uint";
+        args := listText(w, e.Args[1..<e.Args.Count]);
+        order := ifx e.Op == .AtomicCompareExchange then "" else ", memory_order_relaxed";
+        return tprint("%((% %*)&%, %%)", name, space, atom, placeText(w, e.Args[0]), args, order);
+    }
+    return tprint("%(%)", name, listText(w, e.Args));
+}
+
+textureText :: (w: *TextWriter, e: ShaderExpression) -> string {
+    index := w.M.Expressions[e.Args[0]].Index;
+    r := w.M.Resources[index];
+    name := resourceName(w, index);
+    kind := w.M.Types[r.Type].Kind;
+    a: [4] string;
+    for i: 1..<e.Args.Count  a[i] = expressionText(w, e.Args[i]);
+    isArray := kind == .Texture2DArray;
+    level := ifx isArray then a[3] else a[2];
+
+    if w.Dialect == .GLSL {
+        at := ifx isArray then tprint("vec3(%, %)", a[1], a[2]) else a[1];
+        if e.Op == {
+            case .Sample;        return tprint("texture(%, %)", name, at);
+            case .SampleLevel;   return tprint("textureLod(%, %, %)", name, at, level);
+            case .SampleCompare; return tprint("textureLod(%, vec3(%, %), 0.0)", name, a[1], a[2]);
+            case .LoadTexel;     return tprint("texelFetch(%, %, %)", name, a[1], a[2]);
+            case .TextureSize;   return ifx kind == .StorageTexture2D then tprint("imageSize(%)", name) else tprint("textureSize(%, %)", name, a[1]);
+            case .LoadStorage;   return tprint("imageLoad(%, %)", name, a[1]);
+            case .StoreStorage;  return tprint("imageStore(%, %, %)", name, a[1], a[2]);
+        }
+    }
+    if w.Dialect == .HLSL {
+        at := ifx isArray then tprint("float3(%, %)", a[1], a[2]) else a[1];
+        if e.Op == {
+            case .Sample;        return tprint("%.Sample(%_sampler, %)", name, name, at);
+            case .SampleLevel;   return tprint("%.SampleLevel(%_sampler, %, %)", name, name, at, level);
+            case .SampleCompare; return tprint("%.SampleCmpLevelZero(%_sampler, %, %)", name, name, a[1], a[2]);
+            case .LoadTexel;     return tprint("%.Load(int3(%, %))", name, a[1], a[2]);
+            case .TextureSize;   return tprint("size_%(%)", name, ifx kind == .StorageTexture2D then "" else a[1]);
+            case .LoadStorage;   return ifx r.Format == .R32F then tprint("float4(%[%], 0.0, 0.0, 1.0)", name, a[1]) else tprint("%[%]", name, a[1]);
+            case .StoreStorage;  return ifx r.Format == .R32F then tprint("%[%] = (%).x", name, a[1], a[2]) else tprint("%[%] = %", name, a[1], a[2]);
+        }
+    }
+    // Metal takes the layer as an integer; the other targets round it.
+    at := ifx isArray then tprint("%, uint(max(rint(%), 0.0f))", a[1], a[2]) else a[1];
+    if e.Op == {
+        case .Sample;        return tprint("%.sample(%_sampler, %)", name, name, at);
+        case .SampleLevel;   return tprint("%.sample(%_sampler, %, level(%))", name, name, at, level);
+        case .SampleCompare; return tprint("%.sample_compare(%_sampler, %, %, level(0.0f))", name, name, a[1], a[2]);
+        case .LoadTexel;     return tprint("%.read(uint2(%), uint(%))", name, a[1], a[2]);
+        case .TextureSize;
+            mip := ifx kind == .StorageTexture2D then "" else tprint("uint(%)", a[1]);
+            return tprint("int2(%.get_width(%), %.get_height(%))", name, mip, name, mip);
+        case .LoadStorage;   return tprint("%.read(uint2(%))", name, a[1]);
+        case .StoreStorage;  return tprint("%.write(%, uint2(%))", name, a[2], a[1]);
+    }
+    return "";
+}
+
+// The outputs of a mesh entry. The value is a local variable or a constant.
+writeMeshOutput :: (w: *TextWriter, e: ShaderExpression) {
+    index := expressionText(w, e.Args[0]);
+    value := expressionText(w, e.Args[1]);
+    t := w.M.Types[w.M.Expressions[e.Args[1]].Type];
+    if e.Op == .SetMeshTriangle {
+        if w.Dialect == {
+            case .GLSL; putLine(w, "gl_PrimitiveTriangleIndicesEXT[%] = %;", index, value);
+            case .HLSL; putLine(w, "outputTriangles[%] = %;", index, value);
+            case .MSL;
+                for i: 0..<3  putLine(w, "outputMesh.set_index(% * 3u + %u, %.%);", index, i, value, COMPONENTS[i]);
+        }
+        return;
+    }
+    isVertex := e.Op == .SetMeshVertex;
+    if t.Fields.Count == 0  return;
+    if w.Dialect == .MSL {
+        type := ifx isVertex then "EntryVertex" else "EntryPrimitive";
+        putLine(w, "{");
+        w.Indent += 1;
+        putLine(w, "% v;", type);
+        for i: 0..<t.Fields.Count  putLine(w, "v.v% = %.%;", i, value, fieldName(t, i));
+        putLine(w, "outputMesh.%(%, v);", ifx isVertex then "set_vertex" else "set_primitive", index);
+        w.Indent -= 1;
+        putLine(w, "}");
+        return;
+    }
+    for f, i: t.Fields {
+        if w.Dialect == .HLSL {
+            putLine(w, "%[%].v% = %.%;", ifx isVertex then "outputVertices" else "outputPrimitives", index, i, value, fieldName(t, i));
+        } else if f.Builtin == .Position {
+            putLine(w, "gl_MeshVerticesEXT[%].gl_Position = %.%;", index, value, fieldName(t, i));
+        } else if f.Builtin == .PrimitiveIndex {
+            putLine(w, "gl_MeshPrimitivesEXT[%].gl_PrimitiveID = int(%.%);", index, value, fieldName(t, i));
+        } else {
+            putLine(w, "%[%] = %.%;", ifx isVertex then tprint("out_%", i) else tprint("primitive_%", i), index, value, fieldName(t, i));
+        }
+    }
+}
+
+// The element type of the mesh output of the class.
+meshElement :: (w: *TextWriter, class: ResourceClass) -> ShaderType {
+    for w.Entry.Resources {
+        r := w.M.Resources[it];
+        if r.Class == class  return w.M.Types[w.M.Types[r.Type].Element];
+    }
+    return .{};
+}
+
+isFlat :: (m: *ShaderModule, f: ShaderField) -> bool {
+    t := m.Types[f.Type];
+    e := ifx t.Kind == .Vector then m.Types[t.Element] else t;
+    return f.Interpolation == .Flat || e.Kind == .Int;
+}
+
+// Prepares a writer for the entry with the name. Error is set when there is none.
+newTextWriter :: (m: *ShaderModule, entry: string, dialect: ShaderDialect) -> *TextWriter {
+    w := new(TextWriter);
+    w.M       = m;
+    w.Dialect = dialect;
+    index := findEntry(m, entry);
+    if index < 0 {
+        w.Error = tprint("the shader module has no entry procedure '%'", entry);
+        return w;
+    }
+    w.Entry = *m.Functions[index];
+    collectUses(w);
+    return w;
+}
+
+// The function of the entry.
+entryIndex :: (w: *TextWriter) -> s32 {
+    return w.Functions[w.Functions.Count - 1];
+}
+
+finishText :: (w: *TextWriter) -> ShaderText {
+    if w.Error.Count > 0  return .{ Error = w.Error };
+    return .{ Text = builderToString(*w.Out) };
+}

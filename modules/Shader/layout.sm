@@ -1,0 +1,83 @@
+// The memory layout of uniform and storage structs (zlib license, see LICENSE-ZLIB). A struct keeps
+// its layout of the host, so the host can copy its bytes. A struct whose host layout is not the
+// layout of the target is an error.
+
+LayoutRule :: enum u32 { Std140; Std430; }
+
+roundUp :: (value: s64, align: s64) -> s64 {
+    return (value + align - 1) / align * align;
+}
+
+// The size and alignment that the rule gives a type.
+standardLayout :: (types: [] ShaderType, type: s32, rule: LayoutRule) -> size: s64, align: s64 {
+    t := types[type];
+    if t.Kind == {
+        case .Int, .Float;
+            return cast(s64) t.Bits / 8, cast(s64) t.Bits / 8;
+        case .Bool;
+            return 4, 4;
+        case .Vector;
+            scalar := cast(s64) types[t.Element].Bits / 8;
+            return scalar * t.Count, scalar * (ifx t.Count == 2 then 2 else 4);
+        case .Matrix, .Array;
+            size, align := standardLayout(types, t.Element, rule);
+            if rule == .Std140  align = roundUp(align, 16);
+            return roundUp(size, align) * t.Count, align;
+        case .Struct;
+            align: s64 = ifx rule == .Std140 then 16 else 4;
+            end: s64;
+            for t.Fields {
+                fieldSize, fieldAlign := standardLayout(types, it.Type, rule);
+                align = ifx fieldAlign > align then fieldAlign else align;
+                end = roundUp(end, fieldAlign) + fieldSize;
+            }
+            return roundUp(end, align), align;
+    }
+    return 0, 1;
+}
+
+// The first difference between the host layout of a type and the layout of the rule, or an empty text.
+// The size of a push constant has no rule: nothing comes after it.
+layoutProblem :: (types: [] ShaderType, type: s32, rule: LayoutRule, checksSize := true) -> string {
+    ruleName := ifx rule == .Std140 then "std140" else "std430";
+    t := types[type];
+    if t.Kind == {
+        case .Matrix, .Array, .Slice;
+            element := types[t.Element];
+            if t.Kind != .Matrix {
+                inner := layoutProblem(types, t.Element, rule);
+                if inner.Count > 0  return inner;
+            }
+            size, align := standardLayout(types, t.Element, rule);
+            if rule == .Std140  align = roundUp(align, 16);
+            stride := roundUp(size, align);
+            if stride != element.Size {
+                what := ifx t.Kind == .Matrix then "a column of the matrix" else "an element of the array";
+                return tprint("% has % bytes, but % needs %", what, element.Size, ruleName, stride);
+            }
+        case .Struct;
+            if t.Fields.Count == 0  return tprint("% has no fields", t.Name);
+            end: s64;
+            for t.Fields {
+                if types[it.Type].Kind == .Bool  return tprint("%.% is a bool, which has no layout: use u32", t.Name, it.Name);
+                inner := layoutProblem(types, it.Type, rule);
+                if inner.Count > 0  return ifx types[it.Type].Kind == .Struct then inner else tprint("%.%: %", t.Name, it.Name, inner);
+                size, align := standardLayout(types, it.Type, rule);
+                offset := roundUp(end, align);
+                if offset != it.Offset {
+                    return tprint("%.% is at byte %, but % needs byte %: put % bytes of padding before it", t.Name, it.Name, it.Offset, ruleName, offset, offset - it.Offset);
+                }
+                end = offset + size;
+            }
+            size, _ := standardLayout(types, type, rule);
+            if checksSize && size != t.Size {
+                return tprint("% has % bytes, but % needs %: put % bytes of padding at its end", t.Name, t.Size, ruleName, size, size - t.Size);
+            }
+    }
+    return "";
+}
+
+checkLayout :: (l: *Lowerer, type: s32, rule: LayoutRule, node: *CodeNode) #compile_time {
+    problem := layoutProblem(l.Types, type, rule);
+    if problem.Count > 0  shaderError(node, problem);
+}

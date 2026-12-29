@@ -1,0 +1,210 @@
+// The data of a shader module (zlib license, see LICENSE-ZLIB). Types, fields, expressions and
+// statements refer to each other with indices, so a ShaderModule can be the result of a #run.
+
+#no_warnings("case_collision");
+
+ShaderStage :: enum u32 { None; Vertex; Fragment; Compute; Mesh; }
+
+ShaderFeatures :: enum_flags u32 { Int64; Float64; }
+
+Builtin :: enum u32 {
+    None;
+    Position;             // Vec4: output of vertex and mesh, input of fragment (the pixel; W is 1 / clip W)
+    PointSize;            // f32: output of vertex
+    VertexIndex;          // u32: input of vertex
+    InstanceIndex;        // u32: input of vertex
+    FrontFacing;          // bool: input of fragment
+    SampleIndex;          // u32: input of fragment
+    PrimitiveIndex;       // u32: input of fragment, output of the primitives of mesh
+    FragDepth;            // f32: output of fragment
+    GlobalInvocationID;   // Vec3u: input of compute and mesh
+    LocalInvocationID;    // Vec3u
+    WorkgroupID;          // Vec3u
+    LocalInvocationIndex; // u32
+}
+
+Interpolation :: enum u32 { Perspective; Linear; Flat; }
+
+TextureFormat :: enum u32 { None; RGBA8; RGBA16F; RGBA32F; R32F; }
+
+ShaderTypeKind :: enum u32 {
+    Void; Bool; Int; Float; Vector; Matrix; Array; Slice; Struct;
+    Texture2D; Texture2DArray; Texture3D; TextureCube; DepthTexture2D; StorageTexture2D;
+}
+
+ShaderType :: struct {
+    Kind:      ShaderTypeKind;
+    Bits:      s32;  // Int, Float: 32 or 64
+    IsSigned:  bool; // Int
+    Element:   s32;  // Vector: the scalar; Matrix: the column; Array, Slice
+    Count:     s64;  // Vector: components; Matrix: columns; Array
+    Name:      string;
+    Fields:    [] ShaderField; // Struct
+    Size:      s64;  // on the host
+}
+
+ShaderField :: struct {
+    Name:          string;
+    Type:          s32;
+    Offset:        s64; // on the host
+    Location:      s32; // -1: none
+    Builtin:       Builtin;
+    Interpolation: Interpolation;
+    IsPerPrimitive: bool; // an input of fragment that a mesh shader writes for each primitive
+}
+
+ResourceClass :: enum u32 {
+    None; Uniform; Storage; PushConstant; Workgroup; Texture; StorageTexture;
+    MeshVertices; MeshPrimitives; MeshTriangles;
+}
+
+ShaderResource :: struct {
+    Name:       string;
+    Class:      ResourceClass;
+    Type:       s32;
+    Set:        s32;
+    Binding:    s32;
+    IsWritable: bool;
+    IsRead:     bool; // the code reads a StorageTexture
+    IsWritten:  bool; // the code writes a StorageTexture
+    Format:     TextureFormat;
+}
+
+ShaderOp :: enum u32 {
+    None;
+    // Unary
+    Negate; Not; BitNot;
+    // Binary, both operands with one type
+    Add; Subtract; Multiply; Divide; Remainder; BitAnd; BitOr; BitXor; ShiftLeft; ShiftRight;
+    Equal; NotEqual; Less; LessEqual; Greater; GreaterEqual; And; Or;
+    // Binary, special types
+    VectorEqual; VectorTimesScalar; MatrixTimesVector; MatrixTimesMatrix;
+    // Built-in procedures
+    Abs; Floor; Ceil; Trunc; Fract; Min; Max; Sqrt; InverseSqrt; Sin; Cos; Tan; Asin; Acos; Atan; Atan2;
+    Exp; Log; Log2; Pow; Fma; Sign; Dot; Cross; Length; Transpose; Determinant; FloatBits; FloatFromBits;
+    DerivativeX; DerivativeY; Discard;
+    Sample; SampleLevel; SampleCompare; LoadTexel; TextureSize; LoadStorage; StoreStorage;
+    WorkgroupBarrier; StorageBarrier;
+    AtomicAdd; AtomicMin; AtomicMax; AtomicAnd; AtomicOr; AtomicXor; AtomicExchange; AtomicCompareExchange;
+    SetMeshCounts; SetMeshVertex; SetMeshPrimitive; SetMeshTriangle;
+}
+
+ExpressionKind :: enum u32 {
+    Constant;  // Value: an integer or bool, or the bits of the f64 of a float
+    Zero;      // the zero value of Type
+    Local;     // Index: the local variable
+    Resource;  // Index: the resource
+    Field;     // A, Index: a field of a struct or a component of a vector
+    Element;   // A, B: an element of an array, slice, vector or matrix
+    Count;     // A: a resource; the length of a storage slice as u32
+    Unary;     // Op, A
+    Binary;    // Op, A, B
+    Select;    // A ? B : C, all evaluated
+    Cast;      // A: a scalar of another type
+    Construct; // Args: the components, columns, elements or fields
+    Call;      // Index: the function, Args
+    Builtin;   // Op, Args
+}
+
+ShaderExpression :: struct {
+    Kind:  ExpressionKind;
+    Type:  s32;
+    Op:    ShaderOp;
+    Index: s32;
+    A:     s32;
+    B:     s32;
+    C:     s32;
+    Value: u64;
+    Args:  [] s32;
+}
+
+StatementKind :: enum u32 {
+    Declare;  // Index: the local variable; A: its value
+    Assign;   // A: the target; B: the value
+    Evaluate; // A
+    If;       // A, Body, Else
+    Loop;     // Before, then A (-1: true) ends the loop when it is false, then Body, then Step
+    Break;
+    Continue;
+    Return;   // A: the value or -1
+}
+
+ShaderStatement :: struct {
+    Kind:   StatementKind;
+    Index:  s32;
+    A:      s32;
+    B:      s32;
+    Before: [] s32;
+    Body:   [] s32;
+    Else:   [] s32;
+    Step:   [] s32;
+}
+
+ShaderLocal :: struct {
+    Name: string;
+    Type: s32;
+}
+
+ShaderFunction :: struct {
+    Name:           string;
+    Stage:          ShaderStage; // None: not an entry procedure
+    Result:         s32;
+    ParameterCount: s64; // the first locals
+    Locals:         [] ShaderLocal;
+    Body:           [] s32;
+    Resources:      [] s32; // used by the function and the functions that it calls
+    Calls:          [] s32; // called by the function, also indirectly; a function comes after those it calls
+    WorkgroupSize:  [3] s32;
+    MaxVertices:    s32;
+    MaxPrimitives:  s32;
+}
+
+// The indices of types that every module has.
+TYPE_VOID :: 0;
+TYPE_BOOL :: 1;
+TYPE_S32  :: 2;
+TYPE_U32  :: 3;
+TYPE_F32  :: 4;
+TYPE_S64  :: 5;
+TYPE_U64  :: 6;
+TYPE_F64  :: 7;
+
+ShaderModule :: struct {
+    Types:       [] ShaderType;
+    Resources:   [] ShaderResource;
+    Functions:   [] ShaderFunction;
+    Expressions: [] ShaderExpression;
+    Statements:  [] ShaderStatement;
+    Features:    ShaderFeatures;
+}
+
+// The result of an emitter. Error is empty when the emitter could write the shader.
+ShaderText :: struct {
+    Text:  string;
+    Error: string;
+}
+
+ShaderWords :: struct {
+    Words: [] u32;
+    Error: string;
+}
+
+// The index of the entry procedure with the name, or -1.
+findEntry :: (m: *ShaderModule, name: string) -> s64 {
+    for m.Functions {
+        if it.Stage != .None && it.Name == name  return itIndex;
+    }
+    return -1;
+}
+
+isScalar :: (t: ShaderType) -> bool {
+    return t.Kind == .Int || t.Kind == .Float || t.Kind == .Bool;
+}
+
+isTexture :: (kind: ShaderTypeKind) -> bool {
+    return kind >= .Texture2D && kind <= .StorageTexture2D;
+}
+
+isAtomic :: (op: ShaderOp) -> bool {
+    return op >= .AtomicAdd && op <= .AtomicCompareExchange;
+}

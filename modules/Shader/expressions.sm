@@ -1,0 +1,982 @@
+// Lowers the expressions of shader code (zlib license, see LICENSE-ZLIB).
+
+// More elements than a storage buffer can have.
+MAX_SLICE_COUNT :: 1073741824.0;
+
+addExpression :: (l: *Lowerer, node: *CodeNode, e: ShaderExpression) -> s32 {
+    facts := ExpressionFacts.{ Node = node };
+    merge :: (l: *Lowerer, facts: *ExpressionFacts, child: s32) {
+        facts.Reads  = facts.Reads || l.Facts[child].Reads;
+        facts.Faults = facts.Faults || l.Facts[child].Faults;
+    }
+    if e.Kind == {
+        case .Local;
+            known := l.LocalFacts[e.Index];
+            facts.HasRange = known.HasRange;
+            facts.Low      = known.Low;
+            facts.High     = known.High;
+        case .Resource;
+            facts.Reads = l.Resources[e.Index].IsWritable;
+        case .Constant;
+            if l.Types[e.Type].Kind == .Int {
+                facts.HasRange = true;
+                facts.Low      = ifx l.Types[e.Type].IsSigned then cast(f64) cast(s64) e.Value else cast(f64) e.Value;
+                facts.High     = facts.Low;
+            }
+        case .Element;
+            merge(l, *facts, e.A);
+            merge(l, *facts, e.B);
+            if l.Types[l.Expressions[e.A].Type].Kind == .Slice  facts.Faults = true;
+        case .Field, .Unary, .Cast;
+            merge(l, *facts, e.A);
+            if e.Kind == .Cast && l.Types[e.Type].Kind == .Int && l.Types[l.Expressions[e.A].Type].Kind == .Int {
+                inner := rangeOf(l, e.A);
+                limits := typeRange(l.Types[e.Type]);
+                if inner.HasRange && inner.Low >= limits.Low && inner.High <= limits.High {
+                    facts.HasRange = true;
+                    facts.Low      = inner.Low;
+                    facts.High     = inner.High;
+                }
+            }
+        case .Count;
+            facts.HasRange = true;
+            facts.High     = MAX_SLICE_COUNT;
+        case .Binary;
+            merge(l, *facts, e.A);
+            merge(l, *facts, e.B);
+        case .Select;
+            merge(l, *facts, e.A);
+            merge(l, *facts, e.B);
+            merge(l, *facts, e.C);
+        case .Construct, .Call, .Builtin;
+            for e.Args  merge(l, *facts, it);
+            if e.Kind == .Call {
+                called := l.FunctionFacts[e.Index];
+                facts.Reads  = facts.Reads || called.Reads;
+                facts.Faults = facts.Faults || called.Faults;
+            }
+            if e.Kind == .Builtin && e.Op == .LoadStorage  facts.Reads = true;
+    }
+    l.Active.Reads  = l.Active.Reads || facts.Reads;
+    l.Active.Faults = l.Active.Faults || facts.Faults;
+    arrayAdd(*l.Expressions, e);
+    arrayAdd(*l.Facts, facts);
+    return cast(s32) l.Expressions.Count - 1;
+}
+
+unary :: (l: *Lowerer, node: *CodeNode, type: s32, op: ShaderOp, a: s32) -> s32 {
+    return addExpression(l, node, .{ Kind = .Unary, Type = type, Op = op, A = a });
+}
+
+binary :: (l: *Lowerer, node: *CodeNode, type: s32, op: ShaderOp, a: s32, b: s32) -> s32 {
+    return addExpression(l, node, .{ Kind = .Binary, Type = type, Op = op, A = a, B = b });
+}
+
+select :: (l: *Lowerer, node: *CodeNode, condition: s32, a: s32, b: s32) -> s32 {
+    return addExpression(l, node, .{ Kind = .Select, Type = l.Expressions[a].Type, A = condition, B = a, C = b });
+}
+
+construct :: (l: *Lowerer, node: *CodeNode, type: s32, args: [] s32) -> s32 {
+    list: [..] s32;
+    for args  arrayAdd(*list, it);
+    return addExpression(l, node, .{ Kind = .Construct, Type = type, Args = list });
+}
+
+// A vector with the scalar in each component.
+splat :: (l: *Lowerer, node: *CodeNode, type: s32, scalar: s32) -> s32 {
+    list: [..] s32;
+    for 0..<l.Types[type].Count  arrayAdd(*list, scalar);
+    return addExpression(l, node, .{ Kind = .Construct, Type = type, Args = list });
+}
+
+integerConstant :: (l: *Lowerer, node: *CodeNode, type: s32, value: s64) -> s32 {
+    return addExpression(l, node, .{ Kind = .Constant, Type = type, Value = cast(u64) value });
+}
+
+floatConstant :: (l: *Lowerer, node: *CodeNode, type: s32, value: f64) -> s32 {
+    return addExpression(l, node, .{ Kind = .Constant, Type = type, Value = floatBits(value) });
+}
+
+typeRange :: (t: ShaderType) -> ExpressionFacts {
+    r: ExpressionFacts;
+    r.HasRange = t.Kind == .Int && t.Bits == 32;
+    r.Low  = ifx t.IsSigned then -2147483648.0 else 0.0;
+    r.High = ifx t.IsSigned then 2147483647.0 else 4294967295.0;
+    return r;
+}
+
+rangeOf :: (l: *Lowerer, e: s32) -> ExpressionFacts {
+    facts := l.Facts[e];
+    return ifx facts.HasRange then facts else typeRange(l.Types[l.Expressions[e].Type]);
+}
+
+// The 32-bit integer type that has all values of the three ranges, or type.
+smallType :: (a: ExpressionFacts, b: ExpressionFacts, c: ExpressionFacts, type: s32) -> s32 {
+    if !a.HasRange || !b.HasRange || !c.HasRange  return type;
+    low  := min(min(a.Low, b.Low), c.Low);
+    high := max(max(a.High, b.High), c.High);
+    if low >= -2147483648.0 && high <= 2147483647.0  return TYPE_S32;
+    if low >= 0.0 && high <= 4294967295.0            return TYPE_U32;
+    return type;
+}
+
+// The low 32 bits of an integer, as the 32-bit type.
+narrow :: (l: *Lowerer, node: *CodeNode, index: s32, type: s32) -> s32 {
+    e := l.Expressions[index];
+    if e.Type == type  return index;
+    if e.Kind == .Constant {
+        value := ifx l.Types[type].IsSigned then cast(s64) wrapS32(e.Value) else cast(s64) (e.Value & 0xFFFF_FFFF);
+        return integerConstant(l, node, type, value);
+    }
+    if l.Types[e.Type].Bits == 64 {
+        if e.Kind == .Cast && l.Types[l.Expressions[e.A].Type].Kind == .Int  return narrow(l, node, e.A, type);
+        if e.Kind == .Binary && (e.Op == .Add || e.Op == .Subtract || e.Op == .Multiply || e.Op == .BitAnd || e.Op == .BitOr || e.Op == .BitXor) {
+            a := narrow(l, node, e.A, type);
+            b := narrow(l, node, e.B, type);
+            return binary(l, node, type, e.Op, a, b);
+        }
+    }
+    return addExpression(l, node, .{ Kind = .Cast, Type = type, A = index });
+}
+
+wrapS32 :: (bits: u64) -> s32 {
+    low := cast(s64) (bits & 0xFFFF_FFFF);
+    return cast(s32) (ifx low > 0x7FFF_FFFF then low - 0x1_0000_0000 else low);
+}
+
+// A scalar as another scalar type, with the rules of 'cast' in a release build.
+castScalar :: (l: *Lowerer, node: *CodeNode, index: s32, type: s32) -> s32 {
+    e := l.Expressions[index];
+    if e.Type == type  return index;
+    from, to := l.Types[e.Type], l.Types[type];
+
+    if from.Kind == .Bool {
+        if to.Kind == .Int    return select(l, node, index, integerConstant(l, node, type, 1), integerConstant(l, node, type, 0));
+        return select(l, node, index, floatConstant(l, node, type, 1), floatConstant(l, node, type, 0));
+    }
+    if to.Kind == .Bool {
+        zero := ifx from.Kind == .Int then integerConstant(l, node, e.Type, 0) else floatConstant(l, node, e.Type, 0);
+        return binary(l, node, TYPE_BOOL, .NotEqual, index, zero);
+    }
+    if from.Kind == .Int && to.Kind == .Int {
+        if to.Bits == 32          return narrow(l, node, index, type);
+        if e.Kind == .Constant    return integerConstant(l, node, type, cast(s64) e.Value);
+        return addExpression(l, node, .{ Kind = .Cast, Type = type, A = index });
+    }
+    if from.Kind == .Int {
+        if e.Kind == .Constant    return floatConstant(l, node, type, ifx from.IsSigned then cast(f64) cast(s64) e.Value else cast(f64) e.Value);
+        // A widened 32-bit integer has the same value.
+        inner := index;
+        if e.Kind == .Cast && l.Types[l.Expressions[e.A].Type].Kind == .Int && from.Bits == 64  inner = e.A;
+        return addExpression(l, node, .{ Kind = .Cast, Type = type, A = inner });
+    }
+    if to.Kind == .Float {
+        if e.Kind == .Constant    return floatConstant(l, node, type, floatFromBits(e.Value));
+        return addExpression(l, node, .{ Kind = .Cast, Type = type, A = index });
+    }
+
+    // Float to integer: outside of the range it saturates, and NaN gives 0.
+    power: f64 = ifx to.Bits == 32 then 2147483648.0 else 9223372036854775808.0;
+    low   := ifx to.IsSigned then -power else 0.0;
+    limit := ifx to.IsSigned then power else power * 2.0;
+    lowest, highest: s64;
+    if to.IsSigned {
+        highest = ifx to.Bits == 32 then cast(s64) 2147483647 else 0x7FFF_FFFF_FFFF_FFFF;
+        lowest  = -highest - 1;
+    } else {
+        highest = ifx to.Bits == 32 then cast(s64) 4294967295 else -1;
+    }
+    value    := copyToLocal(l, node, index);
+    isAbove  := binary(l, node, TYPE_BOOL, .GreaterEqual, value, floatConstant(l, node, e.Type, limit));
+    isBelow  := binary(l, node, TYPE_BOOL, .Less, value, floatConstant(l, node, e.Type, low));
+    isLow    := binary(l, node, TYPE_BOOL, .GreaterEqual, value, floatConstant(l, node, e.Type, low));
+    isHigh   := binary(l, node, TYPE_BOOL, .Less, value, floatConstant(l, node, e.Type, limit));
+    isInside := binary(l, node, TYPE_BOOL, .And, isLow, isHigh);
+    safe     := select(l, node, isInside, value, floatConstant(l, node, e.Type, 0));
+    result   := addExpression(l, node, .{ Kind = .Cast, Type = type, A = safe });
+    result = select(l, node, isBelow, integerConstant(l, node, type, lowest), result);
+    return select(l, node, isAbove, integerConstant(l, node, type, highest), result);
+}
+
+// The value as the type that its place has.
+coerce :: (l: *Lowerer, node: *CodeNode, index: s32, type: s32) -> s32 #compile_time {
+    from := l.Expressions[index].Type;
+    if from == type  return index;
+    if !isScalar(l.Types[from]) || !isScalar(l.Types[type])  shaderError(node, "a shader cannot convert this value to the type that is necessary here");
+    return castScalar(l, node, index, type);
+}
+
+// A local variable with the value, which nothing writes later.
+copyToLocal :: (l: *Lowerer, node: *CodeNode, index: s32) -> s32 {
+    e := l.Expressions[index];
+    if isFixed(l, index)  return index;
+    facts := l.Facts[index];
+    local := addLocal(l, "temp", e.Type);
+    facts.IsTemporary = true;
+    l.LocalFacts[local] = facts;
+    addStatement(l, .{ Kind = .Declare, Index = local, A = index });
+    return addExpression(l, node, .{ Kind = .Local, Type = e.Type, Index = local });
+}
+
+isFixed :: (l: *Lowerer, index: s32) -> bool {
+    e := l.Expressions[index];
+    return e.Kind == .Constant || e.Kind == .Zero || e.Kind == .Local && l.LocalFacts[e.Index].IsTemporary;
+}
+
+// Lowers the operands from left to right. When a later operand needs statements, the values that are
+// read from memory before it are copied first.
+lowerOperands :: (l: *Lowerer, nodes: [] *CodeNode) -> [..] s32 #compile_time {
+    out: [..] s32;
+    for nodes {
+        mark := l.Block.*.Count;
+        e := lowerExpression(l, it);
+        if l.Block.*.Count > mark {
+            for * earlier: out {
+                if !l.Facts[earlier.*].Reads  continue;
+                count := l.Block.*.Count;
+                earlier.* = copyToLocal(l, it, earlier.*);
+                if l.Block.*.Count == count  continue;
+                // Moves the new statement to the mark.
+                statement := l.Block.*[count];
+                for < k: mark..<count {
+                    l.Block.*[k + 1] = l.Block.*[k];
+                }
+                l.Block.*[mark] = statement;
+                mark += 1;
+            }
+        }
+        arrayAdd(*out, e);
+    }
+    return out;
+}
+
+// A variable or a part of one, which can be read again without a copy.
+isPlace :: (l: *Lowerer, index: s32) -> bool {
+    e := l.Expressions[index];
+    if e.Kind == .Field || e.Kind == .Element  return isPlace(l, e.A);
+    return e.Kind == .Local || e.Kind == .Resource;
+}
+
+// The resource that a place is in, or -1.
+rootResource :: (l: *Lowerer, index: s32) -> s32 {
+    e := l.Expressions[index];
+    if e.Kind == .Field || e.Kind == .Element  return rootResource(l, e.A);
+    return ifx e.Kind == .Resource then e.Index else -1;
+}
+
+checkWritable :: (l: *Lowerer, node: *CodeNode, place: s32) #compile_time {
+    if !isPlace(l, place)  shaderError(node, "a shader cannot write to this expression");
+    root := rootResource(l, place);
+    if root < 0  return;
+    r := l.Resources[root];
+    if !r.IsWritable {
+        help := ifx r.Class == .Storage then ": its field needs @storage(write = true)" else "";
+        shaderError(node, tprint("the shader cannot write to %%", r.Name, help));
+    }
+}
+
+lowerTarget :: (l: *Lowerer, node: *CodeNode) -> s32 #compile_time {
+    target := lowerPlace(l, node);
+    checkWritable(l, node, target);
+    return fixIndices(l, node, target);
+}
+
+// The place with its indices in local variables, so that it stays the same place.
+fixIndices :: (l: *Lowerer, node: *CodeNode, index: s32) -> s32 {
+    e := l.Expressions[index];
+    if e.Kind != .Field && e.Kind != .Element  return index;
+    a := fixIndices(l, node, e.A);
+    b := ifx e.Kind == .Element then copyToLocal(l, node, e.B) else e.B;
+    if a == e.A && b == e.B  return index;
+    e.A = a;
+    e.B = b;
+    return addExpression(l, node, e);
+}
+
+// An index of something with count elements, which is always inside.
+clampIndex :: (l: *Lowerer, node: *CodeNode, index: s32, count: s64) -> s32 #compile_time {
+    range := rangeOf(l, index);
+    e := l.Expressions[index];
+    if e.Kind == .Constant && (range.Low < 0 || range.High >= cast(f64) count)  shaderError(node, tprint("the index is out of range: there are % elements", count));
+    small: s32 = ifx l.Types[e.Type].IsSigned && l.Types[e.Type].Bits == 32 then TYPE_S32 else TYPE_U32;
+    if range.HasRange && range.Low >= 0 && range.High < cast(f64) count  return narrow(l, node, index, small);
+    unsigned := narrow(l, node, index, TYPE_U32);
+    return addExpression(l, node, .{ Kind = .Builtin, Type = TYPE_U32, Op = .Min, Args = argumentList(unsigned, integerConstant(l, node, TYPE_U32, count - 1)) });
+}
+
+argumentList :: (values: ..s32) -> [] s32 {
+    list: [..] s32;
+    for values  arrayAdd(*list, it);
+    return list;
+}
+
+// The start value of a variable of the type.
+zeroValue :: (l: *Lowerer, node: *CodeNode, type: s32) -> s32 #compile_time {
+    t := l.Types[type];
+    if t.Kind == {
+        case .Int, .Float, .Bool;
+            return addExpression(l, node, .{ Kind = .Constant, Type = type });
+        case .Array;
+            element := zeroValue(l, node, t.Element);
+            kind := l.Expressions[element].Kind;
+            if kind == .Zero || kind == .Constant  return addExpression(l, node, .{ Kind = .Zero, Type = type });
+            return splat(l, node, type, element);
+        case .Struct;
+            // The order of the structs is the same each time the code is lowered.
+            ordinal := 0;
+            for i: 0..<type  if l.Types[i].Kind == .Struct  ordinal += 1;
+            key := tprint("default %", ordinal);
+            info: *TypeInfo;
+            for l.TypeEntries  if it.Index == type  info = it.Info;
+            value := findHostValue(l, key, null, cast(Type) info);
+            if value.Type != null && !isZeroMemory(value.ValuePointer, info.RuntimeSize)  return constantFrom(l, node, info, value.ValuePointer);
+    }
+    return addExpression(l, node, .{ Kind = .Zero, Type = type });
+}
+
+isZeroMemory :: (p: *void, size: s64) -> bool {
+    bytes := cast(*u8) p;
+    for i: 0..<size  if bytes[i] != 0  return false;
+    return true;
+}
+
+// A value of the program. The first lowering collects it and gives an empty Any.
+findHostValue :: (l: *Lowerer, key: string, node: *CodeNode, type: Type) -> Any {
+    none: Any;
+    if l.Collecting {
+        for l.Collected  if it.Key == key  return none;
+        arrayAdd(*l.Collected, CollectedHost.{ key, node, type });
+        return none;
+    }
+    for l.Hosts  if it.Key == key  return it.Value;
+    return none;
+}
+
+// The value at p as an expression.
+constantFrom :: (l: *Lowerer, node: *CodeNode, info: *TypeInfo, p: *void) -> s32 #compile_time {
+    type := lowerType(l, info, node);
+    t := l.Types[type];
+    bytes := cast(*u8) p;
+    if t.Kind == {
+        case .Bool;  return addExpression(l, node, .{ Kind = .Constant, Type = type, Value = cast(u64) bytes[0] });
+        case .Int;   return integerConstant(l, node, type, readInteger(info, p));
+        case .Float;
+            return floatConstant(l, node, type, ifx t.Bits == 32 then cast(f64) (cast(*f32) p).* else (cast(*f64) p).*);
+    }
+    args: [..] s32;
+    if t.Kind == {
+        case .Struct;
+            st := cast(*TypeInfoStruct) info;
+            for st.Members  arrayAdd(*args, constantFrom(l, node, it.Type, cast(*void) (bytes + it.Offset)));
+        case .Vector;
+            st := cast(*TypeInfoStruct) info;
+            for st.Members  arrayAdd(*args, constantFrom(l, node, it.Type, cast(*void) (bytes + it.Offset)));
+        case .Matrix;
+            columns := cast(*TypeInfoArray) (cast(*TypeInfoStruct) info).Members[0].Type;
+            for i: 0..<t.Count  arrayAdd(*args, constantFrom(l, node, columns.ElementType, cast(*void) (bytes + i * columns.ElementType.RuntimeSize)));
+        case .Array;
+            element := (cast(*TypeInfoArray) info).ElementType;
+            for i: 0..<t.Count  arrayAdd(*args, constantFrom(l, node, element, cast(*void) (bytes + i * element.RuntimeSize)));
+        case;
+            shaderError(node, "a shader cannot use this constant");
+    }
+    return addExpression(l, node, .{ Kind = .Construct, Type = type, Args = args });
+}
+
+// A constant of the program: a name or a name of a module.
+hostConstant :: (l: *Lowerer, node: *CodeNode, path: string) -> s32 #compile_time {
+    if node.Type == null  shaderError(node, tprint("a shader cannot use '%'", path));
+    info := infoOf(node.Type);
+    if info.Type == .Procedure  shaderError(node, tprint("a shader cannot use the procedure '%' as a value", path));
+    type := lowerType(l, info, node);
+    value := findHostValue(l, tprint("%: %", path, typeToString(node.Type)), node, node.Type);
+    if value.Type == null {
+        kind := ifx isScalar(l.Types[type]) then ExpressionKind.Constant else ExpressionKind.Zero;
+        return addExpression(l, node, .{ Kind = kind, Type = type });
+    }
+    return constantFrom(l, node, value.Type, value.ValuePointer);
+}
+
+findName :: (l: *Lowerer, name: string) -> s64 {
+    for < i: 0..<l.Names.Count  if l.Names[i].Name == name  return i;
+    return -1;
+}
+
+isPointer :: (n: *CodeNode) -> bool {
+    return n.Type != null && infoOf(n.Type).Type == .Pointer;
+}
+
+// An expression that can be the pointer of a loop 'for * x: list': it stands for the element.
+lowerPlace :: (l: *Lowerer, node: *CodeNode) -> s32 #compile_time {
+    n := withoutParens(node);
+    if n.Kind == .Deref  return lowerPlace(l, (cast(*CodeDeref) n).Expression);
+    if n.Kind == .Ident && isPointer(n) {
+        i := findName(l, nodeName(n));
+        if i >= 0 && l.Names[i].Kind == .Alias  return l.Names[i].Index;
+    }
+    return lowerExpression(l, n);
+}
+
+lowerExpression :: (l: *Lowerer, node: *CodeNode) -> s32 #compile_time {
+    index := lowerAny(l, node);
+    e := l.Expressions[index];
+    if e.Kind != .Constant || node.Type == null || l.Types[e.Type].Kind != .Int  return index;
+    // The literal in -1 is an s64, also when -1 is an f32.
+    info := infoOf(node.Type);
+    if info.Type != .Float && info.RuntimeSize != 4  return index;
+    type := lowerType(l, info, node);
+    return ifx isScalar(l.Types[type]) && l.Types[type].Kind != .Bool then castScalar(l, node, index, type) else index;
+}
+
+lowerAny :: (l: *Lowerer, node: *CodeNode) -> s32 #compile_time {
+    n := withoutParens(node);
+    if isPointer(n) && n.Kind != .Call  shaderError(n, "a shader cannot use pointers: use a value, or an index of a @storage slice");
+    if n.Kind == {
+        case .Literal;          return lowerLiteral(l, cast(*CodeLiteral) n);
+        case .Ident;            return lowerIdent(l, n);
+        case .Deref;            return lowerPlace(l, n);
+        case .Selector;         return lowerSelector(l, cast(*CodeSelector) n);
+        case .Index;            return lowerIndex(l, cast(*CodeIndex) n);
+        case .Unary;            return lowerUnary(l, cast(*CodeUnaryOperator) n);
+        case .Binary;           return lowerBinary(l, cast(*CodeBinaryOperator) n);
+        case .Call;             return lowerCall(l, cast(*CodeCall) n);
+        case .Ifx;              return lowerIfx(l, cast(*CodeIfx) n);
+        case .CompoundLiteral;  return lowerCompound(l, cast(*CodeCompoundLiteral) n);
+        case .ImplicitSelector; return enumValue(l, n, (cast(*CodeImplicitSelector) n).Name.Name);
+        case .Cast;
+            c := cast(*CodeCast) n;
+            type := lowerTypeNode(l, c.TypeExpression);
+            return coerce(l, n, lowerExpression(l, c.Expression), type);
+        case .Directive;
+            shaderError(n, tprint("a shader cannot use #%", (cast(*CodeDirective) n).Name));
+    }
+    shaderError(n, tprint("a shader cannot use this expression (%)", n.Kind));
+    return -1;
+}
+
+lowerLiteral :: (l: *Lowerer, n: *CodeLiteral) -> s32 #compile_time {
+    type: s32 = -1;
+    if n.Type != null  type = lowerType(l, infoOf(n.Type), *n.Base);
+    if n.LiteralKind == {
+        case .Bool;
+            return addExpression(l, *n.Base, .{ Kind = .Constant, Type = TYPE_BOOL, Value = ifx n.Text == "true" then cast(u64) 1 else 0 });
+        case .Integer;
+            value := parseInteger(n.Text);
+            if type < 0  type = TYPE_S64;
+            if l.Types[type].Kind == .Float  return floatConstant(l, *n.Base, type, cast(f64) value);
+            return integerConstant(l, *n.Base, type, cast(s64) value);
+        case .Float;
+            digits: StringBuilder;
+            for i: 0..<n.Text.Count  if n.Text[i] != #char "_"  builderAppendByte(*digits, n.Text[i]);
+            value, ok := Strings.parseF64(builderToString(*digits));
+            if !ok  shaderError(*n.Base, "a shader cannot use this number");
+            return floatConstant(l, *n.Base, ifx type < 0 then TYPE_F32 else type, value);
+    }
+    shaderError(*n.Base, "a shader cannot use strings and null");
+    return -1;
+}
+
+parseInteger :: (text: string) -> u64 {
+    base: u64 = 10;
+    start := 0;
+    if text.Count > 2 && text[0] == #char "0" {
+        if text[1] == {
+            case #char "x", #char "X"; base = 16; start = 2;
+            case #char "b", #char "B"; base = 2; start = 2;
+            case #char "o", #char "O"; base = 8; start = 2;
+        }
+    }
+    value: u64 = 0;
+    for i: start..<text.Count {
+        c := cast(u64) text[i];
+        if c == #char "_"  continue;
+        digit := c - 48;
+        if c >= #char "a"       digit = c - 87;
+        else if c >= #char "A"  digit = c - 55;
+        value = value * base + digit;
+    }
+    return value;
+}
+
+lowerIdent :: (l: *Lowerer, n: *CodeNode) -> s32 #compile_time {
+    name := nodeName(n);
+    i := findName(l, name);
+    if i < 0 {
+        if name == "context"  shaderError(n, "a shader has no context");
+        return hostConstant(l, n, name);
+    }
+    found := l.Names[i];
+    if found.Kind == {
+        case .Local;
+            return addExpression(l, n, .{ Kind = .Local, Type = l.Locals[found.Index].Type, Index = found.Index });
+        case .Alias;
+            return found.Index;
+        case .Constant;
+            value := lowerExpression(l, found.Node);
+            if n.Type == null  return value;
+            return coerce(l, n, value, lowerType(l, infoOf(n.Type), n));
+        case .Procedure; shaderError(n, "a shader cannot use a procedure as a value");
+        case .Resources; shaderError(n, "a struct of resources can only be an argument or have one of its fields selected");
+        case .Type;      shaderError(n, "a shader cannot use a type as a value");
+    }
+    return -1;
+}
+
+enumValue :: (l: *Lowerer, n: *CodeNode, name: string) -> s32 #compile_time {
+    info := cast(*TypeInfoEnum) infoOf(n.Type);
+    for info.Names {
+        if it == name  return integerConstant(l, n, lowerType(l, cast(*TypeInfo) info, n), info.Values[itIndex]);
+    }
+    shaderError(n, tprint("the enum % has no member %", info.Name, name));
+    return -1;
+}
+
+lowerSelector :: (l: *Lowerer, n: *CodeSelector) -> s32 #compile_time {
+    field := nodeName(n.Field);
+    base := withoutParens(n.Expression);
+    if base.Kind == .Ident {
+        i := findName(l, nodeName(base));
+        isType := i < 0 && base.Type != null && base.Type == n.Type || i >= 0 && l.Names[i].Kind == .Type;
+        if isType && n.Type != null && infoOf(n.Type).Type == .Enum  return enumValue(l, *n.Base, field);
+        if i < 0 && base.Type == null  return hostConstant(l, *n.Base, tprint("%.%", nodeName(base), field));
+        if i >= 0 && l.Names[i].Kind == .Resources {
+            st := cast(*TypeInfoStruct) l.Names[i].Info;
+            for st.Members {
+                if it.Name != field  continue;
+                r := lowerResource(l, st, itIndex, *n.Base);
+                useResource(l, r);
+                return addExpression(l, *n.Base, .{ Kind = .Resource, Type = l.Resources[r].Type, Index = r });
+            }
+            shaderError(*n.Base, tprint("% has no resource %", st.Name, field));
+        }
+    } else if base.Kind == .Selector && base.Type != null && base.Type == n.Type && infoOf(n.Type).Type == .Enum {
+        return enumValue(l, *n.Base, field); // Module.Enum.Member
+    }
+
+    value := lowerPlace(l, base);
+    t := l.Types[l.Expressions[value].Type];
+    if t.Kind == {
+        case .Vector;
+            component: s32 = -1;
+            if field == {
+                case "X"; component = 0;
+                case "Y"; component = 1;
+                case "Z"; component = 2;
+                case "W"; component = 3;
+            }
+            if component >= 0 && component < t.Count  return fieldOf(l, *n.Base, value, component, t.Element);
+        case .Matrix;
+            if field == "Cols"  return value; // an index of Cols is an index of the matrix
+        case .Array;
+            if field == "Count"  return integerConstant(l, *n.Base, TYPE_S64, t.Count);
+        case .Slice;
+            if field == "Count"  return castScalar(l, *n.Base, addExpression(l, *n.Base, .{ Kind = .Count, Type = TYPE_U32, A = value }), TYPE_S64);
+        case .Struct;
+            found := selectField(l, *n.Base, value, field);
+            if found >= 0  return found;
+    }
+    shaderError(*n.Base, tprint("a shader cannot select '%' here", field));
+    return -1;
+}
+
+fieldOf :: (l: *Lowerer, n: *CodeNode, value: s32, index: s32, type: s32) -> s32 {
+    e := l.Expressions[value];
+    if e.Kind == .Construct && index < e.Args.Count && l.Expressions[e.Args[index]].Type == type  return e.Args[index];
+    return addExpression(l, n, .{ Kind = .Field, Type = type, A = value, Index = index });
+}
+
+// The field of a struct, also one of a 'using' field; or -1.
+selectField :: (l: *Lowerer, n: *CodeNode, value: s32, name: string) -> s32 {
+    type := l.Expressions[value].Type;
+    t := l.Types[type];
+    if t.Kind != .Struct  return -1;
+    for t.Fields  if it.Name == name  return fieldOf(l, n, value, cast(s32) itIndex, it.Type);
+    for l.TypeEntries {
+        if it.Index != type  continue;
+        for m, i: (cast(*TypeInfoStruct) it.Info).Members {
+            if !m.IsUsing  continue;
+            found := selectField(l, n, fieldOf(l, n, value, cast(s32) i, t.Fields[i].Type), name);
+            if found >= 0  return found;
+        }
+        break;
+    }
+    return -1;
+}
+
+lowerIndex :: (l: *Lowerer, n: *CodeIndex) -> s32 #compile_time {
+    base := lowerPlace(l, n.Expression);
+    index := lowerExpression(l, n.Index);
+    t := l.Types[l.Expressions[base].Type];
+    if l.Types[l.Expressions[index].Type].Kind != .Int  shaderError(n.Index, "a shader needs an integer as index");
+    if t.Kind == .Slice {
+        isSigned := l.Types[l.Expressions[index].Type].IsSigned;
+        index = narrow(l, n.Index, index, ifx isSigned then TYPE_S32 else TYPE_U32);
+    } else if t.Kind == .Array || t.Kind == .Vector || t.Kind == .Matrix {
+        index = clampIndex(l, n.Index, index, t.Count);
+        // An index of a value that is not a variable needs one.
+        if l.Expressions[index].Kind != .Constant && !isPlace(l, base)  base = copyToLocal(l, *n.Base, base);
+    } else {
+        shaderError(*n.Base, "a shader cannot index this value");
+    }
+    i := l.Expressions[index];
+    if t.Kind == .Vector && i.Kind == .Constant  return fieldOf(l, *n.Base, base, cast(s32) i.Value, t.Element);
+    return addExpression(l, *n.Base, .{ Kind = .Element, Type = t.Element, A = base, B = index });
+}
+
+lowerCompound :: (l: *Lowerer, n: *CodeCompoundLiteral) -> s32 #compile_time {
+    type: s32;
+    if n.Type != null  type = lowerType(l, infoOf(n.Type), *n.Base);
+    else               type = lowerTypeNode(l, n.TypeExpression);
+    t := l.Types[type];
+    if n.Elements.Count == 0  return zeroValue(l, *n.Base, type);
+
+    if t.Kind == .Matrix {
+        first := n.Elements[0];
+        if first.Kind == .FieldValue  first = (cast(*CodeFieldValue) first).Value;
+        first = withoutParens(first);
+        if first.Kind != .CompoundLiteral || (cast(*CodeCompoundLiteral) first).Elements.Count != t.Count  shaderError(*n.Base, "a shader needs all columns of a matrix literal");
+        return construct(l, *n.Base, type, lowerOperands(l, (cast(*CodeCompoundLiteral) first).Elements));
+    }
+
+    count := ifx t.Kind == .Struct then t.Fields.Count else t.Count;
+    if t.Kind != .Struct && t.Kind != .Vector && t.Kind != .Array  shaderError(*n.Base, "a shader cannot use this literal");
+    nodes: [..] *CodeNode;
+    at:    [..] s64;
+    for n.Elements {
+        index := itIndex;
+        value := it;
+        if it.Kind == .FieldValue {
+            fv := cast(*CodeFieldValue) it;
+            name := nodeName(fv.Name);
+            value = fv.Value;
+            index = -1;
+            if t.Kind == .Struct {
+                for f, i: t.Fields  if f.Name == name  index = i;
+            } else if t.Kind == .Vector {
+                for c, i: string.["X", "Y", "Z", "W"]  if c == name  index = i;
+            }
+            if index < 0  shaderError(it, "a shader cannot use this field name in a literal");
+        }
+        if value.Kind == .Spread || index >= count  shaderError(it, "a shader cannot use this element in a literal");
+        arrayAdd(*nodes, value);
+        arrayAdd(*at, index);
+    }
+    values := lowerOperands(l, nodes);
+    args: [..] s32;
+    rest: s32 = -1;
+    for i: 0..<count {
+        elementType := ifx t.Kind == .Struct then t.Fields[i].Type else t.Element;
+        value: s32 = -1;
+        for v, k: values  if at[k] == i  value = coerce(l, nodes[k], v, elementType);
+        if value < 0 && t.Kind == .Struct {
+            if rest < 0  rest = zeroValue(l, *n.Base, type);
+            value = ifx l.Expressions[rest].Kind == .Zero then zeroValue(l, *n.Base, elementType) else l.Expressions[rest].Args[i];
+        }
+        if value < 0  value = zeroValue(l, *n.Base, elementType);
+        arrayAdd(*args, value);
+    }
+    return addExpression(l, *n.Base, .{ Kind = .Construct, Type = type, Args = args });
+}
+
+// Lowers node into a block of its own. Gives the block and whether the code must skip it when the
+// value is not needed.
+lowerApart :: (l: *Lowerer, node: *CodeNode, block: *[..] s32) -> value: s32, isGuarded: bool #compile_time {
+    saved := beginBlock(l, block);
+    e := lowerExpression(l, node);
+    l.Block = saved;
+    return e, block.*.Count > 0 || l.Facts[e].Faults;
+}
+
+lowerIfx :: (l: *Lowerer, n: *CodeIfx) -> s32 #compile_time {
+    if n.IsStatic  shaderError(*n.Base, "a shader cannot use #ifx: use ifx");
+    if n.Else == null || n.Then == null  shaderError(*n.Base, "a shader needs both values of an ifx");
+    condition := lowerCondition(l, n.Condition);
+    thenBlock, elseBlock: [..] s32;
+    a, guardA := lowerApart(l, n.Then, *thenBlock);
+    b, guardB := lowerApart(l, n.Else, *elseBlock);
+    type := l.Expressions[a].Type;
+    if n.Type != null  type = lowerType(l, infoOf(n.Type), *n.Base);
+    kind := l.Types[type].Kind;
+    sameType := l.Expressions[a].Type == type && l.Expressions[b].Type == type;
+    if !guardA && !guardB && sameType && (isScalar(l.Types[type]) || kind == .Vector)  return select(l, *n.Base, condition, a, b);
+
+    result := addLocal(l, "value", type);
+    target := addExpression(l, *n.Base, .{ Kind = .Local, Type = type, Index = result });
+    addStatement(l, .{ Kind = .Declare, Index = result, A = addExpression(l, *n.Base, .{ Kind = .Zero, Type = type }) });
+    condition = copyToLocal(l, *n.Base, condition);
+    saved := beginBlock(l, *thenBlock);
+    addStatement(l, .{ Kind = .Assign, A = target, B = coerce(l, n.Then, a, type) });
+    l.Block = *elseBlock;
+    addStatement(l, .{ Kind = .Assign, A = target, B = coerce(l, n.Else, b, type) });
+    l.Block = saved;
+    addStatement(l, .{ Kind = .If, A = condition, Body = thenBlock, Else = elseBlock });
+    l.LocalFacts[result].IsTemporary = true;
+    return target;
+}
+
+lowerUnary :: (l: *Lowerer, n: *CodeUnaryOperator) -> s32 #compile_time {
+    if n.OperatorType == .AddressOf  shaderError(*n.Base, "a shader cannot use pointers: '*x' is only for the gpuAtomic procedures");
+    if n.OperatorType != .Negate && n.OperatorType != .Not && n.OperatorType != .BitNot  shaderError(*n.Base, "a shader cannot use this operator");
+    a := lowerExpression(l, n.Expression);
+    e := l.Expressions[a];
+    t := l.Types[e.Type];
+    if n.OperatorType == .Not {
+        if t.Kind != .Bool  shaderError(*n.Base, "'!' needs a bool in a shader");
+        return unary(l, *n.Base, TYPE_BOOL, .Not, a);
+    }
+    if n.OperatorType == .BitNot {
+        if t.Kind != .Int  shaderError(*n.Base, "'~' needs an integer in a shader");
+        return unary(l, *n.Base, e.Type, .BitNot, a);
+    }
+    if t.Kind == {
+        case .Int;
+            return arithmetic(l, *n.Base, .Subtract, integerConstant(l, *n.Base, e.Type, 0), a, e.Type);
+        case .Float;
+            if e.Kind == .Constant  return floatConstant(l, *n.Base, e.Type, -floatFromBits(e.Value));
+            return unary(l, *n.Base, e.Type, .Negate, a);
+        case .Vector;
+            return unary(l, *n.Base, e.Type, .Negate, a);
+        case .Matrix;
+            a = copyToLocal(l, *n.Base, a);
+            args: [..] s32;
+            for i: 0..<t.Count  arrayAdd(*args, unary(l, *n.Base, t.Element, .Negate, columnOf(l, *n.Base, a, i)));
+            return construct(l, *n.Base, e.Type, args);
+    }
+    shaderError(*n.Base, "a shader cannot use '-' with this type");
+    return -1;
+}
+
+columnOf :: (l: *Lowerer, n: *CodeNode, matrix: s32, index: s64) -> s32 {
+    e := l.Expressions[matrix];
+    if e.Kind == .Construct  return e.Args[index];
+    return addExpression(l, n, .{ Kind = .Element, Type = l.Types[e.Type].Element, A = matrix, B = integerConstant(l, n, TYPE_S32, index) });
+}
+
+lowerBinary :: (l: *Lowerer, n: *CodeBinaryOperator) -> s32 #compile_time {
+    op := n.OperatorType;
+    if op == .LogicalAnd || op == .LogicalOr {
+        a := lowerCondition(l, n.Left);
+        block: [..] s32;
+        b, isGuarded := lowerApart(l, n.Right, *block);
+        if l.Expressions[b].Type != TYPE_BOOL  shaderError(n.Right, "a condition of a shader must be a bool");
+        if !isGuarded  return binary(l, *n.Base, TYPE_BOOL, ifx op == .LogicalAnd then ShaderOp.And else ShaderOp.Or, a, b);
+        result := addLocal(l, "value", TYPE_BOOL);
+        target := addExpression(l, *n.Base, .{ Kind = .Local, Type = TYPE_BOOL, Index = result });
+        addStatement(l, .{ Kind = .Declare, Index = result, A = a });
+        saved := beginBlock(l, *block);
+        addStatement(l, .{ Kind = .Assign, A = target, B = b });
+        l.Block = saved;
+        condition := ifx op == .LogicalAnd then target else unary(l, *n.Base, TYPE_BOOL, .Not, target);
+        addStatement(l, .{ Kind = .If, A = condition, Body = block });
+        l.LocalFacts[result].IsTemporary = true;
+        return target;
+    }
+    operands := lowerOperands(l, .[n.Left, n.Right]);
+    return binaryOperation(l, *n.Base, op, operands[0], operands[1]);
+}
+
+shaderOperator :: (op: CodeOperator) -> ShaderOp {
+    if op == {
+        case .Add;          return .Add;
+        case .Subtract;     return .Subtract;
+        case .Multiply;     return .Multiply;
+        case .Divide;       return .Divide;
+        case .Modulo;       return .Remainder;
+        case .BitAnd;       return .BitAnd;
+        case .BitOr;        return .BitOr;
+        case .BitXor;       return .BitXor;
+        case .ShiftLeft;    return .ShiftLeft;
+        case .ShiftRight;   return .ShiftRight;
+        case .Equal;        return .Equal;
+        case .NotEqual;     return .NotEqual;
+        case .Less;         return .Less;
+        case .LessEqual;    return .LessEqual;
+        case .Greater;      return .Greater;
+        case .GreaterEqual; return .GreaterEqual;
+    }
+    return .None;
+}
+
+binaryOperation :: (l: *Lowerer, n: *CodeNode, codeOperator: CodeOperator, left: s32, right: s32) -> s32 #compile_time {
+    a, b := left, right;
+    op := shaderOperator(codeOperator);
+    if op == .None  shaderError(n, "a shader cannot use this operator");
+    typeA, typeB := l.Expressions[a].Type, l.Expressions[b].Type;
+    ta, tb := l.Types[typeA], l.Types[typeB];
+
+    if isScalar(ta) && isScalar(tb) {
+        if op == .ShiftLeft || op == .ShiftRight  return shift(l, n, op, a, b);
+        type := typeA;
+        if typeA != typeB {
+            if l.Expressions[a].Kind == .Constant       type = typeB;
+            else if l.Expressions[b].Kind != .Constant && (tb.Bits > ta.Bits || tb.Kind == .Float && ta.Kind == .Int)  type = typeB;
+        }
+        a = castScalar(l, n, a, type);
+        b = castScalar(l, n, b, type);
+        if op >= .Equal && op <= .GreaterEqual  return compare(l, n, op, a, b, type);
+        if l.Types[type].Kind == .Bool  shaderError(n, "a shader cannot use this operator with bool values");
+        if l.Types[type].Kind == .Float {
+            if op > .Divide  shaderError(n, "a shader cannot use this operator with floats");
+            return binary(l, n, type, op, a, b);
+        }
+        return arithmetic(l, n, op, a, b, type);
+    }
+
+    if ta.Kind == .Vector && tb.Kind == .Vector && typeA == typeB {
+        if op == .Equal     return binary(l, n, TYPE_BOOL, .VectorEqual, a, b);
+        if op == .NotEqual  return unary(l, n, TYPE_BOOL, .Not, binary(l, n, TYPE_BOOL, .VectorEqual, a, b));
+        isFloat := l.Types[ta.Element].Kind == .Float;
+        if op == .Add || op == .Subtract || op == .Multiply || op == .Divide && isFloat  return binary(l, n, typeA, op, a, b);
+        if op == .Divide  shaderError(n, "a shader cannot divide integer vectors: divide their components");
+    }
+    if op == .Multiply && ta.Kind == .Vector && isScalar(tb)  return scaleVector(l, n, a, b);
+    if op == .Multiply && tb.Kind == .Vector && isScalar(ta)  return scaleVector(l, n, b, a);
+    if op == .Divide && ta.Kind == .Vector && isScalar(tb) {
+        if l.Types[ta.Element].Kind != .Float  shaderError(n, "a shader cannot divide integer vectors: divide their components");
+        b = copyToLocal(l, n, coerce(l, n, b, ta.Element));
+        return binary(l, n, typeA, .Divide, a, splat(l, n, typeA, b));
+    }
+    if ta.Kind == .Matrix && tb.Kind == .Vector && op == .Multiply && ta.Element == typeB  return binary(l, n, typeB, .MatrixTimesVector, a, b);
+    if ta.Kind == .Matrix && typeA == typeB {
+        if op == .Multiply  return binary(l, n, typeA, .MatrixTimesMatrix, a, b);
+        if op == .Add || op == .Subtract || op == .Equal || op == .NotEqual {
+            a = copyToLocal(l, n, a);
+            b = copyToLocal(l, n, b);
+            args: [..] s32;
+            result: s32 = -1;
+            for i: 0..<ta.Count {
+                x, y := columnOf(l, n, a, i), columnOf(l, n, b, i);
+                if op == .Add || op == .Subtract {
+                    arrayAdd(*args, binary(l, n, ta.Element, op, x, y));
+                } else {
+                    same := binary(l, n, TYPE_BOOL, .VectorEqual, x, y);
+                    result = ifx result < 0 then same else binary(l, n, TYPE_BOOL, .And, result, same);
+                }
+            }
+            if op == .Equal     return result;
+            if op == .NotEqual  return unary(l, n, TYPE_BOOL, .Not, result);
+            return construct(l, n, typeA, args);
+        }
+    }
+    if op == .Multiply && (ta.Kind == .Matrix && isScalar(tb) || tb.Kind == .Matrix && isScalar(ta)) {
+        matrix := copyToLocal(l, n, ifx ta.Kind == .Matrix then a else b);
+        type := l.Expressions[matrix].Type;
+        scalar := copyToLocal(l, n, coerce(l, n, ifx ta.Kind == .Matrix then b else a, TYPE_F32));
+        args: [..] s32;
+        for i: 0..<l.Types[type].Count  arrayAdd(*args, binary(l, n, l.Types[type].Element, .VectorTimesScalar, columnOf(l, n, matrix, i), scalar));
+        return construct(l, n, type, args);
+    }
+    shaderError(n, "a shader cannot use this operator with these types: it has the operators of scalars and of the vectors and matrices of Math");
+    return -1;
+}
+
+scaleVector :: (l: *Lowerer, n: *CodeNode, vector: s32, scalar: s32) -> s32 #compile_time {
+    type := l.Expressions[vector].Type;
+    element := l.Types[type].Element;
+    s := coerce(l, n, scalar, element);
+    if l.Types[element].Kind == .Float  return binary(l, n, type, .VectorTimesScalar, vector, s);
+    return binary(l, n, type, .Multiply, vector, splat(l, n, type, copyToLocal(l, n, s)));
+}
+
+compare :: (l: *Lowerer, n: *CodeNode, op: ShaderOp, left: s32, right: s32, type: s32) -> s32 {
+    a, b := left, right;
+    if l.Types[type].Kind == .Int && l.Types[type].Bits == 64 {
+        ra, rb := rangeOf(l, a), rangeOf(l, b);
+        small := smallType(ra, rb, ra, type);
+        if small != type {
+            a = narrow(l, n, a, small);
+            b = narrow(l, n, b, small);
+        }
+    }
+    return binary(l, n, TYPE_BOOL, op, a, b);
+}
+
+// A shift; the count is masked to the bits of the type.
+shift :: (l: *Lowerer, n: *CodeNode, op: ShaderOp, left: s32, right: s32) -> s32 #compile_time {
+    type := l.Expressions[left].Type;
+    t := l.Types[type];
+    if t.Kind != .Int || l.Types[l.Expressions[right].Type].Kind != .Int  shaderError(n, "a shift needs integers");
+    count := narrow(l, n, right, TYPE_U32);
+    c := l.Expressions[count];
+    if c.Kind != .Constant  count = binary(l, n, TYPE_U32, .BitAnd, count, integerConstant(l, n, TYPE_U32, cast(s64) t.Bits - 1));
+    a := l.Expressions[left];
+    if a.Kind == .Constant && c.Kind == .Constant && op == .ShiftLeft && c.Value < cast(u64) t.Bits {
+        return wrappedConstant(l, n, type, a.Value << c.Value);
+    }
+    return binary(l, n, type, op, left, count);
+}
+
+wrappedConstant :: (l: *Lowerer, n: *CodeNode, type: s32, bits: u64) -> s32 {
+    t := l.Types[type];
+    if t.Bits == 32  return integerConstant(l, n, type, ifx t.IsSigned then cast(s64) wrapS32(bits) else cast(s64) (bits & 0xFFFF_FFFF));
+    return integerConstant(l, n, type, cast(s64) bits);
+}
+
+// An operation of two integers of the type, with the defined results of Seam.
+arithmetic :: (l: *Lowerer, n: *CodeNode, op: ShaderOp, left: s32, right: s32, type: s32) -> s32 #compile_time {
+    a, b := left, right;
+    ea, eb := l.Expressions[a], l.Expressions[b];
+    if ea.Kind == .Constant && eb.Kind == .Constant {
+        if op == {
+            case .Add;      return wrappedConstant(l, n, type, ea.Value + eb.Value);
+            case .Subtract; return wrappedConstant(l, n, type, ea.Value - eb.Value);
+            case .Multiply; return wrappedConstant(l, n, type, ea.Value * eb.Value);
+            case .BitAnd;   return wrappedConstant(l, n, type, ea.Value & eb.Value);
+            case .BitOr;    return wrappedConstant(l, n, type, ea.Value | eb.Value);
+            case .BitXor;   return wrappedConstant(l, n, type, ea.Value ^ eb.Value);
+            case .Divide, .Remainder;
+                x, y := cast(s64) ea.Value, cast(s64) eb.Value;
+                if x >= 0 && y > 0  return integerConstant(l, n, type, ifx op == .Divide then x / y else x % y);
+        }
+    }
+
+    // A 64-bit operation whose operands and result fit in 32 bits is one of 32 bits.
+    if l.Types[type].Bits == 64 && op <= .Remainder {
+        ra, rb := rangeOf(l, a), rangeOf(l, b);
+        r := ExpressionFacts.{ HasRange = true };
+        if op == {
+            case .Add;      r.Low = ra.Low + rb.Low;  r.High = ra.High + rb.High;
+            case .Subtract; r.Low = ra.Low - rb.High; r.High = ra.High - rb.Low;
+            case .Multiply;
+                p, q, u, v := ra.Low * rb.Low, ra.Low * rb.High, ra.High * rb.Low, ra.High * rb.High;
+                r.Low  = min(min(p, q), min(u, v));
+                r.High = max(max(p, q), max(u, v));
+            case .Divide, .Remainder;
+                r.High = max(max(ra.High, -ra.Low), 0.0);
+                r.Low  = ifx ra.Low < 0.0 || rb.Low < 0.0 then -r.High else 0.0;
+        }
+        small := smallType(ra, rb, r, type);
+        if small != type {
+            result := arithmetic(l, n, op, narrow(l, n, a, small), narrow(l, n, b, small), small);
+            l.Facts[result].HasRange = true;
+            l.Facts[result].Low      = r.Low;
+            l.Facts[result].High     = r.High;
+            return castScalar(l, n, result, type);
+        }
+    }
+    if op != .Divide && op != .Remainder  return binary(l, n, type, op, a, b);
+
+    if eb.Kind == .Constant && eb.Value == 0 && !l.Collecting  shaderError(n, "division by zero");
+    isSigned := l.Types[type].IsSigned;
+    isSafe := eb.Kind == .Constant && eb.Value != 0 && (!isSigned || cast(s64) eb.Value != -1);
+    if !isSafe {
+        a = copyToLocal(l, n, a);
+        b = copyToLocal(l, n, b);
+        zero := integerConstant(l, n, type, 0);
+        one  := integerConstant(l, n, type, 1);
+        isBad := binary(l, n, TYPE_BOOL, .Equal, b, zero);
+        if isSigned {
+            lowest := integerConstant(l, n, type, ifx l.Types[type].Bits == 32 then cast(s64) -2147483648 else -0x7FFF_FFFF_FFFF_FFFF - 1);
+            wraps := binary(l, n, TYPE_BOOL, .And, binary(l, n, TYPE_BOOL, .Equal, a, lowest), binary(l, n, TYPE_BOOL, .Equal, b, integerConstant(l, n, type, -1)));
+            isBad = binary(l, n, TYPE_BOOL, .Or, isBad, wraps);
+        }
+        b = copyToLocal(l, n, select(l, n, isBad, one, b));
+    }
+    if op == .Divide || !isSigned  return binary(l, n, type, op, a, b);
+    ra, rb := rangeOf(l, a), rangeOf(l, b);
+    if ra.HasRange && rb.HasRange && ra.Low >= 0 && rb.Low >= 0  return binary(l, n, type, op, a, b);
+    // GLSL does not define '%' of negative integers.
+    a = copyToLocal(l, n, a);
+    whole := binary(l, n, type, .Multiply, binary(l, n, type, .Divide, a, b), b);
+    return binary(l, n, type, .Subtract, a, whole);
+}

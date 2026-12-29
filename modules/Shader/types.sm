@@ -1,0 +1,391 @@
+// The state of the lowering, and the types and resources of a shader module (zlib license, see
+// LICENSE-ZLIB).
+
+// The value of a constant of the program that shader code uses, or the start value of a struct type.
+HostValue :: struct {
+    Key:   string;
+    Value: Any;
+}
+
+// A procedure that shader code calls. IsKnown: it is the one of Math or Shader with its name.
+HostProcedure :: struct {
+    Key:     string;
+    IsKnown: bool;
+}
+
+// What the code of hostCode collects for the lowerShader after it, in the same #run.
+hostValues:     [..] HostValue;
+hostProcedures: [..] HostProcedure;
+
+NameKind :: enum u32 {
+    Local;     // Index: the local variable
+    Alias;     // Index: the expression that a loop pointer points to
+    Constant;  // Node: the value
+    Procedure; // Index: in Lowerer.Procedures
+    Type;
+    Resources; // Info: the struct of a resource parameter
+}
+
+ShaderName :: struct {
+    Name:  string;
+    Kind:  NameKind;
+    Index: s32;
+    Node:  *CodeNode;
+    Info:  *TypeInfo;
+}
+
+ProcedureState :: enum u32 { Waiting; Active; Done; }
+
+ShaderProcedure :: struct {
+    Name:     string;
+    Node:     *CodeProcedure;
+    State:    ProcedureState;
+    Function: s32;
+}
+
+TypeEntry :: struct {
+    Info:  *TypeInfo;
+    Index: s32;
+}
+
+// The set of push constants without @binding: HLSL uses register(b0, space100), MSL buffer(30).
+PUSH_CONSTANT_SET :: 100;
+
+ResourceEntry :: struct {
+    Struct: *TypeInfo;
+    Member: s64;
+    Index:  s32;
+}
+
+// Facts about an expression that the emitters do not need.
+ExpressionFacts :: struct {
+    Node:   *CodeNode;
+    Reads:  bool; // reads memory that a write or another invocation can change
+    Faults: bool; // must not run when the code does not reach it: an index of a storage slice
+    IsTemporary: bool; // a local variable that the code writes once
+    HasRange: bool;
+    Low:    f64;  // the range of an integer
+    High:   f64;
+}
+
+// What a function does, with the functions that it calls.
+FunctionFacts :: struct {
+    Writes:           bool; // writes memory, discards or waits
+    Reads:            bool;
+    Faults:           bool;
+    NeedsFragment:    *CodeNode; // the first use of an operation of one stage
+    NeedsCompute:     *CodeNode;
+    NeedsMesh:        *CodeNode;
+}
+
+Lowerer :: struct {
+    Types:           [..] ShaderType;
+    Resources:       [..] ShaderResource;
+    Functions:       [..] ShaderFunction;
+    FunctionFacts:   [..] FunctionFacts;
+    Expressions:     [..] ShaderExpression;
+    Facts:           [..] ExpressionFacts;
+    Statements:      [..] ShaderStatement;
+    TypeEntries:     [..] TypeEntry;
+    ResourceEntries: [..] ResourceEntry;
+    Procedures:      [..] ShaderProcedure;
+    Names:           [..] ShaderName;
+    GlobalCount:     s64; // the names of the block; the other names are in the active procedure
+    Features:        ShaderFeatures;
+
+    // The active procedure.
+    Locals:          [..] ShaderLocal;
+    LocalFacts:      [..] ExpressionFacts;
+    Uses:            [..] s32;
+    Calls:           [..] s32;
+    Active:          FunctionFacts;
+    Block:           *[..] s32;
+    Result:          s32;
+    IsMesh:          bool;
+    MaxVertices:     s32;
+    MaxPrimitives:   s32;
+
+    // hostCode collects the names of the program; lowerShader has their values.
+    Collecting:      bool;
+    Hosts:           [] HostValue;
+    HostProcedures:  [] HostProcedure;
+    Collected:       [..] CollectedHost;
+}
+
+CollectedHost :: struct {
+    Key:   string;
+    Node:  *CodeNode; // the name, or the call of a procedure; null for the start value of a type
+    Type:  Type;
+}
+
+shaderError :: (node: *CodeNode, message: string) #compile_time {
+    compilerReport(message, node.Location);
+}
+
+// The declared name of an identifier node.
+nodeName :: (node: *CodeNode) -> string {
+    if node == null || node.Kind != .Ident  return "";
+    return (cast(*CodeIdent) node).Name;
+}
+
+withoutParens :: (node: *CodeNode) -> *CodeNode {
+    n := node;
+    for n != null && n.Kind == .Paren  n = (cast(*CodeParen) n).Expression;
+    return n;
+}
+
+infoOf :: (t: Type) -> *TypeInfo {
+    return cast(*TypeInfo) t;
+}
+
+initTypes :: (l: *Lowerer) #compile_time {
+    addScalar :: (l: *Lowerer, kind: ShaderTypeKind, bits: s32, isSigned: bool, info: *TypeInfo) {
+        index := cast(s32) l.Types.Count;
+        arrayAdd(*l.Types, ShaderType.{ Kind = kind, Bits = bits, IsSigned = isSigned, Size = cast(s64) bits / 8 });
+        arrayAdd(*l.TypeEntries, TypeEntry.{ info, index });
+    }
+    addScalar(l, .Void, 0, false, null);
+    addScalar(l, .Bool, 8, false, typeInfo(bool));
+    addScalar(l, .Int, 32, true, typeInfo(s32));
+    addScalar(l, .Int, 32, false, typeInfo(u32));
+    addScalar(l, .Float, 32, true, typeInfo(f32));
+    addScalar(l, .Int, 64, true, typeInfo(s64));
+    addScalar(l, .Int, 64, false, typeInfo(u64));
+    addScalar(l, .Float, 64, true, typeInfo(f64));
+
+    addVector :: (l: *Lowerer, element: s32, count: s64, info: *TypeInfo) {
+        index := cast(s32) l.Types.Count;
+        arrayAdd(*l.Types, ShaderType.{ Kind = .Vector, Element = element, Count = count, Size = info.RuntimeSize });
+        arrayAdd(*l.TypeEntries, TypeEntry.{ info, index });
+    }
+    addVector(l, TYPE_F32, 2, typeInfo(Vec2));
+    addVector(l, TYPE_F32, 3, typeInfo(Vec3));
+    addVector(l, TYPE_F32, 4, typeInfo(Vec4));
+    addVector(l, TYPE_S32, 2, typeInfo(Vec2i));
+    addVector(l, TYPE_S32, 3, typeInfo(Vec3i));
+    addVector(l, TYPE_S32, 4, typeInfo(Vec4i));
+    addVector(l, TYPE_U32, 2, typeInfo(Vec2u));
+    addVector(l, TYPE_U32, 3, typeInfo(Vec3u));
+    addVector(l, TYPE_U32, 4, typeInfo(Vec4u));
+
+    addMatrix :: (l: *Lowerer, column: *TypeInfo, count: s64, info: *TypeInfo) #compile_time {
+        element := knownType(l, column);
+        index := cast(s32) l.Types.Count;
+        arrayAdd(*l.Types, ShaderType.{ Kind = .Matrix, Element = element, Count = count, Size = info.RuntimeSize });
+        arrayAdd(*l.TypeEntries, TypeEntry.{ info, index });
+    }
+    addMatrix(l, typeInfo(Vec2), 2, typeInfo(Mat2));
+    addMatrix(l, typeInfo(Vec3), 3, typeInfo(Mat3));
+    addMatrix(l, typeInfo(Vec4), 4, typeInfo(Mat4));
+
+    addTexture :: (l: *Lowerer, kind: ShaderTypeKind, info: *TypeInfo) {
+        index := cast(s32) l.Types.Count;
+        arrayAdd(*l.Types, ShaderType.{ Kind = kind });
+        arrayAdd(*l.TypeEntries, TypeEntry.{ info, index });
+    }
+    addTexture(l, .Texture2D, typeInfo(Texture2D));
+    addTexture(l, .Texture2DArray, typeInfo(Texture2DArray));
+    addTexture(l, .Texture3D, typeInfo(Texture3D));
+    addTexture(l, .TextureCube, typeInfo(TextureCube));
+    addTexture(l, .DepthTexture2D, typeInfo(DepthTexture2D));
+    addTexture(l, .StorageTexture2D, typeInfo(StorageTexture2D));
+}
+
+// The index of a type that the module has, or -1.
+knownType :: (l: *Lowerer, info: *TypeInfo) -> s32 {
+    for l.TypeEntries {
+        if it.Info == info  return it.Index;
+    }
+    return -1;
+}
+
+// The vector type with the elements, or -1.
+vectorType :: (l: *Lowerer, element: s32, count: s64) -> s32 {
+    for l.Types {
+        if it.Kind == .Vector && it.Element == element && it.Count == count  return cast(s32) itIndex;
+    }
+    return -1;
+}
+
+// The index of the type info in the module. node is the code that uses it.
+lowerType :: (l: *Lowerer, info: *TypeInfo, node: *CodeNode) -> s32 #compile_time {
+    known := knownType(l, info);
+    if known >= 0  return known;
+    result: s32 = -1;
+    if info.Type == {
+        case .Void;     return TYPE_VOID;
+        case .Distinct; return lowerType(l, (cast(*TypeInfoDistinct) info).BaseType, node);
+        case .Enum;     return lowerType(l, cast(*TypeInfo) (cast(*TypeInfoEnum) info).InternalType, node);
+        case .Array;
+            a := cast(*TypeInfoArray) info;
+            if a.IsDynamic  shaderError(node, "a shader cannot allocate memory: use a fixed array in place of [..]");
+            element := lowerType(l, a.ElementType, node);
+            t := ShaderType.{ Kind = .Array, Element = element, Count = a.ArrayCount, Size = info.RuntimeSize };
+            if a.ArrayCount < 0  t.Kind = .Slice;
+            if t.Kind == .Array && a.ArrayCount == 0  shaderError(node, "a shader cannot have an array without elements");
+            result = arrayType(l, t);
+        case .Struct;
+            result = lowerStruct(l, cast(*TypeInfoStruct) info, node);
+        case .Pointer, .RelativePointer;
+            shaderError(node, "a shader cannot use pointers: use a value, or an index of a @storage slice");
+        case .Integer, .Float;
+            shaderError(node, tprint("a shader cannot use %: the scalar types are s32, u32, f32, bool and, with their feature, s64, u64 and f64", typeToString(cast(Type) info)));
+        case;
+            shaderError(node, tprint("a shader cannot use the type %", typeToString(cast(Type) info)));
+    }
+    if result >= 0  arrayAdd(*l.TypeEntries, TypeEntry.{ info, result });
+    return result;
+}
+
+// The index of an array or slice type; equal types have one index.
+arrayType :: (l: *Lowerer, t: ShaderType) -> s32 {
+    for l.Types {
+        if it.Kind == t.Kind && it.Element == t.Element && it.Count == t.Count  return cast(s32) itIndex;
+    }
+    arrayAdd(*l.Types, t);
+    return cast(s32) l.Types.Count - 1;
+}
+
+lowerStruct :: (l: *Lowerer, info: *TypeInfoStruct, node: *CodeNode) -> s32 #compile_time {
+    if isResourceStruct(info)  shaderError(node, tprint("% has resources: only a parameter can have this type", info.Name));
+    fields: [..] ShaderField;
+    for info.Members {
+        if it.BitSize > 0  shaderError(node, tprint("the field % of % is a bitfield, which a shader cannot use", it.Name, info.Name));
+        f := ShaderField.{ Name = it.Name, Offset = it.Offset, Location = -1 };
+        f.Type = lowerType(l, it.Type, node);
+        kind := l.Types[f.Type].Kind;
+        if kind == .Slice || isTexture(kind)  shaderError(node, tprint("the field % of % is a resource without @binding", it.Name, info.Name));
+        for n: it.Notes {
+            if n.Name == {
+                case "location";    f.Location = noteInteger(n, 0, 0, "", node);
+                case "builtin";     f.Builtin = cast(Builtin) noteInteger(n, 0, 0, "Builtin", node);
+                case "perPrimitive"; f.IsPerPrimitive = true;
+                case "interpolate"; f.Interpolation = cast(Interpolation) noteInteger(n, 0, 0, "Interpolation", node);
+            }
+        }
+        arrayAdd(*fields, f);
+    }
+    index := cast(s32) l.Types.Count;
+    arrayAdd(*l.Types, ShaderType.{ Kind = .Struct, Name = info.Name, Fields = fields, Size = info.RuntimeSize });
+    return index;
+}
+
+// The integer argument of a note: the positional argument at index or, for index 0, any single one.
+// typeName is the enum that the value must have, or empty for an integer.
+noteInteger :: (n: Note, index: s64, fallback: s32, typeName: string, node: *CodeNode) -> s32 #compile_time {
+    if index >= n.Args.Count {
+        if index == 0  shaderError(node, tprint("@% needs a value", n.Name));
+        return fallback;
+    }
+    value := n.Args[index].Value;
+    info := value.Type;
+    isWanted := ifx typeName.Count > 0 then info.Type == .Enum && (cast(*TypeInfoEnum) info).Name == typeName else info.Type == .Integer;
+    if !isWanted {
+        wanted := ifx typeName.Count > 0 then tprint("a value of the enum %", typeName) else "an integer";
+        shaderError(node, tprint("the value of @% must be %", n.Name, wanted));
+    }
+    v := readInteger(info, value.ValuePointer);
+    if v < 0 || v > 0x7FFF_FFFF  shaderError(node, tprint("the value % of @% is out of range", v, n.Name));
+    return cast(s32) v;
+}
+
+readInteger :: (info: *TypeInfo, p: *void) -> s64 {
+    t := info;
+    for t.Type == .Distinct || t.Type == .Enum {
+        if t.Type == .Enum  t = cast(*TypeInfo) (cast(*TypeInfoEnum) t).InternalType;
+        else                t = (cast(*TypeInfoDistinct) t).BaseType;
+    }
+    isSigned := (cast(*TypeInfoInteger) t).Signed;
+    if t.RuntimeSize == {
+        case 1; return ifx isSigned then cast(s64) (cast(*s8) p).* else cast(s64) (cast(*u8) p).*;
+        case 2; return ifx isSigned then cast(s64) (cast(*s16) p).* else cast(s64) (cast(*u16) p).*;
+        case 4; return ifx isSigned then cast(s64) (cast(*s32) p).* else cast(s64) (cast(*u32) p).*;
+    }
+    return (cast(*s64) p).*;
+}
+
+classOf :: (m: *TypeInfoStructMember) -> ResourceClass {
+    t := m.Type;
+    if t == typeInfo(StorageTexture2D)  return .StorageTexture;
+    if t == typeInfo(Texture2D) || t == typeInfo(Texture2DArray) || t == typeInfo(Texture3D) || t == typeInfo(TextureCube) || t == typeInfo(DepthTexture2D)  return .Texture;
+    for m.Notes {
+        if it.Name == {
+            case "uniform";        return .Uniform;
+            case "storage";        return .Storage;
+            case "pushConstant";   return .PushConstant;
+            case "workgroup";      return .Workgroup;
+            case "meshVertices";   return .MeshVertices;
+            case "meshPrimitives"; return .MeshPrimitives;
+            case "meshTriangles";  return .MeshTriangles;
+        }
+    }
+    return .None;
+}
+
+isResourceStruct :: (info: *TypeInfoStruct) -> bool {
+    for * info.Members {
+        if classOf(it) != .None  return true;
+    }
+    return false;
+}
+
+resourceStructOf :: (info: *TypeInfo) -> *TypeInfoStruct {
+    if info == null || info.Type != .Struct  return null;
+    st := cast(*TypeInfoStruct) info;
+    return ifx isResourceStruct(st) then st else null;
+}
+
+// The index of the resource for the member of a struct of resources.
+lowerResource :: (l: *Lowerer, info: *TypeInfoStruct, member: s64, node: *CodeNode) -> s32 #compile_time {
+    for l.ResourceEntries {
+        if it.Struct == cast(*TypeInfo) info && it.Member == member  return it.Index;
+    }
+    m := *info.Members[member];
+    r := ShaderResource.{ Name = m.Name, Class = classOf(m) };
+    if r.Class == .None  shaderError(node, tprint("the field % of % needs @uniform, @storage, @pushConstant or @workgroup", m.Name, info.Name));
+
+    hasBinding := false;
+    for m.Notes {
+        if it.Name == {
+            case "binding";
+                hasBinding = true;
+                r.Binding = noteInteger(it, 0, 0, "", node);
+                r.Set     = noteInteger(it, 1, 0, "", node);
+            case "storage";
+                for a: it.Args {
+                    if a.Name != "write" || a.Value.Type != typeInfo(bool)  shaderError(node, "@storage takes only 'write = true' or 'write = false'");
+                    r.IsWritable = (cast(*bool) a.Value.ValuePointer).*;
+                }
+            case "format";
+                r.Format = cast(TextureFormat) noteInteger(it, 0, 0, "TextureFormat", node);
+        }
+    }
+
+    r.Type = lowerType(l, m.Type, node);
+    t := l.Types[r.Type];
+    if r.Class == {
+        case .Uniform, .PushConstant;
+            if t.Kind != .Struct  shaderError(node, tprint("the field % of % must be a struct", m.Name, info.Name));
+            checkLayout(l, r.Type, ifx r.Class == .Uniform then LayoutRule.Std140 else LayoutRule.Std430, node);
+        case .Storage;
+            if t.Kind != .Slice  shaderError(node, tprint("the field % of % must be a slice", m.Name, info.Name));
+            checkLayout(l, r.Type, .Std430, node);
+        case .Workgroup;
+            if t.Kind == .Slice  shaderError(node, tprint("the field % of % must have a fixed size", m.Name, info.Name));
+            r.IsWritable = true;
+        case .StorageTexture;
+            if r.Format == .None  shaderError(node, tprint("the field % of % needs @format", m.Name, info.Name));
+            r.IsWritable = true;
+        case .MeshVertices, .MeshPrimitives, .MeshTriangles;
+            r.IsWritable = true;
+    }
+    needsBinding := r.Class == .Uniform || r.Class == .Storage || r.Class == .Texture || r.Class == .StorageTexture;
+    if needsBinding && !hasBinding  shaderError(node, tprint("the field % of % needs @binding", m.Name, info.Name));
+
+    if r.Class == .PushConstant && !hasBinding  r.Set = PUSH_CONSTANT_SET;
+
+    index := cast(s32) l.Resources.Count;
+    arrayAdd(*l.Resources, r);
+    arrayAdd(*l.ResourceEntries, ResourceEntry.{ cast(*TypeInfo) info, member, index });
+    return index;
+}

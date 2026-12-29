@@ -1,0 +1,55 @@
+// ShaderDXC module: DXIL for Direct3D 12 from the shaders of the Shader module
+// (zlib license, see LICENSE-ZLIB). It runs dxc, the DirectX shader compiler, on the HLSL of the
+// Shader module. The Shader module has no dependency on it.
+//
+//     LIT_VERTEX :: #run compileDXIL(lit(), "vertexMain").Bytes;
+
+#import "Core";
+#import "Shader";
+FileSystem :: #interface "FileSystem";
+Process    :: #interface "Process";
+OSFS       :: #import "FileSystem"(impl = "OS");
+OSProc     :: #import "Process"(impl = "OS");
+
+DXCOptions :: struct {
+    DXCPath: string = "dxc"; // a path, or a name in PATH
+    TempDir: string = ".";   // an existing folder for the input and output files of dxc
+}
+
+DXIL :: struct {
+    Bytes: [] u8;
+    Error: string; // empty, or why there are no bytes
+}
+
+compileDXIL :: (module: ShaderModule, entry: string, options := DXCOptions.{}) -> DXIL {
+    return compileDXILWith(OSFS, OSProc, module, entry, options);
+}
+
+compileDXILWith :: ($FS: FileSystem, $Proc: Process, module: ShaderModule, entry: string, options := DXCOptions.{}) -> DXIL {
+    m := module;
+    index := findEntry(*m, entry);
+    hlsl := emitHLSL(module, entry);
+    if hlsl.Error.Count > 0  return .{ Error = hlsl.Error };
+
+    // The process id and the entry keep the files of two builds apart.
+    base := tprint("%/_seam_dxc_%_%", options.TempDir, Proc.currentId(), entry);
+    source, object := tprint("%.hlsl", base), tprint("%.dxil", base);
+    if FS.writeEntireFile(source, cast([] u8) hlsl.Text) != .None  return .{ Error = tprint("cannot write '%'", source) };
+    defer _ = FS.remove(source);
+
+    profile := "";
+    if m.Functions[index].Stage == {
+        case .Vertex;   profile = "vs_6_0";
+        case .Fragment; profile = "ps_6_0";
+        case .Compute;  profile = "cs_6_0";
+        case .Mesh;     profile = "ms_6_5";
+    }
+    command := string.[options.DXCPath, "-nologo", "-T", profile, "-E", entry, source, "-Fo", object];
+    r := Proc.run(command);
+    if !r.Started       return .{ Error = tprint("dxc did not start: %", r.Output) };
+    if r.ExitCode != 0  return .{ Error = tprint("dxc failed for '%': %", entry, r.Output) };
+    defer _ = FS.remove(object);
+    bytes, err := FS.readEntireFile(object);
+    if err != .None  return .{ Error = tprint("cannot read '%'", object) };
+    return .{ Bytes = bytes };
+}

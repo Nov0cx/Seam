@@ -1,0 +1,796 @@
+// Lowers the procedures and statements of shader code (zlib license, see LICENSE-ZLIB).
+
+// Code that adds the values of the constants, the procedures and the struct defaults that body uses to
+// hostValues and hostProcedures.
+hostCode :: (body: TypedCode) -> Code #compile_time {
+    l: Lowerer;
+    l.Collecting = true;
+    lowerBlock(*l, body);
+
+    out: [..] Code;
+    arrayAdd(*out, #code { hostValues.Count = 0; hostProcedures.Count = 0; });
+    for l.Collected {
+        if it.Node == null {
+            arrayAdd(*out, #code {
+                { value: #unquote(it.Type); arrayAdd(*hostValues, HostValue.{ #unquote(it.Key), keepValue(value) }); }
+            });
+        } else if it.Node.Kind == .Call {
+            call := cast(*CodeCall) it.Node;
+            args: [..] Code;
+            for a: call.Arguments  arrayAdd(*args, #code zeroOf(#unquote(a.Type)));
+            known := makeIdent(calledName(call));
+            // A name without its module can also find a procedure of the program.
+            arrayAdd(*out, #code {
+                #if #compiles(MathModule.#unquote(known)(#unquote(..args))) {
+                    arrayAdd(*hostProcedures, HostProcedure.{ #unquote(it.Key), isSameProcedure(#procedure_of_call #unquote(call.Procedure)(#unquote(..args)), #procedure_of_call MathModule.#unquote(known)(#unquote(..args))) });
+                } else #if #compiles(ShaderItself.#unquote(known)(#unquote(..args))) {
+                    arrayAdd(*hostProcedures, HostProcedure.{ #unquote(it.Key), isSameProcedure(#procedure_of_call #unquote(call.Procedure)(#unquote(..args)), #procedure_of_call ShaderItself.#unquote(known)(#unquote(..args))) });
+                } else {
+                    arrayAdd(*hostProcedures, HostProcedure.{ #unquote(it.Key), false });
+                }
+            });
+        } else {
+            arrayAdd(*out, #code {
+                { VALUE: #unquote(it.Type) : #unquote(it.Node); arrayAdd(*hostValues, HostValue.{ #unquote(it.Key), keepValue(VALUE) }); }
+            });
+        }
+    }
+    return makeBlock(out);
+}
+
+zeroOf :: ($T: Type) -> T {
+    r: T;
+    return r;
+}
+
+isSameProcedure :: (a: $A, b: $B) -> bool {
+    #if A == B  return a == b;
+    else        return false;
+}
+
+keepValue :: (value: $T) -> Any {
+    p := new(T);
+    p.* = value;
+    r: Any;
+    r.Type         = typeInfo(T);
+    r.ValuePointer = cast(*void) p;
+    return r;
+}
+
+lowerShader :: (body: TypedCode, features: ShaderFeatures) -> ShaderModule #compile_time {
+    l: Lowerer;
+    l.Features       = features;
+    l.Hosts          = hostValues;
+    l.HostProcedures = hostProcedures;
+    lowerBlock(*l, body);
+    return .{
+        Types       = l.Types,
+        Resources   = l.Resources,
+        Functions   = l.Functions,
+        Expressions = l.Expressions,
+        Statements  = l.Statements,
+        Features    = features,
+    };
+}
+
+lowerBlock :: (l: *Lowerer, body: TypedCode) #compile_time {
+    initTypes(l);
+    root := compilerGetNodes(body);
+    if root.Kind != .Block  shaderError(root, "shaderModule takes a block of declarations");
+    for n: (cast(*CodeBlock) root).Statements {
+        if n.Kind != .Declaration  shaderError(n, "the block of shaderModule can only have declarations of types, constants and procedures");
+        d := cast(*CodeDeclaration) n;
+        if !d.IsConstant  shaderError(n, "a shader has no global variables: use a struct of resources");
+        declareConstants(l, d, true);
+    }
+    l.GlobalCount = l.Names.Count;
+    hasEntry := false;
+    for i: 0..<l.Procedures.Count {
+        f := lowerProcedure(l, i, null);
+        if l.Functions[f].Stage != .None  hasEntry = true;
+    }
+    if !hasEntry  shaderError(root, "a shader module needs a procedure with @vertex, @fragment, @compute or @mesh");
+}
+
+declareConstants :: (l: *Lowerer, d: *CodeDeclaration, isGlobal: bool) #compile_time {
+    if d.Values.Count != d.Names.Count  shaderError(*d.Base, "a constant of a shader needs a value");
+    for value, i: d.Values {
+        name := ShaderName.{ Name = nodeName(d.Names[i]), Kind = .Constant, Node = value };
+        if value.Kind == {
+            case .Procedure;
+                if !isGlobal  shaderError(value, "a procedure of a shader must be in the block of shaderModule, not in another procedure");
+                name.Kind  = .Procedure;
+                name.Index = cast(s32) l.Procedures.Count;
+                arrayAdd(*l.Procedures, ShaderProcedure.{ Name = name.Name, Node = cast(*CodeProcedure) value });
+            case .StructType, .EnumType;
+                name.Kind = .Type;
+        }
+        arrayAdd(*l.Names, name);
+    }
+}
+
+// The type of a type expression.
+lowerTypeNode :: (l: *Lowerer, node: *CodeNode) -> s32 #compile_time {
+    n := withoutParens(node);
+    if n.Type != null  return lowerType(l, infoOf(n.Type), n);
+    if n.Kind == .ArrayType {
+        a := cast(*CodeArrayType) n;
+        if a.IsDynamic  shaderError(n, "a shader cannot allocate memory: use a fixed array in place of [..]");
+        if a.IsSimd  shaderError(n, "a shader cannot use #simd types: use the vectors of Math");
+        if a.Count == null  shaderError(n, "a slice can only be a @storage field of a struct of resources");
+        element := lowerTypeNode(l, a.Element);
+        count := constantInteger(l, a.Count);
+        if count <= 0  shaderError(a.Count, "a shader cannot have an array without elements");
+        return arrayType(l, .{ Kind = .Array, Element = element, Count = count, Size = count * l.Types[element].Size });
+    }
+    if n.Kind == .Unary && (cast(*CodeUnaryOperator) n).OperatorType == .AddressOf || n.Kind == .RelativePointerType {
+        shaderError(n, "a shader cannot use pointers: use a value, or an index of a @storage slice");
+    }
+    shaderError(n, "a shader cannot use this type");
+    return -1;
+}
+
+// The value of a constant integer expression. When the values are not known yet, it is at least 1.
+constantInteger :: (l: *Lowerer, node: *CodeNode) -> s64 #compile_time {
+    saved := l.Block;
+    block: [..] s32;
+    l.Block = *block;
+    index := lowerExpression(l, node);
+    e := l.Expressions[index];
+    l.Block = saved;
+    if e.Kind != .Constant || l.Types[e.Type].Kind != .Int {
+        if l.Collecting  return 1;
+        shaderError(node, "this must be a constant integer");
+    }
+    v := cast(s64) e.Value;
+    return ifx l.Collecting && v < 1 then 1 else v;
+}
+
+noteArgument :: (l: *Lowerer, note: *CodeNote, index: s64, fallback: s64, high: s64) -> s32 #compile_time {
+    if index >= note.Arguments.Count {
+        if fallback < 0  shaderError(*note.Base, tprint("@% needs % values", note.Name, index + 1));
+        return cast(s32) fallback;
+    }
+    arg := note.Arguments[index];
+    if arg.Kind == .FieldValue  arg = (cast(*CodeFieldValue) arg).Value;
+    v := constantInteger(l, arg);
+    if v < 1 || v > high  shaderError(arg, tprint("this value of @% must be from 1 to %", note.Name, high));
+    return cast(s32) v;
+}
+
+ActiveProcedure :: struct {
+    Locals:        [..] ShaderLocal;
+    LocalFacts:    [..] ExpressionFacts;
+    Uses:          [..] s32;
+    Calls:         [..] s32;
+    Names:         [..] ShaderName;
+    Facts:         FunctionFacts;
+    Block:         *[..] s32;
+    Result:        s32;
+    IsMesh:        bool;
+    MaxVertices:   s32;
+    MaxPrimitives: s32;
+}
+
+// The function of a procedure. call is the call that needs it, or null.
+lowerProcedure :: (l: *Lowerer, index: s64, call: *CodeNode) -> s32 #compile_time {
+    p := l.Procedures[index];
+    if p.State == .Done  return p.Function;
+    if p.State == .Active  shaderError(call, tprint("'%' calls itself: a shader cannot have recursion", p.Name));
+    l.Procedures[index].State = .Active;
+
+    empty: ActiveProcedure;
+    saved := swapActive(l, empty);
+
+    f := ShaderFunction.{ Name = p.Name, WorkgroupSize = .[1, 1, 1] };
+    header := p.Node.Header;
+    hasSize := false;
+    for note: header.Notes {
+        stage := ShaderStage.None;
+        if note.Name == {
+            case "vertex";   stage = .Vertex;
+            case "fragment"; stage = .Fragment;
+            case "compute";  stage = .Compute;
+            case "mesh";     stage = .Mesh;
+            case "workgroupSize";
+                hasSize = true;
+                for i: 0..<3  f.WorkgroupSize[i] = noteArgument(l, note, i, ifx i == 0 then -1 else 1, 65535);
+            case "meshLimits";
+                f.MaxVertices   = noteArgument(l, note, 0, -1, 256);
+                f.MaxPrimitives = noteArgument(l, note, 1, -1, 256);
+            case;
+                shaderError(*note.Base, tprint("a shader procedure cannot have the note @%", note.Name));
+        }
+        if stage != .None {
+            if f.Stage != .None  shaderError(*note.Base, "a procedure can have only one stage");
+            f.Stage = stage;
+        }
+    }
+    usesWorkgroup := f.Stage == .Compute || f.Stage == .Mesh;
+    if usesWorkgroup && !hasSize  shaderError(*p.Node.Base, tprint("the entry procedure '%' needs @workgroupSize", p.Name));
+    if !usesWorkgroup && hasSize  shaderError(*p.Node.Base, "@workgroupSize is only for @compute and @mesh");
+    if (f.Stage == .Mesh) != (f.MaxVertices > 0)  shaderError(*p.Node.Base, "@mesh and @meshLimits need each other");
+    for d: header.Directives  shaderError(*d.Base, tprint("a shader procedure cannot have #%", d.Name));
+    l.IsMesh        = f.Stage == .Mesh;
+    l.MaxVertices   = f.MaxVertices;
+    l.MaxPrimitives = f.MaxPrimitives;
+
+    if header.Results.Count > 1  shaderError(*header.Results[1].Base, "a shader procedure can have one result: use a struct");
+    f.Result = TYPE_VOID;
+    if header.Results.Count == 1  f.Result = lowerTypeNode(l, header.Results[0].TypeExpression);
+    l.Result = f.Result;
+
+    for param: header.Parameters {
+        if param.IsPolymorphic || param.TypeExpression != null && param.TypeExpression.Kind == .Poly  shaderError(*param.Base, "a shader procedure cannot be polymorphic");
+        if param.IsUsing  shaderError(*param.Base, "a shader cannot have 'using' parameters");
+        if param.TypeExpression == null || param.DefaultValue != null  shaderError(*param.Base, "a parameter of a shader procedure cannot have a default value");
+        name := ShaderName.{ Name = param.Name.Name };
+        info: *TypeInfo;
+        if param.TypeExpression.Type != null  info = infoOf(param.TypeExpression.Type);
+        st := resourceStructOf(info);
+        if st != null {
+            name.Kind = .Resources;
+            name.Info = info;
+            checkResources(l, st, *f, *param.Base);
+        } else {
+            name.Index = addLocal(l, param.Name.Name, lowerTypeNode(l, param.TypeExpression));
+            f.ParameterCount += 1;
+        }
+        arrayAdd(*l.Names, name);
+    }
+
+    body: [..] s32;
+    l.Block = *body;
+    lowerStatements(l, p.Node.Block.Statements);
+
+    f.Body      = body;
+    f.Locals    = l.Locals;
+    f.Resources = l.Uses;
+    f.Calls     = l.Calls;
+    facts := l.Active;
+    if f.Stage != .None  checkEntry(l, *f, facts, *p.Node.Base);
+    checkWideValues(l, f.Body);
+
+    result := cast(s32) l.Functions.Count;
+    arrayAdd(*l.Functions, f);
+    arrayAdd(*l.FunctionFacts, facts);
+    swapActive(l, saved);
+    l.Procedures[index].State    = .Done;
+    l.Procedures[index].Function = result;
+    return result;
+}
+
+// Makes next the active procedure and gives the one before. The names of the block stay.
+swapActive :: (l: *Lowerer, next: ActiveProcedure) -> ActiveProcedure {
+    old := ActiveProcedure.{
+        Locals        = l.Locals,
+        LocalFacts    = l.LocalFacts,
+        Uses          = l.Uses,
+        Calls         = l.Calls,
+        Facts         = l.Active,
+        Block         = l.Block,
+        Result        = l.Result,
+        IsMesh        = l.IsMesh,
+        MaxVertices   = l.MaxVertices,
+        MaxPrimitives = l.MaxPrimitives,
+    };
+    for i: l.GlobalCount..<l.Names.Count  arrayAdd(*old.Names, l.Names[i]);
+    l.Names.Count = l.GlobalCount;
+    for next.Names  arrayAdd(*l.Names, it);
+    l.Locals        = next.Locals;
+    l.LocalFacts    = next.LocalFacts;
+    l.Uses          = next.Uses;
+    l.Calls         = next.Calls;
+    l.Active        = next.Facts;
+    l.Block         = next.Block;
+    l.Result        = next.Result;
+    l.IsMesh        = next.IsMesh;
+    l.MaxVertices   = next.MaxVertices;
+    l.MaxPrimitives = next.MaxPrimitives;
+    return old;
+}
+
+// The resources of a parameter exist also when the code does not use them, so their errors are here.
+checkResources :: (l: *Lowerer, st: *TypeInfoStruct, f: *ShaderFunction, param: *CodeNode) #compile_time {
+    for * m, i: st.Members {
+        class := classOf(m);
+        isMesh := class == .MeshVertices || class == .MeshPrimitives || class == .MeshTriangles;
+        if isMesh && f.Stage != .Mesh  shaderError(param, "only an entry procedure with @mesh can have a MeshOutput parameter");
+        if class == .Workgroup && f.Stage != .None && f.Stage != .Compute && f.Stage != .Mesh  shaderError(param, "only @compute and @mesh have @workgroup memory");
+        if class == .MeshVertices || class == .MeshPrimitives {
+            element := lowerType(l, (cast(*TypeInfoArray) m.Type).ElementType, param);
+            checkStageStruct(l, element, .Mesh, true, class == .MeshPrimitives, param);
+        }
+        r := lowerResource(l, st, i, param);
+        if isMesh  useResource(l, r);
+    }
+}
+
+useResource :: (l: *Lowerer, r: s32) {
+    for l.Uses  if it == r  return;
+    arrayAdd(*l.Uses, r);
+}
+
+checkEntry :: (l: *Lowerer, f: *ShaderFunction, facts: FunctionFacts, node: *CodeNode) #compile_time {
+    if facts.NeedsFragment != null && f.Stage != .Fragment  shaderError(facts.NeedsFragment, "only a @fragment procedure can do this: use sampleTextureLevel to sample a texture");
+    if facts.NeedsCompute != null && f.Stage != .Compute && f.Stage != .Mesh  shaderError(facts.NeedsCompute, "only a @compute or @mesh procedure can do this");
+    hasMesh := false;
+    for l.Uses  if l.Resources[it].Class == .MeshVertices  hasMesh = true;
+    if f.Stage == .Mesh && !hasMesh  shaderError(node, "a @mesh procedure needs a MeshOutput parameter");
+    // Two resources of an entry cannot have one binding.
+    for a, i: l.Uses {
+        for j: 0..<i {
+            x := l.Resources[a];
+            y := l.Resources[l.Uses[j]];
+            hasBinding := (x.Class == .Uniform || x.Class == .Storage || x.Class == .Texture || x.Class == .StorageTexture)
+                && (y.Class == .Uniform || y.Class == .Storage || y.Class == .Texture || y.Class == .StorageTexture);
+            if hasBinding && x.Set == y.Set && x.Binding == y.Binding {
+                shaderError(node, tprint("% and % both have binding % of set %", y.Name, x.Name, x.Binding, x.Set));
+            }
+            if x.Class == .PushConstant && y.Class == .PushConstant  shaderError(node, "an entry procedure can use one @pushConstant");
+        }
+    }
+
+    inputs := 0;
+    for i: 0..<f.ParameterCount {
+        inputs += 1;
+        if inputs > 1  shaderError(node, "an entry procedure can have one struct of inputs");
+        checkStageStruct(l, l.Locals[i].Type, f.Stage, false, false, node);
+    }
+    if f.Stage == .Compute || f.Stage == .Mesh {
+        if f.Result != TYPE_VOID  shaderError(node, "a @compute or @mesh procedure has no result");
+    } else if f.Result != TYPE_VOID {
+        checkStageStruct(l, f.Result, f.Stage, true, false, node);
+    }
+    if f.Stage == .Vertex {
+        hasPosition := false;
+        for l.Types[f.Result].Fields  if it.Builtin == .Position  hasPosition = true;
+        if !hasPosition  shaderError(node, "the result of a @vertex procedure needs a field with @builtin(Builtin.Position)");
+    }
+}
+
+// The type that a built-in value has in a stage, or -1 when the stage does not have it.
+builtinType :: (l: *Lowerer, b: Builtin, stage: ShaderStage, isOutput: bool, isPrimitive: bool) -> s32 {
+    isCompute := (stage == .Compute || stage == .Mesh) && !isOutput;
+    if b == {
+        case .Position;
+            if !isPrimitive && (isOutput && (stage == .Vertex || stage == .Mesh) || !isOutput && stage == .Fragment)  return vectorType(l, TYPE_F32, 4);
+        case .PointSize;                   if isOutput && stage == .Vertex  return TYPE_F32;
+        case .VertexIndex, .InstanceIndex; if !isOutput && stage == .Vertex  return TYPE_U32;
+        case .FrontFacing;                 if !isOutput && stage == .Fragment  return TYPE_BOOL;
+        case .SampleIndex;                 if !isOutput && stage == .Fragment  return TYPE_U32;
+        case .PrimitiveIndex;              if isPrimitive || !isOutput && stage == .Fragment  return TYPE_U32;
+        case .FragDepth;                   if isOutput && stage == .Fragment  return TYPE_F32;
+        case .GlobalInvocationID, .LocalInvocationID, .WorkgroupID; if isCompute  return vectorType(l, TYPE_U32, 3);
+        case .LocalInvocationIndex;        if isCompute  return TYPE_U32;
+    }
+    return -1;
+}
+
+checkStageStruct :: (l: *Lowerer, type: s32, stage: ShaderStage, isOutput: bool, isPrimitive: bool, node: *CodeNode) #compile_time {
+    t := l.Types[type];
+    if t.Kind != .Struct  shaderError(node, "the inputs and the result of an entry procedure must be structs whose fields have @location or @builtin");
+    for f, i: t.Fields {
+        ft := l.Types[f.Type];
+        if f.Builtin != .None {
+            if f.Location >= 0  shaderError(node, tprint("%.% cannot have both @location and @builtin", t.Name, f.Name));
+            wanted := builtinType(l, f.Builtin, stage, isOutput, isPrimitive);
+            if wanted < 0  shaderError(node, tprint("%.%: Builtin.% is not % of this stage", t.Name, f.Name, f.Builtin, ifx isOutput then "an output" else "an input"));
+            if wanted != f.Type  shaderError(node, tprint("%.%: Builtin.% has another type", t.Name, f.Name, f.Builtin));
+        } else {
+            if stage == .Compute || stage == .Mesh && !isOutput  shaderError(node, tprint("%.% needs @builtin", t.Name, f.Name));
+            if f.Location < 0  shaderError(node, tprint("%.% needs @location or @builtin", t.Name, f.Name));
+            scalar := ifx ft.Kind == .Vector then l.Types[ft.Element] else ft;
+            if scalar.Bits != 32 || !isScalar(scalar)  shaderError(node, tprint("%.% must be f32, s32, u32 or a vector of them", t.Name, f.Name));
+        }
+        if f.IsPerPrimitive && (stage != .Fragment || isOutput)  shaderError(node, tprint("%.%: @perPrimitive is for the inputs of @fragment", t.Name, f.Name));
+        for j: 0..<i {
+            other := t.Fields[j];
+            if f.Location >= 0 && f.Location == other.Location  shaderError(node, tprint("%.% and %.% have the same location", t.Name, other.Name, t.Name, f.Name));
+            if f.Builtin != .None && f.Builtin == other.Builtin  shaderError(node, tprint("%.% and %.% have the same built-in value", t.Name, other.Name, t.Name, f.Name));
+        }
+    }
+}
+
+// An error for each value with 64 bits that needs a feature that the module does not have.
+checkWideValues :: (l: *Lowerer, body: [] s32) #compile_time {
+    if l.Collecting || l.Features == .Int64 | .Float64  return;
+    for body {
+        s := l.Statements[it];
+        if s.Kind == .Declare  checkWideType(l, l.Locals[s.Index].Type, s.A);
+        if s.Kind != .Declare || s.A >= 0  checkWideExpression(l, s.A);
+        if s.Kind == .Assign  checkWideExpression(l, s.B);
+        checkWideValues(l, s.Before);
+        checkWideValues(l, s.Body);
+        checkWideValues(l, s.Else);
+        checkWideValues(l, s.Step);
+    }
+}
+
+checkWideExpression :: (l: *Lowerer, index: s32) #compile_time {
+    if index < 0  return;
+    e := l.Expressions[index];
+    checkWideType(l, e.Type, index);
+    if e.Kind == {
+        case .Field, .Unary, .Count, .Cast; checkWideExpression(l, e.A);
+        case .Element, .Binary; checkWideExpression(l, e.A); checkWideExpression(l, e.B);
+        case .Select; checkWideExpression(l, e.A); checkWideExpression(l, e.B); checkWideExpression(l, e.C);
+        case .Construct, .Call, .Builtin; for e.Args  checkWideExpression(l, it);
+    }
+}
+
+checkWideType :: (l: *Lowerer, type: s32, expression: s32) #compile_time {
+    t := l.Types[type];
+    if t.Bits != 64  return;
+    node := l.Facts[expression].Node;
+    if t.Kind == .Int && (l.Features & .Int64) == 0 {
+        shaderError(node, "this value is a 64-bit integer: declare it as s32 or u32, or use shaderModule(.Int64) { }");
+    }
+    if t.Kind == .Float && (l.Features & .Float64) == 0 {
+        shaderError(node, "this value is an f64: use f32, or shaderModule(.Float64) { }");
+    }
+}
+
+addLocal :: (l: *Lowerer, name: string, type: s32) -> s32 {
+    arrayAdd(*l.Locals, ShaderLocal.{ name, type });
+    arrayAdd(*l.LocalFacts, ExpressionFacts.{});
+    return cast(s32) l.Locals.Count - 1;
+}
+
+addStatement :: (l: *Lowerer, s: ShaderStatement) {
+    arrayAdd(*l.Statements, s);
+    arrayAdd(l.Block, cast(s32) l.Statements.Count - 1);
+}
+
+// The statements that body adds, in a block of their own.
+beginBlock :: (l: *Lowerer, block: *[..] s32) -> *[..] s32 {
+    saved := l.Block;
+    l.Block = block;
+    return saved;
+}
+
+lowerStatements :: (l: *Lowerer, statements: [] *CodeNode) #compile_time {
+    count := l.Names.Count;
+    for statements  lowerStatement(l, it);
+    l.Names.Count = count;
+}
+
+// The statements of a branch: a block or one statement.
+lowerBranch :: (l: *Lowerer, node: *CodeNode) -> [..] s32 #compile_time {
+    block: [..] s32;
+    if node == null  return block;
+    saved := beginBlock(l, *block);
+    count := l.Names.Count;
+    lowerStatement(l, node);
+    l.Names.Count = count;
+    l.Block = saved;
+    return block;
+}
+
+lowerStatement :: (l: *Lowerer, n: *CodeNode) #compile_time {
+    if n.Kind == {
+        case .Block;               lowerStatements(l, (cast(*CodeBlock) n).Statements);
+        case .Declaration;         lowerDeclaration(l, cast(*CodeDeclaration) n);
+        case .Assign;              lowerAssign(l, cast(*CodeAssign) n);
+        case .If;                  lowerIf(l, cast(*CodeIf) n);
+        case .For;                 lowerFor(l, cast(*CodeFor) n);
+        case .Branch;
+            addStatement(l, .{ Kind = ifx (cast(*CodeBranch) n).IsContinue then StatementKind.Continue else StatementKind.Break, A = -1 });
+        case .Return;
+            results := (cast(*CodeReturn) n).Results;
+            value: s32 = -1;
+            if results.Count > 0  value = coerce(l, results[0], lowerExpression(l, results[0]), l.Result);
+            addStatement(l, .{ Kind = .Return, A = value });
+        case .ExpressionStatement;
+            e := lowerExpression(l, (cast(*CodeExpressionStatement) n).Expression);
+            kind := l.Expressions[e].Kind;
+            if kind == .Call || kind == .Builtin  addStatement(l, .{ Kind = .Evaluate, A = e });
+        case .Defer;               shaderError(n, "a shader cannot use defer");
+        case .Using;               shaderError(n, "a shader cannot use 'using' statements");
+        case .PushContext;         shaderError(n, "a shader has no context");
+        case .Directive;           shaderError(n, tprint("a shader cannot use #%", (cast(*CodeDirective) n).Name));
+        case;
+            e := lowerExpression(l, n);
+            kind := l.Expressions[e].Kind;
+            if kind == .Call || kind == .Builtin  addStatement(l, .{ Kind = .Evaluate, A = e });
+    }
+}
+
+lowerDeclaration :: (l: *Lowerer, d: *CodeDeclaration) #compile_time {
+    for d.Directives  shaderError(*it.Base, tprint("a shader variable cannot have #%", it.Name));
+    if d.IsConstant {
+        declareConstants(l, d, false);
+        return;
+    }
+    if d.Values.Count > 0 && d.Values.Count != d.Names.Count  shaderError(*d.Base, "a shader procedure has one result, so each variable needs its own value");
+    type: s32 = -1;
+    if d.TypeExpression != null  type = lowerTypeNode(l, d.TypeExpression);
+    values := lowerOperands(l, d.Values);
+    for name, i: d.Names {
+        value: s32;
+        if d.Values.Count > 0 {
+            value = values[i];
+            if type >= 0  value = coerce(l, d.Values[i], value, type);
+        } else {
+            value = zeroValue(l, *d.Base, type);
+        }
+        valueType := l.Expressions[value].Type;
+        if valueType == TYPE_VOID || isTexture(l.Types[valueType].Kind) || l.Types[valueType].Kind == .Slice  shaderError(*d.Base, "a shader variable cannot have this type");
+        if nodeName(name) == "_" {
+            kind := l.Expressions[value].Kind;
+            if kind == .Call || kind == .Builtin  addStatement(l, .{ Kind = .Evaluate, A = value });
+            continue;
+        }
+        local := addLocal(l, nodeName(name), valueType);
+        addStatement(l, .{ Kind = .Declare, Index = local, A = value });
+        arrayAdd(*l.Names, ShaderName.{ Name = nodeName(name), Index = local });
+    }
+}
+
+compoundOperator :: (op: CodeOperator) -> CodeOperator {
+    if op == {
+        case .AddAssign;        return .Add;
+        case .SubtractAssign;   return .Subtract;
+        case .MultiplyAssign;   return .Multiply;
+        case .DivideAssign;     return .Divide;
+        case .ModuloAssign;     return .Modulo;
+        case .BitAndAssign;     return .BitAnd;
+        case .BitOrAssign;      return .BitOr;
+        case .BitXorAssign;     return .BitXor;
+        case .ShiftLeftAssign;  return .ShiftLeft;
+        case .ShiftRightAssign; return .ShiftRight;
+    }
+    return .None;
+}
+
+lowerAssign :: (l: *Lowerer, a: *CodeAssign) #compile_time {
+    if a.Left.Count != a.Right.Count  shaderError(*a.Base, "a shader procedure has one result, so each target needs its own value");
+    op := compoundOperator(a.OperatorType);
+    if a.Left.Count == 1 {
+        target: s32 = -1;
+        if nodeName(a.Left[0]) != "_"  target = lowerTarget(l, a.Left[0]);
+        value := lowerExpression(l, a.Right[0]);
+        if target < 0 {
+            if l.Expressions[value].Kind == .Call || l.Expressions[value].Kind == .Builtin  addStatement(l, .{ Kind = .Evaluate, A = value });
+            return;
+        }
+        if op != .None  value = binaryOperation(l, *a.Base, op, target, value);
+        storeValue(l, *a.Base, target, coerce(l, a.Right[0], value, l.Expressions[target].Type));
+        return;
+    }
+    // *a.Base, b = b, a: all values are read before the first write.
+    targets: [..] s32;
+    for a.Left  arrayAdd(*targets, lowerTarget(l, it));
+    values := lowerOperands(l, a.Right);
+    for * values  it.* = copyToLocal(l, a.Right[itIndex], coerce(l, a.Right[itIndex], it.*, l.Expressions[targets[itIndex]].Type));
+    for targets  storeValue(l, *a.Base, it, values[itIndex]);
+}
+
+storeValue :: (l: *Lowerer, node: *CodeNode, target: s32, value: s32) #compile_time {
+    t := l.Expressions[target];
+    root := rootResource(l, target);
+    if root < 0 {
+        addStatement(l, .{ Kind = .Assign, A = target, B = value });
+        return;
+    }
+    l.Active.Writes = true;
+    r := l.Resources[root];
+    op := ShaderOp.None;
+    limit := l.MaxPrimitives;
+    if r.Class == {
+        case .MeshVertices;   op = .SetMeshVertex; limit = l.MaxVertices;
+        case .MeshPrimitives; op = .SetMeshPrimitive;
+        case .MeshTriangles;  op = .SetMeshTriangle;
+    }
+    if op == .None {
+        addStatement(l, .{ Kind = .Assign, A = target, B = value });
+        return;
+    }
+    if t.Kind != .Element || l.Expressions[t.A].Kind != .Resource  shaderError(node, "an output of a mesh is written as a whole: use a variable and assign it");
+    args: [..] s32;
+    arrayAdd(*args, clampIndex(l, node, t.B, limit));
+    arrayAdd(*args, copyToLocal(l, node, value));
+    addStatement(l, .{ Kind = .Evaluate, A = addExpression(l, node, .{ Kind = .Builtin, Type = TYPE_VOID, Op = op, Index = root, Args = args }) });
+}
+
+lowerCondition :: (l: *Lowerer, node: *CodeNode) -> s32 #compile_time {
+    e := lowerExpression(l, node);
+    if l.Expressions[e].Type != TYPE_BOOL  shaderError(node, "a condition of a shader must be a bool");
+    return e;
+}
+
+lowerIf :: (l: *Lowerer, n: *CodeIf) #compile_time {
+    if n.IsStatic  shaderError(*n.Base, "a shader cannot use #if: use an 'if' with a constant");
+    if n.Condition.Kind == .Switch {
+        lowerSwitch(l, cast(*CodeSwitch) n.Condition);
+        return;
+    }
+    condition := lowerCondition(l, n.Condition);
+    body  := lowerBranch(l, n.Then);
+    other := lowerBranch(l, n.Else);
+    addStatement(l, .{ Kind = .If, A = condition, Body = body, Else = other });
+}
+
+lowerSwitch :: (l: *Lowerer, n: *CodeSwitch) #compile_time {
+    subject := copyToLocal(l, n.Subject, lowerExpression(l, n.Subject));
+    defaultCase: *CodeCaseClause;
+    clauses: [..] *CodeCaseClause;
+    for n.Cases {
+        if it.Values.Count == 0  defaultCase = it;
+        else                     arrayAdd(*clauses, it);
+    }
+    lowerClauses(l, subject, clauses, defaultCase);
+}
+
+// The cases as a chain of 'if' and 'else'.
+lowerClauses :: (l: *Lowerer, subject: s32, clauses: [] *CodeCaseClause, defaultCase: *CodeCaseClause) #compile_time {
+    if clauses.Count == 0 {
+        if defaultCase != null  lowerStatements(l, defaultCase.Statements);
+        return;
+    }
+    clause := clauses[0];
+    condition: s32 = -1;
+    for clause.Values {
+        v := withoutParens(it);
+        test: s32;
+        if v.Kind == .Binary && isRange((cast(*CodeBinaryOperator) v).OperatorType) {
+            range := cast(*CodeBinaryOperator) v;
+            low  := binaryOperation(l, v, .GreaterEqual, subject, lowerExpression(l, range.Left));
+            high := binaryOperation(l, v, ifx range.OperatorType == .RangeInclusive then CodeOperator.LessEqual else CodeOperator.Less, subject, lowerExpression(l, range.Right));
+            test = addExpression(l, v, .{ Kind = .Binary, Type = TYPE_BOOL, Op = .And, A = low, B = high });
+        } else {
+            test = binaryOperation(l, v, .Equal, subject, lowerExpression(l, v));
+        }
+        condition = ifx condition < 0 then test else addExpression(l, v, .{ Kind = .Binary, Type = TYPE_BOOL, Op = .Or, A = condition, B = test });
+    }
+    body: [..] s32;
+    saved := beginBlock(l, *body);
+    lowerStatements(l, clause.Statements);
+    other: [..] s32;
+    l.Block = *other;
+    lowerClauses(l, subject, clauses[1..<clauses.Count], defaultCase);
+    l.Block = saved;
+    addStatement(l, .{ Kind = .If, A = condition, Body = body, Else = other });
+}
+
+isRange :: (op: CodeOperator) -> bool {
+    return op == .RangeExclusive || op == .RangeInclusive || op == .Range;
+}
+
+lowerFor :: (l: *Lowerer, n: *CodeFor) #compile_time {
+    if n.ReverseIf != null  shaderError(*n.Base, "a shader cannot use '<=' loops with a condition");
+    iterator := withoutParens(n.Iterator);
+    count := l.Names.Count;
+    if iterator == null || iterator.Type == bool {
+        before: [..] s32;
+        condition: s32 = -1;
+        if iterator != null {
+            saved := beginBlock(l, *before);
+            condition = lowerCondition(l, iterator);
+            l.Block = saved;
+        }
+        body := lowerBranch(l, n.Body);
+        addStatement(l, .{ Kind = .Loop, A = condition, Before = before, Body = body });
+    } else if iterator.Kind == .Binary && isRange((cast(*CodeBinaryOperator) iterator).OperatorType) {
+        lowerRangeLoop(l, n, cast(*CodeBinaryOperator) iterator);
+    } else {
+        lowerArrayLoop(l, n, iterator);
+    }
+    l.Names.Count = count;
+}
+
+loopName :: (n: *CodeFor, index: s64, fallback: string) -> string {
+    return ifx index < n.Names.Count then n.Names[index].Name else fallback;
+}
+
+lowerRangeLoop :: (l: *Lowerer, n: *CodeFor, range: *CodeBinaryOperator) #compile_time {
+    bounds := lowerOperands(l, .[range.Left, range.Right]);
+    low, high := bounds[0], bounds[1];
+    lowType, highType := l.Expressions[low].Type, l.Expressions[high].Type;
+    type := ifx l.Types[highType].Bits > l.Types[lowType].Bits || l.Expressions[low].Kind == .Constant then highType else lowType;
+    if l.Types[type].Kind != .Int  shaderError(*range.Base, "the range of a loop must have integers");
+    low  = coerce(l, range.Left, low, type);
+    high = coerce(l, range.Right, high, type);
+
+    // The loop counts with 32 bits when the bounds fit.
+    small := type;
+    lowFacts, highFacts := rangeOf(l, low), rangeOf(l, high);
+    if l.Types[type].Bits == 64 {
+        small = smallType(lowFacts, highFacts, lowFacts, type);
+        if small != type {
+            low  = narrow(l, range.Left, low, small);
+            high = narrow(l, range.Right, high, small);
+        }
+    }
+    low  = copyToLocal(l, range.Left, low);
+    high = copyToLocal(l, range.Right, high);
+    isInclusive := range.OperatorType == .RangeInclusive;
+    one := integerConstant(l, *n.Base, small, 1);
+
+    counter := addLocal(l, loopName(n, 0, "it"), small);
+    counterFacts: ExpressionFacts;
+    counterFacts.HasRange = lowFacts.HasRange && highFacts.HasRange;
+    counterFacts.Low      = lowFacts.Low;
+    counterFacts.High     = highFacts.High;
+    l.LocalFacts[counter] = counterFacts;
+    addStatement(l, .{ Kind = .Declare, Index = counter, A = low });
+    current := addExpression(l, *n.Base, .{ Kind = .Local, Type = small, Index = counter });
+
+    condition := addExpression(l, *n.Base, .{ Kind = .Binary, Type = TYPE_BOOL, Op = ifx isInclusive then ShaderOp.LessEqual else ShaderOp.Less, A = current, B = high });
+    step: [..] s32;
+    saved := beginBlock(l, *step);
+    increment := addExpression(l, *n.Base, .{ Kind = .Binary, Type = small, Op = .Add, A = current, B = one });
+    if isInclusive {
+        // The counter can wrap after the largest value, so 'last' ends the loop.
+        l.Block = saved;
+        last := addLocal(l, "last", TYPE_BOOL);
+        addStatement(l, .{ Kind = .Declare, Index = last, A = addExpression(l, *n.Base, .{ Kind = .Zero, Type = TYPE_BOOL }) });
+        l.Block = *step;
+        lastValue := addExpression(l, *n.Base, .{ Kind = .Local, Type = TYPE_BOOL, Index = last });
+        isLast := addExpression(l, *n.Base, .{ Kind = .Binary, Type = TYPE_BOOL, Op = .Equal, A = current, B = high });
+        addStatement(l, .{ Kind = .Assign, A = lastValue, B = isLast });
+        goesOn := addExpression(l, *n.Base, .{ Kind = .Unary, Type = TYPE_BOOL, Op = .Not, A = lastValue });
+        condition = addExpression(l, *n.Base, .{ Kind = .Binary, Type = TYPE_BOOL, Op = .And, A = goesOn, B = condition });
+    }
+    addStatement(l, .{ Kind = .Assign, A = current, B = increment });
+    l.Block = saved;
+
+    value := current;
+    if n.Reverse {
+        done := addExpression(l, *n.Base, .{ Kind = .Binary, Type = small, Op = .Subtract, A = current, B = low });
+        value = addExpression(l, *n.Base, .{ Kind = .Binary, Type = small, Op = .Subtract, A = high, B = done });
+        if !isInclusive  value = addExpression(l, *n.Base, .{ Kind = .Binary, Type = small, Op = .Subtract, A = value, B = one });
+        l.Facts[value].HasRange = counterFacts.HasRange;
+        l.Facts[value].Low      = counterFacts.Low;
+        l.Facts[value].High     = counterFacts.High;
+    }
+    value = castScalar(l, *n.Base, value, type);
+    arrayAdd(*l.Names, ShaderName.{ Name = loopName(n, 0, "it"), Kind = .Alias, Index = value });
+    if n.Names.Count > 1  shaderError(*n.Base, "a loop over a range has one name");
+    body := lowerBranch(l, n.Body);
+    addStatement(l, .{ Kind = .Loop, A = condition, Body = body, Step = step });
+}
+
+lowerArrayLoop :: (l: *Lowerer, n: *CodeFor, iterator: *CodeNode) #compile_time {
+    list := lowerExpression(l, iterator);
+    t := l.Types[l.Expressions[list].Type];
+    if t.Kind != .Array && t.Kind != .Slice  shaderError(iterator, "a shader can loop over a range, an array or a slice");
+    if !isPlace(l, list)  list = copyToLocal(l, iterator, list);
+    if n.ByPointer  checkWritable(l, iterator, list);
+    length: s32;
+    if t.Kind == .Array  length = integerConstant(l, *n.Base, TYPE_U32, t.Count);
+    else                 length = copyToLocal(l, *n.Base, addExpression(l, *n.Base, .{ Kind = .Count, Type = TYPE_U32, A = list }));
+
+    counter := addLocal(l, loopName(n, 1, "itIndex"), TYPE_U32);
+    facts := ExpressionFacts.{ HasRange = true, High = ifx t.Kind == .Array then cast(f64) (t.Count - 1) else MAX_SLICE_COUNT };
+    l.LocalFacts[counter] = facts;
+    one := integerConstant(l, *n.Base, TYPE_U32, 1);
+    addStatement(l, .{ Kind = .Declare, Index = counter, A = integerConstant(l, *n.Base, TYPE_U32, 0) });
+    current := addExpression(l, *n.Base, .{ Kind = .Local, Type = TYPE_U32, Index = counter });
+    condition := addExpression(l, *n.Base, .{ Kind = .Binary, Type = TYPE_BOOL, Op = .Less, A = current, B = length });
+    step: [..] s32;
+    saved := beginBlock(l, *step);
+    addStatement(l, .{ Kind = .Assign, A = current, B = addExpression(l, *n.Base, .{ Kind = .Binary, Type = TYPE_U32, Op = .Add, A = current, B = one }) });
+
+    index := current;
+    if n.Reverse {
+        index = addExpression(l, *n.Base, .{ Kind = .Binary, Type = TYPE_U32, Op = .Subtract, A = length, B = current });
+        index = addExpression(l, *n.Base, .{ Kind = .Binary, Type = TYPE_U32, Op = .Subtract, A = index, B = one });
+        l.Facts[index].HasRange = true;
+        l.Facts[index].High     = facts.High;
+    }
+    element := addExpression(l, *n.Base, .{ Kind = .Element, Type = t.Element, A = list, B = index });
+    body: [..] s32;
+    l.Block = *body;
+    name := ShaderName.{ Name = loopName(n, 0, "it"), Kind = .Alias, Index = element };
+    if !n.ByPointer {
+        name.Kind  = .Local;
+        name.Index = addLocal(l, name.Name, t.Element);
+        addStatement(l, .{ Kind = .Declare, Index = name.Index, A = element });
+    }
+    arrayAdd(*l.Names, name);
+    arrayAdd(*l.Names, ShaderName.{ Name = loopName(n, 1, "itIndex"), Kind = .Alias, Index = castScalar(l, *n.Base, index, TYPE_S64) });
+    lowerStatement(l, n.Body);
+    l.Block = saved;
+    addStatement(l, .{ Kind = .Loop, A = condition, Body = body, Step = step });
+}

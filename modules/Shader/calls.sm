@@ -1,0 +1,288 @@
+// Lowers the calls of shader code (zlib license, see LICENSE-ZLIB).
+
+// The name of the procedure of a call, without its module.
+calledName :: (n: *CodeCall) -> string {
+    callee := withoutParens(n.Procedure);
+    if callee.Kind == .Selector  return nodeName((cast(*CodeSelector) callee).Field);
+    return nodeName(callee);
+}
+
+lowerCall :: (l: *Lowerer, n: *CodeCall) -> s32 #compile_time {
+    if n.TrailingBlock != null  shaderError(*n.Base, "a shader cannot use a macro");
+    for n.Arguments  if it.Kind == .FieldValue || it.Kind == .Spread  shaderError(it, "a shader needs plain arguments, without names and '..'");
+    callee := withoutParens(n.Procedure);
+    name := calledName(n);
+    if callee.Kind == .Ident {
+        i := findName(l, name);
+        if i >= 0 {
+            if l.Names[i].Kind != .Procedure  shaderError(*n.Base, tprint("'%' is not a procedure of the shader", name));
+            return callProcedure(l, n, cast(s64) l.Names[i].Index);
+        }
+    }
+    path := name;
+    if callee.Kind == .Selector {
+        base := withoutParens((cast(*CodeSelector) callee).Expression);
+        if base.Kind != .Ident || base.Type != null  shaderError(*n.Base, "a shader cannot call a procedure value");
+        path = tprint("%.%", nodeName(base), name);
+    }
+    for BUILTIN_PROCEDURES {
+        if it.Name == name  return callBuiltin(l, n, it, path);
+    }
+    if name == "new" || name == "alloc" || name == "newArray" || name == "arrayAdd" || name == "arrayReserve" || name == "free" {
+        shaderError(*n.Base, tprint("a shader cannot allocate memory, so it cannot call '%'", path));
+    }
+    shaderError(*n.Base, tprint("a shader cannot call '%': it can call the procedures of its block and the GPU procedures of Math and Shader", path));
+    return -1;
+}
+
+callProcedure :: (l: *Lowerer, n: *CodeCall, index: s64) -> s32 #compile_time {
+    function := lowerProcedure(l, index, *n.Base);
+    f := l.Functions[function];
+    p := l.Procedures[index];
+    if f.Stage != .None  shaderError(*n.Base, tprint("'%' is an entry procedure: a shader cannot call it", p.Name));
+    parameters := p.Node.Header.Parameters;
+    if n.Arguments.Count != parameters.Count  shaderError(*n.Base, tprint("'%' takes % arguments", p.Name, parameters.Count));
+
+    nodes: [..] *CodeNode;
+    for n.Arguments {
+        // The resources are the same in all procedures, so an argument with them needs no code.
+        if it.Type != null && resourceStructOf(infoOf(it.Type)) != null {
+            if withoutParens(it).Kind != .Ident  shaderError(it, "an argument with resources must be the parameter with them");
+            continue;
+        }
+        arrayAdd(*nodes, it);
+    }
+    args := lowerOperands(l, nodes);
+    for * args  it.* = coerce(l, nodes[itIndex], it.*, f.Locals[itIndex].Type);
+
+    addOnce(*l.Calls, function);
+    for f.Calls  addOnce(*l.Calls, it);
+    for f.Resources  useResource(l, it);
+    facts := l.FunctionFacts[function];
+    l.Active.Writes = l.Active.Writes || facts.Writes;
+    if l.Active.NeedsFragment == null && facts.NeedsFragment != null  l.Active.NeedsFragment = cast(*CodeNode) n;
+    if l.Active.NeedsCompute == null && facts.NeedsCompute != null    l.Active.NeedsCompute = cast(*CodeNode) n;
+
+    result := addExpression(l, *n.Base, .{ Kind = .Call, Type = f.Result, Index = function, Args = args });
+    if facts.Writes && f.Result != TYPE_VOID  return copyToLocal(l, *n.Base, result);
+    return result;
+}
+
+addOnce :: (list: *[..] s32, value: s32) {
+    for list.*  if it == value  return;
+    arrayAdd(list, value);
+}
+
+// Checks that the call is one of the procedure of Math or Shader with the name.
+checkKnown :: (l: *Lowerer, n: *CodeCall, path: string) #compile_time {
+    text: StringBuilder;
+    builderAppend(*text, path);
+    for n.Arguments {
+        builderAppend(*text, " ");
+        if it.Type == null  shaderError(it, "a shader cannot use this argument");
+        builderAppend(*text, typeToString(it.Type));
+    }
+    key := builderToString(*text);
+    if l.Collecting {
+        for l.Collected  if it.Key == key  return;
+        arrayAdd(*l.Collected, CollectedHost.{ Key = key, Node = *n.Base });
+        return;
+    }
+    for l.HostProcedures {
+        if it.Key != key  continue;
+        if !it.IsKnown  shaderError(*n.Base, tprint("a shader cannot call '%': it is not the procedure of Math or Shader", path));
+        return;
+    }
+}
+
+ruleAccepts :: (l: *Lowerer, rule: OperandRule, type: s32) -> bool {
+    t := l.Types[type];
+    isFloatVector := t.Kind == .Vector && t.Element == TYPE_F32;
+    if rule == {
+        case .Float;        return type == TYPE_F32;
+        case .FloatVector;  return type == TYPE_F32 || isFloatVector;
+        case .Vector;       return isFloatVector;
+        case .Number;       return type == TYPE_F32 || type == TYPE_S32 || type == TYPE_U32;
+        case .NumberVector; return type == TYPE_F32 || type == TYPE_S32 || type == TYPE_U32 || isFloatVector;
+        case .Matrix;       return t.Kind == .Matrix;
+    }
+    return true;
+}
+
+builtinCall :: (l: *Lowerer, n: *CodeNode, type: s32, op: ShaderOp, args: ..s32) -> s32 {
+    list: [..] s32;
+    for args  arrayAdd(*list, it);
+    return addExpression(l, n, .{ Kind = .Builtin, Type = type, Op = op, Args = list });
+}
+
+callBuiltin :: (l: *Lowerer, n: *CodeCall, p: BuiltinProcedure, path: string) -> s32 #compile_time {
+    // An operand of another width is a host call: a shader does not have it.
+    if p.Rule != .Any {
+        for n.Arguments {
+            type: s32 = -1;
+            if it.Type != null  type = lowerType(l, infoOf(it.Type), it);
+            // The second operand of lerp and similar procedures has the type of the overload.
+            if type < 0 || !ruleAccepts(l, p.Rule, type) && !(p.Name == "lerp" && type == TYPE_F32) {
+                shaderError(it, tprint("a shader cannot call '%' with this type", path));
+            }
+        }
+    }
+    checkKnown(l, n, path);
+    if isAtomic(p.Op)  return callAtomic(l, n, p.Op);
+    if p.Op >= .Sample && p.Op <= .StoreStorage  return callTexture(l, n, p.Op);
+
+    args := lowerOperands(l, n.Arguments);
+    result: s32 = TYPE_VOID;
+    if n.Type != null  result = lowerType(l, infoOf(n.Type), *n.Base);
+    if p.Op == {
+        case .None;
+            return composedCall(l, *n.Base, p.Name, args, result);
+        case .Discard;
+            l.Active.Writes = true;
+            if l.Active.NeedsFragment == null  l.Active.NeedsFragment = cast(*CodeNode) n;
+        case .DerivativeX, .DerivativeY;
+            if l.Active.NeedsFragment == null  l.Active.NeedsFragment = cast(*CodeNode) n;
+        case .WorkgroupBarrier, .StorageBarrier, .SetMeshCounts;
+            l.Active.Writes = true;
+            if l.Active.NeedsCompute == null  l.Active.NeedsCompute = cast(*CodeNode) n;
+            if p.Op == .SetMeshCounts {
+                if !l.IsMesh  shaderError(*n.Base, "only a @mesh procedure can call setMeshCounts");
+                limits := s32.[l.MaxVertices, l.MaxPrimitives];
+                for * args  it.* = builtinCall(l, *n.Base, TYPE_U32, .Min, it.*, integerConstant(l, *n.Base, TYPE_U32, cast(s64) limits[itIndex]));
+            }
+        case .Abs;
+            if l.Types[result].Kind == .Int && !l.Types[result].IsSigned  return args[0];
+        case .Sign;
+            if l.Types[result].Kind == .Int {
+                x := copyToLocal(l, *n.Base, args[0]);
+                zero := integerConstant(l, *n.Base, result, 0);
+                negative := select(l, *n.Base, binary(l, *n.Base, TYPE_BOOL, .Less, x, zero), integerConstant(l, *n.Base, result, -1), zero);
+                return select(l, *n.Base, binary(l, *n.Base, TYPE_BOOL, .Greater, x, zero), integerConstant(l, *n.Base, result, 1), negative);
+            }
+    }
+    list: [] s32 = args;
+    return addExpression(l, *n.Base, .{ Kind = .Builtin, Type = result, Op = p.Op, Args = list });
+}
+
+// The procedures that no target has with the results of Math.
+composedCall :: (l: *Lowerer, n: *CodeNode, name: string, args: [] s32, result: s32) -> s32 #compile_time {
+    one := floatConstant(l, n, TYPE_F32, 1);
+    zero := floatConstant(l, n, TYPE_F32, 0);
+    if name == {
+        case "min"; return builtinCall(l, n, result, .Min, args[0], args[1]);
+        case "max"; return builtinCall(l, n, result, .Max, args[0], args[1]);
+        case "clamp";
+            return builtinCall(l, n, result, .Min, builtinCall(l, n, result, .Max, args[0], args[1]), args[2]);
+        case "round";
+            // Halves go away from zero.
+            x := copyToLocal(l, n, args[0]);
+            moved := binary(l, n, TYPE_F32, .Add, builtinCall(l, n, TYPE_F32, .Abs, x), floatConstant(l, n, TYPE_F32, 0.5));
+            return binary(l, n, TYPE_F32, .Multiply, builtinCall(l, n, TYPE_F32, .Sign, x), builtinCall(l, n, TYPE_F32, .Floor, moved));
+        case "mod";
+            x, y := copyToLocal(l, n, args[0]), copyToLocal(l, n, args[1]);
+            whole := builtinCall(l, n, TYPE_F32, .Trunc, binary(l, n, TYPE_F32, .Divide, x, y));
+            return binary(l, n, TYPE_F32, .Subtract, x, binary(l, n, TYPE_F32, .Multiply, whole, y));
+        case "step";
+            return select(l, n, binary(l, n, TYPE_BOOL, .Less, args[1], args[0]), zero, one);
+        case "smoothstep";
+            low, high, x := copyToLocal(l, n, args[0]), copyToLocal(l, n, args[1]), copyToLocal(l, n, args[2]);
+            isEmpty := binary(l, n, TYPE_BOOL, .Equal, low, high);
+            width := select(l, n, isEmpty, one, binary(l, n, TYPE_F32, .Subtract, high, low));
+            part := binary(l, n, TYPE_F32, .Divide, binary(l, n, TYPE_F32, .Subtract, x, low), width);
+            part = select(l, n, isEmpty, zero, part);
+            t := copyToLocal(l, n, builtinCall(l, n, TYPE_F32, .Min, builtinCall(l, n, TYPE_F32, .Max, part, zero), one));
+            slope := binary(l, n, TYPE_F32, .Subtract, floatConstant(l, n, TYPE_F32, 3), binary(l, n, TYPE_F32, .Multiply, floatConstant(l, n, TYPE_F32, 2), t));
+            return binary(l, n, TYPE_F32, .Multiply, binary(l, n, TYPE_F32, .Multiply, t, t), slope);
+        case "lerp";
+            a := copyToLocal(l, n, args[0]);
+            change := binary(l, n, result, .Subtract, args[1], a);
+            op := ifx result == TYPE_F32 then ShaderOp.Multiply else ShaderOp.VectorTimesScalar;
+            return binary(l, n, result, .Add, a, binary(l, n, result, op, change, args[2]));
+        case "toRadians"; return binary(l, n, TYPE_F32, .Multiply, args[0], floatConstant(l, n, TYPE_F32, DEG_TO_RAD));
+        case "toDegrees"; return binary(l, n, TYPE_F32, .Multiply, args[0], floatConstant(l, n, TYPE_F32, RAD_TO_DEG));
+        case "lengthSq";
+            v := copyToLocal(l, n, args[0]);
+            return builtinCall(l, n, TYPE_F32, .Dot, v, v);
+        case "distance";
+            return builtinCall(l, n, TYPE_F32, .Length, binary(l, n, l.Expressions[args[0]].Type, .Subtract, args[0], args[1]));
+        case "normalize";
+            // The zero vector stays zero.
+            v := copyToLocal(l, n, args[0]);
+            size := copyToLocal(l, n, builtinCall(l, n, TYPE_F32, .Length, v));
+            divisor := copyToLocal(l, n, select(l, n, binary(l, n, TYPE_BOOL, .Equal, size, zero), one, size));
+            return binary(l, n, result, .Divide, v, splat(l, n, result, divisor));
+        case "reflect";
+            v, normal := copyToLocal(l, n, args[0]), copyToLocal(l, n, args[1]);
+            twice := binary(l, n, TYPE_F32, .Multiply, floatConstant(l, n, TYPE_F32, 2), builtinCall(l, n, TYPE_F32, .Dot, v, normal));
+            return binary(l, n, result, .Subtract, v, binary(l, n, result, .VectorTimesScalar, normal, twice));
+        case "xy", "xyz", "zw";
+            v := copyToLocal(l, n, args[0]);
+            t := l.Types[result];
+            first: s32 = ifx name == "zw" then 2 else 0;
+            parts: [..] s32;
+            for i: 0..<t.Count  arrayAdd(*parts, fieldOf(l, n, v, first + cast(s32) i, t.Element));
+            return construct(l, n, result, parts);
+    }
+
+    // The constructors: vec4(xyz, w) and the others.
+    t := l.Types[result];
+    if args.Count == 1 && isScalar(l.Types[l.Expressions[args[0]].Type])  return splat(l, n, result, copyToLocal(l, n, coerce(l, n, args[0], t.Element)));
+    parts: [..] s32;
+    for args {
+        type := l.Types[l.Expressions[it].Type];
+        if type.Kind != .Vector {
+            arrayAdd(*parts, coerce(l, n, it, t.Element));
+            continue;
+        }
+        v := copyToLocal(l, n, it);
+        for i: 0..<type.Count  arrayAdd(*parts, fieldOf(l, n, v, cast(s32) i, type.Element));
+    }
+    if parts.Count != t.Count  shaderError(n, tprint("a shader cannot call '%' with these arguments", name));
+    return construct(l, n, result, parts);
+}
+
+callTexture :: (l: *Lowerer, n: *CodeCall, known: ShaderOp) -> s32 #compile_time {
+    op := known;
+    texture := lowerExpression(l, n.Arguments[0]);
+    e := l.Expressions[texture];
+    if e.Kind != .Resource  shaderError(n.Arguments[0], "the texture must be a field of a struct of resources");
+    isStorage := l.Resources[e.Index].Class == .StorageTexture;
+    if op == .LoadTexel && isStorage {
+        op = .LoadStorage;
+        l.Resources[e.Index].IsRead = true;
+    }
+    if op == .StoreStorage {
+        l.Resources[e.Index].IsWritten = true;
+        l.Active.Writes = true;
+    }
+    if (op == .Sample) && l.Active.NeedsFragment == null  l.Active.NeedsFragment = cast(*CodeNode) n;
+    rest := lowerOperands(l, n.Arguments[1..<n.Arguments.Count]);
+    args: [..] s32;
+    arrayAdd(*args, texture);
+    for rest  arrayAdd(*args, it);
+    result: s32 = TYPE_VOID;
+    if n.Type != null  result = lowerType(l, infoOf(n.Type), *n.Base);
+    call := addExpression(l, *n.Base, .{ Kind = .Builtin, Type = result, Op = op, Args = args });
+    return ifx op == .LoadStorage then copyToLocal(l, *n.Base, call) else call;
+}
+
+callAtomic :: (l: *Lowerer, n: *CodeCall, op: ShaderOp) -> s32 #compile_time {
+    target := withoutParens(n.Arguments[0]);
+    place: s32;
+    if target.Kind == .Unary && (cast(*CodeUnaryOperator) target).OperatorType == .AddressOf {
+        place = lowerTarget(l, (cast(*CodeUnaryOperator) target).Expression);
+    } else {
+        place = lowerPlace(l, target);
+        checkWritable(l, target, place);
+    }
+    root := rootResource(l, place);
+    if root < 0  shaderError(target, "an atomic operation needs an element of a @storage slice or @workgroup memory");
+    type := l.Expressions[place].Type;
+    if type != TYPE_S32 && type != TYPE_U32  shaderError(target, "an atomic operation needs an s32 or u32");
+    rest := lowerOperands(l, n.Arguments[1..<n.Arguments.Count]);
+    args: [..] s32;
+    arrayAdd(*args, place);
+    for rest  arrayAdd(*args, coerce(l, n.Arguments[itIndex + 1], it, type));
+    l.Active.Writes = true;
+    return copyToLocal(l, *n.Base, addExpression(l, *n.Base, .{ Kind = .Builtin, Type = type, Op = op, Args = args }));
+}
