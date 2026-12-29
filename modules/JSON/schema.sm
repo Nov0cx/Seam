@@ -13,9 +13,9 @@
 //
 // The trees of the schemas must stay as long as the set. Schemas are not read from files or from the network:
 // add each one that a $ref names, also the metaschemas. "$schema" selects the version. "format" is only a
-// remark, as the standard says, unless SchemaOptions.AssertFormats is set; "idn-hostname" and the Punycode in
-// "hostname" are not checked. Numbers are compared exactly, also those that fit in no 64-bit integer (number.sm).
-// A set belongs to one thread, also in validate, because the regular expressions have a cache.
+// remark, as the standard says, unless SchemaOptions.AssertFormats is set. Numbers are compared exactly, also those
+// that fit in no 64-bit integer (number.sm). A set belongs to one thread, also in validate, because the regular
+// expressions have a cache.
 //
 // A "pattern" can have lookahead, lookbehind and back references. The time of a search with them can be exponential,
 // so it has a limit of steps. A value that needs more steps, or more than DEPTH_MAX levels of schemas, is not valid.
@@ -83,7 +83,7 @@ DependentNames :: struct {
     Required: [] string;
 }
 
-SchemaFormat :: enum u8 { None; DateTime; Date; Time; Pattern; IPv4; IPv6; URI; Email; Hostname; RegexText; }
+SchemaFormat :: enum u8 { None; DateTime; Date; Time; Pattern; IPv4; IPv6; URI; Email; Hostname; OldHostname; IDNHostname; RegexText; }
 
 Schema :: struct {
     Kind:        SchemaKind;
@@ -942,8 +942,10 @@ selectFormat :: (set: *SchemaSet, node: *Schema) {
         case "ipv6";       node.Format = .IPv6;
         case "regex";      node.Format = .RegexText;
         case "hostname";
-            node.Format = .Hostname;
-            node.FormatRegex = regexOf(set, format, aprint(set.Allocator, "^%(?:\\.%)*$", LABEL, LABEL));
+            // Punycode is in the standard since draft 7.
+            node.Format = ifx node.Resource.Version >= .Draft7 then SchemaFormat.Hostname else SchemaFormat.OldHostname;
+        case "idn-hostname";
+            node.Format = .IDNHostname;
         case "email", "idn-email";
             node.Format = .Email;
             // "idn-email" allows each character that is not ASCII.
@@ -985,7 +987,9 @@ selectFormat :: (set: *SchemaSet, node: *Schema) {
 checkFormat :: (node: *Schema, s: string) -> bool {
     if node.Format == {
         case .Pattern;      return Regex.isMatch(node.FormatRegex, s);
-        case .Hostname;     return s.Count <= 253 && Regex.isMatch(node.FormatRegex, s);
+        case .Hostname;     return isHostname(s, idn = false);
+        case .OldHostname;  return isHostname(s, idn = false, punycode = false);
+        case .IDNHostname;  return isHostname(s, idn = true);
         case .Date;         return isDate(s);
         case .Time;         return isTime(s);
         case .DateTime;     return s.Count > 11 && (s[10] | 32) == #char "t" && isDate(s[0..<10]) && isTime(s[11..<s.Count]);

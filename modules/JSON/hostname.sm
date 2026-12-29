@@ -1,0 +1,402 @@
+// JSON: hostname.sm (zlib license, see LICENSE-ZLIB).
+//
+// The formats "hostname" and "idn-hostname" of JSON Schema: Punycode (RFC 3492), the labels of IDNA2008
+// (RFC 5891, RFC 5892) with the rule for text from right to left (RFC 5893), and for "idn-hostname" the mapping of
+// UTS 46, so upper case and full-width letters are correct. The version of Unicode is that of hostname_table.sm.
+
+// True when s is a host name. idn: characters that are not ASCII are allowed. Without punycode, a label that
+// starts with "xn--" is as each other label. scratch is for the buffers, which are too large for the stack of a
+// recursive caller; they are free after the call.
+isHostname :: (s: string, idn: bool, punycode := true, scratch := context.Allocator) -> bool {
+    buffers := new(HostnameBuffers, scratch);
+    defer free(buffers, sizeOf(HostnameBuffers), scratch);
+    name := *buffers.Name;
+    if idn {
+        if !mapName(buffers, s)  return false;
+    } else {
+        for i: 0..<s.Count  if s[i] >= 128 || !push(name, cast(u32) Str.toLower(s[i]))  return false;
+    }
+
+    size: s64 = -1;  // in ASCII, with the dots
+    rightToLeft := false;
+    directions := true;
+    start: s64 = 0;
+    for i: 0..=name.Count {
+        if i < name.Count && name.Codes[i] != #char "."  continue;
+        label := name.Codes[start..<i];
+        start = i + 1;
+        length := label.Count;
+        if length == 0 || length > LABEL_MAX  return false;
+        ace := length >= 4 && label[2] == #char "-" && label[3] == #char "-";
+        if ace && (idn || punycode) {
+            if label[0] == #char "x" && label[1] == #char "n" {
+                if !decodeLabel(buffers, label)  return false;
+                label = buffers.Decoded.Codes[0..<buffers.Decoded.Count];
+                if label.Count >= 4 && label[2] == #char "-" && label[3] == #char "-"  return false;
+            } else if idn {
+                return false;
+            }
+        } else {
+            length = encodedLength(label);
+            if length > LABEL_MAX  return false;
+        }
+        if !isLabel(label)  return false;
+        size += length + 1;
+        if size > NAME_MAX  return false;
+        has, correct := labelDirection(label);
+        rightToLeft = rightToLeft || has;
+        directions = directions && correct;
+    }
+    return directions || !rightToLeft;
+}
+
+#scope_file
+
+#load "hostname_table.sm";
+
+NAME_MAX  :: 253;  // of a name in ASCII
+LABEL_MAX :: 63;
+
+// A name of NAME_MAX characters has at most 4 times as many code points before the composition.
+LabelText :: struct {
+    Codes: [1024] u32;
+    Count: s64;
+}
+
+HostnameBuffers :: struct {
+    Name:     LabelText;
+    Decoded:  LabelText;
+    Composed: LabelText;
+    Parts:    LabelText;  // of compose
+}
+
+push :: (t: *LabelText, cp: u32) -> bool #force_inline {
+    if t.Count >= t.Codes.Count  return false;
+    t.Codes[t.Count] = cp;
+    t.Count += 1;
+    return true;
+}
+
+// The properties of a code point, as hostname_table.sm describes them.
+CLASS_ALLOWED :: cast(u32) 1 << 18;
+CLASS_KANA    :: cast(u32) 1 << 17;
+CLASS_HEBREW  :: cast(u32) 1 << 16;
+CLASS_GREEK   :: cast(u32) 1 << 15;
+CLASS_MARK    :: cast(u32) 1 << 14;
+
+Joining   :: enum u8 { None; Left; Right; Dual; Transparent; }
+Direction :: enum u8 { Other; Left; Right; ArabicNumber; EuropeanNumber; Mark; }
+
+VIRAMA :: 9;  // a combining class
+
+labelClass :: (cp: u32) -> u32 {
+    low: s64 = 0;
+    high := LABEL_RANGES.Count;
+    for low < high {
+        middle := (low + high) / 2;
+        if LABEL_RANGES[middle] >> 8 <= cp  low = middle + 1;
+        else                                high = middle;
+    }
+    return LABEL_CLASSES[LABEL_RANGES[low - 1] & 0xFF];
+}
+
+combining   :: (cp: u32) -> u32 { return labelClass(cp) & 0xFF; }
+joiningOf   :: (cp: u32) -> Joining { return cast(Joining) (labelClass(cp) >> 8 & 7); }
+directionOf :: (cp: u32) -> Direction { return cast(Direction) (labelClass(cp) >> 11 & 7); }
+
+// Writes the text that UTS 46 makes from s: mapped and composed.
+mapName :: (buffers: *HostnameBuffers, s: string) -> bool {
+    name := *buffers.Name;
+    i: s64 = 0;
+    for i < s.Count {
+        cp, size, ok := Str.decode(s[i..<s.Count]);
+        if !ok  return false;
+        i += size;
+        low: s64 = 0;
+        high := LABEL_MAPS.Count / 3;
+        for low < high {
+            middle := (low + high) / 2;
+            if LABEL_MAPS[middle * 3 + 1] < cp  low = middle + 1;
+            else                                high = middle;
+        }
+        target := cp;
+        if low * 3 < LABEL_MAPS.Count {
+            entry := LABEL_MAPS[low * 3];
+            first := entry >> 1;
+            if cp >= first && ((entry & 1) == 0 || ((cp - first) & 1) == 0) {
+                target = LABEL_MAPS[low * 3 + 2];
+                if (target >> 31) != 0 {
+                    text := cast(s64) (target & 0x7FFF_FFFF);
+                    for k: text >> 5..<(text >> 5) + (text & 31)  if !push(name, LABEL_TEXTS[k])  return false;
+                    continue;
+                }
+                target += cp - first;
+            }
+        }
+        if !push(name, target)  return false;
+    }
+    return compose(name, *buffers.Parts);
+}
+
+// Changes the text to the normalization form C.
+compose :: (t: *LabelText, parts: *LabelText) -> bool {
+    parts.Count = 0;
+    for i: 0..<t.Count  if !decompose(parts, t.Codes[i])  return false;
+
+    // The canonical order of the marks.
+    for i: 1..<parts.Count {
+        cp := parts.Codes[i];
+        order := combining(cp);
+        k := i;
+        for order > 0 && k > 0 && combining(parts.Codes[k - 1]) > order {
+            parts.Codes[k] = parts.Codes[k - 1];
+            k -= 1;
+        }
+        parts.Codes[k] = cp;
+    }
+
+    t.Count = 0;
+    starter: s64 = -1;
+    before: u32 = 0;  // the combining class of the last code point after the starter
+    for i: 0..<parts.Count {
+        cp := parts.Codes[i];
+        order := combining(cp);
+        if starter >= 0 && (t.Count == starter + 1 || before < order) {
+            whole := composite(t.Codes[starter], cp);
+            if whole != 0 {
+                t.Codes[starter] = whole;
+                continue;
+            }
+        }
+        if order == 0  starter = t.Count;
+        before = order;
+        push(t, cp);
+    }
+    return true;
+}
+
+decompose :: (out: *LabelText, cp: u32) -> bool {
+    low: s64 = 0;
+    high := LABEL_COMPOSITES.Count / 3;
+    for low < high {
+        middle := (low + high) / 2;
+        if LABEL_COMPOSITES[middle * 3] < cp  low = middle + 1;
+        else                                  high = middle;
+    }
+    if low * 3 >= LABEL_COMPOSITES.Count || LABEL_COMPOSITES[low * 3] != cp  return push(out, cp);
+    return decompose(out, LABEL_COMPOSITES[low * 3 + 1]) && decompose(out, LABEL_COMPOSITES[low * 3 + 2]);
+}
+
+// The code point for two that follow each other, or 0.
+composite :: (first: u32, second: u32) -> u32 {
+    // Hangul: a consonant and a vowel, and a syllable without a final consonant and one.
+    if first >= 0x1100 && first < 0x1113 && second >= 0x1161 && second < 0x1176  return 0xAC00 + ((first - 0x1100) * 21 + second - 0x1161) * 28;
+    if first >= 0xAC00 && first < 0xD7A4 && second > 0x11A7 && second < 0x11C3 && (first - 0xAC00) % 28 == 0  return first + second - 0x11A7;
+    low: s64 = 0;
+    high := LABEL_COMPOSITE_ORDER.Count;
+    for low < high {
+        middle := (low + high) / 2;
+        at := cast(s64) LABEL_COMPOSITE_ORDER[middle] * 3;
+        a := LABEL_COMPOSITES[at + 1];
+        b := LABEL_COMPOSITES[at + 2];
+        if a == first && b == second                    return LABEL_COMPOSITES[at];
+        if a < first || (a == first && b < second)  low = middle + 1;
+        else                                        high = middle;
+    }
+    return 0;
+}
+
+// The rules of IDNA2008 for one label. The labels of a name in ASCII also follow them.
+isLabel :: (label: [] u32) -> bool {
+    n := label.Count;
+    if label[0] == #char "-" || label[n - 1] == #char "-"  return false;
+    if (labelClass(label[0]) & CLASS_MARK) != 0            return false;
+    for cp, i: label {
+        if (labelClass(cp) & CLASS_ALLOWED) == 0  return false;
+        if cp < 0xB7  continue;
+        before := ifx i > 0 then label[i - 1] else cast(u32) 0;
+        after := ifx i + 1 < n then label[i + 1] else cast(u32) 0;
+        if cp == {
+            case 0xB7;            if before != #char "l" || after != #char "l"  return false;
+            case 0x375;           if (labelClass(after) & CLASS_GREEK) == 0     return false;
+            case 0x5F3, 0x5F4;    if (labelClass(before) & CLASS_HEBREW) == 0   return false;
+            case 0x200C;          if combining(before) != VIRAMA && !joins(label, i)  return false;
+            case 0x200D;          if combining(before) != VIRAMA                      return false;
+            case 0x30FB;
+                kana := false;
+                for other: label  kana = kana || (labelClass(other) & CLASS_KANA) != 0;
+                if !kana  return false;
+            case;
+                // The two forms of the Arabic digits are not in one label.
+                if cp >= 0x660 && cp <= 0x669  for other: label  if other >= 0x6F0 && other <= 0x6F9  return false;
+        }
+    }
+    return true;
+}
+
+// True when the zero width non-joiner at index is between two letters that would join.
+joins :: (label: [] u32, index: s64) -> bool {
+    i := index - 1;
+    for i >= 0 && joiningOf(label[i]) == .Transparent  i -= 1;
+    if i < 0  return false;
+    left := joiningOf(label[i]);
+    if left != .Left && left != .Dual  return false;
+    i = index + 1;
+    for i < label.Count && joiningOf(label[i]) == .Transparent  i += 1;
+    if i >= label.Count  return false;
+    right := joiningOf(label[i]);
+    return right == .Right || right == .Dual;
+}
+
+// rightToLeft: the label has a letter or a number of such a script. correct: it follows the rule of RFC 5893, which
+// all labels of a name must do when one label is from right to left.
+labelDirection :: (label: [] u32) -> rightToLeft: bool, correct: bool {
+    has: [6] bool;
+    last := Direction.Other;  // of the last code point that is not a mark
+    for label {
+        d := directionOf(it);
+        has[cast(s64) d] = true;
+        if d != .Mark  last = d;
+    }
+    right := has[cast(s64) Direction.Right];
+    arabic := has[cast(s64) Direction.ArabicNumber];
+    european := has[cast(s64) Direction.EuropeanNumber];
+    first := directionOf(label[0]);
+    if first == .Left   return right || arabic, !right && !arabic && (last == .Left || last == .EuropeanNumber);
+    if first != .Right  return right || arabic, false;
+    ends := last == .Right || last == .EuropeanNumber || last == .ArabicNumber;
+    return true, ends && !has[cast(s64) Direction.Left] && !(arabic && european);
+}
+
+// Punycode.
+
+PUNYCODE_BASE :: 36;
+
+punycodeThreshold :: (k: s64, bias: s64) -> s64 {
+    return ifx k <= bias then 1 else ifx k >= bias + 26 then 26 else k - bias;
+}
+
+punycodeBias :: (delta: s64, count: s64, first: bool) -> s64 {
+    d := ifx first then delta / 700 else delta / 2;
+    d += d / count;
+    k: s64 = 0;
+    for d > 455 {
+        d /= 35;
+        k += PUNYCODE_BASE;
+    }
+    return k + 36 * d / (d + 38);
+}
+
+// Decodes a label that starts with "xn--". False when no label has this text as its form in ASCII.
+decodeLabel :: (buffers: *HostnameBuffers, label: [] u32) -> bool {
+    out := *buffers.Decoded;
+    out.Count = 0;
+    text := label[4..<label.Count];
+    basic: s64 = 0;
+    for text  if it == #char "-"  basic = itIndex;
+    for i: 0..<basic  push(out, text[i]);
+    i := ifx basic > 0 then basic + 1 else 0;
+    code: s64 = 128;
+    at: s64 = 0;
+    bias: s64 = 72;
+    if i >= text.Count  return false;
+    for i < text.Count {
+        old := at;
+        weight: s64 = 1;
+        k: s64 = PUNYCODE_BASE;
+        for true {
+            if i >= text.Count  return false;
+            c := cast(s64) text[i];
+            i += 1;
+            digit := ifx c >= 97 && c <= 122 then c - 97 else ifx c >= 48 && c <= 57 then c - 22 else -1;
+            if digit < 0  return false;
+            at += digit * weight;
+            // No code point is above this place, and weight stays small.
+            if at > 0x11_0000 * (LABEL_MAX + 1)  return false;
+            t := punycodeThreshold(k, bias);
+            if digit < t  break;
+            weight *= PUNYCODE_BASE - t;
+            k += PUNYCODE_BASE;
+        }
+        count := out.Count + 1;
+        bias = punycodeBias(at - old, count, old == 0);
+        code += at / count;
+        at %= count;
+        if code > 0x10_FFFF  return false;
+        push(out, 0);
+        for < j: at + 1..<count  out.Codes[j] = out.Codes[j - 1];
+        out.Codes[at] = cast(u32) code;
+        at += 1;
+    }
+
+    // The label must be what the encoder makes, and in the normalization form C.
+    again: [LABEL_MAX] u8;
+    n := encodeLabel(out.Codes[0..<out.Count], again);
+    if n != text.Count  return false;
+    for text  if cast(u32) again[itIndex] != it  return false;
+    composed := *buffers.Composed;
+    composed.* = out.*;
+    if !compose(composed, *buffers.Parts) || composed.Count != out.Count  return false;
+    for composed.Codes[0..<composed.Count]  if it != out.Codes[itIndex]  return false;
+    return true;
+}
+
+// The length of a label in ASCII, with "xn--".
+encodedLength :: (label: [] u32) -> s64 {
+    for label {
+        if it < 128  continue;
+        buffer: [LABEL_MAX] u8;
+        return encodeLabel(label, buffer) + 4;
+    }
+    return label.Count;
+}
+
+// Writes the Punycode of a label. Returns its length, or LABEL_MAX + 1 when it does not fit in out.
+encodeLabel :: (label: [] u32, out: [] u8) -> s64 {
+    n: s64 = 0;
+    for label {
+        if it >= 128  continue;
+        if n >= out.Count  return LABEL_MAX + 1;
+        out[n] = cast(u8) it;
+        n += 1;
+    }
+    basic := n;
+    done := n;
+    if basic > 0 {
+        if n >= out.Count  return LABEL_MAX + 1;
+        out[n] = #char "-";
+        n += 1;
+    }
+    code: s64 = 128;
+    delta: s64 = 0;
+    bias: s64 = 72;
+    for done < label.Count {
+        next: s64 = 0x7FFF_FFFF;
+        for label  if cast(s64) it >= code && cast(s64) it < next  next = cast(s64) it;
+        delta += (next - code) * (done + 1);
+        code = next;
+        for label {
+            if cast(s64) it < code   delta += 1;
+            if cast(s64) it != code  continue;
+            rest := delta;
+            k: s64 = PUNYCODE_BASE;
+            for true {
+                if n >= out.Count  return LABEL_MAX + 1;
+                t := punycodeThreshold(k, bias);
+                last := rest < t;
+                digit := ifx last then rest else t + (rest - t) % (PUNYCODE_BASE - t);
+                out[n] = cast(u8) (ifx digit < 26 then digit + 97 else digit + 22);
+                n += 1;
+                if last  break;
+                rest = (rest - t) / (PUNYCODE_BASE - t);
+                k += PUNYCODE_BASE;
+            }
+            bias = punycodeBias(delta, done + 1, done == basic);
+            delta = 0;
+            done += 1;
+        }
+        delta += 1;
+        code += 1;
+    }
+    return n;
+}
