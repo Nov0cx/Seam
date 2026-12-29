@@ -673,7 +673,7 @@ Loader :: #import "Loader"(impl = "Text", F = Files);   // Loader.smi: #interfac
 
 A test binds `FileSystem(impl = "Memory")` and `Clock(impl = "Fixed")` and runs the same module code. A `Memory` file system that returns an allocated `File` keeps the allocator in it, as for every resource.
 
-Other standard modules in `modules/` include `Process` (child processes, command-line arguments and environment), `Window` (cross-platform OS windowing with `OS` and `Headless` impls), `Image` (decoders and encoders for PNG, JPEG, BMP, TGA, GIF, PNM, QOI, HDR, PSD, PIC), `Model` (loader for OBJ, glTF/GLB and FBX 3D scenes, writer for OBJ and glTF/GLB), `JSON`, `XML`, `INI`, `Regex` (linear-time regular expressions), `Font` (`.smf` font format, shaping and rasterization), `UI` (retained-mode immediate-API UI), `Math`, `Strings`, `HashMap`, `SOA`, `CBindings`, `Vulkan`, `OpenGL` and `DirectX`.
+Other standard modules in `modules/` include `Process` (child processes, command-line arguments and environment), `Window` (cross-platform OS windowing with `OS` and `Headless` impls), `Image` (decoders and encoders for PNG, JPEG, BMP, TGA, GIF, PNM, QOI, HDR, PSD, PIC), `Model` (loader for OBJ, glTF/GLB and FBX 3D scenes, writer for OBJ and glTF/GLB), `JSON`, `XML`, `INI`, `Regex` (linear-time regular expressions, with an optional backtracking mode), `Font` (`.smf` font format, shaping and rasterization), `UI` (retained-mode immediate-API UI), `Math`, `Strings`, `HashMap`, `SOA`, `CBindings`, `Vulkan`, `OpenGL` and `DirectX`.
 
 ## Implementations
 
