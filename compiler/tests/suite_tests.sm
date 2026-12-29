@@ -140,3 +140,39 @@ suiteGoldenFiles :: () @test {
     expectEq(s4.Failures.Count, cast(s64) 1);
     if s4.Failures.Count == 1  expect(Strings.contains(s4.Failures[0].Message, "does not match golden file"));
 }
+
+// Parallel suite runs report failures in the same deterministic order as single-threaded runs.
+suiteParallelDeterministic :: () @test {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    dir := suiteDirectory("parallel", a);
+    defer Link.removeTree(dir);
+    expectEq(OSFS.makeDirectory(aprint(a, "%/run", dir)), .None);
+    expectEq(OSFS.makeDirectory(aprint(a, "%/error", dir)), .None);
+    writeText(aprint(a, "%/run/a_fail.sm", dir), "#import \"Core\";\nmain :: () { print(\"a\\n\"); }\n/* expected\nwrong\n*/\n");
+    writeText(aprint(a, "%/run/b_pass.sm", dir), "#import \"Core\";\nmain :: () { print(\"b\\n\"); }\n/* expected\nb\n*/\n");
+    writeText(aprint(a, "%/run/c_fail.sm", dir), "#import \"Core\";\nmain :: () { print(\"c\\n\"); }\n/* expected\nwrong\n*/\n");
+    writeText(aprint(a, "%/error/a_err.sm", dir), "// error: line 99\nx: u8 : 300;\n");
+    writeText(aprint(a, "%/error/b_ok.sm", dir), "// error: line 2\nx: u8 : 300;\n");
+
+    pool: Jobs.Pool;
+    Jobs.init(*pool, 4);
+    defer Jobs.destroy(*pool);
+
+    opts := suiteOptions(dir);
+    opts.Pool = *pool;
+    s := Suite.runSuite(opts, a);
+    expectEq(s.RunTotal, cast(s64) 3);
+    expectEq(s.RunPassed, cast(s64) 1);
+    expectEq(s.ErrorTotal, cast(s64) 2);
+    expectEq(s.ErrorPassed, cast(s64) 1);
+    expectEq(s.Failures.Count, cast(s64) 3);
+    if s.Failures.Count == 3 {
+        expect(Strings.endsWith(s.Failures[0].Path, "a_fail.sm"));
+        expect(Strings.endsWith(s.Failures[1].Path, "c_fail.sm"));
+        expect(Strings.endsWith(s.Failures[2].Path, "a_err.sm"));
+    }
+}

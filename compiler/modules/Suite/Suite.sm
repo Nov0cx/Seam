@@ -30,6 +30,7 @@ Options :: struct {
     FullPath:       (path: string, allocator: Allocator) -> string;
     Pool:           *Jobs.Pool; // worker threads of each test build; null: one thread
     PartProcs:      s64;        // the least number of procedures of a backend batch; 0: the default
+    Timings:        bool;       // print phase totals and the slowest tests to stdout
 }
 
 Failure :: struct {
@@ -88,34 +89,85 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
     defer Link.removeTree(tmpDir);
 
     foundAnyDir := false;
+    items: [..] TestItem;
+    items.Allocator = allocator;
+
     runDir := Check.joinPath(root, "run", allocator);
     if isDirectory(runDir) {
         foundAnyDir = true;
-        for path, idx: collectSmFiles(runDir, allocator) {
-            s.RunTotal += 1;
-            if runOneProgram(*s, opts, path, idx, haveClang, clang, tmpDir)  s.RunPassed += 1;
+        for f, idx: collectSmFiles(runDir, allocator) {
+            arrayAdd(*items, TestItem.{ Kind = .Run, Path = f.Path, Idx = idx, Size = f.Size });
         }
     }
 
     buildDir := Check.joinPath(root, "build", allocator);
     if isDirectory(buildDir) {
         foundAnyDir = true;
-        for path, idx: collectSmFiles(buildDir, allocator) {
-            s.BuildTotal += 1;
-            if runOneBuild(*s, opts, path, idx, haveClang, clang, tmpDir)  s.BuildPassed += 1;
+        for f, idx: collectSmFiles(buildDir, allocator) {
+            arrayAdd(*items, TestItem.{ Kind = .Build, Path = f.Path, Idx = idx, Size = f.Size });
         }
     }
 
     errDir := Check.joinPath(root, "error", allocator);
     if isDirectory(errDir) {
         foundAnyDir = true;
-        for path: collectSmFiles(errDir, allocator) {
-            s.ErrorTotal += 1;
-            if runOneError(*s, opts, errDir, path)  s.ErrorPassed += 1;
+        for f, idx: collectSmFiles(errDir, allocator) {
+            arrayAdd(*items, TestItem.{ Kind = .Error, Path = f.Path, Idx = idx, Size = f.Size });
         }
     }
     if !foundAnyDir {
         addFailure(*s, root, "io", aprint(allocator, "no test directories (run, build, error) found in '%'", root));
+    }
+
+    if items.Count > 0 {
+        // Dispatch heavier tests (Run, then Build, then Error, largest files first) to avoid tail stragglers.
+        order := newArray(items.Count, s64, allocator);
+        for i: 0..<items.Count  order[i] = i;
+        if opts.Pool != null && opts.Pool.Threads.Count > 0 {
+            for i: 1..<order.Count {
+                v := order[i];
+                j := i;
+                for j > 0 && itemBefore(items[v], items[order[j - 1]]) {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = v;
+            }
+        }
+
+        results := newArray(items.Count, TestResult, HEAP);
+        defer free(results.Data, results.Count * sizeOf(TestResult), HEAP);
+
+        work := SuiteWork.{
+            Opts      = opts,
+            HaveClang = haveClang,
+            Clang     = clang,
+            TmpDir    = tmpDir,
+            ErrDir    = errDir,
+            Items     = items[0..<items.Count],
+            Order     = order,
+            Results   = results,
+        };
+        Jobs.forEach(opts.Pool, items.Count, runTestJob, *work);
+
+        for item, i: items {
+            r := *results[i];
+            if item.Kind == .Run {
+                s.RunTotal += 1;
+                if r.Passed  s.RunPassed += 1;
+            } else if item.Kind == .Build {
+                s.BuildTotal += 1;
+                if r.Passed  s.BuildPassed += 1;
+            } else {
+                s.ErrorTotal += 1;
+                if r.Passed  s.ErrorPassed += 1;
+            }
+            if !r.Passed {
+                addFailure(*s, item.Path, r.FailKind, r.FailMsg);
+                if r.FailMsg.Count > 0  free(r.FailMsg.Data, r.FailMsg.Count, HEAP);
+            }
+        }
+        if opts.Timings  printTimings(items[0..<items.Count], results, allocator);
     }
 
     for f: s.Failures  print("FAIL [%] %: %\n", f.Kind, f.Path, f.Message);
@@ -207,6 +259,131 @@ formatGoldenDiagnostics :: (diags: *Diag.Diagnostics, baseDir: string, fullPath:
 
 #scope_file
 
+TestKind :: enum u8 {
+    Run;
+    Build;
+    Error;
+}
+
+SmFile :: struct {
+    Path: string;
+    Size: s64;
+}
+
+TestItem :: struct {
+    Kind: TestKind;
+    Path: string;
+    Idx:  s64;
+    Size: s64;
+}
+
+TestResult :: struct {
+    Passed:     bool;
+    FailKind:   string;
+    FailMsg:    string; // allocated in HEAP when !Passed
+    TotalNs:    s64;
+    CheckNs:    s64;
+    VmNs:       s64;
+    DbgBuildNs: s64;
+    DbgRunNs:   s64;
+    RelBuildNs: s64;
+    RelRunNs:   s64;
+}
+
+SuiteWork :: struct {
+    Opts:      Options;
+    HaveClang: bool;
+    Clang:     string;
+    TmpDir:    string;
+    ErrDir:    string;
+    Items:     [] TestItem;
+    Order:     [] s64;
+    Results:   [] TestResult;
+}
+
+itemBefore :: (a: TestItem, b: TestItem) -> bool {
+    if a.Kind != b.Kind  return cast(u8) a.Kind < cast(u8) b.Kind;
+    return a.Size > b.Size;
+}
+
+setFailure :: (r: *TestResult, kind: string, message: string) {
+    r.Passed   = false;
+    r.FailKind = kind;
+    r.FailMsg  = Strings.clone(message, HEAP);
+}
+
+// Inside a parallel suite run, each test runs on its own worker unless -part-procs is being tested.
+innerPoolOf :: (opts: Options) -> *Jobs.Pool {
+    if opts.Pool != null && opts.Pool.Threads.Count > 0 && opts.PartProcs == 0  return null;
+    return opts.Pool;
+}
+
+runTestJob :: (jobIdx: s64, data: *void) {
+    w := cast(*SuiteWork) data;
+    i := w.Order[jobIdx];
+    item := w.Items[i];
+    r := *w.Results[i];
+    t0 := OSClock.now();
+    if item.Kind == .Run {
+        r.Passed = runOneProgram(r, w.Opts, item.Path, item.Idx, w.HaveClang, w.Clang, w.TmpDir);
+    } else if item.Kind == .Build {
+        r.Passed = runOneBuild(r, w.Opts, item.Path, item.Idx, w.HaveClang, w.Clang, w.TmpDir);
+    } else {
+        r.Passed = runOneError(r, w.Opts, w.ErrDir, item.Path);
+    }
+    r.TotalNs = OSClock.now() - t0;
+}
+
+printTimings :: (items: [] TestItem, results: [] TestResult, allocator: Allocator) {
+    runNs, buildNs, errNs: s64;
+    checkNs, vmNs, dbgBuildNs, dbgRunNs, relBuildNs, relRunNs: s64;
+    for item, i: items {
+        r := *results[i];
+        if item.Kind == .Run {
+            runNs      += r.TotalNs;
+            checkNs    += r.CheckNs;
+            vmNs       += r.VmNs;
+            dbgBuildNs += r.DbgBuildNs;
+            dbgRunNs   += r.DbgRunNs;
+            relBuildNs += r.RelBuildNs;
+            relRunNs   += r.RelRunNs;
+        } else if item.Kind == .Build {
+            buildNs += r.TotalNs;
+        } else {
+            errNs += r.TotalNs;
+        }
+    }
+    print("timings (sum across threads): run=% ms (check=% vm=% dbgBuild=% dbgRun=% relBuild=% relRun=%), build=% ms, error=% ms\n",
+        runNs / 1_000_000, checkNs / 1_000_000, vmNs / 1_000_000, dbgBuildNs / 1_000_000, dbgRunNs / 1_000_000, relBuildNs / 1_000_000, relRunNs / 1_000_000,
+        buildNs / 1_000_000, errNs / 1_000_000);
+    ranked := newArray(items.Count, s64, allocator);
+    for i: 0..<items.Count  ranked[i] = i;
+    for i: 1..<ranked.Count {
+        v := ranked[i];
+        j := i;
+        for j > 0 && results[v].TotalNs > results[ranked[j - 1]].TotalNs {
+            ranked[j] = ranked[j - 1];
+            j -= 1;
+        }
+        ranked[j] = v;
+    }
+    top := ifx ranked.Count < 15 then ranked.Count else 15;
+    print("slowest % tests:\n", top);
+    for k: 0..<top {
+        idx := ranked[k];
+        r := *results[idx];
+        if items[idx].Kind == .Run {
+            print("  % ms  % (check=% vm=% dbgB=% dbgR=% relB=% relR=%)\n",
+                r.TotalNs / 1_000_000, items[idx].Path,
+                r.CheckNs / 1_000_000, r.VmNs / 1_000_000,
+                r.DbgBuildNs / 1_000_000, r.DbgRunNs / 1_000_000,
+                r.RelBuildNs / 1_000_000, r.RelRunNs / 1_000_000);
+        } else {
+            print("  % ms  %\n", r.TotalNs / 1_000_000, items[idx].Path);
+        }
+    }
+}
+
 addFailure :: (s: *Summary, path: string, kind: string, message: string) {
     arrayAdd(*s.Failures, Failure.{
         Path    = Strings.clone(path, s.Allocator),
@@ -221,19 +398,21 @@ isDirectory :: (path: string) -> bool {
 }
 
 // The top-level .sm files of dir, sorted. Subdirectories hold modules and loaded files.
-collectSmFiles :: (dir: string, allocator: Allocator) -> [] string {
-    paths: [..] string;
+collectSmFiles :: (dir: string, allocator: Allocator) -> [] SmFile {
+    paths: [..] SmFile;
     paths.Allocator = allocator;
     entries, err := OSFS.listDirectory(dir, allocator);
     if err != .None  return paths[0..<0];
     for e: entries {
-        if !e.IsDirectory && Strings.endsWith(e.Name, ".sm")  arrayAdd(*paths, Check.joinPath(dir, e.Name, allocator));
+        if !e.IsDirectory && Strings.endsWith(e.Name, ".sm") {
+            arrayAdd(*paths, SmFile.{ Path = Check.joinPath(dir, e.Name, allocator), Size = e.Size });
+        }
     }
     items := paths[0..<paths.Count];
     for i: 1..<items.Count {
         v := items[i];
         j := i;
-        for j > 0 && v < items[j - 1] {
+        for j > 0 && v.Path < items[j - 1].Path {
             items[j] = items[j - 1];
             j -= 1;
         }
@@ -354,20 +533,25 @@ runChecked :: (args: [] string, allocator: Allocator) -> string {
 }
 
 // Builds the lowered program m and runs the executable. Returns an error message, or the output.
-buildAndRun :: (opts: Options, m: *IR.Module, clang: string, exePath: string, cacheDir: string, release: bool, sanitize: bool, allocator: Allocator) -> string, s32, string {
+buildAndRun :: (opts: Options, m: *IR.Module, clang: string, exePath: string, cacheDir: string, release: bool, sanitize: bool, allocator: Allocator, buildNs: *s64 = null, runNs: *s64 = null) -> string, s32, string {
+    t0 := OSClock.now();
     bd: Diag.Diagnostics;
     Diag.init(*bd, allocator);
-    bo := Build.Options.{ Clang = clang, CacheDir = cacheDir, Verify = true, Sanitize = sanitize, FullPath = opts.FullPath, Pool = opts.Pool, PartProcs = opts.PartProcs };
+    bo := Build.Options.{ Clang = clang, CacheDir = cacheDir, NoObjectCache = true, Verify = true, Sanitize = sanitize, FullPath = opts.FullPath, Pool = innerPoolOf(opts), PartProcs = opts.PartProcs };
     if !Build.writeOutput(cast(*void) *bo, m, *bd, exePath, .Executable, release) {
+        if buildNs != null  buildNs.* += OSClock.now() - t0;
         msg := ifx bd.ErrorCount > 0 then diagsText(*bd, allocator) else "the build failed";
         return msg, 0, "";
     }
+    t1 := OSClock.now();
+    if buildNs != null  buildNs.* += t1 - t0;
     r := Process.run(.[ exePath ], allocator);
+    if runNs != null  runNs.* += OSClock.now() - t1;
     if !r.Started  return aprint(allocator, "failed to run executable: %", r.Output), 0, "";
     return "", r.ExitCode, Strings.replaceAll(r.Output, "\r\n", "\n", allocator);
 }
 
-runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string) -> bool {
+runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string) -> bool {
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
@@ -375,17 +559,17 @@ runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang:
 
     file, loadErr := Source.loadFile(OSFS, path, a);
     if loadErr != .None {
-        addFailure(s, path, "io", aprint(a, "cannot read file: %", loadErr));
+        setFailure(res, "io", aprint(a, "cannot read file: %", loadErr));
         return false;
     }
     markerErr := validateSuiteMarkers(file.Text, a);
     if markerErr.Count > 0 {
-        addFailure(s, path, "format", markerErr);
+        setFailure(res, "format", markerErr);
         return false;
     }
     expected, fmtErr := extractExpectedOutput(file.Text, a);
     if fmtErr.Count > 0 {
-        addFailure(s, path, "format", fmtErr);
+        setFailure(res, "format", fmtErr);
         return false;
     }
 
@@ -402,7 +586,7 @@ runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang:
     if haveClang && cExists {
         msg := buildCLibrary(clang, cPath, tmpDir, hasSuiteMarker(file.Text, "dynamic-library"), a);
         if msg.Count > 0 {
-            addFailure(s, path, "c-library", msg);
+            setFailure(res, "c-library", msg);
             return false;
         }
         libraryPaths = newArray(1, string, a);
@@ -419,13 +603,14 @@ runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang:
         DefaultStdDirs = opts.DefaultStdDirs,
         Out            = *runOut,
         FullPath       = opts.FullPath,
-        Pool           = opts.Pool,
+        Pool           = innerPoolOf(opts),
     }, a);
     defer Workspace.destroy(*h);
     m: IR.Module;
     IR.init(*m, file, a);
     defer IR.destroy(*m);
 
+    tCheck := OSClock.now();
     def := Workspace.addDefault(*h, file);
     Workspace.runUntil(*h, def, .Checked);
     Workspace.completeCreated(*h);
@@ -436,28 +621,32 @@ runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang:
     }
     Workspace.completeAll(*h);
     Workspace.writeDiagnostics(*h, *diags);
+    res.CheckNs = OSClock.now() - tCheck;
     if diags.ErrorCount > 0 || def.Checked == null {
-        addFailure(s, path, "check", diagsText(*diags, a));
+        setFailure(res, "check", diagsText(*diags, a));
         return false;
     }
     verifyErr, valid := IR.verify(*m, a);
     if !valid {
-        addFailure(s, path, "ir", Strings.trimSpace(verifyErr));
+        setFailure(res, "ir", Strings.trimSpace(verifyErr));
         return false;
     }
 
     if !llvmOnly {
+        tVm := OSClock.now();
         vd: Diag.Diagnostics;
         Diag.init(*vd, a);
         vout: StringBuilder;
         builderInit(*vout, 256, a);
         if !Workspace.runMain(*h, *m, *vd, *vout, 0, a) {
-            addFailure(s, path, "interp", diagsText(*vd, a));
+            res.VmNs = OSClock.now() - tVm;
+            setFailure(res, "interp", diagsText(*vd, a));
             return false;
         }
+        res.VmNs = OSClock.now() - tVm;
         actual := Strings.replaceAll(builderStringView(*vout), "\r\n", "\n", a);
         if actual != expected {
-            addFailure(s, path, "interp", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, actual));
+            setFailure(res, "interp", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, actual));
             return false;
         }
     }
@@ -466,17 +655,19 @@ runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang:
     for release: bool.[ false, true ] {
         kind := ifx release then "llvm-release" else "llvm-debug";
         exePath := Workspace.exePathIn(tmpDir, aprint(a, "run_%_%", idx, ifx release then "rel" else "dbg"), a);
-        err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, release, false, a);
+        bNs := ifx release then *res.RelBuildNs else *res.DbgBuildNs;
+        rNs := ifx release then *res.RelRunNs   else *res.DbgRunNs;
+        err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, release, false, a, bNs, rNs);
         if err.Count > 0 {
-            addFailure(s, path, kind, err);
+            setFailure(res, kind, err);
             return false;
         }
         if code != 0 {
-            addFailure(s, path, kind, aprint(a, "exited with %: %", code, Strings.trimSpace(output)));
+            setFailure(res, kind, aprint(a, "exited with %: %", code, Strings.trimSpace(output)));
             return false;
         }
         if output != expected {
-            addFailure(s, path, kind, aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, output));
+            setFailure(res, kind, aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, output));
             return false;
         }
     }
@@ -490,19 +681,19 @@ runOneProgram :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang:
             exePath := Workspace.exePathIn(tmpDir, aprint(a, "run_%_tsan", idx), a);
             err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, false, true, a);
             if err.Count > 0 {
-                addFailure(s, path, "tsan", err);
+                setFailure(res, "tsan", err);
                 return false;
             }
             if tsanRace {
                 if !Strings.contains(output, "WARNING: ThreadSanitizer: data race") {
-                    addFailure(s, path, "tsan", aprint(a, "expected a data race report, got exit %: %", code, Strings.trimSpace(output)));
+                    setFailure(res, "tsan", aprint(a, "expected a data race report, got exit %: %", code, Strings.trimSpace(output)));
                     return false;
                 }
             } else if Strings.contains(output, "WARNING: ThreadSanitizer") || code != 0 {
-                addFailure(s, path, "tsan", aprint(a, "exited with %: %", code, Strings.trimSpace(output)));
+                setFailure(res, "tsan", aprint(a, "exited with %: %", code, Strings.trimSpace(output)));
                 return false;
             } else if output != expected {
-                addFailure(s, path, "tsan", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, output));
+                setFailure(res, "tsan", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, output));
                 return false;
             }
         }
@@ -532,7 +723,7 @@ buildArgsOf :: (text: string, allocator: Allocator) -> [] string {
 // A metaprogram of tests/build. The compared output is the print output of its #run code, then '== <name>'
 // and the output of each executable that a workspace wrote, then '== errors' and the diagnostics.
 // '// build-args: a b' gives CompileTimeCommandLine.
-runOneBuild :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string) -> bool {
+runOneBuild :: (res: *TestResult, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string) -> bool {
     if !haveClang  return true;
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
@@ -541,33 +732,34 @@ runOneBuild :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: b
 
     file, loadErr := Source.loadFile(OSFS, path, a);
     if loadErr != .None {
-        addFailure(s, path, "io", aprint(a, "cannot read file: %", loadErr));
+        setFailure(res, "io", aprint(a, "cannot read file: %", loadErr));
         return false;
     }
     markerErr := validateSuiteMarkers(file.Text, a);
     if markerErr.Count > 0 {
-        addFailure(s, path, "format", markerErr);
+        setFailure(res, "format", markerErr);
         return false;
     }
     expected, fmtErr := extractExpectedOutput(file.Text, a);
     if fmtErr.Count > 0 {
-        addFailure(s, path, "format", fmtErr);
+        setFailure(res, "format", fmtErr);
         return false;
     }
 
     outDir := Workspace.joinNative(tmpDir, aprint(a, "build_%", idx), a);
     if !Link.makeDirectories(outDir) {
-        addFailure(s, path, "io", aprint(a, "cannot make '%'", outDir));
+        setFailure(res, "io", aprint(a, "cannot make '%'", outDir));
         return false;
     }
     defer Link.removeTree(outDir);
 
     out: StringBuilder;
     builderInit(*out, 256, a);
-    bo := Build.Options.{ Clang = clang, CacheDir = outDir, Verify = true, FullPath = opts.FullPath, Pool = opts.Pool, PartProcs = opts.PartProcs };
+    innerPool := innerPoolOf(opts);
+    bo := Build.Options.{ Clang = clang, CacheDir = tmpDir, NoObjectCache = true, Verify = true, FullPath = opts.FullPath, Pool = innerPool, PartProcs = opts.PartProcs };
     h: Workspace.Host;
     Workspace.init(OSFS, *h, .{
-        Pool           = opts.Pool,
+        Pool           = innerPool,
         OutputPath     = Workspace.exePathIn(outDir, "default", a),
         ModulePaths    = opts.ModulePaths,
         DefaultStdDirs = opts.DefaultStdDirs,
@@ -591,7 +783,7 @@ runOneBuild :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: b
         builderAppend(*out, aprint(a, "== %\n", Strings.trimSuffix(Check.baseOf(Check.normalizePath(ws.ExePath, a)), ".exe")));
         r := Process.run(.[ ws.ExePath ], a);
         if !r.Started {
-            addFailure(s, path, "build", aprint(a, "cannot run '%': %", ws.ExePath, r.Output));
+            setFailure(res, "build", aprint(a, "cannot run '%': %", ws.ExePath, r.Output));
             return false;
         }
         builderAppend(*out, Strings.replaceAll(r.Output, "\r\n", "\n", a));
@@ -604,7 +796,7 @@ runOneBuild :: (s: *Summary, opts: Options, path: string, idx: s64, haveClang: b
 
     actual := builderStringView(*out);
     if actual != expected {
-        addFailure(s, path, "build", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, actual));
+        setFailure(res, "build", aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, actual));
         return false;
     }
     return true;
@@ -656,7 +848,7 @@ checkDiags :: (diags: *Diag.Diagnostics, sev: Diag.Severity, label: string, expe
     return ok;
 }
 
-runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> bool {
+runOneError :: (res: *TestResult, opts: Options, errDir: string, path: string) -> bool {
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
@@ -664,13 +856,13 @@ runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> boo
 
     file, loadErr := Source.loadFile(OSFS, path, a);
     if loadErr != .None {
-        addFailure(s, path, "io", aprint(a, "cannot read file: %", loadErr));
+        setFailure(res, "io", aprint(a, "cannot read file: %", loadErr));
         return false;
     }
 
     markerErr := validateSuiteMarkers(file.Text, a);
     if markerErr.Count > 0 {
-        addFailure(s, path, "format", markerErr);
+        setFailure(res, "format", markerErr);
         return false;
     }
     gpath := goldenPathFor(path, a);
@@ -683,7 +875,7 @@ runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> boo
     if hasErrTag {
         expected, parseErr = parseExpectedErrors(file.Text, a);
         if parseErr.Count > 0 {
-            addFailure(s, path, "format", parseErr);
+            setFailure(res, "format", parseErr);
             return false;
         }
     }
@@ -691,12 +883,12 @@ runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> boo
     if hasWarnTag {
         expectedWarns, parseErr = parseExpectedWarnings(file.Text, a);
         if parseErr.Count > 0 {
-            addFailure(s, path, "format", parseErr);
+            setFailure(res, "format", parseErr);
             return false;
         }
     }
     if !hasErrTag && !hasWarnTag && !hasGolden && !opts.UpdateGolden {
-        addFailure(s, path, "format", "no '// error: line N', '// warning: line N' annotation or .golden file found");
+        setFailure(res, "format", "no '// error: line N', '// warning: line N' annotation or .golden file found");
         return false;
     }
 
@@ -708,7 +900,7 @@ runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> boo
         DefaultStdDirs = opts.DefaultStdDirs,
         Out            = *out,
         FullPath       = opts.FullPath,
-        Pool           = opts.Pool,
+        Pool           = innerPoolOf(opts),
     }, a);
     defer Workspace.destroy(*h);
     diags: Diag.Diagnostics;
@@ -734,13 +926,13 @@ runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> boo
     actualGolden := formatGoldenDiagnostics(*diags, errDir, opts.FullPath, a);
     if opts.UpdateGolden {
         if OSFS.writeEntireFile(gpath, cast([] u8) actualGolden) != .None {
-            addFailure(s, path, "golden", aprint(a, "cannot write golden file '%'", gpath));
+            setFailure(res, "golden", aprint(a, "cannot write golden file '%'", gpath));
             return false;
         }
     } else if hasGolden {
         data, readErr := OSFS.readEntireFile(gpath, a);
         if readErr != .None {
-            addFailure(s, path, "golden", aprint(a, "cannot read golden file '%'", gpath));
+            setFailure(res, "golden", aprint(a, "cannot read golden file '%'", gpath));
             return false;
         }
         expectedGolden := Strings.replaceAll(cast(string) data, "\r\n", "\n", a);
@@ -753,6 +945,6 @@ runOneError :: (s: *Summary, opts: Options, errDir: string, path: string) -> boo
         builderAppend(*msg, aprint(a, "\n  missing golden file '%' (run 'seam test-suite -update-golden' to create it)", gpath));
     }
 
-    if !ok  addFailure(s, path, "error", builderStringView(*msg));
+    if !ok  setFailure(res, "error", builderStringView(*msg));
     return ok;
 }
