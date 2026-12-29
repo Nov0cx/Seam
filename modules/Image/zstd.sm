@@ -1,0 +1,611 @@
+// Zstandard (RFC 8878) decompression and XXH64.
+
+#scope_file
+
+ZSTD_MAGIC     :: 0xFD2F_B528;
+ZSTD_BLOCK_MAX :: 128 * 1024;
+ZSTD_HUFF_BITS :: 11;
+
+ZstdCell :: struct {
+    Base:   u16; // the next state without the bits
+    Symbol: u8;
+    Bits:   u8;
+}
+
+ZstdTable :: struct {
+    Cells: [512] ZstdCell;
+    Log:   s64 = -1; // -1: there is no table
+}
+
+ZstdHuffmanCell :: struct {
+    Symbol: u8;
+    Bits:   u8;
+}
+
+ZstdDecoder :: struct {
+    Literals:    [ZSTD_BLOCK_MAX] u8;
+    Huffman:     [1 << ZSTD_HUFF_BITS] ZstdHuffmanCell;
+    HuffmanLog:  s64 = -1;
+    Lengths:     ZstdTable;
+    Offsets:     ZstdTable;
+    Matches:     ZstdTable;
+    Weights:     ZstdTable;
+    LastOffsets: [3] s64;
+}
+
+// Reads bits from the end of the data to its start. Bits before the start are 0 and make Left negative.
+ZstdBits :: struct {
+    Data: [] u8;
+    Left: s64;
+}
+
+ZLITERAL_BASE :: [36] u32.[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
+                           128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+ZLITERAL_BITS :: [36] u8.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6,
+                          7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+ZMATCH_BASE   :: [53] u32.[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+                           28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027,
+                           2051, 4099, 8195, 16387, 32771, 65539];
+ZMATCH_BITS   :: [53] u8.[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                          1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+ZLITERAL_COUNTS :: [36] s16.[4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+                             -1, -1, -1, -1];
+ZMATCH_COUNTS   :: [53] s16.[1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1];
+ZOFFSET_COUNTS  :: [29] s16.[1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1];
+
+// The index of the highest bit that is set. `v` is above 0.
+highBit :: (v: u32) -> s64 {
+    n: s64 = 0;
+    rest := v >> 1;
+    for rest != 0 {
+        n += 1;
+        rest >>= 1;
+    }
+    return n;
+}
+
+// The last byte has a 1 bit above the first bit of the stream.
+zstdOpen :: (data: [] u8) -> ZstdBits, bool {
+    if data.Count == 0  return .{}, false;
+    last := data[data.Count - 1];
+    if last == 0  return .{}, false;
+    return .{ Data = data, Left = (data.Count - 1) * 8 + highBit(last) }, true;
+}
+
+// Gives the next `n` bits, 0 to 32.
+zstdPeek :: (b: *ZstdBits, n: s64) -> s64 #force_inline {
+    start := b.Left - n;
+    mask := (cast(u64) 1 << cast(u64) n) - 1;
+    if start >= 0 && b.Data.Count >= 8 {
+        at := Math.min(start >> 3, b.Data.Count - 8);
+        return cast(s64) ((readU64LE(b.Data, at) >> cast(u64) (start - at * 8)) & mask);
+    }
+    return zstdPeekSlow(b, n);
+}
+
+zstdPeekSlow :: (b: *ZstdBits, n: s64) -> s64 {
+    v: s64 = 0;
+    for i: 0..<n {
+        at := b.Left - 1 - i;
+        v <<= 1;
+        if at >= 0  v |= (cast(s64) b.Data[at >> 3] >> (at & 7)) & 1;
+    }
+    return v;
+}
+
+zstdRead :: (b: *ZstdBits, n: s64) -> s64 #force_inline {
+    v := zstdPeek(b, n);
+    b.Left -= n;
+    return v;
+}
+
+// `counts` has a sum of 1 << log, where -1 is a symbol with a probability below 1.
+zstdBuild :: (table: *ZstdTable, counts: [] s16, log: s64) {
+    size := 1 << log;
+    next: [256] u16;
+    high := size;
+    for count, s: counts {
+        if count >= 0 {
+            next[s] = cast(u16) count;
+            continue;
+        }
+        high -= 1;
+        table.Cells[high].Symbol = cast(u8) s;
+        next[s] = 1;
+    }
+
+    step := (size >> 1) + (size >> 3) + 3;
+    pos: s64 = 0;
+    for count, s: counts {
+        for 0..<cast(s32) count {
+            table.Cells[pos].Symbol = cast(u8) s;
+            pos = (pos + step) & (size - 1);
+            for pos >= high  pos = (pos + step) & (size - 1);
+        }
+    }
+
+    for i: 0..<size {
+        cell := *table.Cells[i];
+        state := cast(s64) next[cell.Symbol];
+        next[cell.Symbol] += 1;
+        bits := log - highBit(cast(u32) state);
+        cell.Bits = cast(u8) bits;
+        cell.Base = cast(u16) ((state << bits) - size);
+    }
+    table.Log = log;
+}
+
+// Reads the description of a table. Gives its size in bytes, or -1.
+zstdReadTable :: (table: *ZstdTable, data: [] u8, maxLog: s64, maxSymbols: s64) -> s64 {
+    counts: [256] s16;
+    if data.Count == 0  return -1;
+    log := cast(s64) (data[0] & 15) + 5;
+    if log > maxLog  return -1;
+
+    pos: s64 = 4;
+    left := cast(s64) 1 << log;
+    n: s64 = 0;
+    for left > 0 {
+        if n >= maxSymbols  return -1;
+        bits := highBit(cast(u32) left + 1) + 1;
+        value := zstdForward(data, pos, bits);
+        pos += bits;
+        low := value & ((1 << (bits - 1)) - 1);
+        short := (1 << bits) - 1 - (left + 1);
+        if low < short {
+            value = low;
+            pos -= 1;
+        } else if value >= 1 << (bits - 1) {
+            value -= short;
+        }
+        count := value - 1;
+        counts[n] = cast(s16) count;
+        n += 1;
+        left -= Math.abs(count);
+        if count != 0  continue;
+        for true {
+            run := zstdForward(data, pos, 2);
+            pos += 2;
+            n += run;
+            if n > maxSymbols  return -1;
+            if run != 3  break;
+        }
+    }
+    if left != 0 || pos > data.Count * 8  return -1;
+    zstdBuild(table, counts[0..<n], log);
+    return (pos + 7) >> 3;
+}
+
+// Gives `n` bits at the bit `pos`, 0 to 16. Bits after the end are 0.
+zstdForward :: (data: [] u8, pos: s64, n: s64) -> s64 {
+    v: s64 = 0;
+    for i: 0..<4 {
+        at := (pos >> 3) + i;
+        if at < data.Count  v |= cast(s64) data[at] << (i * 8);
+    }
+    return (v >> (pos & 7)) & ((1 << n) - 1);
+}
+
+zstdSingle :: (table: *ZstdTable, symbol: u8) {
+    table.Cells[0] = .{ Symbol = symbol };
+    table.Log = 0;
+}
+
+// Reads the weights of the Huffman code and makes its table. Gives the size in bytes, or -1.
+zstdReadHuffman :: (d: *ZstdDecoder, data: [] u8) -> s64 {
+    d.HuffmanLog = -1;
+    if data.Count == 0  return -1;
+    weights: [256] u8;
+    n: s64 = 0;
+    size := cast(s64) data[0];
+    if size >= 128 {
+        n = size - 127;
+        size = (n + 1) / 2;
+        if 1 + size > data.Count  return -1;
+        for i: 0..<n {
+            pair := data[1 + i / 2];
+            weights[i] = ifx (i & 1) == 0 then pair >> 4 else pair & 15;
+        }
+    } else {
+        if 1 + size > data.Count  return -1;
+        packed := data[1..<1 + size];
+        used := zstdReadTable(*d.Weights, packed, 6, 256);
+        if used < 0  return -1;
+        b, ok := zstdOpen(packed[used..<packed.Count]);
+        if !ok  return -1;
+        states: [2] s64;
+        states[0] = zstdRead(*b, d.Weights.Log);
+        states[1] = zstdRead(*b, d.Weights.Log);
+        if b.Left < 0  return -1;
+        turn := 0;
+        for true {
+            if n >= 254  return -1;
+            cell := d.Weights.Cells[states[turn]];
+            weights[n] = cell.Symbol;
+            n += 1;
+            states[turn] = cast(s64) cell.Base + zstdRead(*b, cast(s64) cell.Bits);
+            turn ^= 1;
+            if b.Left >= 0  continue;
+            weights[n] = d.Weights.Cells[states[turn]].Symbol;
+            n += 1;
+            break;
+        }
+    }
+
+    // The last weight is not in the data: it completes the sum to a power of 2.
+    total: u32 = 0;
+    for i: 0..<n {
+        if weights[i] > ZSTD_HUFF_BITS  return -1;
+        if weights[i] > 0  total += cast(u32) 1 << cast(u32) (weights[i] - 1);
+    }
+    if total == 0  return -1;
+    log := highBit(total) + 1;
+    if log > ZSTD_HUFF_BITS  return -1;
+    rest := (cast(u32) 1 << cast(u32) log) - total;
+    if (rest & (rest - 1)) != 0  return -1;
+    weights[n] = cast(u8) (highBit(rest) + 1);
+    n += 1;
+
+    at := 0;
+    for weight: 1..=log {
+        for i: 0..<n {
+            if cast(s64) weights[i] != weight  continue;
+            for 0..<(1 << (weight - 1)) {
+                d.Huffman[at] = .{ Symbol = cast(u8) i, Bits = cast(u8) (log + 1 - weight) };
+                at += 1;
+            }
+        }
+    }
+    d.HuffmanLog = log;
+    return 1 + size;
+}
+
+zstdDecodeStream :: (d: *ZstdDecoder, data: [] u8, out: [] u8) -> bool {
+    b, ok := zstdOpen(data);
+    if !ok  return false;
+    log := d.HuffmanLog;
+    for i: 0..<out.Count {
+        cell := d.Huffman[zstdPeek(*b, log)];
+        out[i] = cell.Symbol;
+        b.Left -= cast(s64) cell.Bits;
+    }
+    return b.Left == 0;
+}
+
+// Decodes the literals of a block to d.Literals. Gives their count and the size in the data, or -1.
+zstdReadLiterals :: (d: *ZstdDecoder, data: [] u8) -> count: s64, used: s64 {
+    if data.Count == 0  return 0, -1;
+    kind := data[0] & 3;
+    sizeFormat := (data[0] >> 2) & 3;
+
+    if kind < 2 {
+        head: s64 = ifx (sizeFormat & 1) == 0 then 1 else ifx sizeFormat == 1 then 2 else 3;
+        if data.Count < head  return 0, -1;
+        size := cast(s64) data[0] >> 3;
+        if head > 1   size = (cast(s64) data[0] >> 4) | (cast(s64) data[1] << 4);
+        if head == 3  size |= cast(s64) data[2] << 12;
+        stored: s64 = ifx kind == 0 then size else 1;
+        if size > ZSTD_BLOCK_MAX || data.Count - head < stored  return 0, -1;
+        if kind == 0 {
+            if size > 0  copyBytes(*d.Literals[0], data.Data + head, size);
+        } else {
+            for i: 0..<size  d.Literals[i] = data[head];
+        }
+        return size, head + stored;
+    }
+
+    head: s64 = ifx sizeFormat < 2 then 3 else ifx sizeFormat == 2 then 4 else 5;
+    if data.Count < head  return 0, -1;
+    bits: u64 = 0;
+    for i: 0..<head  bits |= cast(u64) data[i] << cast(u64) (i * 8);
+    width: u64 = ifx sizeFormat < 2 then 10 else ifx sizeFormat == 2 then 14 else 18;
+    mask := (cast(u64) 1 << width) - 1;
+    size := cast(s64) ((bits >> 4) & mask);
+    packed := cast(s64) ((bits >> (4 + width)) & mask);
+    if size == 0 || size > ZSTD_BLOCK_MAX || data.Count - head < packed  return 0, -1;
+    rest := data[head..<head + packed];
+
+    if kind == 2 {
+        used := zstdReadHuffman(d, rest);
+        if used < 0  return 0, -1;
+        rest = rest[used..<rest.Count];
+    } else if d.HuffmanLog < 0 {
+        return 0, -1;
+    }
+
+    out: [] u8 = d.Literals;
+    if sizeFormat == 0 {
+        if !zstdDecodeStream(d, rest, out[0..<size])  return 0, -1;
+        return size, head + packed;
+    }
+    if rest.Count < 6  return 0, -1;
+    part := (size + 3) / 4;
+    if part * 3 > size  return 0, -1;
+    start: s64 = 6;
+    for i: 0..<4 {
+        length := ifx i < 3 then cast(s64) readU16LE(rest, i * 2) else rest.Count - start;
+        if length < 0 || rest.Count - start < length  return 0, -1;
+        end := ifx i < 3 then (i + 1) * part else size;
+        if !zstdDecodeStream(d, rest[start..<start + length], out[i * part..<end])  return 0, -1;
+        start += length;
+    }
+    return size, head + packed;
+}
+
+// Prepares the table of one symbol type. Gives the size in the data, or -1.
+zstdSelectTable :: (table: *ZstdTable, mode: u8, data: [] u8, standard: [] s16, standardLog: s64, maxLog: s64, maxSymbols: s64) -> s64 {
+    if mode == {
+        case 0;
+            zstdBuild(table, standard, standardLog);
+            return 0;
+        case 1;
+            if data.Count == 0 || cast(s64) data[0] >= maxSymbols  return -1;
+            zstdSingle(table, data[0]);
+            return 1;
+        case 2;
+            return zstdReadTable(table, data, maxLog, maxSymbols);
+        case;
+            return ifx table.Log < 0 then -1 else 0;
+    }
+}
+
+// Decodes one compressed block to `out` at `at`. Matches do not go before `frameStart`. Gives the new position, or -1.
+zstdDecodeBlock :: (d: *ZstdDecoder, data: [] u8, out: [] u8, frameStart: s64, start: s64, blockMax: s64) -> s64 {
+    literalCount, used := zstdReadLiterals(d, data);
+    if used < 0 || used >= data.Count  return -1;
+    pos := used;
+    limit := Math.min(out.Count, start + blockMax);
+
+    count := cast(s64) data[pos];
+    pos += 1;
+    if count == 255 {
+        if data.Count - pos < 2  return -1;
+        count = cast(s64) readU16LE(data, pos) + 0x7F00;
+        pos += 2;
+    } else if count >= 128 {
+        if data.Count - pos < 1  return -1;
+        count = ((count - 128) << 8) + cast(s64) data[pos];
+        pos += 1;
+    }
+
+    at := start;
+    literal: s64 = 0;
+    if count == 0 {
+        if pos != data.Count  return -1;
+    } else {
+        if data.Count - pos < 1  return -1;
+        modes := data[pos];
+        pos += 1;
+        if (modes & 3) != 0  return -1;
+        lengthCounts := ZLITERAL_COUNTS;
+        offsetCounts := ZOFFSET_COUNTS;
+        matchCounts := ZMATCH_COUNTS;
+        size := zstdSelectTable(*d.Lengths, modes >> 6, data[pos..<data.Count], lengthCounts, 6, 9, 36);
+        if size < 0  return -1;
+        pos += size;
+        size = zstdSelectTable(*d.Offsets, (modes >> 4) & 3, data[pos..<data.Count], offsetCounts, 5, 8, 32);
+        if size < 0  return -1;
+        pos += size;
+        size = zstdSelectTable(*d.Matches, (modes >> 2) & 3, data[pos..<data.Count], matchCounts, 6, 9, 53);
+        if size < 0  return -1;
+        pos += size;
+
+        b, ok := zstdOpen(data[pos..<data.Count]);
+        if !ok  return -1;
+        lengthState := zstdRead(*b, d.Lengths.Log);
+        offsetState := zstdRead(*b, d.Offsets.Log);
+        matchState  := zstdRead(*b, d.Matches.Log);
+
+        for i: 0..<count {
+            lengthCell := d.Lengths.Cells[lengthState];
+            offsetCell := d.Offsets.Cells[offsetState];
+            matchCell  := d.Matches.Cells[matchState];
+
+            offsetValue := (cast(s64) 1 << cast(s64) offsetCell.Symbol) + zstdRead(*b, cast(s64) offsetCell.Symbol);
+            matchLength := cast(s64) ZMATCH_BASE[matchCell.Symbol] + zstdRead(*b, cast(s64) ZMATCH_BITS[matchCell.Symbol]);
+            literalLength := cast(s64) ZLITERAL_BASE[lengthCell.Symbol] + zstdRead(*b, cast(s64) ZLITERAL_BITS[lengthCell.Symbol]);
+            if i + 1 < count {
+                lengthState = cast(s64) lengthCell.Base + zstdRead(*b, cast(s64) lengthCell.Bits);
+                matchState  = cast(s64) matchCell.Base + zstdRead(*b, cast(s64) matchCell.Bits);
+                offsetState = cast(s64) offsetCell.Base + zstdRead(*b, cast(s64) offsetCell.Bits);
+            }
+            if b.Left < 0  return -1;
+
+            offset := zstdOffset(d, offsetValue, literalLength == 0);
+            if literalLength > literalCount - literal || literalLength + matchLength > limit - at  return -1;
+            copyBytes(out.Data + at, *d.Literals[0] + literal, literalLength);
+            literal += literalLength;
+            at += literalLength;
+            if offset <= 0 || offset > at - frameStart  return -1;
+            zstdCopyMatch(out.Data + at, offset, matchLength);
+            at += matchLength;
+        }
+        if b.Left != 0  return -1;
+    }
+
+    rest := literalCount - literal;
+    if rest > limit - at  return -1;
+    copyBytes(out.Data + at, *d.Literals[0] + literal, rest);
+    return at + rest;
+}
+
+// Gives the distance of a match and updates the last three. 0 is an error.
+zstdOffset :: (d: *ZstdDecoder, value: s64, noLiterals: bool) -> s64 {
+    if value > 3 {
+        d.LastOffsets[2] = d.LastOffsets[1];
+        d.LastOffsets[1] = d.LastOffsets[0];
+        d.LastOffsets[0] = value - 3;
+        return d.LastOffsets[0];
+    }
+    index := ifx noLiterals then value else value - 1;
+    if index == 0  return d.LastOffsets[0];
+    offset := ifx index == 3 then d.LastOffsets[0] - 1 else d.LastOffsets[index];
+    if index != 1  d.LastOffsets[2] = d.LastOffsets[1];
+    d.LastOffsets[1] = d.LastOffsets[0];
+    d.LastOffsets[0] = offset;
+    return offset;
+}
+
+zstdCopyMatch :: (to: *u8, offset: s64, length: s64) #force_inline {
+    from := to - offset;
+    if offset >= length {
+        copyBytes(to, from, length);
+        return;
+    }
+    for i: 0..<length  to[i] = from[i];
+}
+
+XXH_P1 : u64 : 0x9E37_79B1_85EB_CA87;
+XXH_P2 : u64 : 0xC2B2_AE3D_27D4_EB4F;
+XXH_P3 : u64 : 0x1656_67B1_9E37_79F9;
+XXH_P4 : u64 : 0x85EB_CA77_C2B2_AE63;
+XXH_P5 : u64 : 0x27D4_EB2F_1656_67C5;
+
+rotateLeft :: (v: u64, n: u64) -> u64 #force_inline {
+    return (v << n) | (v >> (64 - n));
+}
+
+xxhRound :: (sum: u64, v: u64) -> u64 #force_inline {
+    return rotateLeft(sum + v * XXH_P2, 31) * XXH_P1;
+}
+
+// XXH64 with the seed 0.
+xxh64 :: (data: [] u8) -> u64 {
+    h := XXH_P5;
+    pos: s64 = 0;
+    if data.Count >= 32 {
+        a: u64 = 0x60EA_27EE_ADC0_B5D6; // XXH_P1 + XXH_P2
+        b := XXH_P2;
+        c: u64 = 0;
+        d: u64 = 0x61C8_864E_7A14_3579; // -XXH_P1
+        for data.Count - pos >= 32 {
+            a = xxhRound(a, readU64LE(data, pos));
+            b = xxhRound(b, readU64LE(data, pos + 8));
+            c = xxhRound(c, readU64LE(data, pos + 16));
+            d = xxhRound(d, readU64LE(data, pos + 24));
+            pos += 32;
+        }
+        h = rotateLeft(a, 1) + rotateLeft(b, 7) + rotateLeft(c, 12) + rotateLeft(d, 18);
+        h = (h ^ xxhRound(0, a)) * XXH_P1 + XXH_P4;
+        h = (h ^ xxhRound(0, b)) * XXH_P1 + XXH_P4;
+        h = (h ^ xxhRound(0, c)) * XXH_P1 + XXH_P4;
+        h = (h ^ xxhRound(0, d)) * XXH_P1 + XXH_P4;
+    }
+    h += cast(u64) data.Count;
+    for data.Count - pos >= 8 {
+        h = rotateLeft(h ^ xxhRound(0, readU64LE(data, pos)), 27) * XXH_P1 + XXH_P4;
+        pos += 8;
+    }
+    if data.Count - pos >= 4 {
+        h = rotateLeft(h ^ (cast(u64) readU32LE(data, pos) * XXH_P1), 23) * XXH_P2 + XXH_P3;
+        pos += 4;
+    }
+    for pos < data.Count {
+        h = rotateLeft(h ^ (cast(u64) data[pos] * XXH_P5), 11) * XXH_P1;
+        pos += 1;
+    }
+    h = (h ^ (h >> 33)) * XXH_P2;
+    h = (h ^ (h >> 29)) * XXH_P3;
+    return h ^ (h >> 32);
+}
+
+// Decodes the frame at the start of `src`. Gives its size in `src` and the new count of `out`.
+zstdDecodeFrame :: (d: *ZstdDecoder, src: [] u8, out: [] u8, start: s64) -> used: s64, count: s64, error: Error {
+    if src.Count < 6  return 0, 0, .CorruptData;
+    flags := src[4];
+    if (flags & 8) != 0  return 0, 0, .CorruptData;
+    pos: s64 = 5;
+    single := (flags & 32) != 0;
+    blockMax: s64 = ZSTD_BLOCK_MAX;
+    if !single {
+        log := 10 + (cast(s64) src[pos] >> 3);
+        window := (cast(s64) 1 << log) + ((cast(s64) 1 << (log - 3)) * cast(s64) (src[pos] & 7));
+        blockMax = Math.min(blockMax, window);
+        pos += 1;
+    }
+    idSize: s64 = ifx (flags & 3) == 3 then 4 else cast(s64) (flags & 3);
+    sizeSize: s64 = ifx flags < 64 then (ifx single then 1 else 0) else cast(s64) 1 << cast(s64) (flags >> 6);
+    if src.Count - pos < idSize + sizeSize  return 0, 0, .CorruptData;
+    for i: 0..<idSize {
+        if src[pos + i] != 0  return 0, 0, .UnsupportedFeature; // a dictionary
+    }
+    pos += idSize;
+    if sizeSize > 0 {
+        size: u64 = 0;
+        for i: 0..<sizeSize  size |= cast(u64) src[pos + i] << cast(u64) (i * 8);
+        if sizeSize == 2  size += 256;
+        if size > cast(u64) (out.Count - start)  return 0, 0, .CorruptData;
+        if single  blockMax = Math.min(blockMax, cast(s64) size);
+        pos += sizeSize;
+    }
+
+    d.HuffmanLog = -1;
+    d.Lengths.Log = -1;
+    d.Offsets.Log = -1;
+    d.Matches.Log = -1;
+    d.LastOffsets[0] = 1;
+    d.LastOffsets[1] = 4;
+    d.LastOffsets[2] = 8;
+    at := start;
+    for true {
+        if src.Count - pos < 3  return 0, 0, .CorruptData;
+        head := cast(s64) readU16LE(src, pos) | (cast(s64) src[pos + 2] << 16);
+        pos += 3;
+        size := head >> 3;
+        kind := (head >> 1) & 3;
+        stored := ifx kind == 1 then 1 else size;
+        if size > blockMax || src.Count - pos < stored  return 0, 0, .CorruptData;
+        if kind == {
+            case 0;
+                if size > out.Count - at  return 0, 0, .CorruptData;
+                copyBytes(out.Data + at, src.Data + pos, size);
+                at += size;
+            case 1;
+                if size > out.Count - at  return 0, 0, .CorruptData;
+                for i: 0..<size  out[at + i] = src[pos];
+                at += size;
+            case 2;
+                at = zstdDecodeBlock(d, src[pos..<pos + size], out, start, at, blockMax);
+                if at < 0  return 0, 0, .CorruptData;
+            case;
+                return 0, 0, .CorruptData;
+        }
+        pos += stored;
+        if (head & 1) != 0  break;
+    }
+    if (flags & 4) != 0 {
+        if src.Count - pos < 4 || readU32LE(src, pos) != cast(u32) xxh64(out[start..<at])  return 0, 0, .CorruptData;
+        pos += 4;
+    }
+    return pos, at, .None;
+}
+
+#scope_export
+
+// Decodes all frames of `src`. They must fill `out`.
+zstdDecompress :: (src: [] u8, out: [] u8) -> Error {
+    d := new(ZstdDecoder, HEAP);
+    if d == null  return .OutOfMemory;
+    defer free(d, sizeOf(ZstdDecoder), HEAP);
+
+    pos: s64 = 0;
+    count: s64 = 0;
+    for pos < src.Count {
+        if src.Count - pos < 8  return .CorruptData;
+        magic := readU32LE(src, pos);
+        if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
+            size := cast(s64) readU32LE(src, pos + 4) + 8;
+            if src.Count - pos < size  return .CorruptData;
+            pos += size;
+            continue;
+        }
+        if magic != ZSTD_MAGIC  return .CorruptData;
+        used, end, err := zstdDecodeFrame(d, src[pos..<src.Count], out, count);
+        if err != .None  return err;
+        pos += used;
+        count = end;
+    }
+    return ifx count == out.Count then .None else .CorruptData;
+}

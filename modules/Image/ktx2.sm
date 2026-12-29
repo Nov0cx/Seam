@@ -1,0 +1,826 @@
+// KTX2 decoder: Basis Universal (ETC1S with BasisLZ, UASTC LDR 4x4) and 8-bit formats without block compression,
+// with zstd and zlib supercompression. Gives the first image of the largest mip level.
+//
+// Textures with only red give 1 channel. Textures with red and green give RGB with a blue of 0.
+
+#scope_file
+
+KTX2_IDENTIFIER :: [12] u8.[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
+
+KTX2_MODEL_ETC1S :: 163;
+KTX2_MODEL_UASTC :: 166;
+
+KTX2Coding :: enum u8 {
+    Plain;
+    ETC1S;
+    UASTC;
+}
+
+KTX2Scheme :: enum u8 {
+    None;
+    BasisLZ;
+    Zstd;
+    Zlib;
+}
+
+KTX2Header :: struct {
+    Width:      s32;
+    Height:     s32;
+    Images:     s64; // in one mip level
+    Levels:     s64;
+    Coding:     KTX2Coding;
+    Scheme:     KTX2Scheme;
+    Channels:   s32;
+    TexelSize:  s64;     // of a plain format
+    Source:     [4] s64; // the channel of the decoded texel for each channel of the image, or -1 for 0
+    HasSecond:  bool;    // ETC1S has a second slice
+    BottomUp:   bool;
+    Level:      [] u8;   // the data of the largest mip level
+    LevelSize:  u64;     // without supercompression
+    Global:     [] u8;
+}
+
+ktx2Range :: (data: [] u8, offset: u64, size: u64) -> [] u8, bool {
+    count := cast(u64) data.Count;
+    if offset > count || size > count - offset  return .{}, false;
+    return data[cast(s64) offset..<cast(s64) (offset + size)], true;
+}
+
+ktx2Parse :: (data: [] u8) -> KTX2Header, Error {
+    h: KTX2Header;
+    if !ktx2Test(data)         return h, .InvalidHeader;
+    if data.Count < 80 + 24    return h, .CorruptData;
+    format := readU32LE(data, 12);
+    width  := readU32LE(data, 20);
+    height := readU32LE(data, 24);
+    depth  := readU32LE(data, 28);
+    layers := cast(s64) readU32LE(data, 32);
+    faces  := cast(s64) readU32LE(data, 36);
+    levels := cast(s64) readU32LE(data, 40);
+    scheme := readU32LE(data, 44);
+    if width == 0 || width > 0x7FFF_FFFF || height > 0x7FFF_FFFF || levels > 32  return h, .InvalidHeader;
+    if faces != 1 && faces != 6  return h, .InvalidHeader;
+    if height == 0 || depth != 0 || scheme > 3  return h, .UnsupportedFeature;
+    h.Width  = cast(s32) width;
+    h.Height = cast(s32) height;
+    h.Images = Math.max(layers, 1) * faces;
+    h.Levels = Math.max(levels, 1);
+    h.Scheme = cast(KTX2Scheme) scheme;
+
+    ok: bool;
+    h.Level, ok = ktx2Range(data, readU64LE(data, 80), readU64LE(data, 88));
+    if !ok || h.Level.Count == 0  return h, .CorruptData;
+    h.LevelSize = readU64LE(data, 96);
+    h.Global, ok = ktx2Range(data, readU64LE(data, 64), readU64LE(data, 72));
+    if !ok  return h, .CorruptData;
+
+    if format == 0 {
+        described: [] u8;
+        described, ok = ktx2Range(data, cast(u64) readU32LE(data, 48), cast(u64) readU32LE(data, 52));
+        if !ok || described.Count < 44  return h, .CorruptData;
+        model := described[12];
+        first := described[31] & 15;
+        if model == KTX2_MODEL_ETC1S {
+            if h.Scheme != .BasisLZ  return h, .CorruptData;
+            h.Coding = .ETC1S;
+            h.HasSecond = described.Count >= 60 && readU16LE(described, 10) >= 24 + 32;
+            second := ifx h.HasSecond then described[47] & 15 else 0;
+            if first == 3 && !h.HasSecond {
+                h.Channels = 1;
+            } else if first == 3 && second == 4 {
+                h.Channels = 3;
+                h.Source = .[0, 3, -1, -1];
+            } else {
+                h.Channels = ifx h.HasSecond then 4 else 3;
+                h.Source = .[0, 1, 2, 3];
+            }
+        } else if model == KTX2_MODEL_UASTC {
+            if h.Scheme == .BasisLZ  return h, .CorruptData;
+            h.Coding = .UASTC;
+            h.Source = .[0, 1, 2, 3];
+            if first == {
+                case 0;  h.Channels = 3;
+                case 3;  h.Channels = 4;
+                case 4;  h.Channels = 1;
+                case 5;  h.Channels = 3; h.Source = .[0, 3, -1, -1];
+                case 6;  h.Channels = 3; h.Source = .[0, 1, -1, -1];
+                case;    return h, .UnsupportedFeature;
+            }
+        } else {
+            return h, .UnsupportedFeature;
+        }
+    } else {
+        if h.Scheme == .BasisLZ  return h, .CorruptData;
+        h.Source = .[0, 1, 2, 3];
+        if format == { // the UNORM and the SRGB value of a VkFormat
+            case 9, 15;   h.TexelSize = 1; h.Channels = 1;
+            case 16, 22;  h.TexelSize = 2; h.Channels = 3; h.Source = .[0, 1, -1, -1];
+            case 23, 29;  h.TexelSize = 3; h.Channels = 3;
+            case 30, 36;  h.TexelSize = 3; h.Channels = 3; h.Source = .[2, 1, 0, 3];
+            case 37, 43;  h.TexelSize = 4; h.Channels = 4;
+            case 44, 50;  h.TexelSize = 4; h.Channels = 4; h.Source = .[2, 1, 0, 3];
+            case;     return h, .UnsupportedFeature;
+        }
+    }
+
+    pairs: [] u8;
+    pairs, ok = ktx2Range(data, cast(u64) readU32LE(data, 56), cast(u64) readU32LE(data, 60));
+    if !ok  return h, .CorruptData;
+    h.BottomUp = ktx2BottomUp(pairs);
+    return h, .None;
+}
+
+// True when the key KTXorientation has a value such as "ru".
+ktx2BottomUp :: (pairs: [] u8) -> bool {
+    KEY :: "KTXorientation";
+    pos: s64 = 0;
+    for pairs.Count - pos >= 4 {
+        size := cast(s64) readU32LE(pairs, pos);
+        pos += 4;
+        if size > pairs.Count - pos  return false;
+        pair := cast(string) pairs[pos..<pos + size];
+        if size >= KEY.Count + 3 && pair[0..<KEY.Count] == KEY && pair[KEY.Count] == 0 {
+            return pair[KEY.Count + 2] == #char "u";
+        }
+        pos += (size + 3) & ~3;
+    }
+    return false;
+}
+
+// Gives the data of the level without supercompression. The slice is memory of HEAP when `owned` is true.
+ktx2LevelData :: (h: *KTX2Header, imageSize: s64) -> data: [] u8, owned: bool, error: Error {
+    if h.Scheme == .None {
+        if h.Level.Count < imageSize  return .{}, false, .CorruptData;
+        return h.Level, false, .None;
+    }
+    // A zstd block has at least 4 bytes and gives at most 128 KiB. DEFLATE has a ratio of at most 1032.
+    if h.Images > (1 << 40) / imageSize || h.LevelSize != cast(u64) (h.Images * imageSize)  return .{}, false, .CorruptData;
+    size := h.Images * imageSize;
+    if size / (32 * KiB) > h.Level.Count  return .{}, false, .CorruptData;
+    if h.Scheme == .Zlib {
+        out, err := zlibDecompress(h.Level, size, HEAP);
+        if err != .None  return .{}, false, err;
+        if out.Count == size  return out, true, .None;
+        free(out.Data, out.Count, HEAP);
+        return .{}, false, .CorruptData;
+    }
+    out := newArray(size, u8, HEAP);
+    if out.Data == null  return .{}, false, .OutOfMemory;
+    err := zstdDecompress(h.Level, out);
+    if err == .None  return out, true, .None;
+    free(out.Data, out.Count, HEAP);
+    return .{}, false, err;
+}
+
+// Writes a block of 4x4 RGBA texels. The parts outside the image are ignored.
+ktx2PutBlock :: (img: *Image, source: [4] s64, x: s64, y: s64, texels: [] [4] u8) {
+    ch := cast(s64) img.Channels;
+    width := cast(s64) img.Width;
+    columns := Math.min(4, width - x);
+    rows := Math.min(4, cast(s64) img.Height - y);
+    for row: 0..<rows {
+        to := img.Data.Data + ((y + row) * width + x) * ch;
+        for column: 0..<columns {
+            texel := texels[row * 4 + column];
+            for c: 0..<ch  to[column * ch + c] = ifx source[c] >= 0 then texel[source[c]] else 0;
+        }
+    }
+}
+
+// BasisLZ
+
+BasisBits :: struct {
+    Data:   [] u8;
+    Pos:    s64;
+    Buffer: u64;
+    Count:  s64;
+    Failed: bool; // the data has a code that does not exist
+}
+
+// A cell has the length of the code in the high half and the symbol in the low half. 0 is not a code.
+BasisHuffman :: struct {
+    Cells: [] u32; // empty: the table has no symbols
+}
+
+BasisEndpoint :: struct {
+    Color:     [3] u8; // 5 bits
+    Intensity: u8;
+}
+
+ETC1S_INTENSITIES :: [8] [4] s32.[.[-8, -2, 2, 8], .[-17, -5, 5, 17], .[-29, -9, 9, 29], .[-42, -13, 13, 42],
+                                  .[-60, -18, 18, 60], .[-80, -24, 24, 80], .[-106, -33, 33, 106], .[-183, -47, 47, 183]];
+
+BASIS_LENGTH_ORDER :: [21] u8.[17, 18, 19, 20, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15, 16];
+
+basisFill :: (b: *BasisBits) #force_inline {
+    for b.Count <= 56 {
+        if b.Pos < b.Data.Count  b.Buffer |= cast(u64) b.Data[b.Pos] << cast(u64) b.Count;
+        b.Pos += 1;
+        b.Count += 8;
+    }
+}
+
+// Reads 0 to 25 bits. Bits after the end are 0.
+basisRead :: (b: *BasisBits, n: s64) -> s64 #force_inline {
+    if b.Count < n  basisFill(b);
+    v := b.Buffer & ((cast(u64) 1 << cast(u64) n) - 1);
+    b.Buffer >>= cast(u64) n;
+    b.Count -= n;
+    return cast(s64) v;
+}
+
+// True when all codes were correct and no bit came from after the end.
+basisValid :: (b: *BasisBits) -> bool #force_inline {
+    return !b.Failed && b.Pos * 8 - b.Count <= b.Data.Count * 8;
+}
+
+basisSymbol :: (b: *BasisBits, table: BasisHuffman) -> s64 #force_inline {
+    if b.Count < 16  basisFill(b);
+    cell := table.Cells[b.Buffer & cast(u64) (table.Cells.Count - 1)];
+    if cell == 0 {
+        b.Failed = true;
+        return 0;
+    }
+    b.Buffer >>= cast(u64) (cell >> 16);
+    b.Count -= cast(s64) (cell >> 16);
+    return cast(s64) (cell & 0xFFFF);
+}
+
+basisCount :: (b: *BasisBits, chunk: s64) -> s64 {
+    v: s64 = 0;
+    shift: s64 = 0;
+    for true {
+        part := basisRead(b, chunk + 1);
+        v |= (part & ((1 << chunk) - 1)) << shift;
+        shift += chunk;
+        if (part >> chunk) == 0  return v;
+        if shift < 32  continue;
+        b.Failed = true;
+        return 0;
+    }
+}
+
+// Makes the table from the code lengths, 0 to 16. The code must be complete or have one symbol.
+basisBuild :: (lengths: [] u8, allocator: Allocator) -> BasisHuffman, bool {
+    counts: [17] s64;
+    longest: s64 = 0;
+    used: s64 = 0;
+    for length: lengths {
+        if length == 0  continue;
+        counts[length] += 1;
+        longest = Math.max(longest, cast(s64) length);
+        used += 1;
+    }
+    if used == 0  return .{}, false;
+    next: [18] s64;
+    code: s64 = 0;
+    for length: 1..=longest {
+        next[length] = code;
+        code = (code + counts[length]) << 1;
+    }
+    if used != 1 && code != cast(s64) 2 << longest  return .{}, false;
+
+    size := cast(s64) 1 << longest;
+    cells := newArray(size, u32, allocator);
+    for length, symbol: lengths {
+        if length == 0  continue;
+        value := next[length];
+        next[length] += 1;
+        at: s64 = 0;
+        for 0..<cast(s64) length {
+            at = (at << 1) | (value & 1);
+            value >>= 1;
+        }
+        for at < size {
+            cells[at] = (cast(u32) length << 16) | cast(u32) symbol;
+            at += cast(s64) 1 << cast(s64) length;
+        }
+    }
+    return .{ Cells = cells }, true;
+}
+
+basisReadTable :: (b: *BasisBits, allocator: Allocator) -> BasisHuffman, bool {
+    total := basisRead(b, 14);
+    if total == 0  return .{}, true;
+    count := basisRead(b, 5);
+    if count < 1 || count > 21  return .{}, false;
+    codeLengths: [21] u8;
+    for i: 0..<count  codeLengths[BASIS_LENGTH_ORDER[i]] = cast(u8) basisRead(b, 3);
+    codes, ok := basisBuild(codeLengths, allocator);
+    if !ok  return .{}, false;
+
+    lengths := newArray(total, u8, allocator);
+    at: s64 = 0;
+    for at < total {
+        symbol := basisSymbol(b, codes);
+        if !basisValid(b)  return .{}, false;
+        if symbol <= 16 {
+            lengths[at] = cast(u8) symbol;
+            at += 1;
+            continue;
+        }
+        run: s64;
+        if symbol == {
+            case 17;  run = basisRead(b, 3) + 3;
+            case 18;  run = basisRead(b, 7) + 11;
+            case 19;  run = basisRead(b, 2) + 3;
+            case;     run = basisRead(b, 7) + 7;
+        }
+        if run > total - at  return .{}, false;
+        if symbol >= 19 {
+            if at == 0 || lengths[at - 1] == 0  return .{}, false;
+            for i: 0..<run  lengths[at + i] = lengths[at - 1];
+        }
+        at += run;
+    }
+    table: BasisHuffman;
+    table, ok = basisBuild(lengths, allocator);
+    return table, ok && basisValid(b);
+}
+
+BasisDecoder :: struct {
+    Endpoints:    [] BasisEndpoint;
+    Selectors:    [] u32; // 2 bits for each texel, the first texel in the low bits
+    Predictions:  BasisHuffman;
+    Deltas:       BasisHuffman;
+    SelectorCode: BasisHuffman;
+    RunCode:      BasisHuffman;
+    HistorySize:  s64;
+}
+
+basisReadEndpoints :: (d: *BasisDecoder, data: [] u8, count: s64, allocator: Allocator) -> bool {
+    b := BasisBits.{ Data = data };
+    colors: [3] BasisHuffman;
+    ok: bool;
+    for i: 0..<3 {
+        colors[i], ok = basisReadTable(*b, allocator);
+        if !ok || colors[i].Cells.Count == 0  return false;
+    }
+    intensities, okI := basisReadTable(*b, allocator);
+    if !okI || intensities.Cells.Count == 0  return false;
+
+    channels := ifx basisRead(*b, 1) != 0 then 1 else 3;
+    d.Endpoints = newArray(count, BasisEndpoint, allocator);
+    last := BasisEndpoint.{ Color = .[16, 16, 16] };
+    for * endpoint: d.Endpoints {
+        last.Intensity = cast(u8) ((basisSymbol(*b, intensities) + cast(s64) last.Intensity) & 7);
+        for c: 0..<channels {
+            old := cast(s64) last.Color[c];
+            model := ifx old <= 9 then 0 else ifx old <= 21 then 1 else 2;
+            last.Color[c] = cast(u8) ((old + basisSymbol(*b, colors[model])) & 31);
+        }
+        if channels == 1 {
+            last.Color[1] = last.Color[0];
+            last.Color[2] = last.Color[0];
+        }
+        endpoint.* = last;
+        if !basisValid(*b)  return false;
+    }
+    return true;
+}
+
+basisReadSelectors :: (d: *BasisDecoder, data: [] u8, count: s64, allocator: Allocator) -> bool {
+    b := BasisBits.{ Data = data };
+    if basisRead(*b, 2) != 0  return false; // global codebooks are not in KTX2
+    raw := basisRead(*b, 1) != 0;
+    table: BasisHuffman;
+    if !raw {
+        ok: bool;
+        table, ok = basisReadTable(*b, allocator);
+        if !ok || (count > 1 && table.Cells.Count == 0)  return false;
+    }
+    d.Selectors = newArray(count, u32, allocator);
+    last: u32 = 0;
+    for * selector, i: d.Selectors {
+        bits: u32 = 0;
+        for row: 0..<4 {
+            part := ifx raw || i == 0 then basisRead(*b, 8) else basisSymbol(*b, table);
+            bits |= cast(u32) (part & 0xFF) << cast(u32) (row * 8);
+        }
+        last = ifx raw then bits else bits ^ last;
+        selector.* = last;
+        if !basisValid(*b)  return false;
+    }
+    return true;
+}
+
+basisReadTables :: (d: *BasisDecoder, data: [] u8, allocator: Allocator) -> bool {
+    b := BasisBits.{ Data = data };
+    tables := [4] *BasisHuffman.[*d.Predictions, *d.Deltas, *d.SelectorCode, *d.RunCode];
+    for table: tables {
+        ok: bool;
+        table.*, ok = basisReadTable(*b, allocator);
+        if !ok || table.Cells.Count == 0  return false;
+    }
+    d.HistorySize = basisRead(*b, 13);
+    return d.HistorySize > 0 && basisValid(*b);
+}
+
+basisReadGlobal :: (d: *BasisDecoder, h: *KTX2Header, allocator: Allocator) -> bool {
+    global := h.Global;
+    if global.Count < 20 + 20  return false;
+    endpoints := cast(s64) readU16LE(global, 0);
+    selectors := cast(s64) readU16LE(global, 2);
+    sizes: [3] s64;
+    for i: 0..<3  sizes[i] = cast(s64) readU32LE(global, 4 + i * 4);
+    if endpoints == 0 || selectors == 0  return false;
+    if h.Images * h.Levels > (global.Count - 20) / 20  return false;
+    at := 20 + h.Images * h.Levels * 20;
+    if sizes[0] + sizes[1] + sizes[2] > global.Count - at  return false;
+    if !basisReadEndpoints(d, global[at..<at + sizes[0]], endpoints, allocator)  return false;
+    at += sizes[0];
+    if !basisReadSelectors(d, global[at..<at + sizes[1]], selectors, allocator)  return false;
+    at += sizes[1];
+    return basisReadTables(d, global[at..<at + sizes[2]], allocator);
+}
+
+// Writes the block of an endpoint and a selector. `single` is the channel that gets the green of the block, or -1
+// for the color.
+basisPutBlock :: (img: *Image, x: s64, y: s64, endpoint: BasisEndpoint, selector: u32, single: s64) #force_inline {
+    colors: [4] [4] u8;
+    intensities := ETC1S_INTENSITIES[endpoint.Intensity];
+    for i: 0..<4 {
+        for c: 0..<3 {
+            base := cast(s32) endpoint.Color[c];
+            colors[i][c] = cast(u8) Math.clamp(((base << 3) | (base >> 2)) + intensities[i], 0, 255);
+        }
+    }
+    ch := cast(s64) img.Channels;
+    width := cast(s64) img.Width;
+    columns := Math.min(4, width - x);
+    rows := Math.min(4, cast(s64) img.Height - y);
+    for row: 0..<rows {
+        to := img.Data.Data + ((y + row) * width + x) * ch;
+        bits := selector >> cast(u32) (row * 8);
+        for 0..<columns {
+            color := colors[bits & 3];
+            if single < 0 {
+                to[0] = color[0];
+                to[1] = color[1];
+                to[2] = color[2];
+            } else {
+                to[single] = color[1];
+            }
+            to += ch;
+            bits >>= 2;
+        }
+    }
+}
+
+basisDecodeSlice :: (d: *BasisDecoder, data: [] u8, img: *Image, single: s64, allocator: Allocator) -> bool {
+    b := BasisBits.{ Data = data };
+    columns := (cast(s64) img.Width + 3) / 4;
+    rows := (cast(s64) img.Height + 3) / 4;
+    above := newArray(columns, u16, allocator); // the endpoints of the row above, and of this row before the block
+    pairs := newArray((columns + 1) / 2, u8, allocator); // the predictions of the second row of each 2x2 blocks
+    history := newArray(d.HistorySize, u32, allocator);
+    historyAt := d.HistorySize / 2;
+
+    lastPrediction: s64 = 0;
+    predictionRun: s64 = 0;
+    selectorRun: s64 = 0;
+    endpoint: s64 = 0;
+    for y: 0..<rows {
+        diagonal: s64 = 0;
+        predictions: s64 = 0;
+        for x: 0..<columns {
+            if (x & 1) == 0 {
+                if (y & 1) != 0 {
+                    predictions = cast(s64) pairs[x >> 1];
+                } else {
+                    if predictionRun > 0 {
+                        predictionRun -= 1;
+                    } else {
+                        symbol := basisSymbol(*b, d.Predictions);
+                        if symbol == 256  predictionRun = basisCount(*b, 4) + 2;
+                        else              lastPrediction = symbol;
+                    }
+                    predictions = lastPrediction;
+                    pairs[x >> 1] = cast(u8) (lastPrediction >> 4);
+                }
+            }
+
+            up := cast(s64) above[x];
+            if (predictions & 3) == {
+                case 0;
+                    if x == 0  return false;
+                case 1;
+                    if y == 0  return false;
+                    endpoint = up;
+                case 2;
+                    if x == 0 || y == 0  return false;
+                    endpoint = diagonal;
+                case;
+                    endpoint += basisSymbol(*b, d.Deltas);
+                    if endpoint >= d.Endpoints.Count  endpoint -= d.Endpoints.Count;
+                    if endpoint >= d.Endpoints.Count  return false;
+            }
+            predictions >>= 2;
+            diagonal = up;
+            above[x] = cast(u16) endpoint;
+
+            selector: s64;
+            symbol := d.Selectors.Count;
+            if selectorRun > 0 {
+                selectorRun -= 1;
+            } else {
+                symbol = basisSymbol(*b, d.SelectorCode);
+                if symbol == d.Selectors.Count + d.HistorySize {
+                    run := basisSymbol(*b, d.RunCode);
+                    selectorRun = ifx run == 63 then basisCount(*b, 7) + 2 else run + 2;
+                    if selectorRun >= columns * rows  return false;
+                    symbol = d.Selectors.Count;
+                }
+            }
+            if symbol < d.Selectors.Count {
+                selector = symbol;
+                history[historyAt] = cast(u32) selector;
+                historyAt += 1;
+                if historyAt == history.Count  historyAt = history.Count / 2;
+            } else {
+                index := symbol - d.Selectors.Count;
+                if index >= history.Count  return false;
+                selector = cast(s64) history[index];
+                history[index] = history[index / 2];
+                history[index / 2] = cast(u32) selector;
+            }
+            if !basisValid(*b)  return false;
+            basisPutBlock(img, x * 4, y * 4, d.Endpoints[endpoint], d.Selectors[selector], single);
+        }
+    }
+    return true;
+}
+
+basisDecode :: (h: *KTX2Header, img: *Image) -> Error {
+    arena: Arena;
+    arenaInit(*arena, 1 * MiB, HEAP);
+    defer arenaFree(*arena);
+    allocator := arenaAllocator(*arena);
+
+    d: BasisDecoder;
+    if !basisReadGlobal(*d, h, allocator)  return .CorruptData;
+    if (readU32LE(h.Global, 20) & 2) != 0  return .CorruptData; // the first frame of a video needs no other frame
+    slices := ifx h.HasSecond then 2 else 1;
+    for i: 0..<slices {
+        slice, ok := ktx2Range(h.Level, cast(u64) readU32LE(h.Global, 24 + i * 8), cast(u64) readU32LE(h.Global, 28 + i * 8));
+        if !ok  return .CorruptData;
+        single: s64 = -1;
+        if i == 1                 single = ifx h.Channels == 4 then 3 else 1;
+        else if h.Channels == 1 || h.Source[1] == 3  single = 0;
+        if !basisDecodeSlice(*d, slice, img, single, allocator)  return .CorruptData;
+    }
+    return .None;
+}
+
+// UASTC
+
+UASTCMode :: struct {
+    CodeBits:   u8;
+    HintBits:   u8;
+    Comps:      u8;
+    Subsets:    u8;
+    Planes:     u8;
+    WeightBits: u8;
+    EndBits:    u8; // of one endpoint value
+    EndBase:    u8; // 3 for trits, 5 for quints, 0 for only bits
+}
+
+UASTC_SOLID :: 8;
+
+UASTC_MODES :: [19] UASTCMode.[
+    .{ 4, 15, 3, 1, 1, 4, 6, 3 }, .{ 6, 15, 3, 1, 1, 2, 8, 0 }, .{ 5, 15, 3, 2, 1, 3, 4, 0 }, .{ 5, 15, 3, 3, 1, 2, 2, 3 },
+    .{ 5, 15, 3, 2, 1, 2, 3, 5 }, .{ 5, 15, 3, 1, 1, 3, 8, 0 }, .{ 5, 15, 3, 1, 2, 2, 5, 5 }, .{ 5, 15, 3, 2, 1, 2, 3, 5 },
+    .{ 5, 0, 4, 0, 0, 0, 0, 0 },  .{ 5, 23, 4, 2, 1, 2, 4, 0 }, .{ 3, 17, 4, 1, 1, 4, 4, 3 }, .{ 2, 17, 4, 1, 2, 2, 4, 3 },
+    .{ 3, 17, 4, 1, 1, 3, 6, 3 }, .{ 5, 23, 4, 1, 2, 1, 8, 0 }, .{ 5, 23, 4, 1, 1, 2, 8, 0 }, .{ 7, 23, 2, 1, 1, 4, 8, 0 },
+    .{ 6, 23, 2, 2, 1, 2, 8, 0 }, .{ 6, 23, 2, 1, 2, 2, 8, 0 }, .{ 4, 15, 3, 1, 1, 5, 5, 0 },
+];
+
+// The mode for the low 7 bits of a block. 19 is not a mode.
+UASTC_CODES :: [128] u8.[
+    11, 0, 10, 3, 11, 15, 12, 7, 11, 18, 10, 5, 11, 14, 12, 9, 11, 0, 10, 4, 11, 16, 12, 8, 11, 18, 10, 6, 11, 2, 12, 13,
+    11, 0, 10, 3, 11, 17, 12, 7, 11, 18, 10, 5, 11, 14, 12, 9, 11, 0, 10, 4, 11, 1, 12, 8, 11, 18, 10, 6, 11, 2, 12, 13,
+    11, 0, 10, 3, 11, 19, 12, 7, 11, 18, 10, 5, 11, 14, 12, 9, 11, 0, 10, 4, 11, 16, 12, 8, 11, 18, 10, 6, 11, 2, 12, 13,
+    11, 0, 10, 3, 11, 17, 12, 7, 11, 18, 10, 5, 11, 14, 12, 9, 11, 0, 10, 4, 11, 1, 12, 8, 11, 18, 10, 6, 11, 2, 12, 13,
+];
+
+// The subset of each texel in 2 bits, the first texel in the low bits.
+UASTC_PATTERNS_2 :: [30] u32.[
+    0x50505050, 0x40404040, 0x01010101, 0x54505040, 0x05151555, 0x55545450, 0x00010515, 0x01051555, 0x50400000, 0x00000105,
+    0x55544000, 0x01155555, 0x00000115, 0x00005555, 0x55555500, 0x00555555, 0x55551501, 0x40545555, 0x00405054, 0x00004050,
+    0x15050100, 0x50545555, 0x15050501, 0x00404050, 0x50545455, 0x14141414, 0x55000055, 0x11111111, 0x00550055, 0x05145041,
+];
+UASTC_PATTERNS_3 :: [11] u32.[
+    0xA5A50000, 0xAA005555, 0xAA000055, 0x0000AA55, 0x25252525, 0x94949494, 0x58585858, 0x56560202, 0x92929292, 0x55AA0055,
+    0xA05050A0,
+];
+UASTC_PATTERNS_MODE_7 :: [19] u32.[
+    0x00005500, 0x10101010, 0x00010505, 0x50504000, 0x55005555, 0x04040404, 0x55555040, 0x50505054, 0x05500005, 0x00005454,
+    0x15150000, 0x05000005, 0x00005054, 0x55554000, 0x14555555, 0x01050505, 0x01015555, 0x01051450, 0x00005455,
+];
+
+ASTC_WEIGHTS_1 :: [2] u8.[0, 64];
+ASTC_WEIGHTS_2 :: [4] u8.[0, 21, 43, 64];
+ASTC_WEIGHTS_3 :: [8] u8.[0, 9, 18, 27, 37, 46, 55, 64];
+ASTC_WEIGHTS_4 :: [16] u8.[0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64];
+ASTC_WEIGHTS_5 :: [32] u8.[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+                           34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64];
+
+// The 0 to 255 value of an ASTC endpoint value with `bits` bits and a trit or quint above them.
+astcEndpoint :: (value: u32, bits: u32, base: u32) -> u8 {
+    if base == 0 {
+        if bits == {
+            case 4;  return cast(u8) (value * 17);
+            case 5;  return cast(u8) ((value << 3) | (value >> 2));
+            case;    return cast(u8) value;
+        }
+    }
+    low := value & ((1 << bits) - 1);
+    a: u32 = ifx (low & 1) != 0 then 511 else 0;
+    x := low >> 1; // the bits b, c, d, e and f of the ASTC specification
+    b: u32;
+    c: u32;
+    if bits == {
+        case 2;  c = 93; b = (x << 8) | (x << 4) | (x << 2) | (x << 1);
+        case 3;  c = 26; b = (x << 7) | (x << 1) | (x >> 1);
+        case 4;  c = 22; b = (x << 6) | x;
+        case 5;  c = 6;  b = (x << 5) | (x >> 3);
+        case;    c = 5;  b = (x << 4) | (x >> 4);
+    }
+    v := ((value >> bits) * c + b) ^ a;
+    return cast(u8) ((a & 0x80) | (v >> 2));
+}
+
+UASTCBits :: struct {
+    Low:  u64;
+    High: u64;
+}
+
+// Takes 0 to 32 bits from the low end.
+uastcRead :: (b: *UASTCBits, n: u32) -> u32 #force_inline {
+    if n == 0  return 0;
+    count := cast(u64) n;
+    v := cast(u32) (b.Low & ((cast(u64) 1 << count) - 1));
+    b.Low = (b.Low >> count) | (b.High << (64 - count));
+    b.High >>= count;
+    return v;
+}
+
+uastcBlock :: (data: [] u8, at: s64, texels: [] [4] u8) -> bool {
+    modeIndex := UASTC_CODES[data[at] & 127];
+    if modeIndex >= 19  return false;
+    mode := UASTC_MODES[modeIndex];
+    b := UASTCBits.{ Low = readU64LE(data, at), High = readU64LE(data, at + 8) };
+    uastcRead(*b, cast(u32) mode.CodeBits);
+    if modeIndex == UASTC_SOLID {
+        color: [4] u8;
+        for c: 0..<4  color[c] = cast(u8) uastcRead(*b, 8);
+        for i: 0..<16  texels[i] = color;
+        return true;
+    }
+    uastcRead(*b, cast(u32) mode.HintBits);
+
+    pattern: u32 = 0;
+    if mode.Subsets == 3 {
+        index := uastcRead(*b, 4);
+        if index >= 11  return false;
+        pattern = UASTC_PATTERNS_3[index];
+    } else if mode.Subsets == 2 {
+        index := uastcRead(*b, 5);
+        if index >= (ifx modeIndex == 7 then 19 else 30)  return false;
+        pattern = ifx modeIndex == 7 then UASTC_PATTERNS_MODE_7[index] else UASTC_PATTERNS_2[index];
+    }
+    secondChannel: u32 = 3; // the channel that uses the second weight
+    if mode.Planes == 2 && mode.Comps > 2  secondChannel = uastcRead(*b, 2);
+
+    // Groups of 5 trits or 3 quints come before the bits of the values.
+    comps := cast(s64) mode.Comps;
+    total := comps * 2 * cast(s64) mode.Subsets;
+    values: [18] u32;
+    if mode.EndBase != 0 {
+        trits := mode.EndBase == 3;
+        group := ifx trits then 5 else 3;
+        i: s64 = 0;
+        for i < total {
+            n := Math.min(group, total - i);
+            width := ifx trits then (n * 8 + 4) / 5 else (n * 7 + 2) / 3;
+            packed := uastcRead(*b, cast(u32) width);
+            for k: 0..<n {
+                values[i + k] = (packed % cast(u32) mode.EndBase) << cast(u32) mode.EndBits;
+                packed /= cast(u32) mode.EndBase;
+            }
+            i += n;
+        }
+    }
+    ends: [3] [4] [2] u32;
+    for i: 0..<total {
+        value := values[i] | uastcRead(*b, cast(u32) mode.EndBits);
+        end := cast(u32) astcEndpoint(value, cast(u32) mode.EndBits, cast(u32) mode.EndBase) * 257;
+        pair := i >> 1;
+        c := pair % comps;
+        ends[pair / comps][c][i & 1] = end;
+    }
+    for s: 0..<3 {
+        if comps == 2 {
+            ends[s][3] = ends[s][1];
+            ends[s][1] = ends[s][0];
+            ends[s][2] = ends[s][0];
+        } else if comps == 3 {
+            ends[s][3] = .[65535, 65535];
+        }
+    }
+
+    // The first weight of each subset has one bit less.
+    seen: u32 = 0;
+    for i: 0..<16 {
+        subset := (pattern >> cast(u32) (i * 2)) & 3;
+        width := cast(u32) mode.WeightBits;
+        if (seen & (1 << subset)) == 0  width -= 1;
+        seen |= cast(u32) 1 << subset;
+        weights: [2] u32;
+        for plane: 0..<cast(s64) mode.Planes {
+            index := uastcRead(*b, width);
+            if mode.WeightBits == {
+                case 1;  weights[plane] = cast(u32) ASTC_WEIGHTS_1[index];
+                case 2;  weights[plane] = cast(u32) ASTC_WEIGHTS_2[index];
+                case 3;  weights[plane] = cast(u32) ASTC_WEIGHTS_3[index];
+                case 4;  weights[plane] = cast(u32) ASTC_WEIGHTS_4[index];
+                case;    weights[plane] = cast(u32) ASTC_WEIGHTS_5[index];
+            }
+        }
+        for c: 0..<4 {
+            weight := ifx mode.Planes == 2 && cast(u32) c == secondChannel then weights[1] else weights[0];
+            end := ends[subset][c];
+            texels[i][c] = cast(u8) (((end[0] * (64 - weight) + end[1] * weight + 32) >> 6) >> 8);
+        }
+    }
+    return true;
+}
+
+uastcDecode :: (h: *KTX2Header, data: [] u8, img: *Image) -> Error {
+    columns := (cast(s64) img.Width + 3) / 4;
+    rows := (cast(s64) img.Height + 3) / 4;
+    for y: 0..<rows {
+        for x: 0..<columns {
+            texels: [16] [4] u8;
+            if !uastcBlock(data, (y * columns + x) * 16, texels)  return .CorruptData;
+            ktx2PutBlock(img, h.Source, x * 4, y * 4, texels);
+        }
+    }
+    return .None;
+}
+
+#scope_export
+
+ktx2Test :: (data: [] u8) -> bool {
+    if data.Count < 12  return false;
+    for value, i: KTX2_IDENTIFIER {
+        if data[i] != value  return false;
+    }
+    return true;
+}
+
+ktx2Info :: (data: [] u8) -> ImageInfo, Error {
+    h, err := ktx2Parse(data);
+    if err != .None  return .{}, err;
+    return .{ Width = h.Width, Height = h.Height, Channels = h.Channels, BitDepth = 8, Format = .KTX2 }, .None;
+}
+
+ktx2Decode :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    h, err := ktx2Parse(data);
+    if err != .None  return .{}, err;
+    err = checkDimensions(h.Width, h.Height, options);
+    if err != .None  return .{}, err;
+
+    img := Image.{ Width = h.Width, Height = h.Height, Channels = h.Channels };
+    pixels := cast(s64) h.Width * cast(s64) h.Height;
+    level: [] u8;
+    owned := false;
+    if h.Coding != .ETC1S {
+        size := ifx h.Coding == .Plain then pixels * h.TexelSize
+                else (cast(s64) h.Width + 3) / 4 * ((cast(s64) h.Height + 3) / 4) * 16;
+        level, owned, err = ktx2LevelData(*h, size);
+        if err != .None  return .{}, err;
+    }
+    defer if owned  free(level.Data, level.Count, HEAP);
+
+    img.Data = newArray(pixels * cast(s64) h.Channels, u8, allocator);
+    if img.Data.Data == null  return .{}, .OutOfMemory;
+    if h.Coding == {
+        case .ETC1S;  err = basisDecode(*h, *img);
+        case .UASTC;  err = uastcDecode(*h, level, *img);
+        case;
+            ch := cast(s64) h.Channels;
+            for i: 0..<pixels {
+                for c: 0..<ch {
+                    from := h.Source[c];
+                    if from >= 0  img.Data[i * ch + c] = level[i * h.TexelSize + from];
+                }
+            }
+    }
+    if err != .None {
+        free(img.Data.Data, img.Data.Count, allocator);
+        return .{}, err;
+    }
+    if h.BottomUp  flipVertically(img.Data, img.Width, img.Height, img.Channels);
+    return img, .None;
+}
