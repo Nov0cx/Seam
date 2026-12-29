@@ -1,0 +1,295 @@
+// LSP textDocument/definition, textDocument/typeDefinition, textDocument/implementation
+// (Apache 2.0 license, see LICENSE).
+
+LspLocation :: struct {
+    File: *Source.SourceFile;
+    Span: Source.Span;
+}
+
+handleDefinition :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid definition params");
+        return;
+    }
+
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || snap.Checked == null {
+        sendNullResult(s, idVal);
+        return;
+    }
+
+    offset := positionToOffset(lf.File, pos, s.Encoding);
+    target := resolveAtOffset(snap.Checked, lf, offset);
+
+    withTempMark {
+        locs: [..] LspLocation;
+        locs.Allocator = TEMP;
+        collectDefinitions(snap.Checked, target, *locs);
+        sendLocationsResult(s, idVal, locs);
+    }
+}
+
+handleTypeDefinition :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid typeDefinition params");
+        return;
+    }
+
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || snap.Checked == null {
+        sendNullResult(s, idVal);
+        return;
+    }
+
+    offset := positionToOffset(lf.File, pos, s.Encoding);
+    target := resolveAtOffset(snap.Checked, lf, offset);
+
+    t := target.ExprType;
+    if t == null && target.Kind == .Entity && target.Entity != null  t = target.Entity.Type;
+    if t == null && target.Kind == .Field                            t = target.Field.Type;
+    if t == null && target.Kind == .EnumMember                       t = target.EnumType;
+
+    nominal := unwrapToNominal(t);
+    if nominal == null || nominal.File == null {
+        sendNullResult(s, idVal);
+        return;
+    }
+
+    withTempMark {
+        locs: [..] LspLocation;
+        locs.Allocator = TEMP;
+        arrayAdd(*locs, LspLocation.{ File = nominal.File, Span = nominal.Span });
+        sendLocationsResult(s, idVal, locs);
+    }
+}
+
+handleImplementation :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid implementation params");
+        return;
+    }
+
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || snap.Checked == null || snap.Checked.Lsp == null {
+        sendNullResult(s, idVal);
+        return;
+    }
+
+    offset := positionToOffset(lf.File, pos, s.Encoding);
+    target := resolveAtOffset(snap.Checked, lf, offset);
+
+    withTempMark {
+        locs: [..] LspLocation;
+        locs.Allocator = TEMP;
+        collectImplementations(snap.Checked, target, *locs);
+        sendLocationsResult(s, idVal, locs);
+    }
+}
+
+// Writes an array of Location objects (or null if empty).
+sendLocationsResult :: (s: *Server, idVal: *JSON.Value, locs: [] LspLocation) {
+    if locs.Count == 0 {
+        sendNullResult(s, idVal);
+        return;
+    }
+
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, locs.Count * 96 + 16, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        for loc: locs {
+            if loc.File == null  continue;
+            openDoc := storeFindByPath(*s.Store, loc.File.Path);
+            locUri := ifx openDoc != null then openDoc.Uri else pathToUri(loc.File.Path, TEMP);
+            rng := spanToRange(loc.File, loc.Span, s.Encoding);
+            writeLocationJson(*w, locUri, rng);
+        }
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+addUniqueLocation :: (locs: *[..] LspLocation, file: *Source.SourceFile, span: Source.Span) {
+    if file == null  return;
+    for existing: locs.* {
+        if existing.File == file && existing.Span.Lo == span.Lo && existing.Span.Hi == span.Hi  return;
+    }
+    arrayAdd(locs, LspLocation.{ File = file, Span = span });
+}
+
+#scope_file
+
+collectDefinitions :: (checked: *Check.CheckedFile, target: ResolvedTarget, locs: *[..] LspLocation) {
+    if target.Kind == {
+        case .ImportDirective, .LoadDirective;
+            if target.ImportTarget.TargetFile != null {
+                addUniqueLocation(locs, target.ImportTarget.TargetFile, .{ 0, 0 });
+            }
+        case .ImplArg;
+            if target.ImportTarget.ImplFile != null {
+                addUniqueLocation(locs, target.ImportTarget.ImplFile, .{ 0, 0 });
+            }
+        case .SignatureDirective;
+            if checked.Lsp != null && target.Directive != null {
+                me, ok := HM.get(checked.Lsp.SignatureDecls, target.Directive);
+                if ok && me != null && me.File != null {
+                    addUniqueLocation(locs, me.File, me.Span);
+                }
+            }
+        case .Field;
+            if target.Field.File != null {
+                addUniqueLocation(locs, target.Field.File, target.Field.Span);
+            } else if target.FieldParent != null && target.FieldParent.File != null {
+                addUniqueLocation(locs, target.FieldParent.File, target.FieldParent.Span);
+            }
+        case .EnumMember;
+            if target.EnumType != null && target.EnumType.File != null {
+                sp := findEnumMemberSpan(checked, target.EnumType, target.EnumIndex);
+                addUniqueLocation(locs, target.EnumType.File, sp);
+            }
+        case .Entity;
+            e := target.Entity;
+            if e == null  return;
+
+            // If this is a polymorphic call, jump to the polymorphic template declaration.
+            if target.PolyLit != null {
+                pinfo, ok := HM.get(checked.Lits, target.PolyLit);
+                if ok && pinfo != null && pinfo.Template != null && pinfo.Template.File != null {
+                    sp := ifx pinfo.Template.Lit != null then pinfo.Template.Lit.Span else e.Span;
+                    addUniqueLocation(locs, pinfo.Template.File, sp);
+                    return;
+                }
+            }
+
+            if e.Kind == .OverloadSet {
+                for ov: e.Overloads {
+                    if ov != null && ov.File != null  addUniqueLocation(locs, ov.File, ov.Span);
+                }
+                return;
+            }
+            if e.Kind == .Module && e.Mod != null && checked.Lsp != null {
+                // Jump to the module's entry file.
+                for lf: checked.Lsp.Files {
+                    if lf.Module == e.Mod && lf.File != null {
+                        addUniqueLocation(locs, lf.File, .{ 0, 0 });
+                        return;
+                    }
+                }
+            }
+            if e.Kind == .Interface && e.Iface != null && e.Iface.EntryFile != null {
+                addUniqueLocation(locs, e.Iface.EntryFile, .{ 0, 0 });
+                return;
+            }
+            if e.File != null {
+                addUniqueLocation(locs, e.File, e.Span);
+            }
+        case;
+    }
+}
+
+collectImplementations :: (checked: *Check.CheckedFile, target: ResolvedTarget, locs: *[..] LspLocation) {
+    lsp := checked.Lsp;
+    if lsp == null  return;
+
+    // #signature directive -> jump to the .smi declaration.
+    if target.Kind == .SignatureDirective && target.Directive != null {
+        me, ok := HM.get(lsp.SignatureDecls, target.Directive);
+        if ok && me != null && me.File != null {
+            addUniqueLocation(locs, me.File, me.Span);
+        }
+        return;
+    }
+
+    if target.Kind != .Entity || target.Entity == null  return;
+    e := target.Entity;
+    if e.Module == null  return;
+    mod := e.Module;
+
+    // Case 1: Entity in a .sm impl -> jump to the matching .smi interface declaration.
+    if mod.Instance != null && mod.Instance.ExportScope != null {
+        ifaceEnt, found := HM.get(mod.Instance.ExportScope.Entities, e.Name);
+        if found && ifaceEnt != null && ifaceEnt.File != null {
+            addUniqueLocation(locs, ifaceEnt.File, ifaceEnt.Span);
+        }
+        return;
+    }
+
+    // Case 2: Entity in a .smi interface -> find all .sm impls and #forward wrappers.
+    if mod.Iface != null {
+        schema := mod.Iface;
+        for m: lsp.Modules {
+            if m == null || m.Instance == null || m.Instance.Iface != schema  continue;
+            if m.ExportScope != null {
+                implEnt, found := HM.get(m.ExportScope.Entities, e.Name);
+                if found && implEnt != null && implEnt.File != null {
+                    addUniqueLocation(locs, implEnt.File, implEnt.Span);
+                }
+            }
+            // Check #forward wrapper expansions on this impl module.
+            for fw: checked.ForwardExpansions {
+                if fw.ImplName != m.Name || fw.Directive == null  continue;
+                for fn: fw.Nodes {
+                    if fn != null && fn.Kind == .Decl {
+                        decl := cast(*Ast.Decl) fn;
+                        for nm: decl.Names {
+                            if nm.Kind == .Ident && (cast(*Ast.Ident) nm).Name == e.Name {
+                                // Point at the #forward directive in the wrapper impl file.
+                                for lf: lsp.Files {
+                                    if lf.Module == m && lf.File != null {
+                                        addUniqueLocation(locs, lf.File, fw.Directive.Span);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+unwrapToNominal :: (t: *Types.Type) -> *Types.Type {
+    cur := t;
+    for 0..<16 {
+        if cur == null  return null;
+        if cur.Kind == .Pointer || cur.Kind == .RelativePtr || cur.Kind == .Slice || cur.Kind == .Array || cur.Kind == .DynamicArray {
+            cur = cur.Elem;
+            continue;
+        }
+        if cur.Kind == .Struct || cur.Kind == .Union || cur.Kind == .Enum || cur.Kind == .Distinct {
+            return cur;
+        }
+        return null;
+    }
+    return null;
+}
+
+findEnumMemberSpan :: (checked: *Check.CheckedFile, et: *Types.Type, idx: s64) -> Source.Span {
+    if et == null || idx < 0 || idx >= et.Members.Count  return .{};
+    if checked == null || checked.Lsp == null  return et.Span;
+    memberName := et.Members[idx].Name;
+    for e: checked.Lsp.AllTopDecls {
+        if e == null || e.Kind != .Type || e.Type == null || Types.underlying(e.Type) != et  continue;
+        if e.Decl != null && e.Index < e.Decl.Values.Count && e.Decl.Values[e.Index].Kind == .EnumType {
+            en := cast(*Ast.EnumType) e.Decl.Values[e.Index];
+            for m: en.Members {
+                if m == null  continue;
+                if m.Kind == .Decl {
+                    d := cast(*Ast.Decl) m;
+                    if d.Names.Count > 0 && d.Names[0].Kind == .Ident && (cast(*Ast.Ident) d.Names[0]).Name == memberName {
+                        return d.Names[0].Span;
+                    }
+                } else if m.Kind == .Ident && (cast(*Ast.Ident) m).Name == memberName {
+                    return m.Span;
+                }
+            }
+        }
+    }
+    return et.Span;
+}

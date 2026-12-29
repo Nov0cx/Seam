@@ -1,0 +1,570 @@
+// AST position lookup and semantic target resolution (Apache 2.0 license, see LICENSE).
+
+TargetKind :: enum u8 {
+    None;
+    Entity;
+    Field;
+    EnumMember;
+    ImportDirective;
+    ImplArg;
+    LoadDirective;
+    SignatureDirective;
+    Expr;
+}
+
+ResolvedTarget :: struct {
+    Kind:         TargetKind;
+    Node:         *Ast.Node;
+    Entity:       *Check.Entity;
+    PolyLit:      *Ast.ProcLit;     // non-null when call resolved a polymorphic proc
+    FieldParent:  *Types.Type;
+    FieldIndex:   s64;
+    Field:        Types.Field;
+    EnumType:     *Types.Type;
+    EnumIndex:    s64;
+    Directive:    *Ast.Directive;
+    ImportTarget: Check.LspImportTarget;
+    ExprType:     *Types.Type;
+    HasConst:     bool;
+    ConstVal:     Types.ConstValue;
+    HoverSpan:    Source.Span;
+}
+
+// Ensures s.Snapshot contains the requested URI and returns the snapshot and matching LspFile.
+ensureFile :: (s: *Server, uri: string) -> *AnalysisSnapshot, *Check.LspFile {
+    withTempMark {
+        path := uriToPath(uri, TEMP);
+        canon := Check.canonicalPath(path, TEMP);
+
+        if s.Snapshot != null && s.Snapshot.Checked != null && s.Snapshot.Checked.Lsp != null {
+            lf := findLspFileByCanon(s.Snapshot.Checked.Lsp, canon);
+            if lf != null  return s.Snapshot, lf;
+        }
+
+        // Re-analyze for this document.
+        snap := analyzeDocument(s, path);
+        if snap == null || snap.Checked == null || snap.Checked.Lsp == null  return null, null;
+        lf := findLspFileByCanon(snap.Checked.Lsp, canon);
+        return snap, lf;
+    }
+}
+
+findLspFileByCanon :: (lsp: *Check.LspInfo, canon: string) -> *Check.LspFile {
+    if lsp == null  return null;
+    withTempMark {
+        for * lf: lsp.Files {
+            if lf.File == null  continue;
+            if Check.canonicalPath(lf.File.Path, TEMP) == canon  return lf;
+        }
+    }
+    return null;
+}
+
+// Returns the root-to-innermost chain of AST nodes whose Span contains offset.
+findNodeChain :: (root: *Ast.File, offset: u32, allocator := context.Allocator) -> [] *Ast.Node {
+    chain: [..] *Ast.Node;
+    chain.Allocator = allocator;
+    if root == null  return chain;
+    walkChain(*root.Base, offset, *chain);
+    return chain;
+}
+
+// Resolves the semantic target at byte offset in lf.
+resolveAtOffset :: (checked: *Check.CheckedFile, lf: *Check.LspFile, offset: u32) -> ResolvedTarget {
+    res: ResolvedTarget;
+    if checked == null || lf == null || lf.Root == null  return res;
+
+    withTempMark {
+        chain := findNodeChain(lf.Root, offset, TEMP);
+        if chain.Count == 0  return res;
+
+        inner := chain[chain.Count - 1];
+        res.Node = inner;
+        res.HoverSpan = inner.Span;
+
+        // Check if cursor is inside an #import, #load, or #signature directive.
+        for < i: 0..<chain.Count {
+            n := chain[i];
+            if n.Kind != .Directive  continue;
+            d := cast(*Ast.Directive) n;
+
+            if d.Name == "signature" {
+                // Only treat as #signature if cursor is on the #signature keyword itself (not inside its block).
+                inBlock := d.Block != null && spanContains(d.Block.Span, offset);
+                if !inBlock {
+                    res.Kind = .SignatureDirective;
+                    res.Directive = d;
+                    res.HoverSpan = d.Span;
+                    // Also attach the enclosing decl entity if available.
+                    if i > 0 && chain[i - 1].Kind == .Decl {
+                        decl := cast(*Ast.Decl) chain[i - 1];
+                        if decl.Names.Count > 0 && decl.Names[0].Kind == .Ident {
+                            ent, ok := HM.get(checked.Defs, cast(*Ast.Ident) decl.Names[0]);
+                            if ok  res.Entity = ent;
+                        }
+                    }
+                    return res;
+                }
+            }
+
+            if d.Name == "load" && checked.Lsp != null {
+                target, ok := HM.get(checked.Lsp.ImportTargets, d);
+                if ok {
+                    res.Kind = .LoadDirective;
+                    res.Directive = d;
+                    res.ImportTarget = target;
+                    res.HoverSpan = ifx d.Operand != null then d.Operand.Span else d.Span;
+                    return res;
+                }
+            }
+
+            if d.Name == "import" && checked.Lsp != null {
+                target, ok := HM.get(checked.Lsp.ImportTargets, d);
+                if ok {
+                    // Check if cursor is on the impl = "..." argument.
+                    if target.ImplNode != null && spanContains(target.ImplNode.Span, offset) {
+                        res.Kind = .ImplArg;
+                        res.Directive = d;
+                        res.ImportTarget = target;
+                        res.HoverSpan = target.ImplNode.Span;
+                        return res;
+                    }
+                    // Cursor on the #import "Mod" string or directive itself.
+                    if d.Operand != null && spanContains(d.Operand.Span, offset) || inner == *d.Base {
+                        res.Kind = .ImportDirective;
+                        res.Directive = d;
+                        res.ImportTarget = target;
+                        res.HoverSpan = ifx d.Operand != null then d.Operand.Span else d.Span;
+                        return res;
+                    }
+                }
+            }
+        }
+
+        // Check if cursor is on a Selector field (a.b).
+        if inner.Kind == .Ident && chain.Count >= 2 && chain[chain.Count - 2].Kind == .Selector {
+            sel := cast(*Ast.Selector) chain[chain.Count - 2];
+            if sel.Field == inner {
+                // 1. Module selector: Mod.sym
+                me, hasMe := HM.get(checked.ModuleSelectors, sel);
+                if hasMe && me != null {
+                    res.Kind = .Entity;
+                    res.Entity = me;
+                    res.Node = *sel.Base;
+                    res.HoverSpan = inner.Span;
+                    res.ExprType = sel.ExprType;
+                    attachConst(checked, *sel.Base, *res);
+                    attachPolyCall(checked, chain, chain.Count - 2, *res);
+                    return res;
+                }
+                // 2. Struct/union field selector (including using chains).
+                steps, hasSteps := HM.get(checked.SelectorPaths, sel);
+                if hasSteps && steps.Count > 0 {
+                    last := steps[steps.Count - 1];
+                    parentT := resolveStepParent(sel.Expr.ExprType, steps);
+                    if parentT != null && last.Index >= 0 && last.Index < parentT.Fields.Count {
+                        res.Kind = .Field;
+                        res.FieldParent = parentT;
+                        res.FieldIndex = last.Index;
+                        res.Field = parentT.Fields[last.Index];
+                        res.ExprType = sel.ExprType;
+                        res.HoverSpan = inner.Span;
+                        return res;
+                    }
+                }
+                // 3. Enum member selector: EnumType.Member
+                if sel.ExprType != null && Types.underlying(sel.ExprType).Kind == .Enum {
+                    et := Types.underlying(sel.ExprType);
+                    idName := (cast(*Ast.Ident) inner).Name;
+                    for m, idx: et.Members {
+                        if m.Name == idName {
+                            res.Kind = .EnumMember;
+                            res.EnumType = et;
+                            res.EnumIndex = idx;
+                            res.ExprType = sel.ExprType;
+                            res.HasConst = true;
+                            res.ConstVal = Types.constInt(m.Value);
+                            res.HoverSpan = inner.Span;
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check if cursor is on an ImplicitSelector (.Member).
+        if inner.Kind == .ImplicitSelector || (inner.Kind == .Ident && chain.Count >= 2 && chain[chain.Count - 2].Kind == .ImplicitSelector) {
+            imp := cast(*Ast.ImplicitSelector) (ifx inner.Kind == .ImplicitSelector then inner else chain[chain.Count - 2]);
+            if imp.ExprType != null && Types.underlying(imp.ExprType).Kind == .Enum && imp.Name != null {
+                et := Types.underlying(imp.ExprType);
+                for m, idx: et.Members {
+                    if m.Name == imp.Name.Name {
+                        res.Kind = .EnumMember;
+                        res.EnumType = et;
+                        res.EnumIndex = idx;
+                        res.ExprType = imp.ExprType;
+                        res.HasConst = true;
+                        res.ConstVal = Types.constInt(m.Value);
+                        res.HoverSpan = imp.Span;
+                        return res;
+                    }
+                }
+            }
+        }
+
+        // Check if cursor is on a FieldValue name in a compound literal (Point.{ X = 1 }).
+        if inner.Kind == .Ident && chain.Count >= 2 && chain[chain.Count - 2].Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) chain[chain.Count - 2];
+            if fv.Name == inner {
+                steps, hasSteps := HM.get(checked.CompoundPaths, fv);
+                if hasSteps && steps.Count > 0 && chain.Count >= 3 && chain[chain.Count - 3].Kind == .CompoundLit {
+                    cl := cast(*Ast.CompoundLit) chain[chain.Count - 3];
+                    parentT := resolveStepParent(cl.ExprType, steps);
+                    last := steps[steps.Count - 1];
+                    if parentT != null && last.Index >= 0 && last.Index < parentT.Fields.Count {
+                        res.Kind = .Field;
+                        res.FieldParent = parentT;
+                        res.FieldIndex = last.Index;
+                        res.Field = parentT.Fields[last.Index];
+                        res.ExprType = res.Field.Type;
+                        res.HoverSpan = inner.Span;
+                        return res;
+                    }
+                }
+            }
+        }
+
+        // Check if cursor is on a struct/union field declaration name (Decl or Using -> Decl inside StructType).
+        if inner.Kind == .Ident && chain.Count >= 3 && chain[chain.Count - 2].Kind == .Decl {
+            stNode: *Ast.Node;
+            if chain[chain.Count - 3].Kind == .StructType {
+                stNode = chain[chain.Count - 3];
+            } else if chain.Count >= 4 && chain[chain.Count - 3].Kind == .Using && chain[chain.Count - 4].Kind == .StructType {
+                stNode = chain[chain.Count - 4];
+            }
+            if stNode != null {
+                fieldIdent := cast(*Ast.Ident) inner;
+                stType := findStructTypeForNode(checked, stNode);
+                if stType != null {
+                    for f, idx: stType.Fields {
+                        if f.Name == fieldIdent.Name {
+                            res.Kind = .Field;
+                            res.FieldParent = stType;
+                            res.FieldIndex = idx;
+                            res.Field = f;
+                            res.ExprType = f.Type;
+                            res.HoverSpan = inner.Span;
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check if cursor is on an Ident in Defs or Uses.
+        if inner.Kind == .Ident {
+            ident := cast(*Ast.Ident) inner;
+            ent, hasDef := HM.get(checked.Defs, ident);
+            if !hasDef || ent == null {
+                ent, hasDef = HM.get(checked.Uses, ident);
+            }
+            if hasDef && ent != null {
+                // If it's a FieldAlias (from `using`), also capture the underlying Field info!
+                if ent.Kind == .FieldAlias && ent.UsingBase != null && ent.UsingSteps.Count > 0 {
+                    parentT := resolveStepParent(ent.UsingBase.Type, ent.UsingSteps);
+                    last := ent.UsingSteps[ent.UsingSteps.Count - 1];
+                    if parentT != null && last.Index >= 0 && last.Index < parentT.Fields.Count {
+                        res.Kind = .Field;
+                        res.Entity = ent;
+                        res.FieldParent = parentT;
+                        res.FieldIndex = last.Index;
+                        res.Field = parentT.Fields[last.Index];
+                        res.ExprType = res.Field.Type;
+                        res.HoverSpan = ident.Span;
+                        return res;
+                    }
+                }
+                res.Kind = .Entity;
+                res.Entity = ent;
+                res.ExprType = ifx ident.ExprType != null then ident.ExprType else ent.Type;
+                res.HoverSpan = ident.Span;
+                attachConst(checked, *ident.Base, *res);
+                if !res.HasConst && ent.Kind == .Const {
+                    if ent.Value.Kind != .None {
+                        res.HasConst = true;
+                        res.ConstVal = ent.Value;
+                    } else if ent.Run != null && ent.Run.Value.Kind != .None {
+                        res.HasConst = true;
+                        res.ConstVal = ent.Run.Value;
+                    }
+                }
+                attachPolyCall(checked, chain, chain.Count - 1, *res);
+                return res;
+            }
+        }
+
+        // Fallback: any typed expression node.
+        for < i: 0..<chain.Count {
+            n := chain[i];
+            if n.ExprType != null && n.ExprType.Kind != .Invalid {
+                res.Kind = .Expr;
+                res.Node = n;
+                res.ExprType = n.ExprType;
+                res.HoverSpan = n.Span;
+                attachConst(checked, n, *res);
+                return res;
+            }
+        }
+    }
+    return res;
+}
+
+spanContains :: (sp: Source.Span, offset: u32) -> bool {
+    if sp.Hi < sp.Lo  return false;
+    if sp.Lo == sp.Hi  return offset == sp.Lo;
+    return offset >= sp.Lo && offset <= sp.Hi;
+}
+
+spanStrictlyContains :: (sp: Source.Span, offset: u32) -> bool {
+    return sp.Hi > sp.Lo && offset >= sp.Lo && offset < sp.Hi;
+}
+
+#scope_file
+
+attachConst :: (checked: *Check.CheckedFile, n: *Ast.Node, res: *ResolvedTarget) {
+    v, ok := HM.get(checked.Values, n);
+    if ok && v.Kind != .None {
+        res.HasConst = true;
+        res.ConstVal = v;
+    }
+}
+
+attachPolyCall :: (checked: *Check.CheckedFile, chain: [] *Ast.Node, idx: s64, res: *ResolvedTarget) {
+    if idx > 0 && chain[idx - 1].Kind == .Call {
+        call := cast(*Ast.Call) chain[idx - 1];
+        if call.Expr == chain[idx] {
+            lit, ok := HM.get(checked.PolyCalls, call);
+            if ok && lit != null  res.PolyLit = lit;
+        }
+    }
+}
+
+// Walks a FieldStep chain starting from baseType to find the struct/union type owning the final field.
+resolveStepParent :: (baseType: *Types.Type, steps: [] Check.FieldStep) -> *Types.Type {
+    if baseType == null || steps.Count == 0  return null;
+    cur := unwrapPointer(baseType);
+    for i: 0..<(steps.Count - 1) {
+        if cur == null || (cur.Kind != .Struct && cur.Kind != .Union)  return null;
+        idx := steps[i].Index;
+        if idx < 0 || idx >= cur.Fields.Count  return null;
+        cur = unwrapPointer(cur.Fields[idx].Type);
+    }
+    return cur;
+}
+
+unwrapPointer :: (t: *Types.Type) -> *Types.Type {
+    cur := t;
+    for cur != null {
+        u := Types.underlying(cur);
+        if u.Kind == .Pointer || u.Kind == .RelativePtr {
+            cur = u.Elem;
+            continue;
+        }
+        return u;
+    }
+    return null;
+}
+
+findStructTypeForNode :: (checked: *Check.CheckedFile, stNode: *Ast.Node) -> *Types.Type {
+    if checked == null || checked.Lsp == null  return null;
+    for e: checked.Lsp.AllTopDecls {
+        if e == null || e.Kind != .Type || e.Type == null || e.Decl == null  continue;
+        if e.Index < e.Decl.Values.Count && e.Decl.Values[e.Index] == stNode {
+            return Types.underlying(e.Type);
+        }
+    }
+    return null;
+}
+
+walkChain :: (n: *Ast.Node, offset: u32, chain: *[..] *Ast.Node) {
+    if n == null  return;
+    // File node spans the whole file; other nodes must contain offset.
+    if n.Kind != .File && !spanContains(n.Span, offset)  return;
+    arrayAdd(chain, n);
+
+    bestChild: *Ast.Node;
+    tryChild :: (child: *Ast.Node, offset: u32, best: **Ast.Node) {
+        if child == null  return;
+        if !spanContains(child.Span, offset)  return;
+        if best.* == null {
+            best.* = child;
+            return;
+        }
+        // Prefer strict containment over boundary touch, and smaller span over larger span.
+        curStrict := spanStrictlyContains(best.*.Span, offset);
+        newStrict := spanStrictlyContains(child.Span, offset);
+        if newStrict && !curStrict {
+            best.* = child;
+            return;
+        }
+        if !newStrict && curStrict  return;
+        curLen := best.*.Span.Hi - best.*.Span.Lo;
+        newLen := child.Span.Hi - child.Span.Lo;
+        if newLen < curLen  best.* = child;
+    }
+
+    if n.Kind == {
+        case .File;
+            f := cast(*Ast.File) n;
+            for s: f.Stmts  tryChild(s, offset, *bestChild);
+        case .Decl;
+            d := cast(*Ast.Decl) n;
+            for nm: d.Names  tryChild(nm, offset, *bestChild);
+            tryChild(d.Type, offset, *bestChild);
+            for v: d.Values  tryChild(v, offset, *bestChild);
+            for nt: d.Notes  tryChild(*nt.Base, offset, *bestChild);
+        case .ProcLit;
+            p := cast(*Ast.ProcLit) n;
+            if p.Type != null  tryChild(*p.Type.Base, offset, *bestChild);
+            if p.Body != null  tryChild(*p.Body.Base, offset, *bestChild);
+        case .ProcType;
+            p := cast(*Ast.ProcType) n;
+            for f: p.Params      tryChild(*f.Base, offset, *bestChild);
+            for f: p.Results     tryChild(*f.Base, offset, *bestChild);
+            for d: p.Directives  tryChild(*d.Base, offset, *bestChild);
+            for nt: p.Notes      tryChild(*nt.Base, offset, *bestChild);
+        case .StructType;
+            s := cast(*Ast.StructType) n;
+            for f: s.PolyParams  tryChild(*f.Base, offset, *bestChild);
+            for d: s.Directives  tryChild(*d.Base, offset, *bestChild);
+            for m: s.Members     tryChild(m, offset, *bestChild);
+        case .EnumType;
+            e := cast(*Ast.EnumType) n;
+            tryChild(e.Backing, offset, *bestChild);
+            for m: e.Members  tryChild(m, offset, *bestChild);
+        case .Field;
+            f := cast(*Ast.Field) n;
+            if f.Name != null  tryChild(*f.Name.Base, offset, *bestChild);
+            tryChild(f.Type, offset, *bestChild);
+            tryChild(f.DefaultValue, offset, *bestChild);
+        case .Block;
+            b := cast(*Ast.Block) n;
+            for s: b.Stmts  tryChild(s, offset, *bestChild);
+        case .ExprStmt;
+            tryChild((cast(*Ast.ExprStmt) n).Expr, offset, *bestChild);
+        case .Assign;
+            a := cast(*Ast.Assign) n;
+            for l: a.Lhs  tryChild(l, offset, *bestChild);
+            for r: a.Rhs  tryChild(r, offset, *bestChild);
+        case .If;
+            s := cast(*Ast.If) n;
+            tryChild(s.Cond, offset, *bestChild);
+            tryChild(s.Body, offset, *bestChild);
+            tryChild(s.ElseStmt, offset, *bestChild);
+        case .Ifx;
+            s := cast(*Ast.Ifx) n;
+            tryChild(s.Cond, offset, *bestChild);
+            tryChild(s.ThenExpr, offset, *bestChild);
+            tryChild(s.ElseExpr, offset, *bestChild);
+        case .Switch;
+            s := cast(*Ast.Switch) n;
+            tryChild(s.Subject, offset, *bestChild);
+            for cc: s.Cases  tryChild(*cc.Base, offset, *bestChild);
+        case .CaseClause;
+            cc := cast(*Ast.CaseClause) n;
+            for v: cc.Values  tryChild(v, offset, *bestChild);
+            for s: cc.Body    tryChild(s, offset, *bestChild);
+        case .For;
+            f := cast(*Ast.For) n;
+            for nm: f.Names  tryChild(*nm.Base, offset, *bestChild);
+            tryChild(f.ReverseIf, offset, *bestChild);
+            tryChild(f.Iter, offset, *bestChild);
+            tryChild(f.Body, offset, *bestChild);
+        case .Return;
+            r := cast(*Ast.Return) n;
+            for e: r.Results  tryChild(e, offset, *bestChild);
+        case .Defer;
+            tryChild((cast(*Ast.Defer) n).Stmt, offset, *bestChild);
+        case .Using;
+            tryChild((cast(*Ast.Using) n).Stmt, offset, *bestChild);
+        case .PushContext;
+            p := cast(*Ast.PushContext) n;
+            tryChild(p.Expr, offset, *bestChild);
+            if p.Body != null  tryChild(*p.Body.Base, offset, *bestChild);
+        case .BacktickStmt;
+            tryChild((cast(*Ast.BacktickStmt) n).Stmt, offset, *bestChild);
+        case .Call;
+            c := cast(*Ast.Call) n;
+            tryChild(c.Expr, offset, *bestChild);
+            for a: c.Args  tryChild(a, offset, *bestChild);
+            if c.Trailing != null  tryChild(*c.Trailing.Base, offset, *bestChild);
+        case .FieldValue;
+            fv := cast(*Ast.FieldValue) n;
+            tryChild(fv.Name, offset, *bestChild);
+            tryChild(fv.Value, offset, *bestChild);
+        case .Spread;
+            tryChild((cast(*Ast.Spread) n).Expr, offset, *bestChild);
+        case .Index;
+            ix := cast(*Ast.Index) n;
+            tryChild(ix.Expr, offset, *bestChild);
+            tryChild(ix.Index, offset, *bestChild);
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            tryChild(sel.Expr, offset, *bestChild);
+            tryChild(sel.Field, offset, *bestChild);
+        case .Deref;
+            tryChild((cast(*Ast.Deref) n).Expr, offset, *bestChild);
+        case .Unary;
+            tryChild((cast(*Ast.Unary) n).Expr, offset, *bestChild);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            tryChild(b.Left, offset, *bestChild);
+            tryChild(b.Right, offset, *bestChild);
+        case .Paren;
+            tryChild((cast(*Ast.Paren) n).Expr, offset, *bestChild);
+        case .OrBranch;
+            tryChild((cast(*Ast.OrBranch) n).Expr, offset, *bestChild);
+        case .OrElse;
+            o := cast(*Ast.OrElse) n;
+            tryChild(o.Expr, offset, *bestChild);
+            tryChild(o.Fallback, offset, *bestChild);
+        case .ImplicitSelector;
+            imp := cast(*Ast.ImplicitSelector) n;
+            if imp.Name != null  tryChild(*imp.Name.Base, offset, *bestChild);
+        case .CompoundLit;
+            cl := cast(*Ast.CompoundLit) n;
+            tryChild(cl.Type, offset, *bestChild);
+            for e: cl.Elems  tryChild(e, offset, *bestChild);
+        case .Cast;
+            ca := cast(*Ast.Cast) n;
+            tryChild(ca.Type, offset, *bestChild);
+            tryChild(ca.Expr, offset, *bestChild);
+        case .ArrayType;
+            a := cast(*Ast.ArrayType) n;
+            tryChild(a.Len, offset, *bestChild);
+            tryChild(a.Elem, offset, *bestChild);
+        case .RelativePtrType;
+            rp := cast(*Ast.RelativePtrType) n;
+            tryChild(rp.OffsetType, offset, *bestChild);
+            tryChild(rp.Elem, offset, *bestChild);
+        case .VariadicType;
+            tryChild((cast(*Ast.VariadicType) n).Elem, offset, *bestChild);
+        case .Poly;
+            p := cast(*Ast.Poly) n;
+            if p.Name != null  tryChild(*p.Name.Base, offset, *bestChild);
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            tryChild(d.Operand, offset, *bestChild);
+            for a: d.Args    tryChild(a, offset, *bestChild);
+            for p: d.Params  tryChild(*p.Base, offset, *bestChild);
+            if d.Block != null  tryChild(*d.Block.Base, offset, *bestChild);
+        case .Note;
+            nt := cast(*Ast.Note) n;
+            for a: nt.Args  tryChild(a, offset, *bestChild);
+        case;
+    }
+
+    if bestChild != null {
+        walkChain(bestChild, offset, chain);
+    }
+}

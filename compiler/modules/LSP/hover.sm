@@ -1,0 +1,269 @@
+// LSP textDocument/hover (Apache 2.0 license, see LICENSE).
+
+handleHover :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid hover params");
+        return;
+    }
+
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || snap.Checked == null {
+        sendNullResult(s, idVal);
+        return;
+    }
+
+    offset := positionToOffset(lf.File, pos, s.Encoding);
+    target := resolveAtOffset(snap.Checked, lf, offset);
+    if target.Kind == .None {
+        sendNullResult(s, idVal);
+        return;
+    }
+
+    withTempMark {
+        md: StringBuilder;
+        builderInit(*md, 256, TEMP);
+        if !buildHoverMarkdown(*md, snap.Checked, target) {
+            sendNullResult(s, idVal);
+            return;
+        }
+
+        b: StringBuilder;
+        builderInit(*b, builderLength(*md) + 128, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "contents");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "kind");  JSON.writeString(*w, "markdown");
+        JSON.writeKey(*w, "value"); JSON.writeString(*w, builderStringView(*md));
+        JSON.writeObjectEnd(*w);
+        if target.HoverSpan.Hi > target.HoverSpan.Lo {
+            JSON.writeKey(*w, "range");
+            writeRangeJson(*w, spanToRange(lf.File, target.HoverSpan, s.Encoding));
+        }
+        JSON.writeObjectEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+#scope_file
+
+buildHoverMarkdown :: (md: *StringBuilder, checked: *Check.CheckedFile, target: ResolvedTarget) -> bool {
+    if target.Kind == {
+        case .SignatureDirective;
+            return buildSignatureHover(md, checked, target.Directive, target.Entity);
+        case .Field;
+            return buildFieldHover(md, target.FieldParent, target.Field);
+        case .EnumMember;
+            return buildEnumMemberHover(md, target.EnumType, target.EnumIndex);
+        case .ImportDirective;
+            return buildImportHover(md, target.ImportTarget, false);
+        case .ImplArg;
+            return buildImportHover(md, target.ImportTarget, true);
+        case .LoadDirective;
+            if target.ImportTarget.TargetFile == null  return false;
+            formatToBuilder(md, "```seam\n#load \"%\"\n```", target.ImportTarget.TargetFile.Path);
+            return true;
+        case .Entity;
+            return buildEntityHover(md, checked, target);
+        case .Expr;
+            if target.ExprType == null || target.ExprType.Kind == .Invalid  return false;
+            builderAppend(md, "```seam\n");
+            Types.write(md, target.ExprType);
+            if target.HasConst {
+                builderAppend(md, " = ");
+                formatConstValue(md, target.ConstVal, target.ExprType);
+            }
+            builderAppend(md, "\n```");
+            return true;
+        case;
+            return false;
+    }
+}
+
+buildSignatureHover :: (md: *StringBuilder, checked: *Check.CheckedFile, sd: *Ast.Directive, ent: *Check.Entity) -> bool {
+    if checked == null || checked.Lsp == null || sd == null  return false;
+    lit, hasLit := HM.get(checked.Lsp.SignatureLits, sd);
+    ifaceEnt, hasIface := HM.get(checked.Lsp.SignatureDecls, sd);
+
+    pt: *Types.Type;
+    if hasLit && lit != null {
+        pinfo, ok := HM.get(checked.Lits, lit);
+        if ok && pinfo != null  pt = pinfo.Type;
+    }
+    if pt == null && ent != null  pt = ent.Type;
+    if pt == null && hasIface && ifaceEnt != null  pt = ifaceEnt.Type;
+
+    name := ifx ent != null then ent.Name else ifx hasIface && ifaceEnt != null then ifaceEnt.Name else "";
+    builderAppend(md, "```seam\n");
+    formatProcSignature(md, name, lit, pt);
+    builderAppend(md, "\n```");
+
+    // Interface contract info.
+    infoEnt := ifx ent != null then ent else ifx hasIface then ifaceEnt else null;
+    if infoEnt != null {
+        cb: StringBuilder;
+        builderInit(*cb, 64, TEMP);
+        if formatInterfaceContractInfo(*cb, infoEnt) {
+            formatToBuilder(md, "\n\n%", builderStringView(*cb));
+        }
+    }
+
+    // Doc comment from impl decl or interface decl.
+    doc := "";
+    if ent != null && ent.File != null  doc = extractDocComment(ent.File, ent.Span, TEMP);
+    if doc.Count == 0 && hasIface && ifaceEnt != null && ifaceEnt.File != null {
+        doc = extractDocComment(ifaceEnt.File, ifaceEnt.Span, TEMP);
+    }
+    if doc.Count > 0  formatToBuilder(md, "\n\n---\n%", doc);
+    return true;
+}
+
+buildFieldHover :: (md: *StringBuilder, parent: *Types.Type, field: Types.Field) -> bool {
+    builderAppend(md, "```seam\n");
+    if parent != null && parent.Name.Count > 0 {
+        formatToBuilder(md, "%.%: ", parent.Name, field.Name);
+    } else {
+        formatToBuilder(md, "%: ", field.Name);
+    }
+    if field.Type != null  Types.write(md, field.Type);
+    builderAppend(md, "\n```\n\n");
+    formatFieldDetails(md, field);
+
+    if field.File != null {
+        doc := extractDocComment(field.File, field.Span, TEMP);
+        if doc.Count > 0  formatToBuilder(md, "\n\n---\n%", doc);
+    }
+    return true;
+}
+
+buildEnumMemberHover :: (md: *StringBuilder, et: *Types.Type, idx: s64) -> bool {
+    if et == null || idx < 0 || idx >= et.Members.Count  return false;
+    m := et.Members[idx];
+    builderAppend(md, "```seam\n");
+    if et.Name.Count > 0  formatToBuilder(md, "%.%", et.Name, m.Name);
+    else                  builderAppend(md, m.Name);
+    builderAppend(md, " :: ");
+    Types.s128Write(md, m.Value);
+    builderAppend(md, "\n```");
+    return true;
+}
+
+buildImportHover :: (md: *StringBuilder, target: Check.LspImportTarget, isImpl: bool) -> bool {
+    file := ifx isImpl && target.ImplFile != null then target.ImplFile else target.TargetFile;
+    if file == null  return false;
+    if isImpl {
+        implName := ifx target.Module != null && target.Module.ImplMod != null && target.Module.ImplMod.ImplSchema != null
+                    then target.Module.ImplMod.ImplSchema.Name else "";
+        if implName.Count > 0 {
+            formatToBuilder(md, "Implementation `%`\n\n`%`", implName, file.Path);
+        } else {
+            formatToBuilder(md, "Implementation file: `%`", file.Path);
+        }
+        return true;
+    }
+    if target.Module != null && target.Module.Iface != null {
+        formatToBuilder(md, "Interface `%`\n\n`%`", target.Module.Iface.Name, file.Path);
+        return true;
+    }
+    if target.Module != null && target.Module.Name.Count > 0 {
+        formatToBuilder(md, "Module `%`\n\n`%`", target.Module.Name, file.Path);
+        return true;
+    }
+    formatToBuilder(md, "`%`", file.Path);
+    return true;
+}
+
+buildEntityHover :: (md: *StringBuilder, checked: *Check.CheckedFile, target: ResolvedTarget) -> bool {
+    e := target.Entity;
+    if e == null  return false;
+
+    // Check if this entity is a #signature procedure declaration in an impl.
+    if e.Decl != null && e.Decl.IsConstant && e.Index < e.Decl.Values.Count {
+        v := e.Decl.Values[e.Index];
+        if v != null && v.Kind == .Directive && (cast(*Ast.Directive) v).Name == "signature" {
+            return buildSignatureHover(md, checked, cast(*Ast.Directive) v, e);
+        }
+    }
+
+    builderAppend(md, "```seam\n");
+    if e.Kind == {
+        case .Proc;
+            t := ifx target.ExprType != null && target.ExprType.Kind == .Proc then target.ExprType else e.Type;
+            formatProcSignature(md, e.Name, e.ProcLit, t);
+        case .PolyProc;
+            if target.PolyLit != null {
+                pinfo, ok := HM.get(checked.Lits, target.PolyLit);
+                t := ifx ok && pinfo != null then pinfo.Type else target.ExprType;
+                formatProcSignature(md, e.Name, target.PolyLit, t);
+            } else {
+                formatProcSignature(md, e.Name, e.ProcLit, e.Type);
+            }
+        case .Type;
+            formatToBuilder(md, "% :: ", e.Name);
+            if e.Type != null {
+                u := Types.underlying(e.Type);
+                if u.Kind == .Struct       builderAppend(md, "struct");
+                else if u.Kind == .Union   builderAppend(md, "union");
+                else if u.Kind == .Enum    builderAppend(md, ifx u.IsFlags then "enum_flags" else "enum");
+                else                       Types.write(md, e.Type);
+            }
+        case .PolyStruct;
+            formatToBuilder(md, "% :: struct (polymorphic)", e.Name);
+        case .Const;
+            formatToBuilder(md, "% :: ", e.Name);
+            t := ifx e.Type != null then e.Type else target.ExprType;
+            if t != null && t.Kind != .Invalid  Types.write(md, t);
+            if target.HasConst {
+                builderAppend(md, " = ");
+                formatConstValue(md, target.ConstVal, t);
+            }
+        case .Var, .Context;
+            formatToBuilder(md, "%: ", e.Name);
+            t := ifx e.Type != null then e.Type else target.ExprType;
+            if t != null && t.Kind != .Invalid  Types.write(md, t);
+        case .Module;
+            formatToBuilder(md, "% :: module", e.Name);
+            if e.Mod != null && e.Mod.Name.Count > 0  formatToBuilder(md, " \"%\"", e.Mod.Name);
+        case .Interface;
+            formatToBuilder(md, "% :: #interface", e.Name);
+            if e.Iface != null  formatToBuilder(md, " \"%\"", e.Iface.Name);
+        case .OverloadSet;
+            formatToBuilder(md, "% :: overload set (% procedures)", e.Name, e.Overloads.Count);
+        case .Builtin;
+            formatToBuilder(md, "% :: builtin", e.Name);
+        case;
+            formatToBuilder(md, "%", e.Name);
+            if e.Type != null {
+                builderAppend(md, ": ");
+                Types.write(md, e.Type);
+            }
+    }
+    builderAppend(md, "\n```");
+
+    // Layout info for nominal types.
+    if e.Kind == .Type && e.Type != null && e.Type.Complete {
+        u := Types.underlying(e.Type);
+        if u.Kind == .Struct || u.Kind == .Union || u.Kind == .Enum {
+            formatToBuilder(md, "\n\nsize: % bytes, align: % bytes", e.Type.Size, e.Type.Align);
+        }
+    }
+
+    // Interface contract info.
+    {
+        cb: StringBuilder;
+        builderInit(*cb, 64, TEMP);
+        if formatInterfaceContractInfo(*cb, e) {
+            formatToBuilder(md, "\n\n%", builderStringView(*cb));
+        }
+    }
+
+    // Doc comment.
+    if e.File != null {
+        doc := extractDocComment(e.File, e.Span, TEMP);
+        if doc.Count > 0  formatToBuilder(md, "\n\n---\n%", doc);
+    }
+
+    return true;
+}

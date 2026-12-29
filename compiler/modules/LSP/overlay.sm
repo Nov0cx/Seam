@@ -1,0 +1,224 @@
+// Open document store and overlay FileSystem hooks for Check (Apache 2.0 license, see LICENSE).
+
+OpenDocument :: struct {
+    Uri:     string;
+    Path:    string; // normalized path
+    Canon:   string; // canonical path key
+    Text:    string;
+    Version: s64;
+}
+
+DocumentStore :: struct {
+    BaseFS:    Check.FsHooks;
+    Docs:      *HM.Map(string, *OpenDocument); // keyed by canonical path
+    Allocator: Allocator;
+}
+
+storeInit :: (st: *DocumentStore, baseFS: Check.FsHooks, allocator := context.Allocator) {
+    st.BaseFS = baseFS;
+    st.Allocator = allocator;
+    st.Docs = HM.create(string, *OpenDocument, 16, allocator);
+}
+
+storeDestroy :: (st: *DocumentStore) {
+    if st.Docs == null  return;
+    slot: s64 = 0;
+    for true {
+        _, docPtr, ok := HM.nextEntry(st.Docs, *slot);
+        if !ok  break;
+        freeDocument(st, docPtr.*);
+    }
+    HM.destroy(st.Docs);
+    st.Docs = null;
+}
+
+storeOpen :: (st: *DocumentStore, uri: string, text: string, version: s64) -> *OpenDocument {
+    path := uriToPath(uri, st.Allocator);
+    canon := Check.canonicalPath(path, st.Allocator);
+
+    existing, has := HM.get(st.Docs, canon);
+    if has && existing != null {
+        if existing.Uri.Data != null   free(cast(*void) existing.Uri.Data, existing.Uri.Count, st.Allocator);
+        if existing.Text.Data != null  free(cast(*void) existing.Text.Data, existing.Text.Count, st.Allocator);
+        existing.Uri = Strings.clone(uri, st.Allocator);
+        existing.Text = Strings.clone(text, st.Allocator);
+        existing.Version = version;
+        free(cast(*void) path.Data, path.Count, st.Allocator);
+        free(cast(*void) canon.Data, canon.Count, st.Allocator);
+        return existing;
+    }
+
+    doc := new(OpenDocument, st.Allocator);
+    doc.Uri     = Strings.clone(uri, st.Allocator);
+    doc.Path    = path;
+    doc.Canon   = canon;
+    doc.Text    = Strings.clone(text, st.Allocator);
+    doc.Version = version;
+    HM.set(st.Docs, canon, doc);
+    return doc;
+}
+
+storeChange :: (st: *DocumentStore, uri: string, version: s64, changes: [] TextChange, enc: PositionEncoding) -> *OpenDocument {
+    withTempMark {
+        path := uriToPath(uri, TEMP);
+        canon := Check.canonicalPath(path, TEMP);
+        doc, has := HM.get(st.Docs, canon);
+        if !has || doc == null  return null;
+
+        updated := applyContentChanges(doc.Text, changes, enc, st.Allocator);
+        if doc.Text.Data != null  free(cast(*void) doc.Text.Data, doc.Text.Count, st.Allocator);
+        doc.Text = updated;
+        doc.Version = version;
+        return doc;
+    }
+}
+
+storeSave :: (st: *DocumentStore, uri: string, hasText: bool, text: string) -> *OpenDocument {
+    withTempMark {
+        path := uriToPath(uri, TEMP);
+        canon := Check.canonicalPath(path, TEMP);
+        doc, has := HM.get(st.Docs, canon);
+        if !has || doc == null  return null;
+        if hasText {
+            if doc.Text.Data != null  free(cast(*void) doc.Text.Data, doc.Text.Count, st.Allocator);
+            doc.Text = Strings.clone(text, st.Allocator);
+        }
+        return doc;
+    }
+}
+
+storeClose :: (st: *DocumentStore, uri: string) -> bool {
+    withTempMark {
+        path := uriToPath(uri, TEMP);
+        canon := Check.canonicalPath(path, TEMP);
+        doc, has := HM.get(st.Docs, canon);
+        if !has || doc == null  return false;
+        HM.remove(st.Docs, doc.Canon);
+        freeDocument(st, doc);
+        return true;
+    }
+}
+
+storeFindByUri :: (st: *DocumentStore, uri: string) -> *OpenDocument {
+    withTempMark {
+        path := uriToPath(uri, TEMP);
+        return storeFindByPath(st, path);
+    }
+}
+
+storeFindByPath :: (st: *DocumentStore, path: string) -> *OpenDocument {
+    if st.Docs == null  return null;
+    withTempMark {
+        canon := Check.canonicalPath(path, TEMP);
+        doc, has := HM.get(st.Docs, canon);
+        if !has  return null;
+        return doc;
+    }
+}
+
+// Overlay Check.FsHooks: open documents shadow the underlying FileSystem.
+overlayFsHooks :: (st: *DocumentStore) -> Check.FsHooks {
+    existsFn :: (data: *void, path: string) -> bool, bool {
+        store := cast(*DocumentStore) data;
+        if storeFindByPath(store, path) != null  return true, false;
+        // Also report synthetic parent directories of open documents.
+        if hasOpenChildDir(store, path)  return true, true;
+        return Check.fsExists(store.BaseFS, path);
+    }
+
+    readFn :: (data: *void, path: string, allocator: Allocator) -> [] u8, bool {
+        store := cast(*DocumentStore) data;
+        doc := storeFindByPath(store, path);
+        if doc != null {
+            out := newArray(doc.Text.Count, u8, allocator);
+            if doc.Text.Count > 0  copyBytes(out.Data, doc.Text.Data, doc.Text.Count);
+            return out, true;
+        }
+        return Check.fsReadEntireFile(store.BaseFS, path, allocator);
+    }
+
+    listFn :: (data: *void, path: string, allocator: Allocator) -> [] Check.FsDirEntry, bool {
+        store := cast(*DocumentStore) data;
+        baseEntries, baseOk := Check.fsListDirectory(store.BaseFS, path, allocator);
+
+        // Merge any open documents whose direct parent directory is path.
+        mark := tempMark();
+        defer tempRewindUnlessTemp(mark, allocator);
+        dirCanon := Check.canonicalPath(path, TEMP);
+        extra: [..] Check.FsDirEntry;
+        extra.Allocator = TEMP;
+
+        slot: s64 = 0;
+        for true {
+            _, docPtr, ok := HM.nextEntry(store.Docs, *slot);
+            if !ok  break;
+            doc := docPtr.*;
+            docDir := Check.canonicalPath(Check.dirOf(doc.Path), TEMP);
+            if docDir != dirCanon  continue;
+            name := Check.baseOf(doc.Path);
+            found := false;
+            for e: baseEntries {
+                if e.Name == name {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                arrayAdd(*extra, Check.FsDirEntry.{
+                    Name        = Strings.clone(name, allocator),
+                    IsDirectory = false,
+                });
+            }
+        }
+
+        if extra.Count == 0  return baseEntries, baseOk;
+
+        total := baseEntries.Count + extra.Count;
+        merged := newArray(total, Check.FsDirEntry, allocator);
+        for e, i: baseEntries  merged[i] = e;
+        for e, i: extra        merged[baseEntries.Count + i] = e;
+        if baseEntries.Data != null {
+            free(baseEntries.Data, baseEntries.Count * sizeOf(Check.FsDirEntry), allocator);
+        }
+        return merged, true;
+    }
+
+    return .{
+        Data           = cast(*void) st,
+        Exists         = existsFn,
+        ReadEntireFile = readFn,
+        ListDirectory  = listFn,
+    };
+}
+
+#scope_file
+
+freeDocument :: (st: *DocumentStore, doc: *OpenDocument) {
+    if doc == null  return;
+    a := st.Allocator;
+    if doc.Uri.Data != null    free(cast(*void) doc.Uri.Data, doc.Uri.Count, a);
+    if doc.Path.Data != null   free(cast(*void) doc.Path.Data, doc.Path.Count, a);
+    if doc.Canon.Data != null  free(cast(*void) doc.Canon.Data, doc.Canon.Count, a);
+    if doc.Text.Data != null   free(cast(*void) doc.Text.Data, doc.Text.Count, a);
+    free(doc, sizeOf(OpenDocument), a);
+}
+
+hasOpenChildDir :: (st: *DocumentStore, dirPath: string) -> bool {
+    if st.Docs == null  return false;
+    withTempMark {
+        dirCanon := Check.canonicalPath(dirPath, TEMP);
+        if dirCanon.Count == 0  return false;
+        slot: s64 = 0;
+        for true {
+            _, docPtr, ok := HM.nextEntry(st.Docs, *slot);
+            if !ok  break;
+            doc := docPtr.*;
+            if doc.Canon.Count > dirCanon.Count &&
+               Strings.startsWith(doc.Canon, dirCanon) &&
+               Check.isPathSep(doc.Canon[dirCanon.Count]) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

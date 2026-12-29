@@ -1,0 +1,510 @@
+// Project root resolution, safe #run checking, and publishDiagnostics
+// (Apache 2.0 license, see LICENSE).
+
+DEFAULT_LSP_MAX_STEPS :: 10_000_000;
+
+ProjectRoot :: struct {
+    EntryPath:     string;
+    SyntheticText: string; // non-empty for virtual impl wrapper entry
+    ExpandSmi:     bool;
+    ProgramDir:    string;
+    ModulePaths:   [..] string;
+}
+
+AnalysisSnapshot :: struct {
+    EntryPath:  string;
+    RootArena:  Arena;
+    RootFile:   *Source.SourceFile;
+    RootAst:    *Ast.File;
+    Diags:      Diag.Diagnostics;
+    Checked:    *Check.CheckedFile;
+    Allocator:  Allocator;
+}
+
+destroySnapshot :: (snap: *AnalysisSnapshot) {
+    if snap == null  return;
+    if snap.Checked != null {
+        Check.destroy(snap.Checked);
+        snap.Checked = null;
+    }
+    Diag.destroy(*snap.Diags);
+    arenaFree(*snap.RootArena);
+    free(snap, sizeOf(AnalysisSnapshot), snap.Allocator);
+}
+
+// Resolves the project entry point and module search paths for docPath.
+resolveProject :: (s: *Server, docPath: string, allocator := context.Allocator) -> ProjectRoot {
+    fs := overlayFsHooks(*s.Store);
+    res: ProjectRoot;
+    res.ModulePaths.Allocator = allocator;
+
+    // 1. Add configured module paths first.
+    for p: s.Config.ModulePaths  addUniquePath(*res.ModulePaths, p, allocator);
+
+    // 2. Look for Build.sm in ancestor directories.
+    buildDir, buildEntries, buildModPaths := findBuildSm(fs, docPath, s.RootPath, allocator);
+    for p: buildModPaths {
+        addUniquePath(*res.ModulePaths, p, allocator);
+        free(cast(*void) p.Data, p.Count, allocator);
+    }
+    if buildModPaths.Data != null  free(buildModPaths.Data, buildModPaths.Count * sizeOf(string), allocator);
+    defer {
+        for e: buildEntries  free(cast(*void) e.Data, e.Count, allocator);
+        if buildEntries.Data != null  free(buildEntries.Data, buildEntries.Count * sizeOf(string), allocator);
+        if buildDir.Data != null  free(cast(*void) buildDir.Data, buildDir.Count, allocator);
+    }
+
+    // 3. Follow #load owner chain if docPath is loaded by a sibling/parent .sm file.
+    ownerPath := findLoadOwner(fs, docPath, allocator);
+
+    // 4. Check if ownerPath is an interface impl with a sibling .smi.
+    if Strings.endsWith(ownerPath, ".sm") {
+        smiDir, ifaceName, implName, isImpl := findSiblingSmi(fs, ownerPath);
+        if isImpl {
+            parentOfSmi := Check.dirOf(smiDir);
+            if parentOfSmi.Count > 0  addUniquePath(*res.ModulePaths, parentOfSmi, allocator);
+            res.EntryPath = Check.joinPath(smiDir, "__lsp_impl_entry__.sm", allocator);
+            res.SyntheticText = aprint(allocator, "#import \"%\"(impl = \"%\");\n", ifaceName, implName);
+            res.ProgramDir = Strings.clone(smiDir, allocator);
+            free(cast(*void) ownerPath.Data, ownerPath.Count, allocator);
+            return res;
+        }
+    }
+
+    // 5. Standalone .smi file.
+    if Strings.endsWith(ownerPath, ".smi") {
+        res.EntryPath = ownerPath;
+        res.ExpandSmi = true;
+        res.ProgramDir = Strings.clone(Check.dirOf(ownerPath), allocator);
+        return res;
+    }
+
+    // 6. If Build.sm exists and specifies an entry file, prefer it when ownerPath is not an entry itself.
+    if buildDir.Count > 0 && buildEntries.Count > 0 {
+        ownerCanon := Check.canonicalPath(ownerPath, TEMP);
+        isBuildEntry := false;
+        for be: buildEntries {
+            if Check.canonicalPath(be, TEMP) == ownerCanon {
+                isBuildEntry = true;
+                break;
+            }
+        }
+        if !isBuildEntry && !fileHasMainOrRun(fs, ownerPath) {
+            firstEntry := buildEntries[0];
+            if Check.fsIsRegularFile(fs, firstEntry) {
+                res.EntryPath = Strings.clone(firstEntry, allocator);
+                res.ProgramDir = Strings.clone(buildDir, allocator);
+                free(cast(*void) ownerPath.Data, ownerPath.Count, allocator);
+                return res;
+            }
+        }
+    }
+
+    res.EntryPath = ownerPath;
+    if buildDir.Count > 0 {
+        res.ProgramDir = Strings.clone(buildDir, allocator);
+    } else {
+        ownerDir := Check.dirOf(ownerPath);
+        if ownerDir.Count > 0 {
+            res.ProgramDir = Strings.clone(ownerDir, allocator);
+        } else if s.RootPath.Count > 0 {
+            res.ProgramDir = Strings.clone(s.RootPath, allocator);
+        }
+        if s.RootPath.Count > 0 {
+            rootMods := Check.joinPath(s.RootPath, "modules", TEMP);
+            if Check.fsIsDirectory(fs, rootMods)  addUniquePath(*res.ModulePaths, rootMods, allocator);
+        }
+    }
+    return res;
+}
+
+destroyProjectRoot :: (pr: *ProjectRoot, allocator: Allocator) {
+    if pr.EntryPath.Data != null      free(cast(*void) pr.EntryPath.Data, pr.EntryPath.Count, allocator);
+    if pr.SyntheticText.Data != null  free(cast(*void) pr.SyntheticText.Data, pr.SyntheticText.Count, allocator);
+    if pr.ProgramDir.Data != null     free(cast(*void) pr.ProgramDir.Data, pr.ProgramDir.Count, allocator);
+    for p: pr.ModulePaths             free(cast(*void) p.Data, p.Count, allocator);
+    arrayFree(*pr.ModulePaths);
+}
+
+// Runs Check + Comptime (with safe #run policy) for docPath and updates s.Snapshot.
+analyzeDocument :: (s: *Server, docPath: string) -> *AnalysisSnapshot {
+    withTempMark {
+        pr := resolveProject(s, docPath, TEMP);
+        fs := overlayFsHooks(*s.Store);
+
+        snap := new(AnalysisSnapshot, s.Allocator);
+        zeroBytes(cast(*u8) snap, sizeOf(AnalysisSnapshot));
+        snap.Allocator = s.Allocator;
+        arenaInit(*snap.RootArena, 16 * KiB, s.Allocator);
+        rootAlloc := arenaAllocator(*snap.RootArena);
+        snap.EntryPath = Strings.clone(pr.EntryPath, rootAlloc);
+        Diag.init(*snap.Diags, s.Allocator);
+
+        // Load or synthesize root source file.
+        if pr.SyntheticText.Count > 0 {
+            snap.RootFile = Source.makeFile(snap.EntryPath, Strings.clone(pr.SyntheticText, rootAlloc), rootAlloc);
+        } else {
+            loaded, ok := Check.fsLoadSource(fs, pr.EntryPath, rootAlloc);
+            if !ok {
+                destroySnapshot(snap);
+                return null;
+            }
+            snap.RootFile = loaded;
+        }
+
+        tokens := Lexer.tokenize(snap.RootFile, *snap.Diags, rootAlloc);
+        snap.RootAst = Parser.parseTokens(snap.RootFile, tokens, *snap.Diags, rootAlloc);
+
+        // Build Check.Options with ForLSP = true and safe #run policy.
+        opts := Check.Options.{
+            ProgramDir     = pr.ProgramDir,
+            ModulePaths    = pr.ModulePaths,
+            StdModulesDir  = s.Config.StdModulesDir,
+            DefaultStdDirs = s.Config.DefaultStdDirs,
+            NoMemoryModule = s.Config.NoMemoryModule,
+            ExpandSmi      = pr.ExpandSmi,
+            ForLSP         = true,
+        };
+
+        // Capture #run print output so it never pollutes stdout JSON-RPC.
+        runOut: StringBuilder;
+        builderInit(*runOut, 128, TEMP);
+
+        s.Comptime.Allocator     = s.Allocator;
+        s.Comptime.Out           = *runOut;
+        s.Comptime.BaseDir       = pr.ProgramDir;
+        s.Comptime.BlockForeign  = !s.Config.AllowForeignRun;
+        s.Comptime.Opts.MaxSteps = ifx s.Config.MaxRunSteps > 0 then s.Config.MaxRunSteps else DEFAULT_LSP_MAX_STEPS;
+        s.Comptime.RunCache      = s.Config.RunCacheDir;
+        s.Comptime.CompilerPath  = s.Config.CompilerPath;
+        Comptime.installHooks(fs, *opts, *s.Comptime);
+
+        sess := Check.beginWithHooks(fs, snap.RootFile, snap.RootAst, *snap.Diags, s.Allocator, opts);
+        for Check.step(sess) != .Done {}
+        snap.Checked = Check.finish(sess);
+
+        // Replace previous snapshot.
+        if s.Snapshot != null  destroySnapshot(s.Snapshot);
+        s.Snapshot = snap;
+        return snap;
+    }
+}
+
+// Publishes diagnostics for all files with diagnostics, clearing any files whose diagnostics vanished.
+publishDiagnostics :: (s: *Server) {
+    if s.Snapshot == null  return;
+    withTempMark {
+        ordered := Diag.sorted(*s.Snapshot.Diags, TEMP);
+
+        // Group diagnostics by canonical path. Each .Note attaches to the preceding .Error/.Warning.
+        GroupedDiag :: struct {
+            Main:    Diag.Diagnostic;
+            Related: [..] Diag.Diagnostic;
+        }
+        DiagGroup :: struct {
+            Uri:   string;
+            Path:  string;
+            Items: [..] GroupedDiag;
+        }
+
+        groups := HM.create(string, *DiagGroup, 16, TEMP);
+        groupOrder: [..] *DiagGroup;
+        groupOrder.Allocator = TEMP;
+
+        lastMain: *GroupedDiag;
+        for d: ordered {
+            if d.Severity == .Note {
+                if lastMain != null && d.File != null {
+                    arrayAdd(*lastMain.Related, d);
+                }
+                continue;
+            }
+            if d.File == null {
+                lastMain = null;
+                continue;
+            }
+            canon := Check.canonicalPath(d.File.Path, TEMP);
+            g, has := HM.get(groups, canon);
+            if !has {
+                g = new(DiagGroup, TEMP);
+                g.Path = d.File.Path;
+                // Prefer the exact client URI if the file is open.
+                openDoc := storeFindByPath(*s.Store, d.File.Path);
+                g.Uri = ifx openDoc != null then openDoc.Uri else pathToUri(d.File.Path, TEMP);
+                g.Items.Allocator = TEMP;
+                HM.set(groups, canon, g);
+                arrayAdd(*groupOrder, g);
+            }
+            item: GroupedDiag;
+            item.Main = d;
+            item.Related.Allocator = TEMP;
+            arrayAdd(*g.Items, item);
+            lastMain = *g.Items[g.Items.Count - 1];
+        }
+
+        // Send publishDiagnostics for every group that has diagnostics.
+        currentPublished := HM.create(string, bool, 16, TEMP);
+        for g: groupOrder {
+            canon := Check.canonicalPath(g.Path, TEMP);
+            HM.set(currentPublished, canon, true);
+            sendPublishDiagnostics(s, g.Uri, g.Items);
+            // Record in s.PublishedUris so we can clear it later.
+            if !HM.contains(s.PublishedUris, canon) {
+                HM.set(s.PublishedUris, Strings.clone(canon, s.Allocator), Strings.clone(g.Uri, s.Allocator));
+            }
+        }
+
+        // Clear any previously published files that now have 0 diagnostics.
+        toClear: [..] string;
+        toClear.Allocator = TEMP;
+        slot: s64 = 0;
+        for true {
+            canon, uriPtr, ok := HM.nextEntry(s.PublishedUris, *slot);
+            if !ok  break;
+            if !HM.contains(currentPublished, canon) {
+                emptyItems: [..] GroupedDiag;
+                sendPublishDiagnostics(s, uriPtr.*, emptyItems);
+                arrayAdd(*toClear, canon);
+            }
+        }
+        for c: toClear {
+            uri, found := HM.get(s.PublishedUris, c);
+            if found {
+                HM.remove(s.PublishedUris, c);
+                free(cast(*void) c.Data, c.Count, s.Allocator);
+                free(cast(*void) uri.Data, uri.Count, s.Allocator);
+            }
+        }
+    }
+}
+
+#scope_file
+
+sendPublishDiagnostics :: (s: *Server, uri: string, items: [] $T) {
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, 256, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "jsonrpc"); JSON.writeString(*w, "2.0");
+        JSON.writeKey(*w, "method");  JSON.writeString(*w, "textDocument/publishDiagnostics");
+        JSON.writeKey(*w, "params");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "uri"); JSON.writeString(*w, uri);
+        JSON.writeKey(*w, "diagnostics");
+        JSON.writeArrayStart(*w);
+        for item: items {
+            d := item.Main;
+            rng := spanToRange(d.File, d.Span, s.Encoding);
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "range");    writeRangeJson(*w, rng);
+            JSON.writeKey(*w, "severity"); JSON.writeS64(*w, ifx d.Severity == .Error then cast(s64) 1 else cast(s64) 2);
+            JSON.writeKey(*w, "source");   JSON.writeString(*w, "seam");
+            if d.Tag.Count > 0 {
+                JSON.writeKey(*w, "code"); JSON.writeString(*w, d.Tag);
+            }
+            JSON.writeKey(*w, "message"); JSON.writeString(*w, d.Message);
+            if item.Related.Count > 0 {
+                JSON.writeKey(*w, "relatedInformation");
+                JSON.writeArrayStart(*w);
+                for rel: item.Related {
+                    if rel.File == null  continue;
+                    relDoc := storeFindByPath(*s.Store, rel.File.Path);
+                    relUri := ifx relDoc != null then relDoc.Uri else pathToUri(rel.File.Path, TEMP);
+                    relRng := spanToRange(rel.File, rel.Span, s.Encoding);
+                    JSON.writeObjectStart(*w);
+                    JSON.writeKey(*w, "location");
+                    JSON.writeObjectStart(*w);
+                    JSON.writeKey(*w, "uri");   JSON.writeString(*w, relUri);
+                    JSON.writeKey(*w, "range"); writeRangeJson(*w, relRng);
+                    JSON.writeObjectEnd(*w);
+                    JSON.writeKey(*w, "message"); JSON.writeString(*w, rel.Message);
+                    JSON.writeObjectEnd(*w);
+                }
+                JSON.writeArrayEnd(*w);
+            }
+            JSON.writeObjectEnd(*w);
+        }
+        JSON.writeArrayEnd(*w);
+        JSON.writeObjectEnd(*w);
+        JSON.writeObjectEnd(*w);
+
+        writeMessage(s.IO, builderStringView(*b));
+    }
+}
+
+addUniquePath :: (list: *[..] string, path: string, allocator: Allocator) {
+    if path.Count == 0  return;
+    canon := Check.canonicalPath(path, TEMP);
+    for existing: list.* {
+        if Check.canonicalPath(existing, TEMP) == canon  return;
+    }
+    arrayAdd(list, Strings.clone(path, allocator));
+}
+
+// Walks up from dirOf(docPath) looking for Build.sm. Extracts addBuildFile(...) entries and module paths.
+findBuildSm :: (fs: Check.FsHooks, docPath: string, rootPath: string, allocator: Allocator) -> buildDir: string, entries: [] string, modPaths: [] string {
+    empty: [] string;
+    dir := Check.dirOf(docPath);
+    rootCanon := ifx rootPath.Count > 0 then Check.canonicalPath(rootPath, TEMP) else "";
+
+    for 0..<8 {
+        if dir.Count == 0  break;
+        cand := Check.joinPath(dir, "Build.sm", TEMP);
+        if Check.fsIsRegularFile(fs, cand) {
+            data, ok := Check.fsReadEntireFile(fs, cand, TEMP);
+            if ok {
+                entries, modPaths := parseBuildSmHints(cast(string) data, dir, fs, allocator);
+                return Strings.clone(dir, allocator), entries, modPaths;
+            }
+        }
+        if rootCanon.Count > 0 && Check.canonicalPath(dir, TEMP) == rootCanon  break;
+        parent := Check.dirOf(dir);
+        if parent == dir || parent.Count == 0  break;
+        dir = parent;
+    }
+    return "", empty, empty;
+}
+
+// Lightweight scan of Build.sm for addBuildFile("...") and module path strings ("modules", "../modules", etc.).
+parseBuildSmHints :: (text: string, buildDir: string, fs: Check.FsHooks, allocator: Allocator) -> entries: [] string, modPaths: [] string {
+    entries: [..] string;
+    entries.Allocator = allocator;
+    modPaths: [..] string;
+    modPaths.Allocator = allocator;
+
+    // Always add buildDir/modules if it exists.
+    localMods := Check.joinPath(buildDir, "modules", TEMP);
+    if Check.fsIsDirectory(fs, localMods)  addUniquePath(*modPaths, localMods, allocator);
+
+    // Tokenize Build.sm to inspect calls cleanly.
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, TEMP);
+    sf := Source.makeFile("Build.sm", text, TEMP);
+    tokens := Lexer.tokenize(sf, *diags, TEMP);
+
+    for i: 0..<tokens.Count {
+        tok := tokens[i];
+        if tok.Kind != .Ident  continue;
+        if tok.Text == "addBuildFile" && i + 2 < tokens.Count && tokens[i + 1].Kind == .OpenParen && tokens[i + 2].Kind == .String {
+            raw := unquoteSimple(tokens[i + 2].Text);
+            if raw.Count > 0 && !Strings.contains(raw, "tests/") {
+                full := ifx Check.isAbsPath(raw) then raw else Check.joinPath(buildDir, raw, TEMP);
+                addUniquePath(*entries, full, allocator);
+            }
+        } else if tok.Text == "arrayAdd" && i + 5 < tokens.Count && tokens[i + 1].Kind == .OpenParen {
+            // Pattern: arrayAdd(*paths, "...") where the string resolves to an existing directory.
+            for j: (i + 2)..<minS64(i + 7, tokens.Count) {
+                if tokens[j].Kind == .String {
+                    raw := unquoteSimple(tokens[j].Text);
+                    if raw.Count > 0 {
+                        cand := ifx Check.isAbsPath(raw) then raw else Check.joinPath(buildDir, raw, TEMP);
+                        if Check.fsIsDirectory(fs, cand)  addUniquePath(*modPaths, cand, allocator);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return entries, modPaths;
+}
+
+// Scans sibling .sm files in the same directory for #load directives referencing targetPath.
+findLoadOwner :: (fs: Check.FsHooks, docPath: string, allocator: Allocator) -> string {
+    cur := Strings.clone(docPath, allocator);
+    for 0..<8 {
+        dir := Check.dirOf(cur);
+        if dir.Count == 0  break;
+        curCanon := Check.canonicalPath(cur, TEMP);
+        entries, ok := Check.fsListDirectory(fs, dir, TEMP);
+        if !ok  break;
+
+        foundOwner := "";
+        for e: entries {
+            if e.IsDirectory || !Strings.endsWith(e.Name, ".sm")  continue;
+            cand := Check.joinPath(dir, e.Name, TEMP);
+            if Check.canonicalPath(cand, TEMP) == curCanon  continue;
+            if fileLoadsTarget(fs, cand, curCanon) {
+                foundOwner = cand;
+                break;
+            }
+        }
+        if foundOwner.Count == 0  break;
+        free(cast(*void) cur.Data, cur.Count, allocator);
+        cur = Strings.clone(foundOwner, allocator);
+    }
+    return cur;
+}
+
+fileLoadsTarget :: (fs: Check.FsHooks, filePath: string, targetCanon: string) -> bool {
+    data, ok := Check.fsReadEntireFile(fs, filePath, TEMP);
+    if !ok  return false;
+    text := cast(string) data;
+    if !Strings.contains(text, "#load")  return false;
+
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, TEMP);
+    sf := Source.makeFile(filePath, text, TEMP);
+    tokens := Lexer.tokenize(sf, *diags, TEMP);
+    fileDir := Check.dirOf(filePath);
+
+    for i: 0..<(tokens.Count - 1) {
+        if tokens[i].Kind == .Directive && tokens[i].Text == "#load" && tokens[i + 1].Kind == .String {
+            rel := unquoteSimple(tokens[i + 1].Text);
+            if rel.Count == 0  continue;
+            full := ifx Check.isAbsPath(rel) then rel else Check.joinPath(fileDir, rel, TEMP);
+            if Check.canonicalPath(full, TEMP) == targetCanon  return true;
+        }
+    }
+    return false;
+}
+
+// Checks if docPath is an impl of a sibling .smi (either <Dir>/<Impl>.sm or <Dir>/<Impl>/<Impl>.sm).
+findSiblingSmi :: (fs: Check.FsHooks, docPath: string) -> smiDir: string, ifaceName: string, implName: string, ok: bool {
+    dir := Check.dirOf(docPath);
+    if dir.Count == 0  return "", "", "", false;
+    fileName := Check.baseOf(docPath);
+    if !Strings.endsWith(fileName, ".sm")  return "", "", "", false;
+    stem := fileName[0..<(fileName.Count - 3)];
+
+    // Case 1: <IfaceDir>/<Impl>.sm next to <IfaceDir>/<Iface>.smi
+    dirBase := Check.baseOf(dir);
+    if dirBase.Count > 0 {
+        smi := Check.joinPath(dir, tprint("%.smi", dirBase), TEMP);
+        if Check.fsIsRegularFile(fs, smi) {
+            return dir, dirBase, stem, true;
+        }
+    }
+
+    // Case 2: <IfaceDir>/<Impl>/<Impl>.sm next to <IfaceDir>/<Iface>.smi
+    parentDir := Check.dirOf(dir);
+    parentBase := Check.baseOf(parentDir);
+    if parentBase.Count > 0 && dirBase == stem {
+        smi := Check.joinPath(parentDir, tprint("%.smi", parentBase), TEMP);
+        if Check.fsIsRegularFile(fs, smi) {
+            return parentDir, parentBase, stem, true;
+        }
+    }
+
+    return "", "", "", false;
+}
+
+fileHasMainOrRun :: (fs: Check.FsHooks, filePath: string) -> bool {
+    data, ok := Check.fsReadEntireFile(fs, filePath, TEMP);
+    if !ok  return false;
+    text := cast(string) data;
+    return Strings.contains(text, "main ::") || Strings.contains(text, "main::") || Strings.contains(text, "#run");
+}
+
+unquoteSimple :: (s: string) -> string {
+    if s.Count >= 2 && s[0] == #char "\"" && s[s.Count - 1] == #char "\"" {
+        return s[1..<(s.Count - 1)];
+    }
+    return s;
+}
+
+minS64 :: (a: s64, b: s64) -> s64 {
+    return ifx a < b then a else b;
+}

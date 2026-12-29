@@ -1,0 +1,645 @@
+// Unit tests for the LSP server: Phase 1 (transport, sync, diagnostics, safe #run, project roots)
+// and Phase 2 (hover, definition, typeDefinition, implementation, references, highlights, symbols)
+// (Apache 2.0 license, see LICENSE).
+
+LSP    :: #import "LSP";
+JSON   :: #import "JSON";
+LspFS  :: #import "FileSystem"(impl = "Memory") #distinct;
+
+#scope_file
+
+LspParsedList :: struct {
+    Docs:      [..] JSON.Document;
+    Payloads:  [..] string;
+    Allocator: Allocator;
+}
+
+lspParseResponses :: (raw: string, allocator := context.Allocator) -> LspParsedList {
+    out: LspParsedList;
+    out.Docs.Allocator = allocator;
+    out.Payloads.Allocator = allocator;
+    out.Allocator = allocator;
+
+    mt: LSP.MemoryTransport;
+    LSP.memoryTransportInit(*mt, raw, allocator);
+    defer LSP.memoryTransportDestroy(*mt);
+
+    reader: LSP.FrameReader;
+    LSP.frameReaderInit(*reader, LSP.memoryTransportHooks(*mt), allocator);
+    defer LSP.frameReaderDestroy(*reader);
+
+    for true {
+        payload, ok := LSP.readMessage(*reader, allocator);
+        if !ok  break;
+        arrayAdd(*out.Payloads, payload);
+        doc, err := JSON.parse(payload, .{}, allocator);
+        expectEq(err.Kind, .None);
+        arrayAdd(*out.Docs, doc);
+    }
+    return out;
+}
+
+lspFreeResponses :: (list: *LspParsedList) {
+    for * d: list.Docs  JSON.freeDocument(d);
+    arrayFree(*list.Docs);
+    for p: list.Payloads  if p.Data != null  free(cast(*void) p.Data, p.Count, list.Allocator);
+    arrayFree(*list.Payloads);
+}
+
+lspFindById :: (list: LspParsedList, id: s64) -> *JSON.Value {
+    for * d: list.Docs {
+        idv := JSON.get(*d.Root, "id");
+        if idv != null && idv.Kind == .Integer && idv.Number.Integer == id {
+            return *d.Root;
+        }
+    }
+    return null;
+}
+
+lspLastDiagnosticsFor :: (list: LspParsedList, uri: string) -> *JSON.Value {
+    found: *JSON.Value;
+    for * d: list.Docs {
+        m := JSON.getString(*d.Root, "method", "");
+        if m != "textDocument/publishDiagnostics"  continue;
+        params := JSON.get(*d.Root, "params");
+        if params != null && JSON.getString(params, "uri", "") == uri {
+            found = JSON.get(params, "diagnostics");
+        }
+    }
+    return found;
+}
+
+lspSend :: (s: *LSP.Server, json: string) {
+    LSP.handleMessage(s, json);
+}
+
+lspInitServer :: (s: *LSP.Server, mt: *LSP.MemoryTransport, cfg := LSP.Config.{ NoMemoryModule = true }, enc := "utf-16", initOptsJson := "") {
+    LSP.memoryTransportInit(mt, "");
+    LSP.init(LspFS, s, LSP.memoryTransportHooks(mt), cfg);
+    withTempMark {
+        initMsg: string;
+        if initOptsJson.Count > 0 {
+            initMsg = tprint("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///ws\",\"capabilities\":{\"general\":{\"positionEncodings\":[\"%\"]}},\"initializationOptions\":%}}", enc, initOptsJson);
+        } else {
+            initMsg = tprint("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///ws\",\"capabilities\":{\"general\":{\"positionEncodings\":[\"%\"]}}}}", enc);
+        }
+        lspSend(s, initMsg);
+        lspSend(s, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    }
+}
+
+#scope_export
+
+lspTransportAndLifecycle :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        // 1. Full framed session: request before init -> error, initialize (utf-8), cancelRequest, unknown method, shutdown, exit -> 0.
+        inBuf: StringBuilder;
+        builderInit(*inBuf, 512);
+        defer builderFree(*inBuf);
+
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{}}");
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-16\"]}}}}");
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":3}}");
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{}}");
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nonexistent/method\",\"params\":{}}");
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}");
+        LSP.appendFramed(*inBuf, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+        mt: LSP.MemoryTransport;
+        LSP.memoryTransportInit(*mt, builderStringView(*inBuf));
+        defer LSP.memoryTransportDestroy(*mt);
+
+        code := LSP.runWithTransport(LspFS, LSP.memoryTransportHooks(*mt), .{ NoMemoryModule = true });
+        expectEq(code, cast(s32) 0);
+
+        docs := lspParseResponses(builderStringView(*mt.Output));
+        defer lspFreeResponses(*docs);
+
+        // id 1: ServerNotInitialized (-32002)
+        r1 := lspFindById(docs, 1);
+        expect(r1 != null);
+        if r1 != null  expectEq(JSON.getS64(JSON.get(r1, "error"), "code", 0), LSP.ERR_SERVER_NOT_INIT);
+
+        // id 2: initialize negotiated utf-8
+        r2 := lspFindById(docs, 2);
+        expect(r2 != null);
+        if r2 != null {
+            caps := JSON.get(JSON.get(r2, "result"), "capabilities");
+            expectEq(JSON.getString(caps, "positionEncoding", ""), "utf-8");
+        }
+
+        // id 3: cancelled (-32800)
+        r3 := lspFindById(docs, 3);
+        expect(r3 != null);
+        if r3 != null  expectEq(JSON.getS64(JSON.get(r3, "error"), "code", 0), LSP.ERR_REQUEST_CANCELLED);
+
+        // id 4: method not found (-32601)
+        r4 := lspFindById(docs, 4);
+        expect(r4 != null);
+        if r4 != null  expectEq(JSON.getS64(JSON.get(r4, "error"), "code", 0), LSP.ERR_METHOD_NOT_FOUND);
+
+        // id 5: shutdown -> null result
+        r5 := lspFindById(docs, 5);
+        expect(r5 != null);
+        if r5 != null  expectEq(JSON.get(r5, "result").Kind, .Null);
+
+        // 2. Exit without shutdown returns exit code 1.
+        inBuf2: StringBuilder;
+        builderInit(*inBuf2, 128);
+        defer builderFree(*inBuf2);
+        LSP.appendFramed(*inBuf2, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+        mt2: LSP.MemoryTransport;
+        LSP.memoryTransportInit(*mt2, builderStringView(*inBuf2));
+        defer LSP.memoryTransportDestroy(*mt2);
+        expectEq(LSP.runWithTransport(LspFS, LSP.memoryTransportHooks(*mt2), .{ NoMemoryModule = true }), cast(s32) 1);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspPositionsAndIncrementalEdits :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        // "a" (1B, 1 u16), "é" (2B, 1 u16), "😀" (4B, 2 u16), "z" (1B, 1 u16)
+        text := "a\xC3\xA9\xF0\x9F\x98\x80z\nsecond";
+        sf := Source.makeFile("test.sm", text);
+        defer Source.destroyFile(sf);
+
+        // Offset of 'z' is 1 + 2 + 4 = 7 bytes; in UTF-16 it is 1 + 1 + 2 = 4 units.
+        pUtf8  := LSP.offsetToPosition(sf, 7, .UTF8);
+        pUtf16 := LSP.offsetToPosition(sf, 7, .UTF16);
+        expectEq(pUtf8.Line, cast(s64) 0);
+        expectEq(pUtf8.Character, cast(s64) 7);
+        expectEq(pUtf16.Line, cast(s64) 0);
+        expectEq(pUtf16.Character, cast(s64) 4);
+
+        expectEq(LSP.positionToOffset(sf, pUtf8, .UTF8), cast(u32) 7);
+        expectEq(LSP.positionToOffset(sf, pUtf16, .UTF16), cast(u32) 7);
+
+        // Incremental edit replacing the emoji (UTF-16 cols 2..4) with "OK".
+        changes := LSP.TextChange.[
+            .{ HasRange = true, Range = .{ .{ 0, 2 }, .{ 0, 4 } }, Text = "OK" },
+        ];
+        edited := LSP.applyContentChanges(text, changes, .UTF16);
+        defer free(cast(*void) edited.Data, edited.Count);
+        expectEq(edited, "a\xC3\xA9OKz\nsecond");
+
+        // URI <-> path round-trip.
+        p := LSP.uriToPath("file:///ws/sub%20dir/main.sm");
+        defer free(cast(*void) p.Data, p.Count);
+        expectEq(p, "/ws/sub dir/main.sm");
+
+        u := LSP.pathToUri("/ws/sub dir/main.sm");
+        defer free(cast(*void) u.Data, u.Count);
+        expectEq(u, "file:///ws/sub%20dir/main.sm");
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspSyncOverlayDiagnosticsAndExpansionChains :: () @test {
+    expectEq(LspFS.makeDirectory("/ws"), .None);
+    expectEq(LspFS.makeDirectory("/ws/modules"), .None);
+    expectEq(LspFS.writeEntireFile("/ws/modules/Helper.sm", cast([] u8) "VAL :: 10;\n"), .None);
+    defer {
+        LspFS.remove("/ws/modules/Helper.sm");
+        LspFS.remove("/ws/modules");
+        LspFS.remove("/ws");
+    }
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        mt: LSP.MemoryTransport;
+        s: LSP.Server;
+        lspInitServer(*s, *mt);
+        defer {
+            LSP.destroy(*s);
+            LSP.memoryTransportDestroy(*mt);
+        }
+
+        // Open main.sm with a macro expansion error so relatedInformation captures the expansion chain.
+        mainSrc := "bad :: () #expand {\n    x: s32 = \"wrong\";\n}\nmain :: () {\n    bad();\n}\n";
+        openMsg := tprint("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/main.sm\",\"languageId\":\"seam\",\"version\":1,\"text\":\"bad :: () #expand {\\n    x: s32 = \\\"wrong\\\";\\n}\\nmain :: () {\\n    bad();\\n}\\n\"}}}");
+        _ := mainSrc;
+        lspSend(*s, openMsg);
+
+        docs1 := lspParseResponses(builderStringView(*mt.Output));
+        defer lspFreeResponses(*docs1);
+        diags1 := lspLastDiagnosticsFor(docs1, "file:///ws/main.sm");
+        expect(diags1 != null && diags1.Kind == .Array && diags1.Items.Count >= 1);
+        if diags1 != null && diags1.Items.Count >= 1 {
+            rel := JSON.get(*diags1.Items[0], "relatedInformation");
+            expect(rel != null && rel.Kind == .Array && rel.Items.Count >= 1);
+        }
+
+        // Fix main.sm via incremental didChange and import Helper (overlay test).
+        builderReset(*mt.Output);
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/main.sm\",\"version\":2},\"contentChanges\":[{\"text\":\"Helper :: #import \\\"Helper\\\";\\nmain :: () -> s64 { return Helper.VAL; }\\n\"}]}}");
+
+        // Now shadow ws/modules/Helper.sm in the overlay with a type error.
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/modules/Helper.sm\",\"languageId\":\"seam\",\"version\":1,\"text\":\"VAL :: \\\"not_an_int\\\";\\n\"}}}");
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/main.sm\"}}}");
+
+        docs2 := lspParseResponses(builderStringView(*mt.Output));
+        defer lspFreeResponses(*docs2);
+        diags2 := lspLastDiagnosticsFor(docs2, "file:///ws/main.sm");
+        expect(diags2 != null && diags2.Kind == .Array && diags2.Items.Count >= 1);
+
+        // Close overlay -> falls back to Memory FS ("VAL :: 10;") and diagnostics clear.
+        builderReset(*mt.Output);
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/modules/Helper.sm\"}}}");
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/main.sm\"}}}");
+
+        docs3 := lspParseResponses(builderStringView(*mt.Output));
+        defer lspFreeResponses(*docs3);
+        diags3 := lspLastDiagnosticsFor(docs3, "file:///ws/main.sm");
+        expect(diags3 != null && diags3.Kind == .Array && diags3.Items.Count == 0);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspSafeRunPolicy :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        mt: LSP.MemoryTransport;
+        s: LSP.Server;
+        lspInitServer(*s, *mt);
+        defer {
+            LSP.destroy(*s);
+            LSP.memoryTransportDestroy(*mt);
+        }
+
+        // 1. Pure #run succeeds and computes constant 42.
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/pure.sm\",\"languageId\":\"seam\",\"version\":1,\"text\":\"double :: (x: s64) -> s64 { return x * 2; }\\nVAL :: #run double(21);\\n\"}}}");
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/pure.sm\"},\"position\":{\"line\":1,\"character\":1}}}");
+
+        docs1 := lspParseResponses(builderStringView(*mt.Output));
+        defer lspFreeResponses(*docs1);
+        diags1 := lspLastDiagnosticsFor(docs1, "file:///ws/pure.sm");
+        expect(diags1 == null || diags1.Items.Count == 0);
+        h10 := lspFindById(docs1, 10);
+        expect(h10 != null);
+        if h10 != null {
+            val := JSON.getString(JSON.get(JSON.get(h10, "result"), "contents"), "value", "");
+            expect(Strings.contains(val, "42"));
+        }
+
+        // 2. #run calling #foreign is blocked by default in safe mode.
+        builderReset(*mt.Output);
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/foreign.sm\",\"languageId\":\"seam\",\"version\":1,\"text\":\"LIBC :: #system_library \\\"libc\\\";\\ncAbs :: (x: s32) -> s32 #foreign LIBC \\\"abs\\\";\\nRES :: #run cAbs(-5);\\n\"}}}");
+
+        docs2 := lspParseResponses(builderStringView(*mt.Output));
+        defer lspFreeResponses(*docs2);
+        diags2 := lspLastDiagnosticsFor(docs2, "file:///ws/foreign.sm");
+        expect(diags2 != null && diags2.Kind == .Array && diags2.Items.Count >= 1);
+        if diags2 != null && diags2.Items.Count >= 1 {
+            msg := JSON.getString(*diags2.Items[0], "message", "");
+            expect(Strings.contains(msg, "LSP safe"));
+        }
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspProjectRootResolution :: () @test {
+    expectEq(LspFS.makeDirectory("proj"), .None);
+    expectEq(LspFS.makeDirectory("proj/modules"), .None);
+    expectEq(LspFS.makeDirectory("proj/modules/Greeter"), .None);
+    expectEq(LspFS.writeEntireFile("proj/Build.sm", cast([] u8) "build :: () {\n    addBuildFile(\"main.sm\", w);\n}\n"), .None);
+    expectEq(LspFS.writeEntireFile("proj/main.sm", cast([] u8) "#load \"helper.sm\";\nmain :: () -> s64 { return HELPER_VAL; }\n"), .None);
+    expectEq(LspFS.writeEntireFile("proj/helper.sm", cast([] u8) "HELPER_VAL :: 99;\n"), .None);
+    expectEq(LspFS.writeEntireFile("proj/modules/Greeter/Greeter.smi", cast([] u8) "#interface Greeter;\ngreet :: (x: s64) -> s64;\n"), .None);
+    expectEq(LspFS.writeEntireFile("proj/modules/Greeter/Default.sm", cast([] u8) "#implements Greeter, \"Default\";\ngreet :: #signature { return x + 1; }\n"), .None);
+    defer {
+        LspFS.remove("proj/modules/Greeter/Default.sm");
+        LspFS.remove("proj/modules/Greeter/Greeter.smi");
+        LspFS.remove("proj/modules/Greeter");
+        LspFS.remove("proj/modules");
+        LspFS.remove("proj/helper.sm");
+        LspFS.remove("proj/main.sm");
+        LspFS.remove("proj/Build.sm");
+        LspFS.remove("proj");
+    }
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        mt: LSP.MemoryTransport;
+        s: LSP.Server;
+        lspInitServer(*s, *mt);
+        defer {
+            LSP.destroy(*s);
+            LSP.memoryTransportDestroy(*mt);
+        }
+
+        // 1. #load owner resolution: helper.sm resolves to main.sm.
+        prLoad := LSP.resolveProject(*s, "proj/helper.sm");
+        defer LSP.destroyProjectRoot(*prLoad, context.Allocator);
+        expectEq(prLoad.EntryPath, "proj/main.sm");
+
+        // 2. Sibling .smi resolution: Default.sm synthesizes #import "Greeter"(impl = "Default");
+        prImpl := LSP.resolveProject(*s, "proj/modules/Greeter/Default.sm");
+        defer LSP.destroyProjectRoot(*prImpl, context.Allocator);
+        expect(Strings.contains(prImpl.SyntheticText, "#import \"Greeter\"(impl = \"Default\")"));
+
+        // 3. Standalone .smi resolution: ExpandSmi = true.
+        prSmi := LSP.resolveProject(*s, "proj/modules/Greeter/Greeter.smi");
+        defer LSP.destroyProjectRoot(*prSmi, context.Allocator);
+        expect(prSmi.ExpandSmi);
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspPhase2NavigationAndInspection :: () @test {
+    expectEq(LspFS.makeDirectory("/p2"), .None);
+    expectEq(LspFS.makeDirectory("/p2/modules"), .None);
+    expectEq(LspFS.makeDirectory("/p2/modules/Greeter"), .None);
+    expectEq(LspFS.writeEntireFile("/p2/extra.sm", cast([] u8) "// A loaded constant.\nLOADED_NUM :: 7;\n"), .None);
+    expectEq(LspFS.writeEntireFile("/p2/modules/Greeter/Greeter.smi", cast([] u8) "#interface Greeter;\n// Greets a value.\ngreet :: (x: s64) -> s64;\n"), .None);
+    expectEq(LspFS.writeEntireFile("/p2/modules/Greeter/Fast.sm", cast([] u8) "#implements Greeter, \"Fast\";\ngreet :: #signature { return x + 1; }\n"), .None);
+    defer {
+        LspFS.remove("/p2/modules/Greeter/Fast.sm");
+        LspFS.remove("/p2/modules/Greeter/Greeter.smi");
+        LspFS.remove("/p2/modules/Greeter");
+        LspFS.remove("/p2/modules");
+        LspFS.remove("/p2/extra.sm");
+        LspFS.remove("/p2");
+    }
+
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+
+    withAllocator(trackingAllocator(*tracker)) {
+        mt: LSP.MemoryTransport;
+        s: LSP.Server;
+        lspInitServer(*s, *mt);
+        defer {
+            LSP.destroy(*s);
+            LSP.memoryTransportDestroy(*mt);
+        }
+
+        // Open main.sm exercising structs, bitfields, using, enums, overloads, polymorphs, #load, #import(impl).
+        // Line 0:  #load "extra.sm";
+        // Line 1:  G :: #import "Greeter"(impl = "Fast");
+        // Line 2:  // A 2D point.
+        // Line 3:  Point :: struct {
+        // Line 4:      X: s32; // horizontal
+        // Line 5:      Flags: u32 #bits 4;
+        // Line 6:  }
+        // Line 7:  Color :: enum u8 { Red; Green; }
+        // Line 8:  Wrapper :: struct { using Inner: Point; }
+        // Line 9:  add :: (a: s32) -> s32 { return a + 1; }
+        // Line 10: add :: (a: s64) -> s64 { return a + 2; }
+        // Line 11: id :: (v: $T) -> T { return v; }
+        // Line 12: main :: () -> s64 {
+        // Line 13:     w: Wrapper;
+        // Line 14:     w.X = 5;
+        // Line 15:     p := *w;
+        // Line 16:     c := Color.Red;
+        // Line 17:     a := add(cast(s64) 3);
+        // Line 18:     b := id(a);
+        // Line 19:     return G.greet(b) + LOADED_NUM + cast(s64) w.Flags + cast(s64) c;
+        // Line 20: }
+        mainJson := "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\",\"languageId\":\"seam\",\"version\":1,\"text\":\"#load \\\"extra.sm\\\";\\nG :: #import \\\"Greeter\\\"(impl = \\\"Fast\\\");\\n// A 2D point.\\nPoint :: struct #c_layout {\\n    X: s32; // horizontal\\n    Flags: u32 #bits 4;\\n}\\nColor :: enum u8 { Red; Green; }\\nWrapper :: struct { using Inner: Point; }\\nadd :: (a: s32) -> s32 { return a + 1; }\\nadd :: (a: s64) -> s64 { return a + 2; }\\nid :: (v: $T) -> T { return v; }\\nmain :: () -> s64 {\\n    w: Wrapper;\\n    w.X = 5;\\n    p := *w;\\n    c := Color.Red;\\n    a := add(cast(s64) 3);\\n    b := id(a);\\n    return G.greet(b) + LOADED_NUM + cast(s64) w.Flags + cast(s64) c;\\n}\\n\"}}}";
+        lspSend(*s, mainJson);
+        builderReset(*mt.Output);
+
+        // 1. Hover on Point (doc comment + size/align)
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":3,\"character\":2}}}");
+        // 2. Hover on w.Flags (bitfield #bits 4, offset, size)
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":19,\"character\":50}}}");
+        // 3. Hover on #signature in Fast.sm (expanded signature + interface contract + doc comment from .smi)
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/modules/Greeter/Fast.sm\"},\"position\":{\"line\":1,\"character\":12}}}");
+        // 4. Definition on #load "extra.sm"
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":0,\"character\":8}}}");
+        // 5. Definition on #import "Greeter"
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":1,\"character\":16}}}");
+        // 6. Definition on impl = "Fast"
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":1,\"character\":32}}}");
+        // 7. Definition on w.X (using field -> Point.X at line 4)
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":14,\"character\":6}}}");
+        // 8. Definition on overloaded add(cast(s64) 3) -> line 10
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":17,\"character\":10}}}");
+        // 9. Definition on polymorphic id(a) -> line 11
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":109,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":18,\"character\":10}}}");
+        // 10. Definition on #signature in Fast.sm -> Greeter.smi line 2
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/modules/Greeter/Fast.sm\"},\"position\":{\"line\":1,\"character\":12}}}");
+        // 11. typeDefinition on p (*Wrapper) -> Wrapper at line 8
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"textDocument/typeDefinition\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":15,\"character\":4}}}");
+        // 12. implementation on Greeter.smi greet -> Fast.sm line 1
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":112,\"method\":\"textDocument/implementation\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/modules/Greeter/Greeter.smi\"},\"position\":{\"line\":2,\"character\":2}}}");
+        // 13. implementation on Fast.sm greet -> Greeter.smi line 2
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":113,\"method\":\"textDocument/implementation\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/modules/Greeter/Fast.sm\"},\"position\":{\"line\":1,\"character\":2}}}");
+        // 14. references on LOADED_NUM (extra.sm + main.sm)
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":114,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":19,\"character\":26},\"context\":{\"includeDeclaration\":true}}}");
+        // 15. documentHighlight on w in main.sm (decl write + uses)
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":115,\"method\":\"textDocument/documentHighlight\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"},\"position\":{\"line\":13,\"character\":4}}}");
+        // 16. documentSymbol on main.sm
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":116,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///p2/main.sm\"}}}");
+        // 17. workspace/symbol for "LOADED"
+        lspSend(*s, "{\"jsonrpc\":\"2.0\",\"id\":117,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"loaded\"}}");
+
+        docs := lspParseResponses(builderStringView(*mt.Output));
+        defer lspFreeResponses(*docs);
+
+        // Verify 1: Hover on Point
+        r101 := lspFindById(docs, 101);
+        expect(r101 != null);
+        if r101 != null {
+            v := JSON.getString(JSON.get(JSON.get(r101, "result"), "contents"), "value", "");
+            expect(Strings.contains(v, "Point :: struct"));
+            expect(Strings.contains(v, "A 2D point."));
+            expect(Strings.contains(v, "size:"));
+        }
+
+        // Verify 2: Hover on bitfield w.Flags
+        r102 := lspFindById(docs, 102);
+        expect(r102 != null);
+        if r102 != null {
+            v := JSON.getString(JSON.get(JSON.get(r102, "result"), "contents"), "value", "");
+            expect(Strings.contains(v, "#bits 4"));
+            expect(Strings.contains(v, "offset:"));
+        }
+
+        // Verify 3: Hover on #signature
+        r103 := lspFindById(docs, 103);
+        expect(r103 != null);
+        if r103 != null {
+            v := JSON.getString(JSON.get(JSON.get(r103, "result"), "contents"), "value", "");
+            expect(Strings.contains(v, "greet :: (x: s64) -> s64"));
+            expect(Strings.contains(v, "Greeter"));
+            expect(Strings.contains(v, "Greets a value."));
+        }
+
+        // Verify 4: Definition on #load "extra.sm"
+        r104 := lspFindById(docs, 104);
+        expect(r104 != null);
+        if r104 != null {
+            arr := JSON.get(r104, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expect(Strings.endsWith(JSON.getString(*arr.Items[0], "uri", ""), "/p2/extra.sm"));
+            }
+        }
+
+        // Verify 5: Definition on #import "Greeter"
+        r105 := lspFindById(docs, 105);
+        expect(r105 != null);
+        if r105 != null {
+            arr := JSON.get(r105, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expect(Strings.endsWith(JSON.getString(*arr.Items[0], "uri", ""), "/Greeter.smi"));
+            }
+        }
+
+        // Verify 6: Definition on impl = "Fast"
+        r106 := lspFindById(docs, 106);
+        expect(r106 != null);
+        if r106 != null {
+            arr := JSON.get(r106, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expect(Strings.endsWith(JSON.getString(*arr.Items[0], "uri", ""), "/Fast.sm"));
+            }
+        }
+
+        // Verify 7: Definition on using field w.X -> line 4
+        r107 := lspFindById(docs, 107);
+        expect(r107 != null);
+        if r107 != null {
+            arr := JSON.get(r107, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expectEq(JSON.getS64(JSON.get(JSON.get(*arr.Items[0], "range"), "start"), "line", -1), cast(s64) 4);
+            }
+        }
+
+        // Verify 8: Definition on overloaded add(cast(s64) 3) -> line 10
+        r108 := lspFindById(docs, 108);
+        expect(r108 != null);
+        if r108 != null {
+            arr := JSON.get(r108, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expectEq(JSON.getS64(JSON.get(JSON.get(*arr.Items[0], "range"), "start"), "line", -1), cast(s64) 10);
+            }
+        }
+
+        // Verify 9: Definition on polymorphic id(a) -> line 11
+        r109 := lspFindById(docs, 109);
+        expect(r109 != null);
+        if r109 != null {
+            arr := JSON.get(r109, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expectEq(JSON.getS64(JSON.get(JSON.get(*arr.Items[0], "range"), "start"), "line", -1), cast(s64) 11);
+            }
+        }
+
+        // Verify 10: Definition on #signature -> Greeter.smi line 2
+        r110 := lspFindById(docs, 110);
+        expect(r110 != null);
+        if r110 != null {
+            arr := JSON.get(r110, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expect(Strings.endsWith(JSON.getString(*arr.Items[0], "uri", ""), "/Greeter.smi"));
+                expectEq(JSON.getS64(JSON.get(JSON.get(*arr.Items[0], "range"), "start"), "line", -1), cast(s64) 2);
+            }
+        }
+
+        // Verify 11: typeDefinition on p (*Wrapper) -> line 8
+        r111 := lspFindById(docs, 111);
+        expect(r111 != null);
+        if r111 != null {
+            arr := JSON.get(r111, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expectEq(JSON.getS64(JSON.get(JSON.get(*arr.Items[0], "range"), "start"), "line", -1), cast(s64) 8);
+            }
+        }
+
+        // Verify 12: implementation .smi -> Fast.sm
+        r112 := lspFindById(docs, 112);
+        expect(r112 != null);
+        if r112 != null {
+            arr := JSON.get(r112, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expect(Strings.endsWith(JSON.getString(*arr.Items[0], "uri", ""), "/Fast.sm"));
+            }
+        }
+
+        // Verify 13: implementation Fast.sm -> .smi
+        r113 := lspFindById(docs, 113);
+        expect(r113 != null);
+        if r113 != null {
+            arr := JSON.get(r113, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 1);
+            if arr != null && arr.Items.Count == 1 {
+                expect(Strings.endsWith(JSON.getString(*arr.Items[0], "uri", ""), "/Greeter.smi"));
+            }
+        }
+
+        // Verify 14: references on LOADED_NUM (decl in extra.sm + use in main.sm = 2)
+        r114 := lspFindById(docs, 114);
+        expect(r114 != null);
+        if r114 != null {
+            arr := JSON.get(r114, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count == 2);
+        }
+
+        // Verify 15: documentHighlight on w (decl + 3 uses = 4)
+        r115 := lspFindById(docs, 115);
+        expect(r115 != null);
+        if r115 != null {
+            arr := JSON.get(r115, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count >= 3);
+        }
+
+        // Verify 16: documentSymbol on main.sm (includes Point with children X, Flags)
+        r116 := lspFindById(docs, 116);
+        expect(r116 != null);
+        if r116 != null {
+            arr := JSON.get(r116, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count >= 5);
+            foundPoint := false;
+            for * sym: arr.Items {
+                if JSON.getString(sym, "name", "") == "Point" {
+                    children := JSON.get(sym, "children");
+                    expect(children != null && children.Kind == .Array && children.Items.Count == 2);
+                    foundPoint = true;
+                }
+            }
+            expect(foundPoint);
+        }
+
+        // Verify 17: workspace/symbol for "loaded" finds LOADED_NUM
+        r117 := lspFindById(docs, 117);
+        expect(r117 != null);
+        if r117 != null {
+            arr := JSON.get(r117, "result");
+            expect(arr != null && arr.Kind == .Array && arr.Items.Count >= 1);
+            if arr != null && arr.Items.Count >= 1 {
+                expectEq(JSON.getString(*arr.Items[0], "name", ""), "LOADED_NUM");
+            }
+        }
+    }
+
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

@@ -1,0 +1,263 @@
+// Doc comment extraction and hover/signature formatting helpers
+// (Apache 2.0 license, see LICENSE).
+
+// Extracts doc comments immediately above span.Lo (contiguous // lines or /* ... */ block),
+// or a same-line trailing // comment if no preceding comment exists.
+extractDocComment :: (file: *Source.SourceFile, span: Source.Span, allocator := context.Allocator) -> string {
+    if file == null || file.LineStarts.Count == 0  return "";
+    lc := Source.lineCol(file, span.Lo);
+    declLine := lc.Line - 1; // 0-based
+
+    // 1. Check contiguous preceding // lines or /* ... */ block.
+    lines: [..] string;
+    lines.Allocator = TEMP;
+
+    cur := declLine - 1;
+    inBlock := false;
+    for cur >= 0 {
+        raw := rawLineAt(file, cur);
+        trimmed := trimSpaces(raw);
+        if !inBlock {
+            if Strings.startsWith(trimmed, "//") {
+                body := trimmed[2..<trimmed.Count];
+                if body.Count > 0 && body[0] == #char " "  body = body[1..<body.Count];
+                arrayAdd(*lines, body);
+                cur -= 1;
+                continue;
+            }
+            if lines.Count == 0 && Strings.endsWith(trimmed, "*/") {
+                inBlock = true;
+                // Handle single-line /* ... */
+                if Strings.startsWith(trimmed, "/*") {
+                    inner := trimSpaces(trimmed[2..<(trimmed.Count - 2)]);
+                    arrayAdd(*lines, inner);
+                    break;
+                }
+                inner := trimSpaces(trimmed[0..<(trimmed.Count - 2)]);
+                if inner.Count > 0  arrayAdd(*lines, inner);
+                cur -= 1;
+                continue;
+            }
+            break;
+        } else {
+            if Strings.startsWith(trimmed, "/*") {
+                inner := trimSpaces(trimmed[2..<trimmed.Count]);
+                if inner.Count > 0  arrayAdd(*lines, inner);
+                break;
+            }
+            inner := trimmed;
+            if Strings.startsWith(inner, "*")  inner = trimSpaces(inner[1..<inner.Count]);
+            arrayAdd(*lines, inner);
+            cur -= 1;
+        }
+    }
+
+    if lines.Count > 0 {
+        b: StringBuilder;
+        builderInit(*b, 128, allocator);
+        for < i: 0..<lines.Count {
+            if i < lines.Count - 1  builderAppendByte(*b, 10);
+            builderAppend(*b, lines[i]);
+        }
+        return builderTakeString(*b);
+    }
+
+    // 2. Fallback: trailing // comment on the declaration line itself.
+    declRaw := rawLineAt(file, declLine);
+    // Find '//' outside of string literals.
+    inStr := false;
+    for i: 0..<(declRaw.Count - 1) {
+        ch := declRaw[i];
+        if ch == #char "\"" && (i == 0 || declRaw[i - 1] != #char "\\") {
+            inStr = !inStr;
+        } else if !inStr && ch == #char "/" && declRaw[i + 1] == #char "/" {
+            body := declRaw[(i + 2)..<declRaw.Count];
+            if body.Count > 0 && body[0] == #char " "  body = body[1..<body.Count];
+            return Strings.clone(trimRightSpaces(body), allocator);
+        }
+    }
+
+    return "";
+}
+
+formatConstValue :: (b: *StringBuilder, val: Types.ConstValue, t: *Types.Type) {
+    if val.Kind == {
+        case .Int;
+            if t != null && Types.underlying(t).Kind == .Enum {
+                et := Types.underlying(t);
+                for m: et.Members {
+                    if Types.s128Eq(m.Value, val.IntVal) {
+                        formatToBuilder(b, ".% (", m.Name);
+                        Types.s128Write(b, val.IntVal);
+                        builderAppendByte(b, #char ")");
+                        return;
+                    }
+                }
+            }
+            Types.s128Write(b, val.IntVal);
+        case .Float;
+            formatToBuilder(b, "%", val.FloatVal);
+        case .Bool;
+            builderAppend(b, ifx val.BoolVal then "true" else "false");
+        case .String;
+            Lexer.writeQuoted(b, val.StringVal);
+        case;
+    }
+}
+
+formatFieldDetails :: (b: *StringBuilder, field: Types.Field) {
+    formatToBuilder(b, "offset: % bytes", field.Offset);
+    if field.Type != null {
+        formatToBuilder(b, ", size: % bytes, align: % bytes", field.Type.Size, field.Type.Align);
+    }
+    if field.BitSize > 0 {
+        formatToBuilder(b, ", `#bits %` (bit offset %)", field.BitSize, field.BitOffset);
+    }
+    if field.IsUsing {
+        builderAppend(b, ", `using`");
+    }
+}
+
+formatProcSignature :: (b: *StringBuilder, name: string, lit: *Ast.ProcLit, t: *Types.Type) {
+    if name.Count > 0 {
+        formatToBuilder(b, "% :: ", name);
+    }
+    if lit != null && lit.Type != null {
+        pt := lit.Type;
+        builderAppendByte(b, #char "(");
+        for p, i: pt.Params {
+            if i > 0  builderAppend(b, ", ");
+            if p.IsUsing  builderAppend(b, "using ");
+            if p.Name != null {
+                builderAppend(b, p.Name.Name);
+                builderAppend(b, ": ");
+            }
+            if t != null && t.Kind == .Proc && i < t.Params.Count && t.Params[i] != null {
+                if t.IsVariadic && i == t.Params.Count - 1 && t.Params[i].Kind == .Slice {
+                    builderAppend(b, "..");
+                    Types.write(b, t.Params[i].Elem);
+                } else {
+                    Types.write(b, t.Params[i]);
+                }
+            } else if p.Type != null {
+                Ast.writeToBuilder(b, p.Type);
+            }
+        }
+        builderAppendByte(b, #char ")");
+        if t != null && t.Kind == .Proc && t.Results.Count > 0 {
+            builderAppend(b, " -> ");
+            for r, i: t.Results {
+                if i > 0  builderAppend(b, ", ");
+                if i < pt.Results.Count && pt.Results[i].Name != null {
+                    builderAppend(b, pt.Results[i].Name.Name);
+                    builderAppend(b, ": ");
+                }
+                Types.write(b, r);
+            }
+        }
+        if t != null && t.Kind == .Proc {
+            if t.CCall      builderAppend(b, " #c_call");
+            if t.CVariadic  builderAppend(b, " #c_variadic");
+        }
+        return;
+    }
+    if t != null {
+        Types.write(b, t);
+    }
+}
+
+formatInterfaceContractInfo :: (b: *StringBuilder, e: *Check.Entity) -> bool {
+    if e == null || e.Module == null  return false;
+    mod := e.Module;
+
+    // Case 1: Declaration inside a .smi interface module.
+    if mod.Iface != null {
+        formatToBuilder(b, "Interface `%`", mod.Iface.Name);
+        appendContractQualifier(b, e, mod.Iface);
+        return true;
+    }
+
+    // Case 2: Declaration inside a .sm impl module.
+    if mod.Instance != null && mod.Instance.Iface != null {
+        iface := mod.Instance.Iface;
+        implName := ifx mod.ImplSchema != null then mod.ImplSchema.Name else mod.Name;
+        formatToBuilder(b, "Implementation `%` of interface `%`", implName, iface.Name);
+        // Look up the matching interface entity to report its contract qualifier.
+        if mod.Instance.ExportScope != null {
+            ifaceEnt, found := HM.get(mod.Instance.ExportScope.Entities, e.Name);
+            if found && ifaceEnt != null {
+                appendContractQualifier(b, ifaceEnt, iface);
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
+#scope_file
+
+appendContractQualifier :: (b: *StringBuilder, ifaceEnt: *Check.Entity, iface: *Check.InterfaceSchema) {
+    if ifaceEnt.Kind == .Type && ifaceEnt.Type != null {
+        if ifaceEnt.Type.OpaqueOwner != null {
+            builderAppend(b, " (`#opaque` type)");
+            return;
+        }
+        builderAppend(b, " (shared type)");
+        return;
+    }
+    if ifaceEnt.Kind == .Const {
+        if iface.RequiredConsts != null && HM.contains(iface.RequiredConsts, ifaceEnt.Name) {
+            builderAppend(b, " (required constant)");
+            return;
+        }
+        builderAppend(b, " (interface constant)");
+        return;
+    }
+    if ifaceEnt.Decl != null && ifaceEnt.Index < ifaceEnt.Decl.Values.Count {
+        val := ifaceEnt.Decl.Values[ifaceEnt.Index];
+        pt: *Ast.ProcType;
+        if val.Kind == .ProcType     pt = cast(*Ast.ProcType) val;
+        else if val.Kind == .ProcLit pt = (cast(*Ast.ProcLit) val).Type;
+        if pt != null {
+            for d: pt.Directives {
+                if d.Name == "default" {
+                    builderAppend(b, " (`#default` procedure)");
+                    return;
+                }
+                if d.Name == "optional" {
+                    builderAppend(b, " (`#optional` procedure)");
+                    return;
+                }
+                if d.Name == "required_if" {
+                    builderAppend(b, " (`#required_if` procedure)");
+                    return;
+                }
+            }
+            builderAppend(b, " (required procedure)");
+        }
+    }
+}
+
+rawLineAt :: (file: *Source.SourceFile, lineIdx: s64) -> string {
+    if lineIdx < 0 || lineIdx >= file.LineStarts.Count  return "";
+    lo := cast(s64) file.LineStarts[lineIdx];
+    hi := ifx lineIdx + 1 < file.LineStarts.Count then cast(s64) file.LineStarts[lineIdx + 1] else file.Text.Count;
+    if hi > lo && file.Text[hi - 1] == 10  hi -= 1;
+    if hi > lo && file.Text[hi - 1] == 13  hi -= 1;
+    return file.Text[lo..<hi];
+}
+
+trimSpaces :: (s: string) -> string {
+    lo: s64 = 0;
+    hi: s64 = s.Count;
+    for lo < hi && (s[lo] == 32 || s[lo] == 9)  lo += 1;
+    for hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9)  hi -= 1;
+    return s[lo..<hi];
+}
+
+trimRightSpaces :: (s: string) -> string {
+    hi := s.Count;
+    for hi > 0 && (s[hi - 1] == 32 || s[hi - 1] == 9)  hi -= 1;
+    return s[0..<hi];
+}

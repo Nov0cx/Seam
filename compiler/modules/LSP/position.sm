@@ -1,0 +1,231 @@
+// UTF-8 / UTF-16 position encoding, URI <-> path conversion, and incremental edits
+// (Apache 2.0 license, see LICENSE).
+
+PositionEncoding :: enum u8 {
+    UTF16;
+    UTF8;
+}
+
+LspPos :: struct {
+    Line:      s64; // 0-based
+    Character: s64; // 0-based in UTF-8 bytes or UTF-16 code units
+}
+
+LspRange :: struct {
+    Start: LspPos;
+    End:   LspPos;
+}
+
+TextChange :: struct {
+    HasRange: bool;
+    Range:    LspRange;
+    Text:     string;
+}
+
+// Converts a byte offset in file to a 0-based LSP position.
+offsetToPosition :: (file: *Source.SourceFile, offset: u32, enc: PositionEncoding) -> LspPos {
+    if file == null || file.LineStarts.Count == 0  return .{ 0, 0 };
+    off := cast(s64) offset;
+    if off < 0  off = 0;
+    if off > file.Text.Count  off = file.Text.Count;
+
+    lc := Source.lineCol(file, cast(u32) off);
+    lineIdx := lc.Line - 1;
+    lineStart := cast(s64) file.LineStarts[lineIdx];
+    byteCol := off - lineStart;
+    if enc == .UTF8  return .{ Line = lineIdx, Character = byteCol };
+
+    // UTF-16 code units from lineStart to off.
+    units := utf8ByteOffsetToUtf16(file.Text[lineStart..<off]);
+    return .{ Line = lineIdx, Character = units };
+}
+
+// Converts a 0-based LSP position to a byte offset in text (clamped to text bounds).
+positionToOffset :: (file: *Source.SourceFile, pos: LspPos, enc: PositionEncoding) -> u32 {
+    if file == null || file.LineStarts.Count == 0  return 0;
+    line := pos.Line;
+    if line < 0  return 0;
+    if line >= file.LineStarts.Count  return cast(u32) file.Text.Count;
+
+    lineStart := cast(s64) file.LineStarts[line];
+    lineEnd := ifx line + 1 < file.LineStarts.Count then cast(s64) file.LineStarts[line + 1] else file.Text.Count;
+    // Strip trailing \n and \r from the line bounds.
+    if lineEnd > lineStart && file.Text[lineEnd - 1] == 10  lineEnd -= 1;
+    if lineEnd > lineStart && file.Text[lineEnd - 1] == 13  lineEnd -= 1;
+
+    ch := pos.Character;
+    if ch <= 0  return cast(u32) lineStart;
+
+    if enc == .UTF8 {
+        off := lineStart + ch;
+        if off > lineEnd  off = lineEnd;
+        return cast(u32) off;
+    }
+
+    // UTF-16 code units -> byte offset within lineStart..<lineEnd.
+    byteOff := utf16UnitsToUtf8ByteOffset(file.Text[lineStart..<lineEnd], ch);
+    return cast(u32) (lineStart + byteOff);
+}
+
+spanToRange :: (file: *Source.SourceFile, span: Source.Span, enc: PositionEncoding) -> LspRange {
+    lo := span.Lo;
+    hi := ifx span.Hi >= span.Lo then span.Hi else span.Lo;
+    return .{
+        Start = offsetToPosition(file, lo, enc),
+        End   = offsetToPosition(file, hi, enc),
+    };
+}
+
+tempRewindUnlessTemp :: (mark: s64, a: Allocator) {
+    if a.Proc != TEMP.Proc  tempRewind(mark);
+}
+
+// Applies full or incremental LSP contentChanges to text. Returns a newly allocated string.
+applyContentChanges :: (text: string, changes: [] TextChange, enc: PositionEncoding, allocator := context.Allocator) -> string {
+    cur := Strings.clone(text, allocator);
+    for ch: changes {
+        if !ch.HasRange {
+            if cur.Data != null  free(cast(*void) cur.Data, cur.Count, allocator);
+            cur = Strings.clone(ch.Text, allocator);
+            continue;
+        }
+        mark := tempMark();
+        defer tempRewindUnlessTemp(mark, allocator);
+        sf := Source.makeFile("", cur, TEMP);
+        lo := cast(s64) positionToOffset(sf, ch.Range.Start, enc);
+        hi := cast(s64) positionToOffset(sf, ch.Range.End, enc);
+        if lo < 0  lo = 0;
+        if hi < lo  hi = lo;
+        if hi > cur.Count  hi = cur.Count;
+
+        newLen := lo + ch.Text.Count + (cur.Count - hi);
+        buf := newArray(newLen, u8, allocator);
+        if lo > 0  copyBytes(buf.Data, cur.Data, lo);
+        if ch.Text.Count > 0  copyBytes(buf.Data + lo, ch.Text.Data, ch.Text.Count);
+        tail := cur.Count - hi;
+        if tail > 0  copyBytes(buf.Data + lo + ch.Text.Count, cur.Data + hi, tail);
+        if cur.Data != null  free(cast(*void) cur.Data, cur.Count, allocator);
+        cur = cast(string) buf;
+    }
+    return cur;
+}
+
+// Converts a file:// URI to a normalized filesystem path.
+uriToPath :: (uri: string, allocator := context.Allocator) -> string {
+    raw := uri;
+    if Strings.startsWith(raw, "file://") {
+        raw = raw[7..<raw.Count];
+        // Handle file://localhost/...
+        if Strings.startsWith(raw, "localhost/") {
+            raw = raw[9..<raw.Count];
+        }
+    }
+    // Percent-decode into temp buffer.
+    mark := tempMark();
+    defer tempRewindUnlessTemp(mark, allocator);
+    b: StringBuilder;
+    builderInit(*b, raw.Count, TEMP);
+    i: s64 = 0;
+    for i < raw.Count {
+        if raw[i] == #char "%" && i + 2 < raw.Count {
+            hi, ok1 := hexDigit(raw[i + 1]);
+            lo, ok2 := hexDigit(raw[i + 2]);
+            if ok1 && ok2 {
+                builderAppendByte(*b, (hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        builderAppendByte(*b, raw[i]);
+        i += 1;
+    }
+    decoded := builderStringView(*b);
+    // On Windows, file:///d:/foo -> /d:/foo -> strip leading '/'.
+    if decoded.Count >= 3 && decoded[0] == #char "/" && decoded[2] == #char ":" {
+        decoded = decoded[1..<decoded.Count];
+    }
+    return Check.normalizePath(decoded, allocator);
+}
+
+// Converts a filesystem path to a file:// URI.
+pathToUri :: (path: string, allocator := context.Allocator) -> string {
+    mark := tempMark();
+    defer tempRewindUnlessTemp(mark, allocator);
+    norm := Check.normalizePath(path, TEMP);
+    b: StringBuilder;
+    builderInit(*b, norm.Count + 16, allocator);
+    builderAppend(*b, "file://");
+    if norm.Count == 0 || norm[0] != #char "/" {
+        builderAppendByte(*b, #char "/");
+    }
+    for i: 0..<norm.Count {
+        ch := norm[i];
+        // Keep unreserved URI characters, '/', and ':' (for Windows drive letters).
+        if (ch >= #char "a" && ch <= #char "z") ||
+           (ch >= #char "A" && ch <= #char "Z") ||
+           (ch >= #char "0" && ch <= #char "9") ||
+           ch == #char "/" || ch == #char ":" || ch == #char "-" ||
+           ch == #char "_" || ch == #char "." || ch == #char "~" {
+            builderAppendByte(*b, ch);
+        } else {
+            HEX :: "0123456789ABCDEF";
+            builderAppendByte(*b, #char "%");
+            builderAppendByte(*b, HEX[(ch >> 4) & 0xF]);
+            builderAppendByte(*b, HEX[ch & 0xF]);
+        }
+    }
+    return builderTakeString(*b);
+}
+
+#scope_file
+
+utf8ByteOffsetToUtf16 :: (s: string) -> s64 {
+    units: s64 = 0;
+    pos: s64 = 0;
+    for pos < s.Count {
+        if s[pos] < 0x80 {
+            units += 1;
+            pos += 1;
+        } else {
+            cp, size, ok := Strings.decodeAt(s, pos);
+            if !ok {
+                units += 1;
+                pos += 1;
+            } else {
+                units += ifx cp >= 0x10000 then cast(s64) 2 else cast(s64) 1;
+                pos += size;
+            }
+        }
+    }
+    return units;
+}
+
+utf16UnitsToUtf8ByteOffset :: (line: string, targetUnits: s64) -> s64 {
+    units: s64 = 0;
+    pos: s64 = 0;
+    for pos < line.Count && units < targetUnits {
+        if line[pos] < 0x80 {
+            units += 1;
+            pos += 1;
+        } else {
+            cp, size, ok := Strings.decodeAt(line, pos);
+            if !ok {
+                units += 1;
+                pos += 1;
+            } else {
+                step := ifx cp >= 0x10000 then cast(s64) 2 else cast(s64) 1;
+                if units + step > targetUnits  break;
+                units += step;
+                pos += size;
+            }
+        }
+    }
+    return pos;
+}
+
+hexDigit :: (ch: u8) -> u8, bool {
+    if ch >= #char "0" && ch <= #char "9"  return ch - #char "0", true;
+    if ch >= #char "a" && ch <= #char "f"  return ch - #char "a" + 10, true;
+    if ch >= #char "A" && ch <= #char "F"  return ch - #char "A" + 10, true;
+    return 0, false;
+}

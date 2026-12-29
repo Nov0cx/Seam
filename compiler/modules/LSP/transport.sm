@@ -1,0 +1,224 @@
+// JSON-RPC 2.0 Content-Length framing transport (Apache 2.0 license, see LICENSE).
+
+Transport :: struct {
+    Data:  *void;
+    Read:  (data: *void, buf: [] u8) -> s64;
+    Write: (data: *void, bytes: string);
+}
+
+stdioTransport :: () -> Transport {
+    readFn :: (data: *void, buf: [] u8) -> s64 {
+        _ := data;
+        return readStdin(buf);
+    }
+    writeFn :: (data: *void, bytes: string) {
+        _ := data;
+        writeStdout(bytes);
+    }
+    return .{ Read = readFn, Write = writeFn };
+}
+
+// In-memory transport for unit tests.
+MemoryTransport :: struct {
+    Input:     string;
+    ReadPos:   s64;
+    Output:    StringBuilder;
+    Allocator: Allocator;
+}
+
+memoryTransportInit :: (mt: *MemoryTransport, input: string, allocator := context.Allocator) {
+    mt.Input = input;
+    mt.ReadPos = 0;
+    mt.Allocator = allocator;
+    builderInit(*mt.Output, 256, allocator);
+}
+
+memoryTransportDestroy :: (mt: *MemoryTransport) {
+    builderFree(*mt.Output);
+}
+
+memoryTransportHooks :: (mt: *MemoryTransport) -> Transport {
+    readFn :: (data: *void, buf: [] u8) -> s64 {
+        m := cast(*MemoryTransport) data;
+        rem := m.Input.Count - m.ReadPos;
+        if rem <= 0  return 0;
+        n := ifx rem < buf.Count then rem else buf.Count;
+        copyBytes(buf.Data, m.Input.Data + m.ReadPos, n);
+        m.ReadPos += n;
+        return n;
+    }
+    writeFn :: (data: *void, bytes: string) {
+        m := cast(*MemoryTransport) data;
+        builderAppend(*m.Output, bytes);
+    }
+    return .{ Data = cast(*void) mt, Read = readFn, Write = writeFn };
+}
+
+// Buffered reader for Content-Length framed JSON-RPC messages.
+FrameReader :: struct {
+    IO:        Transport;
+    Buf:       [..] u8;
+    Pos:       s64;
+    Allocator: Allocator;
+}
+
+frameReaderInit :: (r: *FrameReader, io: Transport, allocator := context.Allocator) {
+    r.IO = io;
+    r.Pos = 0;
+    r.Allocator = allocator;
+    empty: [..] u8;
+    r.Buf = empty;
+    r.Buf.Allocator = allocator;
+}
+
+frameReaderDestroy :: (r: *FrameReader) {
+    arrayFree(*r.Buf);
+}
+
+// Reads one JSON-RPC message payload. Caller frees the returned string with allocator.
+// Returns "", false on EOF or malformed header.
+readMessage :: (r: *FrameReader, allocator := context.Allocator) -> string, bool {
+    contentLength: s64 = -1;
+
+    for true {
+        line, ok := readHeaderLine(r);
+        if !ok  return "", false;
+        if line.Count == 0 {
+            if contentLength >= 0  break;
+            continue;
+        }
+        // Parse "Content-Length: <N>" case-insensitively.
+        colon := -1;
+        for i: 0..<line.Count {
+            if line[i] == #char ":" {
+                colon = i;
+                break;
+            }
+        }
+        if colon > 0 {
+            name := trimAsciiSpace(line[0..<colon]);
+            if equalsIgnoreCase(name, "Content-Length") {
+                val := trimAsciiSpace(line[(colon + 1)..<line.Count]);
+                parsed, numOk := parsePositiveInt(val);
+                if numOk  contentLength = parsed;
+            }
+        }
+    }
+
+    if contentLength < 0  return "", false;
+    if contentLength == 0  return Strings.clone("", allocator), true;
+
+    if !ensureBuffered(r, contentLength)  return "", false;
+    out := newArray(contentLength, u8, allocator);
+    copyBytes(out.Data, r.Buf.Data + r.Pos, contentLength);
+    r.Pos += contentLength;
+    compactBuffer(r);
+    return cast(string) out, true;
+}
+
+// Writes one Content-Length framed JSON-RPC message.
+writeMessage :: (io: Transport, payload: string) {
+    if io.Write == null  return;
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, payload.Count + 48, TEMP);
+        formatToBuilder(*b, "Content-Length: %\r\n\r\n", payload.Count);
+        builderAppend(*b, payload);
+        io.Write(io.Data, builderStringView(*b));
+    }
+}
+
+// Formats a payload with Content-Length header into a StringBuilder (useful for tests).
+appendFramed :: (b: *StringBuilder, payload: string) {
+    formatToBuilder(b, "Content-Length: %\r\n\r\n", payload.Count);
+    builderAppend(b, payload);
+}
+
+#scope_file
+
+readHeaderLine :: (r: *FrameReader) -> string, bool {
+    for true {
+        // Scan existing buffered bytes for '\n'.
+        for i: r.Pos..<r.Buf.Count {
+            if r.Buf[i] == 10 {
+                end := i;
+                if end > r.Pos && r.Buf[end - 1] == 13  end -= 1;
+                line := cast(string) r.Buf[r.Pos..<end];
+                r.Pos = i + 1;
+                return line, true;
+            }
+        }
+        if !fillMore(r)  return "", false;
+    }
+    return "", false;
+}
+
+ensureBuffered :: (r: *FrameReader, needed: s64) -> bool {
+    for r.Buf.Count - r.Pos < needed {
+        if !fillMore(r)  return false;
+    }
+    return true;
+}
+
+fillMore :: (r: *FrameReader) -> bool {
+    if r.IO.Read == null  return false;
+    if r.Pos > 0 && r.Pos == r.Buf.Count {
+        r.Pos = 0;
+        r.Buf.Count = 0;
+    }
+    tmp: [4096] u8;
+    n := r.IO.Read(r.IO.Data, tmp[0..<4096]);
+    if n <= 0  return false;
+    oldCount := r.Buf.Count;
+    arrayReserve(*r.Buf, oldCount + n);
+    copyBytes(r.Buf.Data + oldCount, *tmp[0], n);
+    r.Buf.Count = oldCount + n;
+    return true;
+}
+
+compactBuffer :: (r: *FrameReader) {
+    if r.Pos == 0  return;
+    rem := r.Buf.Count - r.Pos;
+    if rem <= 0 {
+        r.Pos = 0;
+        r.Buf.Count = 0;
+        return;
+    }
+    if r.Pos >= 4096 {
+        copyBytes(r.Buf.Data, r.Buf.Data + r.Pos, rem);
+        r.Buf.Count = rem;
+        r.Pos = 0;
+    }
+}
+
+trimAsciiSpace :: (s: string) -> string {
+    lo: s64 = 0;
+    hi: s64 = s.Count;
+    for lo < hi && (s[lo] == 32 || s[lo] == 9)  lo += 1;
+    for hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9)  hi -= 1;
+    return s[lo..<hi];
+}
+
+equalsIgnoreCase :: (a: string, b: string) -> bool {
+    if a.Count != b.Count  return false;
+    for i: 0..<a.Count {
+        ca := a[i];
+        cb := b[i];
+        if ca >= #char "A" && ca <= #char "Z"  ca += 32;
+        if cb >= #char "A" && cb <= #char "Z"  cb += 32;
+        if ca != cb  return false;
+    }
+    return true;
+}
+
+parsePositiveInt :: (s: string) -> s64, bool {
+    if s.Count == 0  return 0, false;
+    val: s64 = 0;
+    for i: 0..<s.Count {
+        ch := s[i];
+        if ch < #char "0" || ch > #char "9"  return 0, false;
+        val = val * 10 + cast(s64) (ch - #char "0");
+        if val > 128 * 1024 * 1024  return 0, false;
+    }
+    return val, true;
+}

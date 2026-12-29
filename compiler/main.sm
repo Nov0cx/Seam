@@ -17,6 +17,7 @@ Build   :: #import "Build";
 Link    :: #import "Link";
 Suite   :: #import "Suite";
 Fuzz    :: #import "Fuzz";
+LSP     :: #import "LSP";
 Target  :: #import "Target";
 Strings :: #import "Strings";
 Sort    :: #import "Sort";
@@ -53,7 +54,7 @@ commands:
                         build a program through LLVM, run it with args and return its exit code
                         flags: as build
     test-suite [dir]    run tests/run, tests/build and tests/error
-                        flags: -clang <path>, -module-path <dir>, -update-golden
+                        flags: -clang <path>, -module-path <dir>, -update-golden, -jobs <N>
     clean-cache         remove the cache of object files, linker commands and #run results (seam-cache in the temporary directory)
     fuzz                generate programs and compare the VM with debug and release builds
                         flags: -count <N>, -seed <S>, -save <dir>, -clang <path>, -module-path <dir>,
@@ -61,6 +62,8 @@ commands:
     explain-call <file> <name>
                         explain overload resolution, polymorph inference and #modify for each call of <name>
                         flags: -module-path <dir>, -library-path <dir>, -Werror, -no-warnings
+    lsp                 run the Language Server Protocol (LSP) server over stdio
+                        flags: -module-path <dir>, -allow-foreign-run
 
 flags of typecheck, expand, explain-call, ir, lir, build and run:
     -jobs <N>           worker threads (default: number of hardware threads; 1: single-threaded). The backend
@@ -177,6 +180,10 @@ runDriver :: () -> s32 {
 
     if command == "fuzz" {
         return runFuzzCommand(args[2..<args.Count], arenaAlloc);
+    }
+
+    if command == "lsp" {
+        return runLspCommand(args[2..<args.Count], arenaAlloc);
     }
 
     if command == "clean-cache" {
@@ -337,8 +344,9 @@ SuiteArgs :: struct {
     Clang:        string   @short("clang")        @help("Path of clang");
     ModulePaths:  [..] string @short("module-path") @help("Extra module directory");
     UpdateGolden: bool     @short("update-golden") @help("Rewrite the .golden files of tests/error");
-    Jobs:         s64      @short("jobs")          @help("Worker threads of each test build (default: 1)");
+    Jobs:         s64      @short("jobs")          @help("Worker threads (default: number of cores; 1: single-threaded)");
     PartProcs:    s64      @short("part-procs")    @help("Least number of procedures of a backend batch (test aid)");
+    Timings:      bool     @short("timings")       @help("Print phase totals and the slowest tests");
 }
 
 runTestSuite :: (args: [] string, allocator: Allocator) -> s32 {
@@ -356,12 +364,8 @@ runTestSuite :: (args: [] string, allocator: Allocator) -> s32 {
         eprint("error: expected at most one test directory\n");
         return 2;
     }
-    jobs: s64 = 1;
-    if sa.Jobs != 0 {
-        ok: bool;
-        jobs, ok = resolveJobs(sa.Jobs);
-        if !ok  return 2;
-    }
+    jobs, jobsOk := resolveJobs(sa.Jobs);
+    if !jobsOk  return 2;
     pool: Jobs.Pool;
     if jobs > 1 && !Jobs.init(*pool, jobs)  eprint("warning: cannot start all worker threads\n");
     defer Jobs.destroy(*pool);
@@ -377,9 +381,35 @@ runTestSuite :: (args: [] string, allocator: Allocator) -> s32 {
         RequireClang   = true,
         UpdateGolden   = sa.UpdateGolden,
         FullPath       = absolutePath,
+        Timings        = sa.Timings,
     }, allocator);
     eprint("test-suite: % ms\n", cast(f64) (OSClock.now() - start) / 1_000_000.0);
     return ifx summary.Failures.Count > 0 then cast(s32) 1 else cast(s32) 0;
+}
+
+LspArgs :: struct {
+    ModulePaths:     [..] string @short("module-path")       @help("Extra module directory");
+    AllowForeignRun: bool        @short("allow-foreign-run") @help("Allow #foreign calls in #run (disabled by default)");
+}
+
+runLspCommand :: (args: [] string, allocator: Allocator) -> s32 {
+    la: LspArgs;
+    res := cliParse(*la, args, allocator);
+    if res.HelpRequested {
+        eprint("%", cliUsage(LspArgs, "seam lsp", allocator));
+        return 0;
+    }
+    if !res.Ok || res.Rest.Count > 0 {
+        eprint("error: %\n", ifx !res.Ok then res.Error else "unexpected argument for 'lsp'");
+        return 2;
+    }
+    return LSP.runStdio(OSFS, .{
+        ModulePaths     = la.ModulePaths,
+        DefaultStdDirs  = stdModuleDirs(allocator),
+        AllowForeignRun = la.AllowForeignRun,
+        RunCacheDir     = Build.defaultCacheDirectory(allocator),
+        CompilerPath    = executablePath(allocator),
+    }, allocator);
 }
 
 FuzzArgs :: struct {

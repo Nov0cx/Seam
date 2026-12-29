@@ -1,0 +1,572 @@
+// LSP textDocument/references, documentHighlight, documentSymbol, workspace/symbol
+// (Apache 2.0 license, see LICENSE).
+
+// LSP SymbolKind values.
+SYM_FILE        :: cast(s64) 1;
+SYM_MODULE      :: cast(s64) 2;
+SYM_NAMESPACE   :: cast(s64) 3;
+SYM_FIELD       :: cast(s64) 8;
+SYM_ENUM        :: cast(s64) 10;
+SYM_INTERFACE   :: cast(s64) 11;
+SYM_FUNCTION    :: cast(s64) 12;
+SYM_VARIABLE    :: cast(s64) 13;
+SYM_CONSTANT    :: cast(s64) 14;
+SYM_ENUM_MEMBER :: cast(s64) 22;
+SYM_STRUCT      :: cast(s64) 23;
+
+// LSP DocumentHighlightKind values.
+HL_TEXT  :: cast(s64) 1;
+HL_READ  :: cast(s64) 2;
+HL_WRITE :: cast(s64) 3;
+
+HighlightItem :: struct {
+    Span: Source.Span;
+    Kind: s64;
+}
+
+handleReferences :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid references params");
+        return;
+    }
+
+    includeDecl := true;
+    ctx := JSON.get(params, "context");
+    if ctx != null && ctx.Kind == .Object {
+        inc := JSON.get(ctx, "includeDeclaration");
+        if inc != null && inc.Kind == .Bool  includeDecl = inc.Bool;
+    }
+
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || snap.Checked == null || snap.Checked.Lsp == null {
+        sendRawResult(s, idVal, "[]");
+        return;
+    }
+
+    offset := positionToOffset(lf.File, pos, s.Encoding);
+    target := resolveAtOffset(snap.Checked, lf, offset);
+
+    withTempMark {
+        locs: [..] LspLocation;
+        locs.Allocator = TEMP;
+        collectReferences(snap.Checked, target, includeDecl, null, *locs, null);
+
+        b: StringBuilder;
+        builderInit(*b, locs.Count * 96 + 16, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        for loc: locs {
+            if loc.File == null  continue;
+            openDoc := storeFindByPath(*s.Store, loc.File.Path);
+            locUri := ifx openDoc != null then openDoc.Uri else pathToUri(loc.File.Path, TEMP);
+            rng := spanToRange(loc.File, loc.Span, s.Encoding);
+            writeLocationJson(*w, locUri, rng);
+        }
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+handleDocumentHighlight :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid documentHighlight params");
+        return;
+    }
+
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || snap.Checked == null || snap.Checked.Lsp == null {
+        sendRawResult(s, idVal, "[]");
+        return;
+    }
+
+    offset := positionToOffset(lf.File, pos, s.Encoding);
+    target := resolveAtOffset(snap.Checked, lf, offset);
+
+    withTempMark {
+        locs: [..] LspLocation;
+        locs.Allocator = TEMP;
+        hls: [..] HighlightItem;
+        hls.Allocator = TEMP;
+        collectReferences(snap.Checked, target, true, lf.File, *locs, *hls);
+
+        b: StringBuilder;
+        builderInit(*b, hls.Count * 64 + 16, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        for h: hls {
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "range"); writeRangeJson(*w, spanToRange(lf.File, h.Span, s.Encoding));
+            JSON.writeKey(*w, "kind");  JSON.writeS64(*w, h.Kind);
+            JSON.writeObjectEnd(*w);
+        }
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+handleDocumentSymbol :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    if params == null || params.Kind != .Object {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid documentSymbol params");
+        return;
+    }
+    td := JSON.get(params, "textDocument");
+    uri := ifx td != null && td.Kind == .Object then JSON.getString(td, "uri", "") else "";
+    if uri.Count == 0 {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "missing textDocument.uri");
+        return;
+    }
+
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || lf.Root == null || snap.Checked == null {
+        sendRawResult(s, idVal, "[]");
+        return;
+    }
+
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, 512, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        writeFileSymbols(*w, snap.Checked, lf.File, lf.Root.Stmts, s.Encoding);
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+handleWorkspaceSymbol :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    query := "";
+    if params != null && params.Kind == .Object {
+        query = JSON.getString(params, "query", "");
+    }
+
+    // If no snapshot exists yet, try analyzing the first open document.
+    if s.Snapshot == null && s.Store.Docs != null {
+        slot: s64 = 0;
+        _, docPtr, ok := HM.nextEntry(s.Store.Docs, *slot);
+        if ok && docPtr.* != null  analyzeDocument(s, docPtr.*.Path);
+    }
+
+    if s.Snapshot == null || s.Snapshot.Checked == null || s.Snapshot.Checked.Lsp == null {
+        sendRawResult(s, idVal, "[]");
+        return;
+    }
+
+    checked := s.Snapshot.Checked;
+    withTempMark {
+        qLower := Strings.toLower(query, TEMP);
+
+        b: StringBuilder;
+        builderInit(*b, 512, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+
+        seen := HM.create(*Check.Entity, bool, 64, TEMP);
+        for e: checked.Lsp.AllTopDecls {
+            if e == null || e.File == null || e.Name.Count == 0 || e.Name == "_"  continue;
+            if HM.contains(seen, e)  continue;
+            HM.set(seen, e, true);
+            // Skip implicit prelude modules unless query is non-empty and matches.
+            if e.Module != null && e.Module.Implicit && qLower.Count == 0  continue;
+            if !matchesQuery(e.Name, qLower)  continue;
+
+            openDoc := storeFindByPath(*s.Store, e.File.Path);
+            symUri := ifx openDoc != null then openDoc.Uri else pathToUri(e.File.Path, TEMP);
+            rng := spanToRange(e.File, e.Span, s.Encoding);
+
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "name"); JSON.writeString(*w, e.Name);
+            JSON.writeKey(*w, "kind"); JSON.writeS64(*w, entitySymbolKind(e));
+            JSON.writeKey(*w, "location"); writeLocationJson(*w, symUri, rng);
+            if e.Module != null && e.Module.Name.Count > 0 {
+                JSON.writeKey(*w, "containerName"); JSON.writeString(*w, e.Module.Name);
+            }
+            JSON.writeObjectEnd(*w);
+        }
+
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+#scope_file
+
+collectReferences :: (checked: *Check.CheckedFile, target: ResolvedTarget, includeDecl: bool, onlyFile: *Source.SourceFile, locs: *[..] LspLocation, hls: *[..] HighlightItem) {
+    if checked == null || checked.Lsp == null  return;
+    if target.Kind != .Entity && target.Kind != .Field && target.Kind != .EnumMember  return;
+
+    // Walk every parsed file's AST to find exact occurrences with file + write/read context.
+    for lf: checked.Lsp.Files {
+        if lf.File == null || lf.Root == null  continue;
+        if onlyFile != null && lf.File != onlyFile  continue;
+        collectRefsInNode(checked, lf.File, *lf.Root.Base, target, includeDecl, false, locs, hls);
+    }
+}
+
+addRefHit :: (file: *Source.SourceFile, span: Source.Span, isWrite: bool, locs: *[..] LspLocation, hls: *[..] HighlightItem) {
+    if file == null  return;
+    for existing: locs.* {
+        if existing.File == file && existing.Span.Lo == span.Lo && existing.Span.Hi == span.Hi  return;
+    }
+    arrayAdd(locs, LspLocation.{ File = file, Span = span });
+    if hls != null {
+        arrayAdd(hls, HighlightItem.{ Span = span, Kind = ifx isWrite then HL_WRITE else HL_READ });
+    }
+}
+
+sameEntity :: (a: *Check.Entity, b: *Check.Entity) -> bool {
+    if a == null || b == null  return false;
+    if a == b  return true;
+    // Match across interface/impl boundary if one is an impl of the other? No, keep exact entity identity
+    // (same File + Span + Name handles cloned/aliased entities).
+    return a.File != null && a.File == b.File && a.Span.Lo == b.Span.Lo && a.Span.Hi == b.Span.Hi && a.Name == b.Name;
+}
+
+collectRefsInNode :: (checked: *Check.CheckedFile, file: *Source.SourceFile, n: *Ast.Node, target: ResolvedTarget, includeDecl: bool, inLhs: bool, locs: *[..] LspLocation, hls: *[..] HighlightItem) {
+    if n == null  return;
+
+    if n.Kind == {
+        case .File;
+            f := cast(*Ast.File) n;
+            for s: f.Stmts  collectRefsInNode(checked, file, s, target, includeDecl, false, locs, hls);
+        case .Ident;
+            ident := cast(*Ast.Ident) n;
+            if target.Kind == .Entity {
+                if includeDecl {
+                    def, hasDef := HM.get(checked.Defs, ident);
+                    if hasDef && sameEntity(def, target.Entity) {
+                        addRefHit(file, ident.Span, true, locs, hls);
+                        return;
+                    }
+                }
+                use, hasUse := HM.get(checked.Uses, ident);
+                if hasUse && sameEntity(use, target.Entity) {
+                    addRefHit(file, ident.Span, inLhs, locs, hls);
+                    return;
+                }
+            } else if target.Kind == .Field {
+                // `using` field alias use.
+                use, hasUse := HM.get(checked.Uses, ident);
+                if hasUse && use != null && use.Kind == .FieldAlias && use.UsingBase != null && use.UsingSteps.Count > 0 {
+                    last := use.UsingSteps[use.UsingSteps.Count - 1];
+                    if last.Index == target.FieldIndex && ident.Name == target.Field.Name {
+                        addRefHit(file, ident.Span, inLhs, locs, hls);
+                    }
+                }
+            }
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            collectRefsInNode(checked, file, sel.Expr, target, includeDecl, false, locs, hls);
+            if sel.Field != null && sel.Field.Kind == .Ident {
+                fid := cast(*Ast.Ident) sel.Field;
+                if target.Kind == .Entity {
+                    me, hasMe := HM.get(checked.ModuleSelectors, sel);
+                    if hasMe && sameEntity(me, target.Entity) {
+                        addRefHit(file, fid.Span, inLhs, locs, hls);
+                    }
+                } else if target.Kind == .Field {
+                    steps, hasSteps := HM.get(checked.SelectorPaths, sel);
+                    if hasSteps && steps.Count > 0 {
+                        last := steps[steps.Count - 1];
+                        if last.Index == target.FieldIndex && fid.Name == target.Field.Name &&
+                           target.FieldParent != null && target.Field.File != null {
+                            addRefHit(file, fid.Span, inLhs, locs, hls);
+                        }
+                    }
+                } else if target.Kind == .EnumMember {
+                    if sel.ExprType != null && Types.underlying(sel.ExprType) == target.EnumType &&
+                       fid.Name == target.EnumType.Members[target.EnumIndex].Name {
+                        addRefHit(file, fid.Span, false, locs, hls);
+                    }
+                }
+            }
+        case .ImplicitSelector;
+            imp := cast(*Ast.ImplicitSelector) n;
+            if target.Kind == .EnumMember && imp.Name != null &&
+               imp.ExprType != null && Types.underlying(imp.ExprType) == target.EnumType &&
+               imp.Name.Name == target.EnumType.Members[target.EnumIndex].Name {
+                addRefHit(file, imp.Name.Span, false, locs, hls);
+            }
+        case .FieldValue;
+            fv := cast(*Ast.FieldValue) n;
+            if target.Kind == .Field && fv.Name != null && fv.Name.Kind == .Ident {
+                fid := cast(*Ast.Ident) fv.Name;
+                steps, hasSteps := HM.get(checked.CompoundPaths, fv);
+                if hasSteps && steps.Count > 0 && steps[steps.Count - 1].Index == target.FieldIndex && fid.Name == target.Field.Name {
+                    addRefHit(file, fid.Span, true, locs, hls);
+                }
+            }
+            collectRefsInNode(checked, file, fv.Value, target, includeDecl, false, locs, hls);
+        case .Decl;
+            d := cast(*Ast.Decl) n;
+            for nm: d.Names  collectRefsInNode(checked, file, nm, target, includeDecl, true, locs, hls);
+            collectRefsInNode(checked, file, d.Type, target, includeDecl, false, locs, hls);
+            for v: d.Values  collectRefsInNode(checked, file, v, target, includeDecl, false, locs, hls);
+        case .Assign;
+            a := cast(*Ast.Assign) n;
+            for l: a.Lhs  collectRefsInNode(checked, file, l, target, includeDecl, true, locs, hls);
+            for r: a.Rhs  collectRefsInNode(checked, file, r, target, includeDecl, false, locs, hls);
+        case .ProcLit;
+            p := cast(*Ast.ProcLit) n;
+            if p.Type != null  collectRefsInNode(checked, file, *p.Type.Base, target, includeDecl, false, locs, hls);
+            if p.Body != null  collectRefsInNode(checked, file, *p.Body.Base, target, includeDecl, false, locs, hls);
+        case .ProcType;
+            p := cast(*Ast.ProcType) n;
+            for f: p.Params   collectRefsInNode(checked, file, *f.Base, target, includeDecl, false, locs, hls);
+            for f: p.Results  collectRefsInNode(checked, file, *f.Base, target, includeDecl, false, locs, hls);
+        case .StructType;
+            s := cast(*Ast.StructType) n;
+            for f: s.PolyParams  collectRefsInNode(checked, file, *f.Base, target, includeDecl, false, locs, hls);
+            for m: s.Members {
+                if target.Kind == .Field && includeDecl && m != null && m.Kind == .Field {
+                    fld := cast(*Ast.Field) m;
+                    if fld.Name != null && fld.Name.Name == target.Field.Name &&
+                       target.Field.File == file && target.Field.Span.Lo == fld.Name.Span.Lo {
+                        addRefHit(file, fld.Name.Span, true, locs, hls);
+                    }
+                }
+                collectRefsInNode(checked, file, m, target, includeDecl, false, locs, hls);
+            }
+        case .EnumType;
+            en := cast(*Ast.EnumType) n;
+            collectRefsInNode(checked, file, en.Backing, target, includeDecl, false, locs, hls);
+            for m: en.Members  collectRefsInNode(checked, file, m, target, includeDecl, false, locs, hls);
+        case .Field;
+            f := cast(*Ast.Field) n;
+            if f.Name != null  collectRefsInNode(checked, file, *f.Name.Base, target, includeDecl, true, locs, hls);
+            collectRefsInNode(checked, file, f.Type, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, f.DefaultValue, target, includeDecl, false, locs, hls);
+        case .Block;
+            b := cast(*Ast.Block) n;
+            for s: b.Stmts  collectRefsInNode(checked, file, s, target, includeDecl, false, locs, hls);
+        case .ExprStmt;
+            collectRefsInNode(checked, file, (cast(*Ast.ExprStmt) n).Expr, target, includeDecl, false, locs, hls);
+        case .If;
+            s := cast(*Ast.If) n;
+            collectRefsInNode(checked, file, s.Cond, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, s.Body, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, s.ElseStmt, target, includeDecl, false, locs, hls);
+        case .Ifx;
+            s := cast(*Ast.Ifx) n;
+            collectRefsInNode(checked, file, s.Cond, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, s.ThenExpr, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, s.ElseExpr, target, includeDecl, false, locs, hls);
+        case .Switch;
+            s := cast(*Ast.Switch) n;
+            collectRefsInNode(checked, file, s.Subject, target, includeDecl, false, locs, hls);
+            for cc: s.Cases  collectRefsInNode(checked, file, *cc.Base, target, includeDecl, false, locs, hls);
+        case .CaseClause;
+            cc := cast(*Ast.CaseClause) n;
+            for v: cc.Values  collectRefsInNode(checked, file, v, target, includeDecl, false, locs, hls);
+            for s: cc.Body    collectRefsInNode(checked, file, s, target, includeDecl, false, locs, hls);
+        case .For;
+            f := cast(*Ast.For) n;
+            for nm: f.Names  collectRefsInNode(checked, file, *nm.Base, target, includeDecl, true, locs, hls);
+            collectRefsInNode(checked, file, f.ReverseIf, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, f.Iter, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, f.Body, target, includeDecl, false, locs, hls);
+        case .Return;
+            r := cast(*Ast.Return) n;
+            for e: r.Results  collectRefsInNode(checked, file, e, target, includeDecl, false, locs, hls);
+        case .Defer;
+            collectRefsInNode(checked, file, (cast(*Ast.Defer) n).Stmt, target, includeDecl, false, locs, hls);
+        case .Using;
+            collectRefsInNode(checked, file, (cast(*Ast.Using) n).Stmt, target, includeDecl, false, locs, hls);
+        case .PushContext;
+            p := cast(*Ast.PushContext) n;
+            collectRefsInNode(checked, file, p.Expr, target, includeDecl, false, locs, hls);
+            if p.Body != null  collectRefsInNode(checked, file, *p.Body.Base, target, includeDecl, false, locs, hls);
+        case .Call;
+            c := cast(*Ast.Call) n;
+            collectRefsInNode(checked, file, c.Expr, target, includeDecl, false, locs, hls);
+            for a: c.Args  collectRefsInNode(checked, file, a, target, includeDecl, false, locs, hls);
+            if c.Trailing != null  collectRefsInNode(checked, file, *c.Trailing.Base, target, includeDecl, false, locs, hls);
+        case .Spread;
+            collectRefsInNode(checked, file, (cast(*Ast.Spread) n).Expr, target, includeDecl, false, locs, hls);
+        case .Index;
+            ix := cast(*Ast.Index) n;
+            collectRefsInNode(checked, file, ix.Expr, target, includeDecl, inLhs, locs, hls);
+            collectRefsInNode(checked, file, ix.Index, target, includeDecl, false, locs, hls);
+        case .Deref;
+            collectRefsInNode(checked, file, (cast(*Ast.Deref) n).Expr, target, includeDecl, inLhs, locs, hls);
+        case .Unary;
+            collectRefsInNode(checked, file, (cast(*Ast.Unary) n).Expr, target, includeDecl, false, locs, hls);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            collectRefsInNode(checked, file, b.Left, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, b.Right, target, includeDecl, false, locs, hls);
+        case .Paren;
+            collectRefsInNode(checked, file, (cast(*Ast.Paren) n).Expr, target, includeDecl, inLhs, locs, hls);
+        case .OrBranch;
+            collectRefsInNode(checked, file, (cast(*Ast.OrBranch) n).Expr, target, includeDecl, false, locs, hls);
+        case .OrElse;
+            o := cast(*Ast.OrElse) n;
+            collectRefsInNode(checked, file, o.Expr, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, o.Fallback, target, includeDecl, false, locs, hls);
+        case .CompoundLit;
+            cl := cast(*Ast.CompoundLit) n;
+            collectRefsInNode(checked, file, cl.Type, target, includeDecl, false, locs, hls);
+            for e: cl.Elems  collectRefsInNode(checked, file, e, target, includeDecl, false, locs, hls);
+        case .Cast;
+            ca := cast(*Ast.Cast) n;
+            collectRefsInNode(checked, file, ca.Type, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, ca.Expr, target, includeDecl, false, locs, hls);
+        case .ArrayType;
+            a := cast(*Ast.ArrayType) n;
+            collectRefsInNode(checked, file, a.Len, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, a.Elem, target, includeDecl, false, locs, hls);
+        case .RelativePtrType;
+            rp := cast(*Ast.RelativePtrType) n;
+            collectRefsInNode(checked, file, rp.OffsetType, target, includeDecl, false, locs, hls);
+            collectRefsInNode(checked, file, rp.Elem, target, includeDecl, false, locs, hls);
+        case .VariadicType;
+            collectRefsInNode(checked, file, (cast(*Ast.VariadicType) n).Elem, target, includeDecl, false, locs, hls);
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            collectRefsInNode(checked, file, d.Operand, target, includeDecl, false, locs, hls);
+            for a: d.Args  collectRefsInNode(checked, file, a, target, includeDecl, false, locs, hls);
+            if d.Block != null  collectRefsInNode(checked, file, *d.Block.Base, target, includeDecl, false, locs, hls);
+        case;
+    }
+}
+
+writeFileSymbols :: (w: *JSON.Writer, checked: *Check.CheckedFile, file: *Source.SourceFile, stmts: [] *Ast.Node, enc: PositionEncoding) {
+    for stmt: stmts {
+        if stmt == null || stmt.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) stmt;
+        for nm, idx: d.Names {
+            if nm == null || nm.Kind != .Ident  continue;
+            ident := cast(*Ast.Ident) nm;
+            if ident.Name == "_"  continue;
+
+            ent, _ := HM.get(checked.Defs, ident);
+            val := ifx idx < d.Values.Count then d.Values[idx] else null;
+            kind := ifx ent != null then entitySymbolKind(ent) else declSymbolKind(d, val);
+
+            detail := "";
+            if ent != null && ent.Type != null && ent.Type.Kind != .Invalid {
+                db: StringBuilder;
+                builderInit(*db, 48, TEMP);
+                Types.write(*db, ent.Type);
+                detail = builderStringView(*db);
+            }
+
+            JSON.writeObjectStart(w);
+            JSON.writeKey(w, "name"); JSON.writeString(w, ident.Name);
+            if detail.Count > 0 {
+                JSON.writeKey(w, "detail"); JSON.writeString(w, detail);
+            }
+            JSON.writeKey(w, "kind");           JSON.writeS64(w, kind);
+            JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, d.Span, enc));
+            JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, ident.Span, enc));
+
+            if val != null && val.Kind == .StructType {
+                st := cast(*Ast.StructType) val;
+                if st.Members.Count > 0 {
+                    JSON.writeKey(w, "children");
+                    JSON.writeArrayStart(w);
+                    for m: st.Members {
+                        if m == null  continue;
+                        if m.Kind == .Decl {
+                            md := cast(*Ast.Decl) m;
+                            for fnm: md.Names {
+                                if fnm == null || fnm.Kind != .Ident  continue;
+                                fid := cast(*Ast.Ident) fnm;
+                                JSON.writeObjectStart(w);
+                                JSON.writeKey(w, "name");           JSON.writeString(w, fid.Name);
+                                JSON.writeKey(w, "kind");           JSON.writeS64(w, SYM_FIELD);
+                                JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, md.Span, enc));
+                                JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, fid.Span, enc));
+                                JSON.writeObjectEnd(w);
+                            }
+                        } else if m.Kind == .Using {
+                            us := cast(*Ast.Using) m;
+                            if us.Stmt != null && us.Stmt.Kind == .Decl {
+                                md := cast(*Ast.Decl) us.Stmt;
+                                for fnm: md.Names {
+                                    if fnm == null || fnm.Kind != .Ident  continue;
+                                    fid := cast(*Ast.Ident) fnm;
+                                    JSON.writeObjectStart(w);
+                                    JSON.writeKey(w, "name");           JSON.writeString(w, fid.Name);
+                                    JSON.writeKey(w, "kind");           JSON.writeS64(w, SYM_FIELD);
+                                    JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, us.Span, enc));
+                                    JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, fid.Span, enc));
+                                    JSON.writeObjectEnd(w);
+                                }
+                            }
+                        }
+                    }
+                    JSON.writeArrayEnd(w);
+                }
+            } else if val != null && val.Kind == .EnumType {
+                en := cast(*Ast.EnumType) val;
+                if en.Members.Count > 0 {
+                    JSON.writeKey(w, "children");
+                    JSON.writeArrayStart(w);
+                    for m: en.Members {
+                        if m == null  continue;
+                        mName := "";
+                        mSpan := m.Span;
+                        if m.Kind == .Decl {
+                            md := cast(*Ast.Decl) m;
+                            if md.Names.Count > 0 && md.Names[0].Kind == .Ident {
+                                mName = (cast(*Ast.Ident) md.Names[0]).Name;
+                                mSpan = md.Names[0].Span;
+                            }
+                        } else if m.Kind == .Ident {
+                            mName = (cast(*Ast.Ident) m).Name;
+                        }
+                        if mName.Count == 0  continue;
+                        JSON.writeObjectStart(w);
+                        JSON.writeKey(w, "name");           JSON.writeString(w, mName);
+                        JSON.writeKey(w, "kind");           JSON.writeS64(w, SYM_ENUM_MEMBER);
+                        JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, m.Span, enc));
+                        JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, mSpan, enc));
+                        JSON.writeObjectEnd(w);
+                    }
+                    JSON.writeArrayEnd(w);
+                }
+            }
+
+            JSON.writeObjectEnd(w);
+        }
+    }
+}
+
+entitySymbolKind :: (e: *Check.Entity) -> s64 {
+    if e == null  return SYM_VARIABLE;
+    if e.Kind == {
+        case .Proc, .PolyProc, .OverloadSet; return SYM_FUNCTION;
+        case .Type;
+            if e.Type != null {
+                u := Types.underlying(e.Type);
+                if u.Kind == .Enum  return SYM_ENUM;
+            }
+            return SYM_STRUCT;
+        case .PolyStruct; return SYM_STRUCT;
+        case .Const;      return SYM_CONSTANT;
+        case .Module;     return SYM_MODULE;
+        case .Interface;  return SYM_INTERFACE;
+        case;             return SYM_VARIABLE;
+    }
+}
+
+declSymbolKind :: (d: *Ast.Decl, val: *Ast.Node) -> s64 {
+    if val != null {
+        if val.Kind == .ProcLit || val.Kind == .ProcType  return SYM_FUNCTION;
+        if val.Kind == .StructType                        return SYM_STRUCT;
+        if val.Kind == .EnumType                          return SYM_ENUM;
+    }
+    return ifx d.IsConstant then SYM_CONSTANT else SYM_VARIABLE;
+}
+
+matchesQuery :: (name: string, queryLower: string) -> bool {
+    if queryLower.Count == 0  return true;
+    nameLower := Strings.toLower(name, TEMP);
+    return Strings.contains(nameLower, queryLower);
+}
