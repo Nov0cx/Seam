@@ -1,0 +1,686 @@
+// UI: bidi.sm (zlib license, see LICENSE-ZLIB).
+//
+// Full Unicode Bidirectional Algorithm (UAX #9, Unicode 16.0.0):
+// paragraph level (P2-P3), explicit embeddings/overrides/isolates (X1-X8),
+// isolating run sequences (X9-X10), weak types (W1-W7), paired brackets and
+// neutral types (N0-N2), implicit levels (I1-I2), line reset (L1), visual
+// reordering (L2) and glyph mirroring lookup (L4).
+
+BidiDirection :: enum u8 {
+    Auto;
+    LTR;
+    RTL;
+}
+
+BidiParagraph :: struct {
+    BaseLevel:   u8;
+    Levels:      [] u8;
+    OrigClasses: [] BidiClass;
+    Allocator:   Allocator;
+}
+
+bidiFreeParagraph :: (p: *BidiParagraph) {
+    if p == null  return;
+    a := p.Allocator;
+    if p.Levels.Data != null       free(p.Levels.Data, p.Levels.Count, a);
+    if p.OrigClasses.Data != null  free(p.OrigClasses.Data, p.OrigClasses.Count, a);
+    p.* = .{};
+}
+
+// Bidi_Class lookup for any Unicode code point.
+bidiClassOf :: (cp: u32) -> BidiClass {
+    if cp > 0x10FFFF  return .L;
+    lo: s64 = 0;
+    hi := BIDI_CLASS_RANGES.Count;
+    for lo + 1 < hi {
+        mid := lo + (hi - lo) / 2;
+        if (BIDI_CLASS_RANGES[mid] >> 5) <= cp  lo = mid;
+        else                                    hi = mid;
+    }
+    return cast(BidiClass) (BIDI_CLASS_RANGES[lo] & 31);
+}
+
+// Paired bracket lookup for UAX #9 Rule N0 (BD16).
+bidiBracket :: (cp: u32) -> pair: u32, isOpen: bool, found: bool {
+    lo: s64 = 0;
+    hi := BIDI_BRACKETS.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        entry := BIDI_BRACKETS[mid];
+        code := cast(u32) (entry >> 32);
+        if cp < code {
+            hi = mid;
+        } else if cp > code {
+            lo = mid + 1;
+        } else {
+            return cast(u32) ((entry >> 1) & 0x7FFFFFFF), (entry & 1) != 0, true;
+        }
+    }
+    return 0, false, false;
+}
+
+// Bidi_Mirroring_Glyph lookup for UAX #9 Rule L4. Returns `cp` when not mirrored.
+bidiMirror :: (cp: u32) -> u32 {
+    lo: s64 = 0;
+    hi := BIDI_MIRRORING.Count;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        entry := BIDI_MIRRORING[mid];
+        from := cast(u32) (entry >> 32);
+        if cp < from {
+            hi = mid;
+        } else if cp > from {
+            lo = mid + 1;
+        } else {
+            return cast(u32) (entry & 0xFFFFFFFF);
+        }
+    }
+    return cp;
+}
+
+// True for explicit bidi formatting controls that have no visual glyph.
+isBidiFormat :: (cp: u32) -> bool {
+    return (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2066 && cp <= 0x2069)
+        || cp == 0x200E || cp == 0x200F || cp == 0x061C;
+}
+
+// Resolves a single paragraph of Unicode code points per UAX #9 (P2-P3, X1-X10, W1-W7, N0-N2, I1-I2).
+// Call `bidiLineLevels` on each wrapped line to apply Rule L1, then `bidiReorderIndices` for Rule L2.
+bidiResolveParagraph :: (cps: [] u32, dir: BidiDirection = .Auto, allocator := context.Allocator, defaultRTL: bool = false) -> BidiParagraph {
+    n := cps.Count;
+    if n == 0 {
+        base: u8 = ifx dir == .RTL || (dir == .Auto && defaultRTL) then cast(u8) 1 else cast(u8) 0;
+        return .{ BaseLevel = base, Allocator = allocator };
+    }
+
+    mark := tempMark();
+    defer tempRewindUnlessTemp(mark, allocator);
+
+    orig := newArray(n, BidiClass, allocator);
+    levels := newArray(n, u8, allocator);
+    types := newArray(n, BidiClass, TEMP);
+    for i: 0..<n {
+        c := bidiClassOf(cps[i]);
+        orig[i] = c;
+        types[i] = c;
+    }
+
+    base: u8 = 0;
+    if dir == .LTR       base = 0;
+    else if dir == .RTL  base = 1;
+    else                 base = bidiParagraphLevel(orig, 0, n, false, defaultRTL);
+
+    // X1-X8: Explicit levels and directions.
+    BIDI_MAX_DEPTH :: 125;
+    Override :: enum u8 { Neutral; LTR; RTL; }
+    Status :: struct {
+        Level:    u8;
+        Override: Override;
+        Isolate:  bool;
+    }
+
+    stack: [BIDI_MAX_DEPTH + 2] Status;
+    stack[0] = .{ Level = base, Override = .Neutral, Isolate = false };
+    top: s64 = 0;
+    overflowIsolate: s32 = 0;
+    overflowEmbed: s32 = 0;
+    validIsolate: s32 = 0;
+
+    for i: 0..<n {
+        c := orig[i];
+        cur := stack[top];
+        if c == .RLE || c == .LRE || c == .RLO || c == .LRO {
+            levels[i] = cur.Level;
+            isR := c == .RLE || c == .RLO;
+            target := ifx isR then nextOddLevel(cur.Level) else nextEvenLevel(cur.Level);
+            if target <= BIDI_MAX_DEPTH && overflowIsolate == 0 && overflowEmbed == 0 {
+                ov := Override.Neutral;
+                if c == .RLO       ov = .RTL;
+                else if c == .LRO  ov = .LTR;
+                top += 1;
+                stack[top] = .{ Level = target, Override = ov, Isolate = false };
+            } else if overflowIsolate == 0 {
+                overflowEmbed += 1;
+            }
+        } else if c == .RLI || c == .LRI || c == .FSI {
+            levels[i] = cur.Level;
+            if cur.Override == .LTR       types[i] = .L;
+            else if cur.Override == .RTL  types[i] = .R;
+            isR := c == .RLI;
+            if c == .FSI  isR = bidiParagraphLevel(orig, i + 1, n, true) == 1;
+            target := ifx isR then nextOddLevel(cur.Level) else nextEvenLevel(cur.Level);
+            if target <= BIDI_MAX_DEPTH && overflowIsolate == 0 && overflowEmbed == 0 {
+                validIsolate += 1;
+                top += 1;
+                stack[top] = .{ Level = target, Override = .Neutral, Isolate = true };
+            } else {
+                overflowIsolate += 1;
+            }
+        } else if c == .PDI {
+            if overflowIsolate > 0 {
+                overflowIsolate -= 1;
+            } else if validIsolate > 0 {
+                overflowEmbed = 0;
+                for top > 0 && !stack[top].Isolate  top -= 1;
+                if top > 0  top -= 1;
+                validIsolate -= 1;
+            }
+            cur = stack[top];
+            levels[i] = cur.Level;
+            if cur.Override == .LTR       types[i] = .L;
+            else if cur.Override == .RTL  types[i] = .R;
+        } else if c == .PDF {
+            levels[i] = cur.Level;
+            if overflowIsolate == 0 {
+                if overflowEmbed > 0 {
+                    overflowEmbed -= 1;
+                } else if !cur.Isolate && top >= 1 {
+                    top -= 1;
+                }
+            }
+        } else if c == .B {
+            levels[i] = base;
+        } else if c == .BN {
+            levels[i] = cur.Level;
+        } else {
+            levels[i] = cur.Level;
+            if cur.Override == .LTR       types[i] = .L;
+            else if cur.Override == .RTL  types[i] = .R;
+        }
+    }
+
+    // X9-X10: Build level runs (excluding X9-removed characters) and isolating run sequences.
+    LevelRun :: struct {
+        First: s64;     // index into active[]
+        Count: s64;
+        Level: u8;
+        Next:  s64;     // next level run in isolating run sequence, or -1
+        HasPrev: bool;
+    }
+
+    active := newArray(n, s64, TEMP);
+    activeCount: s64 = 0;
+    for i: 0..<n {
+        if !isX9Removed(orig[i]) {
+            active[activeCount] = i;
+            activeCount += 1;
+        }
+    }
+
+    if activeCount > 0 {
+        runs: [..] LevelRun;
+        runs.Allocator = TEMP;
+
+        // Map original index -> run index for matching PDI lookup.
+        runStartOf := newArray(n, s64, TEMP);
+        for i: 0..<n  runStartOf[i] = -1;
+
+        a: s64 = 0;
+        for a < activeCount {
+            lv := levels[active[a]];
+            start := a;
+            a += 1;
+            for a < activeCount && levels[active[a]] == lv  a += 1;
+            runIdx := runs.Count;
+            runStartOf[active[start]] = runIdx;
+            arrayAdd(*runs, .{ First = start, Count = a - start, Level = lv, Next = -1, HasPrev = false });
+        }
+
+        // BD9: Match isolate initiators with their closing PDI.
+        matchPDI := newArray(n, s64, TEMP);
+        for i: 0..<n  matchPDI[i] = -1;
+        isoStack: [..] s64;
+        isoStack.Allocator = TEMP;
+        for k: 0..<activeCount {
+            idx := active[k];
+            c := orig[idx];
+            if isIsolateInitiator(c) {
+                arrayAdd(*isoStack, idx);
+            } else if c == .PDI && isoStack.Count > 0 {
+                initIdx := isoStack[isoStack.Count - 1];
+                isoStack.Count -= 1;
+                matchPDI[initIdx] = idx;
+            }
+        }
+
+        // Link level runs into isolating run sequences.
+        for rIdx: 0..<runs.Count {
+            r := *runs[rIdx];
+            lastIdx := active[r.First + r.Count - 1];
+            if isIsolateInitiator(orig[lastIdx]) {
+                pdiIdx := matchPDI[lastIdx];
+                if pdiIdx >= 0 {
+                    nextRun := runStartOf[pdiIdx];
+                    if nextRun >= 0 && runs[nextRun].Level == r.Level {
+                        r.Next = nextRun;
+                        runs[nextRun].HasPrev = true;
+                    }
+                }
+            }
+        }
+
+        // Process each isolating run sequence through W1-W7, N0-N2, I1-I2.
+        seq: [..] s64;
+        seq.Allocator = TEMP;
+        for rIdx: 0..<runs.Count {
+            if runs[rIdx].HasPrev  continue;
+            seq.Count = 0;
+            curRun := rIdx;
+            lastRun := rIdx;
+            for curRun >= 0 {
+                r := runs[curRun];
+                for k: 0..<r.Count  arrayAdd(*seq, active[r.First + k]);
+                lastRun = curRun;
+                curRun = r.Next;
+            }
+
+            seqLevel := runs[rIdx].Level;
+            prevLevel := ifx rIdx > 0 then runs[rIdx - 1].Level else base;
+            sos := ifx max(seqLevel, prevLevel) % 2 == 1 then BidiClass.R else BidiClass.L;
+
+            lastAct := runs[lastRun].First + runs[lastRun].Count - 1;
+            lastOrig := active[lastAct];
+            nextLevel: u8 = base;
+            if !isIsolateInitiator(orig[lastOrig]) && lastRun + 1 < runs.Count {
+                nextLevel = runs[lastRun + 1].Level;
+            }
+            eos := ifx max(seqLevel, nextLevel) % 2 == 1 then BidiClass.R else BidiClass.L;
+
+            resolveSequence(cps, orig, types, levels, seq, seqLevel, sos, eos);
+        }
+    }
+
+    // Give X9-removed characters the level of their neighbor so they don't split runs.
+    prevLv := base;
+    for i: 0..<n {
+        if isX9Removed(orig[i])  levels[i] = prevLv;
+        else                     prevLv = levels[i];
+    }
+
+    return .{ BaseLevel = base, Levels = levels, OrigClasses = orig, Allocator = allocator };
+}
+
+// Applies UAX #9 Rule L1 to the code point range [start..<end] of a resolved paragraph.
+bidiLineLevels :: (p: *BidiParagraph, start: s64, end: s64, out: [] u8) {
+    count := end - start;
+    if count <= 0  return;
+    for i: 0..<count  out[i] = p.Levels[start + i];
+
+    // Reset B, S, and any preceding whitespace/isolate/X9 sequences, plus trailing line sequences.
+    for i: 0..<count {
+        c := p.OrigClasses[start + i];
+        if c == .B || c == .S {
+            out[i] = p.BaseLevel;
+            j := i - 1;
+            for j >= 0 && isL1Resettable(p.OrigClasses[start + j]) {
+                out[j] = p.BaseLevel;
+                j -= 1;
+            }
+        }
+    }
+    j := count - 1;
+    for j >= 0 && isL1Resettable(p.OrigClasses[start + j]) {
+        out[j] = p.BaseLevel;
+        j -= 1;
+    }
+}
+
+// Applies UAX #9 Rule L2: writes visual order indices into `order` (length == levels.Count).
+bidiReorderIndices :: (levels: [] u8, order: [] s64) {
+    n := levels.Count;
+    for i: 0..<n  order[i] = i;
+    if n <= 1  return;
+
+    maxLv: u8 = 0;
+    minOdd: u8 = 255;
+    for lv: levels {
+        if lv > maxLv  maxLv = lv;
+        if lv % 2 == 1 && lv < minOdd  minOdd = lv;
+    }
+    if minOdd == 255  return;
+
+    lv := cast(s64) maxLv;
+    for lv >= cast(s64) minOdd {
+        i: s64 = 0;
+        for i < n {
+            if cast(s64) levels[order[i]] < lv {
+                i += 1;
+                continue;
+            }
+            j := i;
+            for j < n && cast(s64) levels[order[j]] >= lv  j += 1;
+            lo := i;
+            hi := j - 1;
+            for lo < hi {
+                tmp := order[lo];
+                order[lo] = order[hi];
+                order[hi] = tmp;
+                lo += 1;
+                hi -= 1;
+            }
+            i = j;
+        }
+        lv -= 1;
+    }
+}
+
+// Resolves per-byte embedding levels for a single UTF-8 line (with Rule L1 applied).
+// Used by UI text layout to split runs and compute visual order.
+bidiResolveLineBytes :: (paragraph: string, lineStart: s64, lineEnd: s64, dir: BidiDirection, allocator := context.Allocator, defaultRTL: bool = false) -> [] u8, u8 {
+    lineLen := lineEnd - lineStart;
+    if lineLen <= 0  return .[], ifx dir == .RTL || (dir == .Auto && defaultRTL) then cast(u8) 1 else cast(u8) 0;
+
+    mark := tempMark();
+    defer tempRewindUnlessTemp(mark, allocator);
+
+    // Find paragraph boundaries around [lineStart..<lineEnd].
+    pStart := lineStart;
+    for pStart > 0 && paragraph[pStart - 1] != 10  pStart -= 1;
+    pEnd := lineEnd;
+    for pEnd < paragraph.Count && paragraph[pEnd] != 10  pEnd += 1;
+
+    cps: [..] u32;
+    cps.Allocator = TEMP;
+    cpStarts: [..] s64;
+    cpStarts.Allocator = TEMP;
+    cpEnds: [..] s64;
+    cpEnds.Allocator = TEMP;
+
+    lineFirstCP: s64 = -1;
+    lineLastCP: s64 = 0;
+
+    pos := pStart;
+    for pos < pEnd {
+        cp, sz, _ := Str.decodeAt(paragraph, pos);
+        step := min(max(sz, cast(s64) 1), pEnd - pos);
+        idx := cps.Count;
+        arrayAdd(*cps, cp);
+        arrayAdd(*cpStarts, pos);
+        arrayAdd(*cpEnds, pos + step);
+        if pos >= lineStart && pos < lineEnd {
+            if lineFirstCP < 0  lineFirstCP = idx;
+            lineLastCP = idx + 1;
+        }
+        pos += step;
+    }
+
+    if lineFirstCP < 0  return newArray(lineLen, u8, allocator), ifx dir == .RTL || (dir == .Auto && defaultRTL) then cast(u8) 1 else cast(u8) 0;
+
+    para := bidiResolveParagraph(cps, dir, TEMP, defaultRTL);
+    lineCPCount := lineLastCP - lineFirstCP;
+    cpLevels := newArray(lineCPCount, u8, TEMP);
+    bidiLineLevels(*para, lineFirstCP, lineLastCP, cpLevels);
+
+    out := newArray(lineLen, u8, allocator);
+    for k: 0..<lineCPCount {
+        s := max(cpStarts[lineFirstCP + k], lineStart) - lineStart;
+        e := min(cpEnds[lineFirstCP + k], lineEnd) - lineStart;
+        lv := cpLevels[k];
+        for b: s..<e  out[b] = lv;
+    }
+    return out, para.BaseLevel;
+}
+
+#scope_file
+
+nextOddLevel :: (lv: u8) -> u8 #force_inline { return (lv + 1) | 1; }
+nextEvenLevel :: (lv: u8) -> u8 #force_inline { return (lv + 2) & ~cast(u8) 1; }
+
+isIsolateInitiator :: (c: BidiClass) -> bool #force_inline {
+    return c == .LRI || c == .RLI || c == .FSI;
+}
+
+isX9Removed :: (c: BidiClass) -> bool #force_inline {
+    return c == .RLE || c == .LRE || c == .RLO || c == .LRO || c == .PDF || c == .BN;
+}
+
+isL1Resettable :: (c: BidiClass) -> bool #force_inline {
+    return c == .WS || c == .FSI || c == .LRI || c == .RLI || c == .PDI || isX9Removed(c);
+}
+
+isNI :: (c: BidiClass) -> bool #force_inline {
+    return c == .B || c == .S || c == .WS || c == .ON || c == .FSI || c == .LRI || c == .RLI || c == .PDI;
+}
+
+bidiParagraphLevel :: (classes: [] BidiClass, start: s64, end: s64, stopAtPDI: bool = false, defaultRTL: bool = false) -> u8 {
+    depth: s32 = 0;
+    for i: start..<end {
+        c := classes[i];
+        if isIsolateInitiator(c) {
+            depth += 1;
+        } else if c == .PDI {
+            if depth > 0       depth -= 1;
+            else if stopAtPDI  return 0;
+        } else if depth == 0 {
+            if c == .L               return 0;
+            if c == .R || c == .AL   return 1;
+        }
+    }
+    return ifx defaultRTL then cast(u8) 1 else cast(u8) 0;
+}
+
+canonicalBracket :: (cp: u32) -> u32 #force_inline {
+    if cp == 0x2329  return 0x3008;
+    if cp == 0x232A  return 0x3009;
+    return cp;
+}
+
+BracketEntry :: struct {
+    Pos:  s64;
+    Pair: u32;
+}
+
+BracketMatch :: struct {
+    OpenPos:  s64;
+    ClosePos: s64;
+}
+
+resolveSequence :: (
+    cps: [] u32,
+    orig: [] BidiClass,
+    types: [] BidiClass,
+    levels: [] u8,
+    seq: [] s64,
+    seqLevel: u8,
+    sos: BidiClass,
+    eos: BidiClass
+) {
+    m := seq.Count;
+    if m == 0  return;
+    eDir := ifx seqLevel % 2 == 1 then BidiClass.R else BidiClass.L;
+
+    // W1: NSM takes type of preceding char (or sos), or ON after isolate initiator / PDI.
+    prev := sos;
+    for k: 0..<m {
+        idx := seq[k];
+        t := types[idx];
+        if t == .NSM {
+            if isIsolateInitiator(prev) || prev == .PDI  types[idx] = .ON;
+            else                                         types[idx] = prev;
+        }
+        prev = types[idx];
+    }
+
+    // W2: EN -> AN if last strong type was AL.
+    lastStrong := sos;
+    for k: 0..<m {
+        idx := seq[k];
+        t := types[idx];
+        if t == .L || t == .R || t == .AL  lastStrong = t;
+        else if t == .EN && lastStrong == .AL  types[idx] = .AN;
+    }
+
+    // W3: AL -> R.
+    for k: 0..<m {
+        idx := seq[k];
+        if types[idx] == .AL  types[idx] = .R;
+    }
+
+    // W4: Single ES between EN and EN -> EN; single CS between EN/EN -> EN or AN/AN -> AN.
+    for k: 1..<m - 1 {
+        idx := seq[k];
+        t := types[idx];
+        if t == .ES {
+            if types[seq[k - 1]] == .EN && types[seq[k + 1]] == .EN  types[idx] = .EN;
+        } else if t == .CS {
+            pt := types[seq[k - 1]];
+            nt := types[seq[k + 1]];
+            if pt == .EN && nt == .EN       types[idx] = .EN;
+            else if pt == .AN && nt == .AN  types[idx] = .AN;
+        }
+    }
+
+    // W5: Sequence of ET adjacent to EN -> EN.
+    k: s64 = 0;
+    for k < m {
+        if types[seq[k]] != .ET {
+            k += 1;
+            continue;
+        }
+        end := k + 1;
+        for end < m && types[seq[end]] == .ET  end += 1;
+        if (k > 0 && types[seq[k - 1]] == .EN) || (end < m && types[seq[end]] == .EN) {
+            for j: k..<end  types[seq[j]] = .EN;
+        }
+        k = end;
+    }
+
+    // W6: Remaining ES, ET, CS -> ON.
+    for i: 0..<m {
+        idx := seq[i];
+        t := types[idx];
+        if t == .ES || t == .ET || t == .CS  types[idx] = .ON;
+    }
+
+    // W7: EN -> L if last strong type was L.
+    lastStrong = sos;
+    for i: 0..<m {
+        idx := seq[i];
+        t := types[idx];
+        if t == .L || t == .R  lastStrong = t;
+        else if t == .EN && lastStrong == .L  types[idx] = .L;
+    }
+
+    // N0: Paired brackets (BD16).
+    MAX_BRACKETS :: 63;
+    bStack: [MAX_BRACKETS] BracketEntry;
+    bTop: s64 = 0;
+    matches: [..] BracketMatch;
+    matches.Allocator = TEMP;
+
+    for i: 0..<m {
+        idx := seq[i];
+        if types[idx] != .ON  continue;
+        cp := cps[idx];
+        pair, isOpen, found := bidiBracket(cp);
+        if !found  continue;
+        if isOpen {
+            if bTop == MAX_BRACKETS  break;
+            bStack[bTop] = .{ Pos = i, Pair = canonicalBracket(pair) };
+            bTop += 1;
+        } else {
+            canonCP := canonicalBracket(cp);
+            s := bTop - 1;
+            for s >= 0 {
+                if bStack[s].Pair == canonCP {
+                    arrayAdd(*matches, .{ OpenPos = bStack[s].Pos, ClosePos = i });
+                    bTop = s;
+                    break;
+                }
+                s -= 1;
+            }
+        }
+    }
+
+    // Sort matches by OpenPos ascending.
+    for i: 1..<matches.Count {
+        x := matches[i];
+        j := i;
+        for j > 0 && matches[j - 1].OpenPos > x.OpenPos {
+            matches[j] = matches[j - 1];
+            j -= 1;
+        }
+        matches[j] = x;
+    }
+
+    for match: matches {
+        hasE := false;
+        hasO := false;
+        for i: match.OpenPos + 1..<match.ClosePos {
+            t := types[seq[i]];
+            sDir := strongForNeutral(t);
+            if sDir == eDir           hasE = true;
+            else if sDir != .ON       hasO = true;
+        }
+        resolved := BidiClass.ON;
+        if hasE {
+            resolved = eDir;
+        } else if hasO {
+            ctx := sos;
+            i := match.OpenPos - 1;
+            for i >= 0 {
+                sDir := strongForNeutral(types[seq[i]]);
+                if sDir != .ON {
+                    ctx = sDir;
+                    break;
+                }
+                i -= 1;
+            }
+            resolved = ctx;
+        }
+        if resolved != .ON {
+            types[seq[match.OpenPos]] = resolved;
+            types[seq[match.ClosePos]] = resolved;
+            // Update following original-NSM characters to match the bracket's resolved type.
+            p := match.OpenPos + 1;
+            for p < m && orig[seq[p]] == .NSM {
+                types[seq[p]] = resolved;
+                p += 1;
+            }
+            p = match.ClosePos + 1;
+            for p < m && orig[seq[p]] == .NSM {
+                types[seq[p]] = resolved;
+                p += 1;
+            }
+        }
+    }
+
+    // N1 & N2: Resolve neutral and isolate formatting types.
+    k = 0;
+    for k < m {
+        if !isNI(types[seq[k]]) {
+            k += 1;
+            continue;
+        }
+        end := k + 1;
+        for end < m && isNI(types[seq[end]])  end += 1;
+        before := ifx k > 0 then strongForNeutral(types[seq[k - 1]]) else sos;
+        after  := ifx end < m then strongForNeutral(types[seq[end]]) else eos;
+        fill   := ifx before == after then before else eDir;
+        for j: k..<end  types[seq[j]] = fill;
+        k = end;
+    }
+
+    // I1 & I2: Resolve implicit levels.
+    if seqLevel % 2 == 0 {
+        for i: 0..<m {
+            idx := seq[i];
+            t := types[idx];
+            if t == .R                    levels[idx] = seqLevel + 1;
+            else if t == .AN || t == .EN  levels[idx] = seqLevel + 2;
+        }
+    } else {
+        for i: 0..<m {
+            idx := seq[i];
+            t := types[idx];
+            if t == .L || t == .EN || t == .AN  levels[idx] = seqLevel + 1;
+        }
+    }
+}
+
+strongForNeutral :: (t: BidiClass) -> BidiClass #force_inline {
+    if t == .L                       return .L;
+    if t == .R || t == .EN || t == .AN  return .R;
+    return .ON;
+}

@@ -45,22 +45,27 @@ TextRun :: struct {
     Width:       f32;
     Color:       Color;
     Font:        FontID;
+    Level:       u8;
     RightToLeft: bool;
 }
 
 ELLIPSIS :: "…";
 
+fontUserData :: (ui: *UIContext) -> *void #force_inline {
+    return ifx ui.Host.FontData != null then ui.Host.FontData else ui.Host.UserData;
+}
+
 runWidth :: (font: FontID, size: f32, text: string, spacing: f32 = 0) -> f32 {
     if text.Count == 0  return 0;
     ui := context.UI;
     ui.TextMeasures += 1;
-    if ui.Host.MeasureRun != null  return ui.Host.MeasureRun(font, size, text, spacing, ui.Host.UserData);
+    if ui.Host.MeasureRun != null  return ui.Host.MeasureRun(font, size, text, spacing, fontUserData(ui));
     return cast(f32) Str.codepointCount(text) * (GLYPH_W * size / LINE_H + spacing);
 }
 
 metricsOf :: (font: FontID, size: f32) -> FontMetrics {
     ui := context.UI;
-    if ui.Host.FontMetrics != null  return ui.Host.FontMetrics(font, size, ui.Host.UserData);
+    if ui.Host.FontMetrics != null  return ui.Host.FontMetrics(font, size, fontUserData(ui));
     return .{ Ascent = 0.78 * size, Descent = -0.22 * size };
 }
 
@@ -133,16 +138,15 @@ lineRuns :: (text: string, spans: [] TextSpan, style: TextStyle, line: TextLine,
     out: [..] TextRun;
     out.Allocator = ui.Frame;
     part := text[line.Start..<line.End];
-    bidi := hasRightToLeft(part);
+    bidi := needsBidi(text, line.Start, line.End);
     plain := spans.Count == 0 && !bidi && extra == 0 && (style.Tab <= 0 || Str.indexOf(part, cast(u8) 9) < 0);
     if plain {
         if part.Count > 0  arrayAdd(*out, .{ Start = line.Start, End = line.End, Width = line.Width, Font = style.Font });
         return out;
     }
 
-    base: u8 = ifx bidi then baseLevel(text, line.Start) else cast(u8) 0;
     levels: [] u8;
-    if bidi  levels = bidiLevels(part, base);
+    if bidi  levels, _ = bidiResolveLineBytes(text, line.Start, line.End, .Auto, ui.Frame, ui.Config.RightToLeft);
 
     // Split in logical order.
     lv: [..] u8;
@@ -162,7 +166,7 @@ lineRuns :: (text: string, spans: [] TextSpan, style: TextStyle, line: TextLine,
                 if extra > 0 && text[j - 1] == 32 && (j >= line.End || text[j] != 32)  break;
             }
         }
-        r := TextRun.{ Start = i, End = j, Font = style.Font, RightToLeft = level % 2 == 1 };
+        r := TextRun.{ Start = i, End = j, Font = style.Font, Level = level, RightToLeft = level % 2 == 1 };
         s := spanAt(spans, i);
         if s >= 0 {
             r.Color = spans[s].Color;
@@ -212,7 +216,7 @@ offsetInLine :: (text: string, spans: [] TextSpan, style: TextStyle, line: TextL
     if hit.RightToLeft  local = hit.Width - local;
     ui := context.UI;
     part := text[hit.Start..<hit.End];
-    if ui.Host.IndexAt != null  return hit.Start + ui.Host.IndexAt(hit.Font, style.Size, part, style.Spacing, local, ui.Host.UserData);
+    if ui.Host.IndexAt != null  return hit.Start + ui.Host.IndexAt(hit.Font, style.Size, part, style.Spacing, local, fontUserData(ui));
     // Search the codepoint on whose left or right half the position is.
     lo: s64 = 0;
     prev: f32 = 0;
@@ -226,9 +230,10 @@ offsetInLine :: (text: string, spans: [] TextSpan, style: TextStyle, line: TextL
     return hit.Start + min(lo, part.Count);
 }
 
-// Right-to-left scripts: Hebrew, Arabic, Syriac, Thaana, NKo and their presentation forms.
+// Right-to-left strong scripts (Hebrew, Arabic, Syriac, Thaana, NKo, etc.).
 isRightToLeft :: (cp: u32) -> bool {
-    return (cp >= 0x0590 && cp <= 0x08FF) || (cp >= 0xFB1D && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF) || (cp >= 0x10800 && cp <= 0x10FFF);
+    c := bidiClassOf(cp);
+    return c == .R || c == .AL;
 }
 
 #scope_file
@@ -385,110 +390,40 @@ offsetInRun :: (r: TextRun, style: TextStyle, text: string, at: s64) -> f32 {
     if at >= r.End    return r.Width;
     ui := context.UI;
     part := text[r.Start..<r.End];
-    if ui.Host.OffsetX != null  return ui.Host.OffsetX(r.Font, style.Size, part, style.Spacing, at - r.Start, ui.Host.UserData);
+    if ui.Host.OffsetX != null  return ui.Host.OffsetX(r.Font, style.Size, part, style.Spacing, at - r.Start, fontUserData(ui));
     return runWidth(r.Font, style.Size, text[r.Start..<at], style.Spacing);
 }
 
-hasRightToLeft :: (s: string) -> bool {
-    i: s64 = 0;
-    for i < s.Count {
-        if s[i] < 0xD6 {
+// Fast check: pure ASCII paragraphs in LTR mode never require UAX #9 resolution.
+needsBidi :: (text: string, lineStart: s64, lineEnd: s64) -> bool {
+    if context.UI.Config.RightToLeft  return true;
+    pStart := lineStart;
+    for pStart > 0 && text[pStart - 1] != 10  pStart -= 1;
+    pEnd := lineEnd;
+    for pEnd < text.Count && text[pEnd] != 10  pEnd += 1;
+    i := pStart;
+    for i < pEnd {
+        if text[i] < 0x80 {
             i += 1;
             continue;
         }
-        cp, size, _ := Str.decodeAt(s, i);
-        if isRightToLeft(cp)  return true;
+        cp, size, _ := Str.decodeAt(text, i);
+        c := bidiClassOf(cp);
+        if c == .R || c == .AL || c == .AN || c == .RLE || c == .RLO || c == .LRE || c == .LRO || c == .PDF || c == .RLI || c == .LRI || c == .FSI || c == .PDI {
+            return true;
+        }
         i += max(size, cast(s64) 1);
     }
     return false;
 }
 
-isLetter :: (cp: u32) -> bool {
-    if cp < 0x80  return Str.isAlpha(cast(u8) cp);
-    return cp >= 0xC0;
-}
-
-// The direction of the first letter of the paragraph.
-baseLevel :: (text: string, at: s64) -> u8 {
-    i := at;
-    for i > 0 && text[i - 1] != 10  i -= 1;
-    for i < text.Count && text[i] != 10 {
-        cp, size, _ := Str.decodeAt(text, i);
-        if isRightToLeft(cp)  return 1;
-        if isLetter(cp)       return 0;
-        i += max(size, cast(s64) 1);
-    }
-    return ifx context.UI.Config.RightToLeft then cast(u8) 1 else cast(u8) 0;
-}
-
-// The embedding level of each byte: letters by their script, numbers after right-to-left text on
-// level 2, spaces and signs with their neighbours when both agree, else on the base level.
-// This is the part of the Unicode bidirectional algorithm without explicit direction characters.
-bidiLevels :: (s: string, base: u8) -> [] u8 {
-    NEUTRAL :: cast(u8) 255;
-    out := newArray(s.Count, u8, context.UI.Frame);
-    strong := base;
-    i: s64 = 0;
-    for i < s.Count {
-        cp, size, _ := Str.decodeAt(s, i);
-        count := min(max(size, cast(s64) 1), s.Count - i);
-        level := NEUTRAL;
-        if isRightToLeft(cp) {
-            strong = 1;
-            level = 1;
-        } else if cp >= 48 && cp <= 57 {
-            level = ifx strong == 1 || base == 1 then cast(u8) 2 else base;
-        } else if isLetter(cp) {
-            strong = ifx base == 1 then cast(u8) 2 else cast(u8) 0;
-            level = strong;
-        }
-        for k: 0..<count  out[i + k] = level;
-        i += count;
-    }
-    i = 0;
-    for i < s.Count {
-        if out[i] != NEUTRAL {
-            i += 1;
-            continue;
-        }
-        j := i;
-        for j < s.Count && out[j] == NEUTRAL  j += 1;
-        before := ifx i > 0 then out[i - 1] else base;
-        after  := ifx j < s.Count then out[j] else base;
-        level  := ifx before == after then before else base;
-        for k: i..<j  out[k] = level;
-        i = j;
-    }
-    return out;
-}
-
 reorderRuns :: (runs: [] TextRun, levels: [] u8) {
-    top: u8 = 0;
-    for levels  top = max(top, it);
-    level := cast(s64) top;
-    for level >= 1 {
-        i: s64 = 0;
-        for i < runs.Count {
-            if cast(s64) levels[i] < level {
-                i += 1;
-                continue;
-            }
-            j := i;
-            for j < runs.Count && cast(s64) levels[j] >= level  j += 1;
-            lo := i;
-            hi := j - 1;
-            for lo < hi {
-                r := runs[lo];
-                runs[lo] = runs[hi];
-                runs[hi] = r;
-                v := levels[lo];
-                levels[lo] = levels[hi];
-                levels[hi] = v;
-                lo += 1;
-                hi -= 1;
-            }
-            i = j;
-        }
-        level -= 1;
-    }
+    if runs.Count <= 1  return;
+    mark := tempMark();
+    defer tempRewind(mark);
+    order := newArray(runs.Count, s64, TEMP);
+    bidiReorderIndices(levels, order);
+    tmp := newArray(runs.Count, TextRun, TEMP);
+    for i: 0..<runs.Count  tmp[i] = runs[order[i]];
+    for i: 0..<runs.Count  runs[i] = tmp[i];
 }

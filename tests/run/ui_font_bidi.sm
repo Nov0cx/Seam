@@ -1,0 +1,378 @@
+// UI module: FontHost (glyph atlas, shaping, font fallback, Alpha/SDF modes, multi-page overflow)
+// and full UAX #9 Unicode Bidirectional Algorithm (nested embeddings, overrides, isolates, brackets,
+// mirroring, L1/L2 reordering, and UI text layout integration).
+
+#import "Core";
+Math  :: #import "Math";
+Font  :: #import "Font";
+MemFS :: #import "FileSystem"(impl = "Memory");
+#import "UI";
+
+buildPrimaryFontBytes :: () -> [] u8 {
+    // Glyphs:
+    //   0: .notdef (empty, adv 500)
+    //   1: ' ' (adv 300)
+    //   2: 'A' (square, adv 1000)
+    //   3: 'V' (triangle, adv 1000)
+    //   4: 'f' (square, adv 600)
+    //   5: 'i' (thin rect, adv 400)
+    //   6: 'fi' ligature (wide rect, adv 900)
+    //   7: '(' (left bar, adv 400)
+    //   8: ')' (right bar, adv 400)
+    edges := Font.Edge.[
+        // Glyph 2: 'A'
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 900, Y1 = 0 },
+        .{ Kind = .Line, X0 = 900, Y0 = 0,   X1 = 900, Y1 = 800 },
+        .{ Kind = .Line, X0 = 900, Y0 = 800, X1 = 100, Y1 = 800 },
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 100, Y1 = 0 },
+        // Glyph 3: 'V'
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 900, Y1 = 800 },
+        .{ Kind = .Line, X0 = 900, Y0 = 800, X1 = 500, Y1 = 0 },
+        .{ Kind = .Line, X0 = 500, Y0 = 0,   X1 = 100, Y1 = 800 },
+        // Glyph 4: 'f'
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 500, Y1 = 0 },
+        .{ Kind = .Line, X0 = 500, Y0 = 0,   X1 = 500, Y1 = 800 },
+        .{ Kind = .Line, X0 = 500, Y0 = 800, X1 = 100, Y1 = 800 },
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 100, Y1 = 0 },
+        // Glyph 5: 'i'
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 300, Y1 = 0 },
+        .{ Kind = .Line, X0 = 300, Y0 = 0,   X1 = 300, Y1 = 700 },
+        .{ Kind = .Line, X0 = 300, Y0 = 700, X1 = 100, Y1 = 700 },
+        .{ Kind = .Line, X0 = 100, Y0 = 700, X1 = 100, Y1 = 0 },
+        // Glyph 6: 'fi' ligature
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 800, Y1 = 0 },
+        .{ Kind = .Line, X0 = 800, Y0 = 0,   X1 = 800, Y1 = 800 },
+        .{ Kind = .Line, X0 = 800, Y0 = 800, X1 = 100, Y1 = 800 },
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 100, Y1 = 0 },
+        // Glyph 7: '('
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 250, Y1 = 0 },
+        .{ Kind = .Line, X0 = 250, Y0 = 0,   X1 = 250, Y1 = 800 },
+        .{ Kind = .Line, X0 = 250, Y0 = 800, X1 = 100, Y1 = 800 },
+        .{ Kind = .Line, X0 = 100, Y0 = 800, X1 = 100, Y1 = 0 },
+        // Glyph 8: ')'
+        .{ Kind = .Line, X0 = 150, Y0 = 0,   X1 = 300, Y1 = 0 },
+        .{ Kind = .Line, X0 = 300, Y0 = 0,   X1 = 300, Y1 = 800 },
+        .{ Kind = .Line, X0 = 300, Y0 = 800, X1 = 150, Y1 = 800 },
+        .{ Kind = .Line, X0 = 150, Y0 = 800, X1 = 150, Y1 = 0 }
+    ];
+
+    contours := Font.Contour.[
+        .{ FirstEdge = 0,  EdgeCount = 4 },
+        .{ FirstEdge = 4,  EdgeCount = 3 },
+        .{ FirstEdge = 7,  EdgeCount = 4 },
+        .{ FirstEdge = 11, EdgeCount = 4 },
+        .{ FirstEdge = 15, EdgeCount = 4 },
+        .{ FirstEdge = 19, EdgeCount = 4 },
+        .{ FirstEdge = 23, EdgeCount = 4 }
+    ];
+
+    glyphs := Font.Glyph.[
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 300 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 900, YMax = 800, FirstContour = 0, ContourCount = 1, FirstEdge = 0,  EdgeCount = 4 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 900, YMax = 800, FirstContour = 1, ContourCount = 1, FirstEdge = 4,  EdgeCount = 3 },
+        .{ AdvanceWidth = 600,  LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 500, YMax = 800, FirstContour = 2, ContourCount = 1, FirstEdge = 7,  EdgeCount = 4 },
+        .{ AdvanceWidth = 400,  LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 300, YMax = 700, FirstContour = 3, ContourCount = 1, FirstEdge = 11, EdgeCount = 4 },
+        .{ AdvanceWidth = 900,  LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 800, YMax = 800, FirstContour = 4, ContourCount = 1, FirstEdge = 15, EdgeCount = 4 },
+        .{ AdvanceWidth = 400,  LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 250, YMax = 800, FirstContour = 5, ContourCount = 1, FirstEdge = 19, EdgeCount = 4 },
+        .{ AdvanceWidth = 400,  LeftSideBearing = 150, XMin = 150, YMin = 0, XMax = 300, YMax = 800, FirstContour = 6, ContourCount = 1, FirstEdge = 23, EdgeCount = 4 }
+    ];
+
+    cmap := Font.CmapRange.[
+        .{ StartCodepoint = 32,  Count = 1, StartGlyph = 1 }, // ' '
+        .{ StartCodepoint = 40,  Count = 1, StartGlyph = 7 }, // '('
+        .{ StartCodepoint = 41,  Count = 1, StartGlyph = 8 }, // ')'
+        .{ StartCodepoint = 65,  Count = 1, StartGlyph = 2 }, // 'A'
+        .{ StartCodepoint = 86,  Count = 1, StartGlyph = 3 }, // 'V'
+        .{ StartCodepoint = 102, Count = 1, StartGlyph = 4 }, // 'f'
+        .{ StartCodepoint = 105, Count = 1, StartGlyph = 5 }  // 'i'
+    ];
+
+    kern := Font.KernPair.[
+        .{ Left = 2, Right = 3, Advance = -200 } // AV
+    ];
+
+    ligs := Font.LigatureSub.[
+        .{ FeatureTag = Font.TAG_LIGA, FirstComponent = 4, ComponentCount = 2, FirstExtra = 0, LigatureGlyph = 6 }
+    ];
+    ligComps := u16.[ 5 ];
+
+    f: Font.Font;
+    f.Family = "Primary";
+    f.Style  = "Regular";
+    f.Flags  = .HasKerning | .HasShaping;
+    f.Metrics = .{
+        UnitsPerEm = 1000, Weight = 400, Ascent = 800, Descent = -200, LineGap = 100,
+        CapHeight = 700, XHeight = 500, BoundsMinX = 100, BoundsMinY = 0, BoundsMaxX = 900, BoundsMaxY = 800
+    };
+    f.Cmap               = cmap;
+    f.Glyphs             = glyphs;
+    f.Contours           = contours;
+    f.Edges              = edges;
+    f.Kerning            = kern;
+    f.LigatureSubs       = ligs;
+    f.LigatureComponents = ligComps;
+    bytes, err := Font.encode(*f);
+    assert(err == .None);
+    return bytes;
+}
+
+buildFallbackFontBytes :: () -> [] u8 {
+    // Fallback font with Hebrew Alef (U+05D0), Bet (U+05D1), and emoji (U+1F600).
+    edges := Font.Edge.[
+        // Glyph 1: U+05D0 (Alef)
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 700, Y1 = 0 },
+        .{ Kind = .Line, X0 = 700, Y0 = 0,   X1 = 700, Y1 = 700 },
+        .{ Kind = .Line, X0 = 700, Y0 = 700, X1 = 100, Y1 = 700 },
+        .{ Kind = .Line, X0 = 100, Y0 = 700, X1 = 100, Y1 = 0 },
+        // Glyph 2: U+05D1 (Bet)
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 600, Y1 = 0 },
+        .{ Kind = .Line, X0 = 600, Y0 = 0,   X1 = 600, Y1 = 700 },
+        .{ Kind = .Line, X0 = 600, Y0 = 700, X1 = 100, Y1 = 700 },
+        .{ Kind = .Line, X0 = 100, Y0 = 700, X1 = 100, Y1 = 0 },
+        // Glyph 3: U+1F600
+        .{ Kind = .Line, X0 = 100, Y0 = 100, X1 = 900, Y1 = 100 },
+        .{ Kind = .Line, X0 = 900, Y0 = 100, X1 = 900, Y1 = 900 },
+        .{ Kind = .Line, X0 = 900, Y0 = 900, X1 = 100, Y1 = 900 },
+        .{ Kind = .Line, X0 = 100, Y0 = 900, X1 = 100, Y1 = 100 }
+    ];
+
+    contours := Font.Contour.[
+        .{ FirstEdge = 0, EdgeCount = 4 },
+        .{ FirstEdge = 4, EdgeCount = 4 },
+        .{ FirstEdge = 8, EdgeCount = 4 }
+    ];
+
+    glyphs := Font.Glyph.[
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 800,  LeftSideBearing = 100, XMin = 100, YMin = 0,   XMax = 700, YMax = 700, FirstContour = 0, ContourCount = 1, FirstEdge = 0, EdgeCount = 4 },
+        .{ AdvanceWidth = 700,  LeftSideBearing = 100, XMin = 100, YMin = 0,   XMax = 600, YMax = 700, FirstContour = 1, ContourCount = 1, FirstEdge = 4, EdgeCount = 4 },
+        .{ AdvanceWidth = 1000, LeftSideBearing = 100, XMin = 100, YMin = 100, XMax = 900, YMax = 900, FirstContour = 2, ContourCount = 1, FirstEdge = 8, EdgeCount = 4 }
+    ];
+
+    cmap := Font.CmapRange.[
+        .{ StartCodepoint = 0x05D0,  Count = 2, StartGlyph = 1 }, // Alef, Bet
+        .{ StartCodepoint = 0x1F600, Count = 1, StartGlyph = 3 }  // Emoji
+    ];
+
+    f: Font.Font;
+    f.Family = "Fallback";
+    f.Style  = "Regular";
+    f.Metrics = .{
+        UnitsPerEm = 1000, Weight = 400, Ascent = 800, Descent = -200, LineGap = 100,
+        BoundsMinX = 100, BoundsMinY = 0, BoundsMaxX = 900, BoundsMaxY = 900
+    };
+    f.Cmap     = cmap;
+    f.Glyphs   = glyphs;
+    f.Contours = contours;
+    f.Edges    = edges;
+    bytes, err := Font.encode(*f);
+    assert(err == .None);
+    return bytes;
+}
+
+createdPages: s64 = 0;
+
+onCreateTexture :: (pageIndex: s32, width: s32, height: s32, userData: *void) -> TextureID #no_warnings("unused_param") {
+    createdPages += 1;
+    return cast(TextureID) (100 + cast(s64) pageIndex);
+}
+
+cursorCalls: s64 = 0;
+
+onSetCursor :: (cursor: Cursor, userData: *void) #no_warnings("unused_param") {
+    if userData != null  cursorCalls += 1;
+}
+
+testBidiFull :: () {
+    // 1. Nested embeddings: LTR base -> RLE (1) -> LRE (2) -> RLO (3) -> PDF -> PDF -> PDF.
+    // Codepoints: 'A' RLE Alef LRE 'a' RLO 'b' PDF PDF PDF 'Z'
+    cps := u32.[ 0x0041, 0x202B, 0x05D0, 0x202A, 0x0061, 0x202E, 0x0062, 0x202C, 0x202C, 0x202C, 0x005A ];
+    para := bidiResolveParagraph(cps, .Auto);
+    defer bidiFreeParagraph(*para);
+    assert(para.BaseLevel == 0);
+    assert(para.Levels[0] == 0); // 'A'
+    assert(para.Levels[2] == 1); // Alef in RLE
+    assert(para.Levels[4] == 2); // 'a' in LRE
+    assert(para.Levels[6] == 3); // 'b' in RLO (overridden to R at level 3)
+    assert(para.Levels[10] == 0); // 'Z'
+
+    // 2. Isolates (FSI/RLI/LRI/PDI): isolate prevents inner RTL from affecting outer LTR punctuation.
+    // "A " + RLI + Alef + PDI + " 1" -> base=0, Alef=1, '1'=0 (NOT 2!)
+    iso := u32.[ 0x0041, 0x0020, 0x2067, 0x05D0, 0x2069, 0x0020, 0x0031 ];
+    isoPara := bidiResolveParagraph(iso, .Auto);
+    defer bidiFreeParagraph(*isoPara);
+    assert(isoPara.BaseLevel == 0);
+    assert(isoPara.Levels[3] == 1); // Alef
+    assert(isoPara.Levels[6] == 0); // '1' stays level 0
+
+    // 3. FSI auto-direction inside LTR: FSI + Alef + PDI -> inner level 1.
+    fsi := u32.[ 0x2068, 0x05D0, 0x2069 ];
+    fsiPara := bidiResolveParagraph(fsi, .LTR);
+    defer bidiFreeParagraph(*fsiPara);
+    assert(fsiPara.BaseLevel == 0);
+    assert(fsiPara.Levels[1] == 1);
+
+    // 4. Paired brackets (N0 / BD16): Hebrew + "(" + Hebrew + ")" -> brackets resolve to R (level 1).
+    brk := u32.[ 0x05D0, 0x0028, 0x05D1, 0x0029 ];
+    brkPara := bidiResolveParagraph(brk, .LTR);
+    defer bidiFreeParagraph(*brkPara);
+    assert(brkPara.Levels[0] == 1 && brkPara.Levels[1] == 1 && brkPara.Levels[2] == 1 && brkPara.Levels[3] == 1);
+
+    // 5. L1 trailing whitespace reset + L2 reordering.
+    line := u32.[ 0x05D0, 0x0020, 0x0031, 0x0032, 0x0020 ]; // Alef ' ' '1' '2' ' '
+    lp := bidiResolveParagraph(line, .LTR);
+    defer bidiFreeParagraph(*lp);
+    l1: [5] u8;
+    bidiLineLevels(*lp, 0, 5, l1);
+    assert(l1[0] == 1 && l1[1] == 1 && l1[2] == 2 && l1[3] == 2 && l1[4] == 0);
+    order: [5] s64;
+    bidiReorderIndices(l1, order);
+    // Visual order: [2, 3, 1, 0, 4] -> "12 " + Alef + trailing space at level 0
+    assert(order[0] == 2 && order[1] == 3 && order[2] == 1 && order[3] == 0 && order[4] == 4);
+
+    // 6. Mirroring (L4).
+    assert(bidiMirror(cast(u32) #char "(") == cast(u32) #char ")");
+    assert(bidiMirror(cast(u32) #char ")") == cast(u32) #char "(");
+    assert(bidiMirror(cast(u32) #char "[") == cast(u32) #char "]");
+    assert(bidiMirror(cast(u32) #char "A") == cast(u32) #char "A");
+
+    print("bidi-full: nested=% iso=% brk=% l1l2=% mirror=true\n",
+        para.Levels[6], isoPara.Levels[6], brkPara.Levels[1], order[0]);
+}
+
+testFontHostAndUI :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    defer assert(track.Total == 0 && track.Count == 0, "FontHost leaked % bytes (% blocks)", track.Total, track.Count);
+
+    primaryBytes := buildPrimaryFontBytes();
+    defer free(primaryBytes.Data, primaryBytes.Count);
+    fallbackBytes := buildFallbackFontBytes();
+    defer free(fallbackBytes.Data, fallbackBytes.Count);
+
+    assert(MemFS.writeEntireFile("primary.smf", primaryBytes) == .None);
+
+    withAllocator(trackingAllocator(*track)) {
+        // Small 64x64 atlas to force multi-page overflow.
+        createdPages = 0;
+        fh: FontHost;
+        fontHostInit(*fh, .{
+            AtlasWidth = 64, AtlasHeight = 64, AtlasPadding = 1,
+            Mode = .Alpha, CreateTexture = onCreateTexture
+        });
+        defer fontHostFree(*fh);
+
+        mainID, err1 := fontHostLoadFont(*fh, MemFS, "primary.smf");
+        assert(err1 == .None && mainID == 0);
+        fbID, err2 := fontHostLoadFontBytes(*fh, fallbackBytes);
+        assert(err2 == .None && fbID == 1);
+        fontHostAddFallback(*fh, mainID, fbID);
+
+        // Fallback resolution check.
+        rA, okA := fontHostResolveFace(*fh, mainID, cast(u32) #char "A");
+        rAlef, okAlef := fontHostResolveFace(*fh, mainID, 0x05D0);
+        rEmoji, okEmoji := fontHostResolveFace(*fh, mainID, 0x1F600);
+        rMiss, okMiss := fontHostResolveFace(*fh, mainID, 0x9999);
+        assert(rA == mainID && okA);
+        assert(rAlef == fbID && okAlef);
+        assert(rEmoji == fbID && okEmoji);
+        assert(rMiss == mainID && !okMiss);
+
+        // Kerning: "AV" at 20px (scale = 20/1000 = 0.02): 1000 - 200 + 1000 = 1800 -> 36px (vs 40px for "AA").
+        wAA := fontHostMeasureRun(mainID, 20.0, "AA", 0, *fh);
+        wAV := fontHostMeasureRun(mainID, 20.0, "AV", 0, *fh);
+        assert(Math.abs(wAA - 40.0) < 0.01);
+        assert(Math.abs(wAV - 36.0) < 0.01);
+
+        // Ligature: "fi" -> single glyph 6, adv 900 * 0.02 = 18px (instead of (600+400)*0.02 = 20px).
+        wFi := fontHostMeasureRun(mainID, 20.0, "fi", 0, *fh);
+        assert(Math.abs(wFi - 18.0) < 0.01);
+        // Caret interpolation inside ligature cluster: byte 1 is halfway (9px).
+        midFi := fontHostOffsetX(mainID, 20.0, "fi", 0, 1, *fh);
+        assert(Math.abs(midFi - 9.0) < 0.01);
+        idxMid := fontHostIndexAt(mainID, 20.0, "fi", 0, 9.0, *fh);
+        assert(idxMid == 1);
+
+        // RTL shaping with mirroring: "(" + Alef + ")" -> visual order '(' (mirrored ')'), Alef, ')' (mirrored '(').
+        rtlText := "(א)";
+        rtlGlyphs, rtlW := fontHostShapeRun(*fh, mainID, 20.0, rtlText, 0, true);
+        defer free(rtlGlyphs.Data, rtlGlyphs.Count * sizeOf(PositionedGlyph));
+        assert(rtlGlyphs.Count == 3);
+        assert(Math.abs(rtlW - (400 + 800 + 400) * 0.02) < 0.01);
+        // Logical "(", Alef, ")" mirrored -> ")", Alef, "("; reversed visually -> "(", Alef, ")" (glyphs 7, 1, 8).
+        assert(rtlGlyphs[0].Face == mainID && rtlGlyphs[0].GlyphID == 7);
+        assert(rtlGlyphs[1].Face == fbID   && rtlGlyphs[1].GlyphID == 1);
+        assert(rtlGlyphs[2].Face == mainID && rtlGlyphs[2].GlyphID == 8);
+
+        // Attach to UIContext and verify FontData does not clobber UserData.
+        ui: UIContext;
+        uiInit(*ui);
+        defer uiShutdown(*ui);
+        dummyUser: s64 = 42;
+        ui.Host.SetCursor = onSetCursor;
+        ui.Host.UserData = *dummyUser;
+        fontHostAttach(*fh, *ui);
+        assert(ui.Host.UserData == *dummyUser && ui.Host.FontData == *fh);
+
+        input := Input.{ ViewW = 400, ViewH = 200, DeltaTime = 0.016 };
+        uiFrame(*ui, input) {
+            label("AV fi אב 😀", .{ FontSize = 24 });
+            label("AV fi", .{ FontSize = 40 });
+        }
+
+        batch: Batch;
+        defer freeBatch(*batch);
+        buildBatch(*batch, uiDrawList(*ui), fontHostGlyphProc, *fh);
+        assert(batch.Vertices.Count > 0 && batch.Indices.Count > 0);
+        assert(fontHostPageCount(*fh) >= 2 && createdPages == fontHostPageCount(*fh));
+        assert(fontHostPage(*fh, 0).Dirty);
+        assert(fontHostPage(*fh, 0).Texture == 100);
+        fontHostMarkPageClean(*fh, 0);
+        assert(!fontHostPage(*fh, 0).Dirty);
+
+        // Second buildBatch hits the atlas cache for every glyph.
+        missesBefore := fh.AtlasMisses;
+        hitsBefore := fh.AtlasHits;
+        buildBatch(*batch, uiDrawList(*ui), fontHostGlyphProc, *fh);
+        assert(fh.AtlasMisses == missesBefore && fh.AtlasHits > hitsBefore);
+
+        print("font-host: wAV=% wFi=% pages>=2=% hits=%\n",
+            cast(s64) Math.round(wAV), cast(s64) Math.round(wFi), fontHostPageCount(*fh) >= 2, fh.AtlasHits > hitsBefore);
+
+        // Clearing the atlas resets hits/misses and marks pages dirty.
+        fontHostClearAtlas(*fh);
+        assert(fh.AtlasHits == 0 && fh.AtlasMisses == 0 && fontHostPage(*fh, 0).Dirty);
+
+        // SDF mode: same glyph at two different sizes reuses 1 atlas entry and emits GlyphSDF.
+        sdfHost: FontHost;
+        fontHostInit(*sdfHost, .{ AtlasWidth = 256, AtlasHeight = 256, Mode = .SDF, SDFSize = 32, SDFPadding = 4 });
+        defer fontHostFree(*sdfHost);
+        sdfID, err3 := fontHostLoadFontBytes(*sdfHost, primaryBytes);
+        assert(err3 == .None && sdfID == 0);
+        gSmall, ok1 := fontHostGetGlyph(*sdfHost, sdfID, 2, 14.0);
+        gLarge, ok2 := fontHostGetGlyph(*sdfHost, sdfID, 2, 64.0);
+        reused := ok1 && ok2 && sdfHost.AtlasMisses == 1 && sdfHost.AtlasHits == 1
+            && gSmall.UV.Pos[0] == gLarge.UV.Pos[0] && gSmall.UV.Pos[1] == gLarge.UV.Pos[1];
+        assert(reused);
+
+        fontHostAttach(*sdfHost, *ui);
+        uiFrame(*ui, input) { label("A", .{ FontSize = 36 }); }
+        buildBatch(*batch, uiDrawList(*ui), fontHostGlyphProc, *sdfHost);
+        hasSDF := false;
+        for s: batch.Shapes  if s.Kind == .GlyphSDF  hasSDF = true;
+        assert(hasSDF && sdfHost.AtlasMisses == 1 && sdfHost.AtlasHits == 2);
+        print("font-sdf: reused=% hasSDF=%\n", reused, hasSDF);
+    }
+}
+
+main :: () {
+    testBidiFull();
+    testFontHostAndUI();
+}
+
+/* expected
+bidi-full: nested=3 iso=0 brk=1 l1l2=2 mirror=true
+font-host: wAV=36 wFi=18 pages>=2=true hits=true
+font-sdf: reused=true hasSDF=true
+*/

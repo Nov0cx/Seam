@@ -1,0 +1,666 @@
+// UI: font_host.sm (zlib license, see LICENSE-ZLIB).
+//
+// Font host behind `UIHost` using the `Font` module (.smf data-only format):
+// multi-page glyph atlas (analytic alpha or SDF), OpenType shaping (GSUB/GPOS),
+// per-face and global font fallback chains, and `buildBatch` glyph emission.
+//
+//     fh: FontHost;
+//     fontHostInit(*fh);
+//     defer fontHostFree(*fh);
+//     mainFont, _ := fontHostLoadFont(*fh, FS, "ui.smf");
+//     fallbackFont, _ := fontHostLoadFont(*fh, FS, "symbols.smf");
+//     fontHostAddFallback(*fh, mainFont, fallbackFont);
+//     fontHostAttach(*fh, *ui);
+//     ...
+//     buildBatch(*batch, uiDrawList(*ui), fontHostGlyphProc, *fh);
+
+FontMode :: enum u8 {
+    Alpha;      // analytic antialiased alpha bitmap (ShapeKind.Glyph)
+    SDF;        // signed distance field bitmap (ShapeKind.GlyphSDF)
+}
+
+AtlasTextureCreateProc :: #type (pageIndex: s32, width: s32, height: s32, userData: *void) -> TextureID;
+
+FontHostConfig :: struct {
+    AtlasWidth:        s32 = 1024;
+    AtlasHeight:       s32 = 1024;
+    AtlasPadding:      s32 = 1;
+    Mode:              FontMode = .Alpha;
+    SDFSize:           f32 = 48.0;
+    SDFPadding:        s32 = 4;
+    SDFPixelDistScale: f32 = 32.0;
+    Features:          [] Font.Feature;
+    CreateTexture:     AtlasTextureCreateProc;
+    CreateUserData:    *void;
+}
+
+FontFace :: struct {
+    Font:      *Font.Font;
+    Owned:     bool;
+    Fallbacks: [..] FontID;
+}
+
+AtlasGlyph :: struct {
+    Page:        s32;
+    UV:          Rect;
+    Width:       f32;
+    Height:      f32;
+    OffsetX:     f32;
+    OffsetY:     f32;
+    RasterScale: f32;
+    Empty:       bool;
+}
+
+AtlasPage :: struct {
+    Packer:     Font.AtlasPacker;
+    Pixels:     [] u8;
+    Texture:    TextureID;
+    Dirty:      bool;
+    DirtyRect:  Font.AtlasRect;
+    Generation: u64;
+}
+
+PositionedGlyph :: struct {
+    Face:    FontID;
+    GlyphID: Font.GlyphID;
+    Cluster: s64;       // byte offset in the input run
+    X:       f32;       // visual x offset from run left, in pixels
+    Y:       f32;       // visual y offset from baseline, in pixels (Y-down)
+    Advance: f32;       // horizontal advance, in pixels
+}
+
+FontHost :: struct {
+    Config:          FontHostConfig;
+    Allocator:       Allocator;
+    Faces:           [..] FontFace;
+    GlobalFallbacks: [..] FontID;
+    Pages:           [..] AtlasPage;
+    Glyphs:          *DenseTable.Map(u64, AtlasGlyph);
+    Features:        [..] Font.Feature;
+    AtlasHits:       s64;
+    AtlasMisses:     s64;
+}
+
+fontHostInit :: (host: *FontHost, config: FontHostConfig = .{}, allocator := context.Allocator) {
+    host.* = .{};
+    host.Config = config;
+    if host.Config.AtlasWidth <= 0   host.Config.AtlasWidth = 1024;
+    if host.Config.AtlasHeight <= 0  host.Config.AtlasHeight = 1024;
+    if host.Config.AtlasPadding < 0  host.Config.AtlasPadding = 0;
+    if host.Config.SDFSize <= 0      host.Config.SDFSize = 48.0;
+    host.Allocator = allocator;
+
+    host.Faces.Allocator = allocator;
+    host.GlobalFallbacks.Allocator = allocator;
+    host.Pages.Allocator = allocator;
+    host.Features.Allocator = allocator;
+    for f: config.Features  arrayAdd(*host.Features, f);
+    host.Config.Features = host.Features;
+
+    host.Glyphs = DenseTable.create(u64, AtlasGlyph, 256, allocator);
+    addAtlasPage(host);
+}
+
+fontHostFree :: (host: *FontHost) {
+    if host == null  return;
+    a := host.Allocator;
+    for * face: host.Faces {
+        arrayFree(*face.Fallbacks);
+        if face.Owned && face.Font != null {
+            Font.freeFont(face.Font);
+            free(face.Font, sizeOf(Font.Font), a);
+        }
+    }
+    arrayFree(*host.Faces);
+    arrayFree(*host.GlobalFallbacks);
+    for * page: host.Pages {
+        if page.Pixels.Data != null  free(page.Pixels.Data, page.Pixels.Count, a);
+    }
+    arrayFree(*host.Pages);
+    arrayFree(*host.Features);
+    if host.Glyphs != null  DenseTable.destroy(host.Glyphs);
+    host.* = .{};
+}
+
+// Registers a Font. Returns its FontID (0 for the first font).
+// When `owned` is true, `fontHostFree` frees `font` and its backing Font struct using host.Allocator.
+fontHostAddFont :: (host: *FontHost, font: *Font.Font, owned: bool = false) -> FontID {
+    id := cast(FontID) host.Faces.Count;
+    face: FontFace;
+    face.Font = font;
+    face.Owned = owned;
+    face.Fallbacks.Allocator = host.Allocator;
+    arrayAdd(*host.Faces, face);
+    return id;
+}
+
+// Loads a .smf font file through `FS` and registers it as owned by `host`.
+fontHostLoadFont :: (host: *FontHost, $FS: FileSystem, path: string) -> FontID, Font.Error {
+    loaded, err := Font.loadFile(FS, path, host.Allocator);
+    if err != .None  return 0, err;
+    ptr := cast(*Font.Font) alloc(sizeOf(Font.Font), alignOf(Font.Font), host.Allocator);
+    if ptr == null {
+        Font.freeFont(*loaded);
+        return 0, .OutOfMemory;
+    }
+    ptr.* = loaded;
+    return fontHostAddFont(host, ptr, true), .None;
+}
+
+// Loads a .smf font from memory and registers it as owned by `host`.
+fontHostLoadFontBytes :: (host: *FontHost, bytes: [] u8) -> FontID, Font.Error {
+    loaded, err := Font.load(bytes, host.Allocator);
+    if err != .None  return 0, err;
+    ptr := cast(*Font.Font) alloc(sizeOf(Font.Font), alignOf(Font.Font), host.Allocator);
+    if ptr == null {
+        Font.freeFont(*loaded);
+        return 0, .OutOfMemory;
+    }
+    ptr.* = loaded;
+    return fontHostAddFont(host, ptr, true), .None;
+}
+
+// Adds `fallback` to the per-face fallback chain of `font`.
+fontHostAddFallback :: (host: *FontHost, font: FontID, fallback: FontID) {
+    idx := cast(s64) font;
+    if idx < 0 || idx >= host.Faces.Count  return;
+    if cast(s64) fallback < 0 || cast(s64) fallback >= host.Faces.Count  return;
+    if font == fallback  return;
+    for existing: host.Faces[idx].Fallbacks  if existing == fallback  return;
+    arrayAdd(*host.Faces[idx].Fallbacks, fallback);
+}
+
+// Adds `fallback` to the global fallback chain tried after per-face fallbacks.
+fontHostAddGlobalFallback :: (host: *FontHost, fallback: FontID) {
+    if cast(s64) fallback < 0 || cast(s64) fallback >= host.Faces.Count  return;
+    for existing: host.GlobalFallbacks  if existing == fallback  return;
+    arrayAdd(*host.GlobalFallbacks, fallback);
+}
+
+// Resolves which face in the fallback chain of `font` provides a glyph for `cp`.
+fontHostResolveFace :: (host: *FontHost, font: FontID, cp: u32) -> FontID, bool {
+    if host.Faces.Count == 0  return 0, false;
+    primary := clampFaceID(host, font);
+    if Font.hasCodepoint(host.Faces[primary].Font, cp)  return primary, true;
+    for fb: host.Faces[primary].Fallbacks {
+        if cast(s64) fb < host.Faces.Count && Font.hasCodepoint(host.Faces[fb].Font, cp)  return fb, true;
+    }
+    for fb: host.GlobalFallbacks {
+        if cast(s64) fb < host.Faces.Count && Font.hasCodepoint(host.Faces[fb].Font, cp)  return fb, true;
+    }
+    return primary, false;
+}
+
+// Clears all cached glyphs and resets every atlas page.
+fontHostClearAtlas :: (host: *FontHost) {
+    DenseTable.clear(host.Glyphs);
+    for * page: host.Pages {
+        Font.atlasReset(*page.Packer);
+        zeroMemory(page.Pixels.Data, page.Pixels.Count);
+        page.Dirty = true;
+        page.DirtyRect = .{ 0, 0, page.Packer.Width, page.Packer.Height };
+        page.Generation += 1;
+    }
+    host.AtlasHits = 0;
+    host.AtlasMisses = 0;
+}
+
+fontHostPageCount :: (host: *FontHost) -> s64 #force_inline { return host.Pages.Count; }
+
+fontHostPage :: (host: *FontHost, index: s64) -> *AtlasPage #force_inline { return *host.Pages[index]; }
+
+fontHostSetPageTexture :: (host: *FontHost, index: s64, texture: TextureID) {
+    if index >= 0 && index < host.Pages.Count  host.Pages[index].Texture = texture;
+}
+
+fontHostMarkPageClean :: (host: *FontHost, index: s64) {
+    if index >= 0 && index < host.Pages.Count {
+        host.Pages[index].Dirty = false;
+        host.Pages[index].DirtyRect = .{};
+    }
+}
+
+// Looks up or rasterizes and packs `(face, glyph)` at `size` pixels into the atlas.
+fontHostGetGlyph :: (host: *FontHost, face: FontID, glyph: Font.GlyphID, size: f32) -> AtlasGlyph, bool {
+    if host.Faces.Count == 0  return .{}, false;
+    fIdx := clampFaceID(host, face);
+    sizeKey := glyphSizeKey(host, size);
+    key := packGlyphKey(fIdx, glyph, sizeKey);
+
+    cached := DenseTable.getPtr(host.Glyphs, key);
+    if cached != null {
+        host.AtlasHits += 1;
+        return cached.*, true;
+    }
+    host.AtlasMisses += 1;
+
+    f := host.Faces[fIdx].Font;
+    rasterSize := ifx host.Config.Mode == .SDF then host.Config.SDFSize else cast(f32) sizeKey * 0.5;
+    rasterScale := Font.scaleForPixelHeight(f, rasterSize);
+
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    bmp: Font.Bitmap;
+    if host.Config.Mode == .SDF {
+        bmp = Font.rasterizeGlyphSDF(f, glyph, rasterScale, host.Config.SDFPadding, 128, host.Config.SDFPixelDistScale, TEMP);
+    } else {
+        bmp = Font.rasterizeGlyph(f, glyph, rasterScale, 0, 0, TEMP);
+    }
+
+    if bmp.Width <= 0 || bmp.Height <= 0 {
+        entry := AtlasGlyph.{ RasterScale = rasterScale, Empty = true };
+        DenseTable.set(host.Glyphs, key, entry);
+        return entry, true;
+    }
+
+    pageIdx, rect, packed := packIntoPages(host, bmp.Width, bmp.Height);
+    if !packed  return .{}, false;
+
+    page := *host.Pages[pageIdx];
+    pw := cast(s64) page.Packer.Width;
+    for row: 0..<cast(s64) bmp.Height {
+        dstOff := (cast(s64) rect.Y + row) * pw + cast(s64) rect.X;
+        srcOff := row * cast(s64) bmp.Width;
+        copyMemory(*page.Pixels[dstOff], *bmp.Pixels[srcOff], cast(s64) bmp.Width);
+    }
+    markPageDirty(page, rect);
+
+    invW := 1.0 / cast(f32) page.Packer.Width;
+    invH := 1.0 / cast(f32) page.Packer.Height;
+    entry := AtlasGlyph.{
+        Page        = cast(s32) pageIdx,
+        UV          = xywh(cast(f32) rect.X * invW, cast(f32) rect.Y * invH, cast(f32) rect.Width * invW, cast(f32) rect.Height * invH),
+        Width       = cast(f32) bmp.Width,
+        Height      = cast(f32) bmp.Height,
+        OffsetX     = cast(f32) bmp.OffsetX,
+        OffsetY     = cast(f32) bmp.OffsetY,
+        RasterScale = rasterScale,
+        Empty       = false
+    };
+    DenseTable.set(host.Glyphs, key, entry);
+    return entry, true;
+}
+
+// Shapes `text` with font fallback and returns visually positioned glyphs plus total advance width.
+// Free the returned slice with `free(out.Data, out.Count * sizeOf(PositionedGlyph), allocator)`.
+fontHostShapeRun :: (
+    host: *FontHost,
+    font: FontID,
+    size: f32,
+    text: string,
+    spacing: f32 = 0,
+    rightToLeft: bool = false,
+    allocator := context.Allocator
+) -> [] PositionedGlyph, f32 {
+    if host == null || host.Faces.Count == 0 || text.Count == 0  return .[], 0;
+
+    mark := tempMark();
+    defer tempRewindUnlessTemp(mark, allocator);
+
+    // 1. Segment text into runs by resolved fallback face (filtering invisible bidi controls).
+    SubRun :: struct {
+        Face:       FontID;
+        Text:       string;     // UTF-8 slice (either into `text` or mirrored/filtered buffer)
+        Clusters:   [] s64;     // optional mapping from sub-run byte offset -> original byte offset
+        BaseOffset: s64;        // used when Clusters.Count == 0
+    }
+
+    runs: [..] SubRun;
+    runs.Allocator = TEMP;
+
+    // Collect codepoints with resolved faces.
+    CPItem :: struct {
+        CP:      u32;
+        ByteOff: s64;
+        Face:    FontID;
+    }
+    items: [..] CPItem;
+    items.Allocator = TEMP;
+
+    pos: s64 = 0;
+    prevFace := clampFaceID(host, font);
+    hasPrev := false;
+    for pos < text.Count {
+        cp, sz, _ := Str.decodeAt(text, pos);
+        step := min(max(sz, cast(s64) 1), text.Count - pos);
+        if isBidiFormat(cp) {
+            pos += step;
+            continue;
+        }
+        useCP := ifx rightToLeft then bidiMirror(cp) else cp;
+        face: FontID;
+        // Keep combining marks with the previous base character's face if supported.
+        if hasPrev && bidiClassOf(cp) == .NSM && Font.hasCodepoint(host.Faces[prevFace].Font, useCP) {
+            face = prevFace;
+        } else {
+            face, _ = fontHostResolveFace(host, font, useCP);
+        }
+        arrayAdd(*items, .{ CP = useCP, ByteOff = pos, Face = face });
+        prevFace = face;
+        hasPrev = true;
+        pos += step;
+    }
+
+    if items.Count == 0  return .[], 0;
+
+    // Group consecutive items with the same Face into SubRuns.
+    i: s64 = 0;
+    for i < items.Count {
+        face := items[i].Face;
+        start := i;
+        i += 1;
+        for i < items.Count && items[i].Face == face  i += 1;
+
+        // Check if we can slice `text` directly (no mirroring changes and contiguous bytes).
+        direct := !rightToLeft;
+        if direct {
+            expected := items[start].ByteOff;
+            for k: start..<i {
+                if items[k].ByteOff != expected { direct = false; break; }
+                _, sz, _ := Str.decodeAt(text, expected);
+                expected += max(sz, cast(s64) 1);
+            }
+            if direct {
+                endOff := expected;
+                arrayAdd(*runs, .{ Face = face, Text = text[items[start].ByteOff..<endOff], BaseOffset = items[start].ByteOff });
+                continue;
+            }
+        }
+
+        // Build UTF-8 buffer and cluster offset map in TEMP.
+        buf: [..] u8;
+        buf.Allocator = TEMP;
+        cmap: [..] s64;
+        cmap.Allocator = TEMP;
+        for k: start..<i {
+            enc, n, _ := Str.encode(items[k].CP);
+            for b: 0..<n {
+                arrayAdd(*buf, enc[b]);
+                arrayAdd(*cmap, items[k].ByteOff);
+            }
+        }
+        arrayAdd(*runs, .{ Face = face, Text = cast(string) buf[0..<buf.Count], Clusters = cmap });
+    }
+
+    // 2. Shape each sub-run and collect positioned glyphs in logical order.
+    GlyphGroup :: struct {
+        First:   s64;
+        Count:   s64;
+        Advance: f32;
+    }
+
+    logical: [..] PositionedGlyph;
+    logical.Allocator = TEMP;
+    groups: [..] GlyphGroup;
+    groups.Allocator = TEMP;
+
+    penX: f32 = 0;
+    for run: runs {
+        f := host.Faces[run.Face].Font;
+        scale := Font.scaleForPixelHeight(f, size);
+        shaped := Font.shape(f, run.Text, host.Features, TEMP);
+        for sg, si: shaped {
+            cl := cast(s64) sg.Cluster;
+            origCluster := ifx run.Clusters.Count > 0 && cl < run.Clusters.Count then run.Clusters[cl] else run.BaseOffset + cl;
+            adv := cast(f32) sg.XAdvance * scale;
+            offX := cast(f32) sg.XOffset * scale;
+            offY := -cast(f32) sg.YOffset * scale; // Font Y-up -> UI Y-down
+
+            // Determine if this glyph is a combining mark attached to the previous group.
+            isMark := sg.XAdvance == 0 && groups.Count > 0 && si > 0;
+            gIdx := logical.Count;
+            if isMark {
+                g := *groups[groups.Count - 1];
+                g.Count += 1;
+                arrayAdd(*logical, .{
+                    Face    = run.Face,
+                    GlyphID = sg.GlyphID,
+                    Cluster = origCluster,
+                    X       = penX + offX,
+                    Y       = offY,
+                    Advance = 0
+                });
+            } else {
+                step := adv + spacing;
+                arrayAdd(*groups, .{ First = gIdx, Count = 1, Advance = step });
+                arrayAdd(*logical, .{
+                    Face    = run.Face,
+                    GlyphID = sg.GlyphID,
+                    Cluster = origCluster,
+                    X       = penX + offX,
+                    Y       = offY,
+                    Advance = step
+                });
+                penX += step;
+            }
+        }
+    }
+
+    totalW := penX;
+    if logical.Count == 0  return .[], 0;
+
+    out := newArray(logical.Count, PositionedGlyph, allocator);
+    if out.Data == null  return .[], 0;
+
+    if !rightToLeft {
+        copyMemory(out.Data, logical.Data, logical.Count * sizeOf(PositionedGlyph));
+        return out, totalW;
+    }
+
+    // 3. For RTL runs, reverse base+mark groups into visual left-to-right order,
+    // preserving each mark's offset relative to its base glyph.
+    visX: f32 = 0;
+    outIdx: s64 = 0;
+    gi := groups.Count - 1;
+    for gi >= 0 {
+        g := groups[gi];
+        baseLogX := logical[g.First].X;
+        for k: 0..<g.Count {
+            pg := logical[g.First + k];
+            relX := pg.X - baseLogX;
+            pg.X = visX + relX;
+            out[outIdx] = pg;
+            outIdx += 1;
+        }
+        visX += g.Advance;
+        gi -= 1;
+    }
+    return out, totalW;
+}
+
+// UIHost callbacks backed by FontHost.
+
+fontHostMeasureRun :: (font: FontID, size: f32, text: string, spacing: f32, userData: *void) -> f32 {
+    host := cast(*FontHost) userData;
+    if host == null || host.Faces.Count == 0 || text.Count == 0  return 0;
+    mark := tempMark();
+    defer tempRewind(mark);
+    _, w := fontHostShapeRun(host, font, size, text, spacing, false, TEMP);
+    return w;
+}
+
+fontHostMetrics :: (font: FontID, size: f32, userData: *void) -> FontMetrics {
+    host := cast(*FontHost) userData;
+    if host == null || host.Faces.Count == 0  return .{ Ascent = 0.78 * size, Descent = -0.22 * size };
+    f := host.Faces[clampFaceID(host, font)].Font;
+    scale := Font.scaleForPixelHeight(f, size);
+    m := Font.getScaledMetrics(f, scale);
+    return .{ Ascent = m.Ascent, Descent = m.Descent, LineGap = m.LineGap };
+}
+
+fontHostOffsetX :: (font: FontID, size: f32, text: string, spacing: f32, at: s64, userData: *void) -> f32 {
+    if at <= 0 || text.Count == 0  return 0;
+    host := cast(*FontHost) userData;
+    if host == null || host.Faces.Count == 0  return 0;
+    mark := tempMark();
+    defer tempRewind(mark);
+    glyphs, totalW := fontHostShapeRun(host, font, size, text, spacing, false, TEMP);
+    if at >= text.Count  return totalW;
+
+    x: f32 = 0;
+    i: s64 = 0;
+    for i < glyphs.Count {
+        cl := glyphs[i].Cluster;
+        j := i + 1;
+        clusterAdv := glyphs[i].Advance;
+        for j < glyphs.Count && glyphs[j].Cluster == cl {
+            clusterAdv += glyphs[j].Advance;
+            j += 1;
+        }
+        nextCl := ifx j < glyphs.Count then glyphs[j].Cluster else text.Count;
+        if at <= cl  return x;
+        if at < nextCl {
+            // Interpolate proportionally inside multi-codepoint clusters (e.g. ligatures).
+            totalCP := max(cast(s64) 1, Str.codepointCount(text[cl..<nextCl]));
+            beforeCP := Str.codepointCount(text[cl..<at]);
+            return x + clusterAdv * (cast(f32) beforeCP / cast(f32) totalCP);
+        }
+        x += clusterAdv;
+        i = j;
+    }
+    return totalW;
+}
+
+fontHostIndexAt :: (font: FontID, size: f32, text: string, spacing: f32, x: f32, userData: *void) -> s64 {
+    if x <= 0 || text.Count == 0  return 0;
+    host := cast(*FontHost) userData;
+    if host == null || host.Faces.Count == 0  return 0;
+    mark := tempMark();
+    defer tempRewind(mark);
+    glyphs, totalW := fontHostShapeRun(host, font, size, text, spacing, false, TEMP);
+    if x >= totalW  return text.Count;
+
+    pen: f32 = 0;
+    i: s64 = 0;
+    for i < glyphs.Count {
+        cl := glyphs[i].Cluster;
+        j := i + 1;
+        clusterAdv := glyphs[i].Advance;
+        for j < glyphs.Count && glyphs[j].Cluster == cl {
+            clusterAdv += glyphs[j].Advance;
+            j += 1;
+        }
+        nextCl := ifx j < glyphs.Count then glyphs[j].Cluster else text.Count;
+        if x < pen + clusterAdv {
+            totalCP := Str.codepointCount(text[cl..<nextCl]);
+            if totalCP <= 1 {
+                return ifx x < pen + clusterAdv * 0.5 then cl else nextCl;
+            }
+            // Pick nearest codepoint boundary within a ligature cluster.
+            step := clusterAdv / cast(f32) totalCP;
+            pos := cl;
+            cpIdx: s64 = 0;
+            for pos < nextCl {
+                if x < pen + (cast(f32) cpIdx + 0.5) * step  return pos;
+                _, sz, _ := Str.decodeAt(text, pos);
+                pos += max(sz, cast(s64) 1);
+                cpIdx += 1;
+            }
+            return nextCl;
+        }
+        pen += clusterAdv;
+        i = j;
+    }
+    return text.Count;
+}
+
+// Attaches `host` to `ui.Host` without overwriting `ui.Host.UserData`.
+fontHostAttach :: (host: *FontHost, ui: *UIContext) {
+    ui.Host.MeasureRun  = fontHostMeasureRun;
+    ui.Host.FontMetrics = fontHostMetrics;
+    ui.Host.OffsetX     = fontHostOffsetX;
+    ui.Host.IndexAt     = fontHostIndexAt;
+    ui.Host.FontData    = host;
+    uiClearTextCache(ui);
+}
+
+// `GlyphProc` for `buildBatch`: shapes, resolves fallbacks, caches glyphs in the atlas, and emits quads.
+fontHostGlyphProc :: (batch: *Batch, cmd: *DrawCmd, userData: *void) {
+    host := cast(*FontHost) userData;
+    if host == null || host.Faces.Count == 0 || cmd.Text.Count == 0  return;
+
+    mark := tempMark();
+    defer tempRewind(mark);
+
+    glyphs, _ := fontHostShapeRun(host, cmd.Font, cmd.FontSize, cmd.Text, cmd.Spacing, cmd.RightToLeft, TEMP);
+    kind := ifx host.Config.Mode == .SDF then ShapeKind.GlyphSDF else ShapeKind.Glyph;
+
+    for pg: glyphs {
+        ag, ok := fontHostGetGlyph(host, pg.Face, pg.GlyphID, cmd.FontSize);
+        if !ok || ag.Empty  continue;
+
+        scale := cast(f32) 1.0;
+        if host.Config.Mode == .SDF && ag.RasterScale > 0 {
+            targetScale := Font.scaleForPixelHeight(host.Faces[pg.Face].Font, cmd.FontSize);
+            scale = targetScale / ag.RasterScale;
+        }
+
+        rx := cmd.Rect.Pos[0] + pg.X + ag.OffsetX * scale;
+        ry := cmd.Baseline + pg.Y + ag.OffsetY * scale;
+        rw := ag.Width * scale;
+        rh := ag.Height * scale;
+        tex := host.Pages[ag.Page].Texture;
+        batchGlyph(batch, xywh(rx, ry, rw, rh), ag.UV, cmd.Color, tex, kind);
+    }
+}
+
+#scope_file
+
+clampFaceID :: (host: *FontHost, font: FontID) -> FontID #force_inline {
+    if cast(s64) font < host.Faces.Count  return font;
+    return 0;
+}
+
+glyphSizeKey :: (host: *FontHost, size: f32) -> u16 #force_inline {
+    if host.Config.Mode == .SDF  return 0;
+    q := cast(s32) round(max(1.0, size) * 2.0);
+    return cast(u16) clamp(q, 1, 65535);
+}
+
+packGlyphKey :: (face: FontID, glyph: Font.GlyphID, sizeKey: u16) -> u64 #force_inline {
+    return (cast(u64) (face & 0xFFFF) << 48) | (cast(u64) sizeKey << 32) | cast(u64) glyph;
+}
+
+addAtlasPage :: (host: *FontHost) -> s64 {
+    idx := host.Pages.Count;
+    w := host.Config.AtlasWidth;
+    h := host.Config.AtlasHeight;
+    page: AtlasPage;
+    Font.atlasInit(*page.Packer, w, h, host.Config.AtlasPadding);
+    page.Pixels = newArray(cast(s64) w * cast(s64) h, u8, host.Allocator);
+    if host.Config.CreateTexture != null {
+        page.Texture = host.Config.CreateTexture(cast(s32) idx, w, h, host.Config.CreateUserData);
+    }
+    arrayAdd(*host.Pages, page);
+    return idx;
+}
+
+packIntoPages :: (host: *FontHost, w: s32, h: s32) -> s64, Font.AtlasRect, bool {
+    if w + host.Config.AtlasPadding * 2 > host.Config.AtlasWidth ||
+       h + host.Config.AtlasPadding * 2 > host.Config.AtlasHeight {
+        return -1, .{}, false;
+    }
+    for i: 0..<host.Pages.Count {
+        rect, ok := Font.atlasPack(*host.Pages[i].Packer, w, h);
+        if ok  return i, rect, true;
+    }
+    newIdx := addAtlasPage(host);
+    rect, ok := Font.atlasPack(*host.Pages[newIdx].Packer, w, h);
+    if !ok  return -1, .{}, false;
+    return newIdx, rect, true;
+}
+
+markPageDirty :: (page: *AtlasPage, rect: Font.AtlasRect) {
+    if !page.Dirty {
+        page.Dirty = true;
+        page.DirtyRect = rect;
+    } else {
+        x0 := min(page.DirtyRect.X, rect.X);
+        y0 := min(page.DirtyRect.Y, rect.Y);
+        x1 := max(page.DirtyRect.X + page.DirtyRect.Width, rect.X + rect.Width);
+        y1 := max(page.DirtyRect.Y + page.DirtyRect.Height, rect.Y + rect.Height);
+        page.DirtyRect = .{ x0, y0, x1 - x0, y1 - y0 };
+    }
+    page.Generation += 1;
+}
