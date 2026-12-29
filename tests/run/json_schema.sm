@@ -1,0 +1,116 @@
+// JSON module: host names, exact numbers and patterns with backtracking in JSON Schema.
+#import "Core";
+JSON :: #import "JSON";
+
+// Prints the result for each value.
+check :: (schema: string, values: [] string, version := JSON.SchemaVersion.Draft2020) {
+    source, err := JSON.parse(schema);
+    assert(err.Kind == .None, err.Message);
+    defer JSON.freeDocument(*source);
+    set := JSON.createSchemas(.{ Version = version, AssertFormats = true });
+    defer JSON.freeSchemas(set);
+    compiled, schemaErr := JSON.compileSchema(set, *source.Root);
+    print("%:", schema);
+    if schemaErr.Kind != .None {
+        print(" % %\n", schemaErr.Kind, schemaErr.Message);
+        return;
+    }
+    for values {
+        doc, docErr := JSON.parse(it, .{ Syntax = .JSON5 });
+        assert(docErr.Kind == .None, it);
+        print(" %", ifx JSON.validate(compiled, *doc.Root) then "yes" else "no");
+        JSON.freeDocument(*doc);
+    }
+    print("\n");
+}
+
+testHostnames :: () {
+    print("-- host names\n");
+    IDN :: "{\"format\":\"idn-hostname\"}";
+    // Mapping and composition: full-width letters, upper case, a decomposed letter, Hangul Jamo, other dots.
+    check(IDN, .["'ＡＢＣ'", "'BÜCHER.example'", "'cafe\\u0301.com'", "'\\u1112\\u1161\\u11ab.kr'", "'a。b'", "'a\\u200bb'", "'faß.de'"]);
+    // Code points and marks that a label cannot have.
+    check(IDN, .["'a_b'", "'☕.com'", "'\\u0301a'", "'-a'", "'a-'", "'ab--c'", "'a..b'", "'a.'", "''", "'\\u200b'", "'ــ'"]);
+    // Code points that need others next to them.
+    check(IDN, .["'l·l'", "'l·a'", "'α͵β'", "'α͵a'", "'א׳'", "'a׳'", "'・ア'", "'・a'", "'ب٠'", "'ب٠۰'"]);
+    check(IDN, .["'क्\\u200dष'", "'क\\u200dष'", "'بي\\u200cبي'", "'a\\u200cb'"]);
+    // Text from right to left: one such label sets the rule for all.
+    check(IDN, .["'אב.a1'", "'אב.1a'", "'aא'", "'1א'", "'א1'", "'א1٠'"]);
+    // Punycode: a wrong text, only ASCII, not the shortest form, not composed, too large.
+    HOST :: "{\"format\":\"hostname\"}";
+    check(HOST, .["'xn--bcher-kva.de'", "'XN--BCHER-KVA.de'", "'xn--X'", "'xn--'", "'xn--abc-'", "'xn---9uc'", "'xn--cafe-yvc'", "'xn--99999999'"]);
+    check(HOST, .["'ab--cd.com'", "'bücher.de'", "'a_b'", "'1.2'"]);
+    check(HOST, .["'xn--X'", "'a..b'"], version = .Draft6);
+    // 63 bytes in ASCII are the limit of a label, also for its Punycode. 57 and 58 letters:
+    check(IDN, .["'üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü'", "'üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü'"]);
+}
+
+testNumbers :: () {
+    print("-- numbers\n");
+    check("{\"maximum\":18446744073709551616}", .["18446744073709551616", "18446744073709551617", "1.8446744073709551616e19", "-1e400"]);
+    check("{\"exclusiveMinimum\":-1e400}", .["-1e400", "-9.99e399", "-1e401", "0"]);
+    check("{\"const\":0.1000000000000000000001}", .["0.1000000000000000000001", "1000000000000000000001e-22", "0.10000000000000000000010", "0.1"]);
+    check("{\"uniqueItems\":true}", .["[12345678901234567890123,12345678901234567890124]", "[1e30,1000000000000000000000000000000.0]", "[0,-0.0]"]);
+    check("{\"type\":\"integer\"}", .["1.0000000000000000000001", "9007199254740993.5", "1.50e1", "1e-400", "1e99999999999999999999", "Infinity"]);
+    check("{\"multipleOf\":3}", .["3e1000000000000", "1e1000000000000", "300000000000000000000000000003", "300000000000000000000000000004"]);
+    check("{\"multipleOf\":0.12345678901234567890123}", .["0.37037036703703703670369", "0.3703703670370370367037", "1.2345678901234567890123", "0"]);
+}
+
+testPatterns :: () {
+    print("-- patterns\n");
+    check("{\"pattern\":\"^(?!.*root)(\\\\w)\\\\1\"}", .["'aab'", "'aa root'", "'ab'"]);
+    check("{\"patternProperties\":{\"(?<=^x-)a\":{\"type\":\"number\"}}}", .["{'x-a': 1}", "{'x-a': ''}", "{'a': ''}"]);
+    // A search that needs too many steps has no result, and "not" does not make it correct.
+    SLOW :: "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac'";
+    check("{\"pattern\":\"^(a+)+\\\\1$\"}", .["'aa'", SLOW]);
+    check("{\"not\":{\"pattern\":\"^(a+)+\\\\1$\"}}", .["'aa'", "'b'", SLOW]);
+    check("{\"not\":{\"$ref\":\"#\"}}", .["1"]);
+    // The syntax is that of ECMA-262.
+    check("{\"pattern\":\"a*+\"}", .{});
+    check("{\"pattern\":\"(?>a)\"}", .{});
+    check("{\"format\":\"regex\"}", .["'(?<=a)b'", "'(a)\\\\1'", "'a++'", "'(?>a)'", "'(a)\\\\2'"]);
+}
+
+main :: () {
+    track: TrackingAllocator;
+    trackingInit(*track, HEAP);
+    ctx := context;
+    ctx.Allocator = trackingAllocator(*track);
+    push_context ctx {
+        testHostnames();
+        testNumbers();
+        testPatterns();
+    }
+    print("leaks %\n", track.Count);
+}
+
+/* expected
+-- host names
+{"format":"idn-hostname"}: yes yes yes yes yes yes yes
+{"format":"idn-hostname"}: no no no no no no no no no no no
+{"format":"idn-hostname"}: yes no yes no yes no yes no yes no
+{"format":"idn-hostname"}: yes no yes no
+{"format":"idn-hostname"}: yes no no no yes no
+{"format":"hostname"}: yes yes no no no no no no
+{"format":"hostname"}: yes no no yes
+{"format":"hostname"}: yes no
+{"format":"idn-hostname"}: yes no
+-- numbers
+{"maximum":18446744073709551616}: yes no yes yes
+{"exclusiveMinimum":-1e400}: no yes no yes
+{"const":0.1000000000000000000001}: yes yes yes no
+{"uniqueItems":true}: yes no no
+{"type":"integer"}: no no yes no yes no
+{"multipleOf":3}: yes no yes no
+{"multipleOf":0.12345678901234567890123}: yes no yes yes
+-- patterns
+{"pattern":"^(?!.*root)(\\w)\\1"}: yes no no
+{"patternProperties":{"(?<=^x-)a":{"type":"number"}}}: yes no yes
+{"pattern":"^(a+)+\\1$"}: yes no
+{"not":{"pattern":"^(a+)+\\1$"}}: no yes no
+{"not":{"$ref":"#"}}: no
+{"pattern":"a*+"}: InvalidRegex ECMA-262 has no atomic groups and no possessive quantifiers
+{"pattern":"(?>a)"}: InvalidRegex ECMA-262 has no atomic groups and no possessive quantifiers
+{"format":"regex"}: yes yes no no no
+leaks 0
+*/
