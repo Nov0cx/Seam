@@ -1,9 +1,12 @@
 // Generates modules/Regex/unicode_table.sm from the Unicode Character Database
 // (Apache 2.0 license, see LICENSE). The generated file uses the zlib license.
 //
-// The input directory has these files of https://www.unicode.org/Public/16.0.0/ucd/: CaseFolding.txt,
-// PropList.txt, PropertyValueAliases.txt, ScriptExtensions.txt, Scripts.txt and
-// extracted/DerivedGeneralCategory.txt (without its folder).
+// The input directory has these files, without their folders:
+// - from https://www.unicode.org/Public/16.0.0/ucd/: CaseFolding.txt, DerivedCoreProperties.txt,
+//   DerivedNormalizationProps.txt, PropList.txt, PropertyAliases.txt, PropertyValueAliases.txt,
+//   ScriptExtensions.txt, Scripts.txt, emoji/emoji-data.txt, extracted/DerivedBinaryProperties.txt and
+//   extracted/DerivedGeneralCategory.txt
+// - from https://www.unicode.org/Public/emoji/16.0/: emoji-sequences.txt and emoji-zwj-sequences.txt
 //
 // Run from the repository root:
 //   seam run tools/gen_unicode/main.sm -- --ucd <directory> [--out modules/Regex/unicode_table.sm]
@@ -54,10 +57,12 @@ main :: () {
     push_context .{ Allocator = a } {
         b: StringBuilder;
         print(*b, HEADER, VERSION);
-        writeCategories(*b, ucd);
+        categories := readCategories(ucd);
+        writeCategories(*b, categories);
         writeScripts(*b, ucd);
         writeFolds(*b, ucd);
-        writeProperties(*b, ucd);
+        writeProperties(*b, ucd, categories);
+        writeEmoji(*b, ucd);
         if OSFS.writeEntireFile(out, cast([] u8) builderStringView(*b)) != .None {
             print("error: cannot write '%'\n", out);
             exitProcess(1);
@@ -146,7 +151,8 @@ packRanges :: (of: [] u8, bits: u32) -> [] u32 {
     return out[0..<out.Count];
 }
 
-writeCategories :: (b: *StringBuilder, ucd: string) {
+// The index in CATEGORIES of each code point.
+readCategories :: (ucd: string) -> [] u8 {
     of := newArray(CODE_COUNT, u8);
     names := CATEGORIES;
     for text: Str.splitLines(readFile(ucd, "DerivedGeneralCategory.txt")) {
@@ -155,7 +161,11 @@ writeCategories :: (b: *StringBuilder, ucd: string) {
         category := cast(u8) indexIn(names, line.Value);
         for cp: line.Low..=line.High  of[cp] = category;
     }
-    writeNames(b, "CATEGORY_NAMES", names);
+    return of;
+}
+
+writeCategories :: (b: *StringBuilder, of: [] u8) {
+    writeNames(b, "CATEGORY_NAMES", CATEGORIES);
     builderAppendByte(b, 10);
     writeTable(b, "CATEGORY_RANGES", packRanges(of, 5));
 }
@@ -243,24 +253,168 @@ writeFolds :: (b: *StringBuilder, ucd: string) {
     writeTable(b, "CASE_FOLDS", values[0..<values.Count]);
 }
 
-writeProperties :: (b: *StringBuilder, ucd: string) {
-    PROPERTIES :: string.["White_Space", "Other_Alphabetic", "Other_Uppercase", "Other_Lowercase"];
-    TABLES     :: string.["WHITE_SPACE", "OTHER_ALPHABETIC", "OTHER_UPPERCASE", "OTHER_LOWERCASE"];
-    text := readFile(ucd, "PropList.txt");
-    builderAppend(b, "\n// Properties: the first and the last code point of each range.\n");
-    for property, i: PROPERTIES {
-        values: [..] u32;
-        for lineText: Str.splitLines(text) {
-            line, ok := parseLine(lineText);
-            if !ok || line.Value != property  continue;
-            if values.Count > 0 && values[values.Count - 1] + 1 == line.Low {
-                values[values.Count - 1] = line.High;
+// The binary properties of ECMA-262, without ASCII, Any and Assigned.
+PROPERTIES :: string.[
+    "ASCII_Hex_Digit", "Alphabetic", "Bidi_Control", "Bidi_Mirrored", "Case_Ignorable", "Cased",
+    "Changes_When_Casefolded", "Changes_When_Casemapped", "Changes_When_Lowercased", "Changes_When_NFKC_Casefolded",
+    "Changes_When_Titlecased", "Changes_When_Uppercased", "Dash", "Default_Ignorable_Code_Point", "Deprecated",
+    "Diacritic", "Emoji", "Emoji_Component", "Emoji_Modifier", "Emoji_Modifier_Base", "Emoji_Presentation",
+    "Extended_Pictographic", "Extender", "Grapheme_Base", "Grapheme_Extend", "Hex_Digit", "IDS_Binary_Operator",
+    "IDS_Trinary_Operator", "ID_Continue", "ID_Start", "Ideographic", "Join_Control", "Logical_Order_Exception",
+    "Lowercase", "Math", "Noncharacter_Code_Point", "Pattern_Syntax", "Pattern_White_Space", "Quotation_Mark",
+    "Radical", "Regional_Indicator", "Sentence_Terminal", "Soft_Dotted", "Terminal_Punctuation",
+    "Unified_Ideograph", "Uppercase", "Variation_Selector", "White_Space", "XID_Continue", "XID_Start",
+];
+
+writeProperties :: (b: *StringBuilder, ucd: string, categories: [] u8) {
+    FILES :: string.["PropList.txt", "DerivedCoreProperties.txt", "DerivedNormalizationProps.txt", "DerivedBinaryProperties.txt", "emoji-data.txt"];
+    names := PROPERTIES;
+    has: [PROPERTIES.Count] [] bool;
+    for * has  it.* = newArray(CODE_COUNT, bool);
+    for file: FILES {
+        for text: Str.splitLines(readFile(ucd, file)) {
+            line, ok := parseLine(text);
+            property := ifx ok then indexIn(names, line.Value) else -1;
+            if property < 0  continue;
+            for cp: line.Low..=line.High  has[property][cp] = true;
+        }
+    }
+
+    aliases: [PROPERTIES.Count] string;
+    for text: Str.splitLines(readFile(ucd, "PropertyAliases.txt")) {
+        short, rest, found := Str.cut(text, ";");
+        if !found  continue;
+        name, _, _ := Str.cut(rest, ";");
+        property := indexIn(names, Str.trimSpace(name));
+        if property >= 0  aliases[property] = Str.trimSpace(short);
+    }
+
+    sizes: [CATEGORIES.Count] s64;
+    for categories  sizes[it] += 1;
+    infos: [..] u32;
+    ranges: [..] u32;
+    for members, property: has {
+        // The categories that have the property for more than half of their code points.
+        counts: [CATEGORIES.Count] s64;
+        for members  if it  counts[categories[itIndex]] += 1;
+        mask: u32 = 0;
+        for counts  if it * 2 > sizes[itIndex]  mask |= cast(u32) 1 << cast(u32) itIndex;
+        assert(aliases[property].Count > 0, names[property]);
+        with := differences(members, categories, mask);
+        without := differences(members, categories, 0);
+        if without.Count <= with.Count {
+            mask = 0;
+            with = without;
+        }
+        for with  arrayAdd(*ranges, it);
+        arrayAdd(*infos, mask);
+        arrayAdd(*infos, cast(u32) ranges.Count);
+    }
+    builderAppend(b, "\n// The binary properties, with their short names in the same order.\n");
+    writeNames(b, "PROPERTY_NAMES", names);
+    builderAppendByte(b, 10);
+    writeNames(b, "PROPERTY_ALIASES", aliases);
+    builderAppend(b, "\n// Two entries for each property: its categories as bits, and the end of its part of PROPERTY_RANGES. The ranges\n");
+    builderAppend(b, "// (the first and the last code point of each) are where the property is different from the categories.\n");
+    writeTable(b, "PROPERTY_INFOS", infos[0..<infos.Count]);
+    builderAppendByte(b, 10);
+    writeTable(b, "PROPERTY_RANGES", ranges[0..<ranges.Count]);
+}
+
+// The ranges where members is different from the categories of mask.
+differences :: (members: [] bool, categories: [] u8, mask: u32) -> [] u32 {
+    out: [..] u32;
+    inRange := false;
+    for members {
+        differs := it != ((mask >> cast(u32) categories[itIndex] & 1) != 0);
+        if differs && !inRange  arrayAdd(*out, cast(u32) itIndex);
+        if !differs && inRange  arrayAdd(*out, cast(u32) itIndex - 1);
+        inRange = differs;
+    }
+    if inRange  arrayAdd(*out, cast(u32) CODE_COUNT - 1);
+    return out[0..<out.Count];
+}
+
+TONE_FIRST :: 0x1F3FB;
+TONE_LAST  :: 0x1F3FF;
+
+isTone :: (cp: u32) -> bool { return cp >= TONE_FIRST && cp <= TONE_LAST; }
+
+// True when the texts are equal, or are different only in skin tones.
+sameShape :: (a: [] u32, b: [] u32) -> bool {
+    if a.Count != b.Count  return false;
+    for a  if it != b[itIndex] && !(isTone(it) && isTone(b[itIndex]))  return false;
+    return true;
+}
+
+writeEmoji :: (b: *StringBuilder, ucd: string) {
+    KINDS :: string.[
+        "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence",
+        "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence",
+    ];
+    texts: [KINDS.Count] [..] [] u32;
+    single := newArray(CODE_COUNT, bool);
+    FILES :: string.["emoji-sequences.txt", "emoji-zwj-sequences.txt"];
+    names := KINDS;
+    for file: FILES {
+        for lineText: Str.splitLines(readFile(ucd, file)) {
+            content, _, _ := Str.cut(lineText, "#");
+            codes, rest, found := Str.cut(content, ";");
+            if !found  continue;
+            value, _, _ := Str.cut(rest, ";");
+            kind := indexIn(names, Str.trimSpace(value));
+            assert(kind >= 0, lineText);
+            line, isRange := parseLine(lineText);
+            if isRange {
+                assert(kind == 0, lineText);
+                for cp: line.Low..=line.High  single[cp] = true;
                 continue;
             }
-            arrayAdd(*values, line.Low);
-            arrayAdd(*values, line.High);
+            text: [..] u32;
+            for Str.split(Str.trimSpace(codes), " ") {
+                cp, ok := Str.parseU64(it, 16);
+                assert(ok, lineText);
+                arrayAdd(*text, cast(u32) cp);
+            }
+            arrayAdd(*texts[kind], text[0..<text.Count]);
         }
-        if i > 0  builderAppendByte(b, 10);
-        writeTable(b, TABLES[i], values[0..<values.Count]);
     }
+
+    // sets.sm makes the emoji with one code point from these two properties.
+    expected := newArray(CODE_COUNT, bool);
+    for Str.splitLines(readFile(ucd, "emoji-data.txt")) {
+        line, ok := parseLine(it);
+        if ok && line.Value == "Emoji_Presentation"  for cp: line.Low..=line.High  expected[cp] = cp < 0x1F1E6 || cp > 0x1F1FF;
+    }
+    for expected  assert(it == single[itIndex], "Basic_Emoji is not Emoji_Presentation without Regional_Indicator");
+
+    values: [..] u32;
+    ends: [..] u32;
+    for * list: texts {
+        for text: list.* {
+            allFirst := true;
+            variants: s64 = 1;
+            for text {
+                if !isTone(it)  continue;
+                variants *= 5;
+                allFirst = allFirst && it == TONE_FIRST;
+            }
+            count: s64 = 0;
+            if variants > 1  for list.*  if sameShape(text, it)  count += 1;
+            anyTone := variants > 1 && count == variants;
+            if anyTone && !allFirst  continue;
+            for cp, i: text {
+                value := ifx anyTone && isTone(cp) then cast(u32) 0 else cp;
+                arrayAdd(*values, value << 1 | (ifx i == text.Count - 1 then cast(u32) 1 else 0));
+            }
+        }
+        arrayAdd(*ends, cast(u32) values.Count);
+    }
+    builderAppend(b, "\n// The properties of texts, and the end of the part of EMOJI_TEXTS of each. An entry of EMOJI_TEXTS is a code\n");
+    builderAppend(b, "// point times 2, plus 1 at the end of a text. The code point 0 is each of the 5 skin tones.\n");
+    writeNames(b, "EMOJI_NAMES", names);
+    builderAppendByte(b, 10);
+    writeTable(b, "EMOJI_ENDS", ends[0..<ends.Count]);
+    builderAppendByte(b, 10);
+    writeTable(b, "EMOJI_TEXTS", values[0..<values.Count]);
 }
