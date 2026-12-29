@@ -155,7 +155,7 @@ seam build examples/10_build/Build.sm - test
 | `files.sm` | The FileSystem module |
 | `ini.sm` | The INI module: read and write configuration text |
 | `xml.sm` | The XML module: parse, query, stream and write XML 1.0 documents |
-| `regex.sm` | The Regex module: search, groups, iteration and replacement in linear time |
+| `regex.sm` | The Regex module: search, groups, iteration, replacement, Unicode, backtracking and compile-time expressions |
 | `json.sm` | The JSON module: parse, query, change and write JSON, and map it to structs |
 | `image.sm` | The Image module: probe, encode and decode images |
 | `font.sm` | The Font module: encode and load `.smf` fonts, measure text, rasterize bitmaps and SDFs |
