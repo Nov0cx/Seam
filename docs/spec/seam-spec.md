@@ -565,6 +565,8 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 | `Font` | Module | Data-only `.smf` font format, shaping, HarfBuzz bridge, rasterizer and SDF generator |
 | `UI` | Module | Retained-mode UI library behind an immediate-mode API |
 | `CBindings` | Module | C11 header parser, transform IR, Seam emitter and layout oracle |
+| `Shader` | Module | GPU shaders written in Seam: vertex, fragment, compute and mesh; emits SPIR-V, HLSL, MSL and GLSL |
+| `ShaderDXC` | Module | DXIL from the shaders of `Shader` with the `dxc` compiler |
 | `Vulkan` | Module | Vulkan 1.4 C API bindings and dynamic loader |
 | `OpenGL` | Module | OpenGL 1.0 to 4.6 bindings and dynamic loader |
 | `DirectX` | Module | DXGI, D3D12, D3D11 and D3DCompiler bindings and runtime DLL loaders |

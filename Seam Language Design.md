@@ -575,6 +575,7 @@ createTypedBuffer :: (device: *Device, data: [] $T, allocator := context.Allocat
 drawMeshTasks :: (frame: *Frame, x: u32, y: u32, z: u32) #optional #required_if SUPPORTS_MESH_SHADERS;
 
 compileShader :: (source: string, stage: ShaderStage) -> ShaderBlob #compile_time;
+compileShader :: (shader: ShaderModule, entry: string) -> ShaderBlob #compile_time;   // a shader in Seam (module Shader)
 ```
 
 **Resources.** A resource such as a buffer is an opaque type. The create proc returns `*T` and takes `allocator := context.Allocator`. The impl keeps the allocator in the object, so the destroy proc takes none. User code reads public data of a resource through interface procs.
@@ -1413,7 +1414,7 @@ A `for` range such as `0..<n` is a `CodeBinaryOperator` with `RangeExclusive` (`
 - A visitor makes new nodes with `#code` or a `make` procedure and `compilerGetNodes`, or changes the nodes it gets. A changed node and its parents become new code. A node that is not changed keeps its hygiene: its names resolve as in the `Code` it came from.
 - A null node, a node that `compilerGetNodes` did not make in this `#run`, and a node of the wrong kind in a part (a statement where an expression must be) are errors at the call.
 
-**`TypedCode`.** `TypedCode` is a built-in type with the same rules as `Code`. It converts implicitly to `Code`. A `TypedCode` parameter of an `#expand` macro is type checked in the caller's scope at the call, before the macro expands. Errors in it are errors at the call. No `#run` executes and no instances are made in this check. Each node that has a value has its type in `Type`. An `#insert` of the code, changed or not, checks it again where it is inserted.
+**`TypedCode`.** `TypedCode` is a built-in type with the same rules as `Code`. It converts implicitly to `Code`. A `TypedCode` parameter of an `#expand` macro is type checked in the caller's scope at the call, before the macro expands. Errors in it are errors at the call. No `#run` executes and no instances are made in this check. Each node that has a value has its type in `Type`, also in the bodies of the procedures that the code declares. An `#insert` of the code, changed or not, checks it again where it is inserted.
 
 **Interfaces in metaprogramming**
 
@@ -1554,6 +1555,28 @@ case .InterfaceInstance;
 | `testingHandleMessage(t: *Testing, w, msg: *Message)` | Collects `@test` procedures of `w`; adds `runAllTests` at the first `TypecheckedAllWeCan` |
 
 **Library features via `#insert` and `TypedCode`.** Struct-of-arrays (`SOA`) is a standard library generator built with `#insert` and reflection, not a built-in language feature. A shader module reads `TypedCode` and `TypeInfo` at compile time to emit SPIR-V, HLSL/DXIL, MSL and GLSL from Seam procedures and structs.
+
+**Shaders in Seam.** The `Shader` module has the macro `shaderModule`, whose block declares the structs and procedures of the shaders. It gives a `ShaderModule`, which is plain data, and `emitSPIRV`, `emitHLSL`, `emitMSL` and `emitGLSL` write one entry procedure of it. `ShaderDXC` runs `dxc` on the HLSL to make DXIL. An impl of a graphics interface calls the emitter of its API in `compileShader`.
+
+```
+lit :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        VertexIn  :: struct { Position: Vec3 @location(0); }
+        VertexOut :: struct { Position: Vec4 @builtin(Builtin.Position); }
+        Resources :: struct { Camera: Camera @uniform @binding(0); }   // Camera is a struct of the program
+
+        vertexMain :: (input: VertexIn, res: Resources) -> VertexOut @vertex {
+            return .{ res.Camera.ViewProjection * vec4(input.Position, 1) };
+        }
+    };
+}
+LIT_VERTEX :: #run emitSPIRV(lit(), "vertexMain").Words;
+```
+
+- Shader code uses the vectors, matrices and procedures of `Math`. The program and its shaders share structs and constants.
+- Recursion, allocation, pointers, `context` and calls of other host procedures are errors at the shader code.
+- A struct of `@uniform` must have the `std140` layout on the host, and one of `@storage` or `@pushConstant` the `std430` layout. A difference is an error with the padding that is missing.
+- Integers and floats have 32 bits. `shaderModule(.Int64)` and `shaderModule(.Float64)` allow the 64-bit types.
 
 ### Compile-time tooling
 
@@ -1976,6 +1999,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Struct `#pack` and `#pack(N)` | `struct #pack` sets maximum field alignment to 1 (no padding) and `struct #pack(N)` sets it to a power-of-two `N`; `#align(N)` sets the minimum alignment of the struct (decided 2026-12-27) |
 | Variables in `.smi` files | Variable declarations (such as `y: s64;`) are a compile error in `.smi` interface files; interfaces declare only types, constants and procedures (decided 2026-12-27) |
 | `XML` `MaxEntityExpansions` | Default is 65536 expansions per document (decided 2026-12-27) |
+| Vectors in shaders | Shader code uses the vectors and matrices of `Math`; the `Shader` module has no vector types (decided 2026-12-29) |
 
 **Open**
 

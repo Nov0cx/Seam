@@ -688,12 +688,13 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
 
 ### Shaders in Seam (standard modules)
 
-- [ ] `Shader` standard module (`zlib`): write vertex, fragment, compute and mesh shaders in Seam with `TypedCode`, structs and typed notes (`@location`, `@binding`, `@builtin`, `@workgroupSize`)
-- [ ] Shader subset validation at compile time: reject recursion, dynamic allocation, raw pointers, `context` use and unsupported host calls with errors at `#caller_location`
-- [ ] Emitters from `TypedCode` and `TypeInfo` for SPIR-V (Vulkan), HLSL/DXIL (D3D12), MSL (Metal) and GLSL (OpenGL)
-- [ ] Host and shader struct layout checks (`std140`, `std430` and push constants)
-- [ ] Integration with `#compile_time` `Gfx.compileShader`
-- [ ] Tests: validate generated SPIR-V, DXIL, MSL and GLSL outputs with target shader tools and `Gfx` conformance tests
+- [x] `Shader` standard module (`zlib`, `modules/Shader/`): write vertex, fragment, compute and mesh shaders in Seam with `TypedCode`, structs and typed notes (`@location`, `@binding`, `@builtin`, `@workgroupSize`)
+- [x] Shader subset validation at compile time: reject recursion, dynamic allocation, raw pointers, `context` use and unsupported host calls with errors at the shader code (`tests/error/shader.sm`)
+- [x] Emitters from `TypedCode` and `TypeInfo` for SPIR-V (Vulkan), HLSL/DXIL (D3D12), MSL (Metal) and GLSL (OpenGL). `modules/ShaderDXC/` makes DXIL with `dxc`
+- [x] Host and shader struct layout checks (`std140`, `std430` and push constants)
+- [x] Integration with `#compile_time` `Gfx.compileShader`: the test interface `ShaderGfx` has impls for Vulkan, D3D12, Metal and OpenGL (`tests/run/shader_gfx.sm`)
+- [x] Tests: validate generated SPIR-V, DXIL and GLSL outputs with `spirv-val`, `dxc` and `glslangValidator` (`tests/run/shader_tools.sm`; a tool that is not installed is skipped) and `Gfx` conformance tests
+- [ ] Validate the MSL output with the Metal compiler of Apple, which needs macOS
 
 ### Solver (standard modules)
 
