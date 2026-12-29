@@ -14,8 +14,8 @@
 // The trees of the schemas must stay as long as the set. Schemas are not read from files or from the network:
 // add each one that a $ref names, also the metaschemas. "$schema" selects the version. "format" is only a
 // remark, as the standard says, unless SchemaOptions.AssertFormats is set; "idn-hostname" and the Punycode in
-// "hostname" are not checked. Numbers that fit in no 64-bit integer are compared as f64. A set belongs to one thread, also
-// in validate, because the regular expressions have a cache.
+// "hostname" are not checked. Numbers are compared exactly, also those that fit in no 64-bit integer (number.sm).
+// A set belongs to one thread, also in validate, because the regular expressions have a cache.
 
 SchemaVersion :: enum u8 {
     Draft6;
@@ -653,12 +653,7 @@ typesOf :: (v: *Value) -> SchemaTypes {
         case .Null;     return .Null;
         case .Bool;     return .Bool;
         case .Integer;  return .Integer | .Number;
-        case .Float;
-            // From 2^53 each f64 is an integer.
-            f := v.Number.Float;
-            whole := f >= 9007199254740992.0 || f <= -9007199254740992.0;
-            if !whole  whole = cast(f64) cast(s64) f == f;
-            return ifx whole then SchemaTypes.Integer | SchemaTypes.Number else SchemaTypes.Number;
+        case .Float;    return ifx isInteger(v) then SchemaTypes.Integer | SchemaTypes.Number else SchemaTypes.Number;
         case .String;   return .String;
         case .Array;    return .Array;
         case .Object;   return .Object;
@@ -765,73 +760,9 @@ validateNumber :: (x: *Validator, node: *Schema, v: *Value, at: *Step) -> bool {
     if node.ExclusiveMaximum != null && compareNumbers(v, node.ExclusiveMaximum) >= 0  ok = report(x, node, "exclusiveMaximum", at, "the number is too large");
     if node.Minimum != null && compareNumbers(v, node.Minimum) < 0                     ok = report(x, node, "minimum", at, "the number is too small");
     if node.ExclusiveMinimum != null && compareNumbers(v, node.ExclusiveMinimum) <= 0  ok = report(x, node, "exclusiveMinimum", at, "the number is too small");
-    if node.MultipleOf != null && !isMultiple(v, node.MultipleOf)                      ok = report(x, node, "multipleOf", at, "the number is not a multiple of \"multipleOf\"");
+    if node.MultipleOf != null && !isMultiple(v, node.MultipleOf, x.Scratch)           ok = report(x, node, "multipleOf", at, "the number is not a multiple of \"multipleOf\"");
     return ok;
 }
-
-// The number as digits * 10^exponent. False when it has more digits than fit in u64.
-decimal :: (v: *Value) -> digits: u64, exponent: s64, ok: bool {
-    buffer: [Str.FLOAT_TEXT_MAX] u8;
-    text := v.Number.Text;
-    if v.Kind == .Integer {
-        i := v.Number.Integer;
-        return ifx i < 0 then cast(u64) 0 - cast(u64) i else cast(u64) i, 0, true;
-    }
-    if text.Count == 0  text = Str.formatF64(v.Number.Float, buffer);
-    digits: u64 = 0;
-    exponent: s64 = 0;  // of the last digit in digits
-    zeros: s64 = 0;     // after the last digit in digits
-    fraction := false;
-    for i: 0..<text.Count {
-        c := text[i];
-        if Str.isDigit(c) {
-            if fraction  exponent -= 1;
-            zeros += 1;
-            if c == 48  continue;
-            for 0..<zeros {
-                if digits > 1_000_000_000_000_000_000  return 0, 0, false;
-                digits *= 10;
-            }
-            digits += cast(u64) (c - 48);
-            zeros = 0;
-        } else if c == #char "." {
-            fraction = true;
-        } else if (c | 32) == #char "e" {
-            e, ok := Str.parseS64(Str.trimPrefix(text[i + 1..<text.Count], "+"));
-            return digits, exponent + zeros + e, ok;
-        } else if c != #char "-" {
-            return 0, 0, false;
-        }
-    }
-    return digits, exponent + zeros, true;
-}
-
-isMultiple :: (v: *Value, of: *Value) -> bool {
-    a, exponentA, okA := decimal(v);
-    b, exponentB, okB := decimal(of);
-    if !okA || !okB {
-        q := v.Number.Float / of.Number.Float;
-        return (q >= 9007199254740992.0 || q <= -9007199254740992.0) || cast(f64) cast(s64) q == q;
-    }
-    if a == 0  return true;
-    if b == 0  return false;
-    shift := exponentA - exponentB;
-    for shift < 0 && a % 10 == 0 {
-        a /= 10;
-        shift += 1;
-    }
-    if shift < 0  return false;
-    rest := a % b;
-    for 0..<shift {
-        if rest == 0  break;
-        two := addModulo(rest, rest, b);
-        five := addModulo(addModulo(two, two, b), rest, b);
-        rest = addModulo(five, five, b);
-    }
-    return rest == 0;
-}
-
-addModulo :: (a: u64, b: u64, m: u64) -> u64 { return ifx a >= m - b then a - (m - b) else a + b; }
 
 validateString :: (x: *Validator, node: *Schema, s: string, at: *Step) -> bool {
     ok := true;

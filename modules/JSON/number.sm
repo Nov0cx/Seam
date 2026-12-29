@@ -1,0 +1,206 @@
+// JSON: number.sm (zlib license, see LICENSE-ZLIB).
+//
+// Exact comparison of numbers. The value of a number is that of its Text. A number without a text (one that a
+// program made, or a number that only JSON5 has) has the value of its Integer, or of the shortest text of its Float.
+
+isNumber :: (v: *Value) -> bool { return v.Kind == .Integer || v.Kind == .Float; }
+
+// -1, 0 or 1 for two numbers.
+compareNumbers :: (a: *Value, b: *Value) -> s64 {
+    if a.Kind == .Integer && b.Kind == .Integer {
+        x := a.Number.Integer;
+        y := b.Number.Integer;
+        return ifx x < y then -1 else ifx x > y then 1 else 0;
+    }
+    // The nearest floats of two numbers have the order of the numbers, or are equal.
+    f := a.Number.Float;
+    g := b.Number.Float;
+    if f != g  return ifx f < g then -1 else ifx f > g then 1 else 0;
+    bufferA: [Str.FLOAT_TEXT_MAX] u8;
+    bufferB: [Str.FLOAT_TEXT_MAX] u8;
+    x, okX := decimalOf(a, bufferA);
+    y, okY := decimalOf(b, bufferB);
+    if !okX || !okY  return 0;
+    if x.Negative != y.Negative  return ifx x.Negative then -1 else 1;
+    order := compareSize(*x, *y);
+    return ifx x.Negative then -order else order;
+}
+
+// True for 3, 3.0 and 3e2.
+isInteger :: (v: *Value) -> bool {
+    if v.Kind != .Float  return v.Kind == .Integer;
+    // From 2^53 each f64 is an integer. An integer below it is an f64.
+    f := v.Number.Float;
+    if f > -9007199254740992.0 && f < 9007199254740992.0 && cast(f64) cast(s64) f != f  return false;
+    buffer: [Str.FLOAT_TEXT_MAX] u8;
+    d, ok := decimalOf(v, buffer);
+    return ok && d.Exponent >= 0;
+}
+
+// True when v / of is an integer. scratch is for numbers with many digits.
+isMultiple :: (v: *Value, of: *Value, scratch: Allocator) -> bool {
+    bufferA: [Str.FLOAT_TEXT_MAX] u8;
+    bufferB: [Str.FLOAT_TEXT_MAX] u8;
+    a, okA := decimalOf(v, bufferA);
+    b, okB := decimalOf(of, bufferB);
+    if !okA || !okB || b.Count == 0  return false;
+    if a.Count == 0  return true;
+    // The digits do not end with 0, so a power of ten in the divisor divides nothing.
+    shift := a.Exponent - b.Exponent;
+    if shift < 0  return false;
+
+    // b divides a * 10^shift when b without shift factors 2 and shift factors 5 divides a.
+    if b.Count <= 18 {
+        divisor: u64 = 0;
+        for i: 0..<b.Digits.Count  if b.Digits[i] != #char "."  divisor = divisor * 10 + cast(u64) (b.Digits[i] - 48);
+        for factor: u64.[2, 5] {
+            for 0..<shift {
+                if divisor % factor != 0  break;
+                divisor /= factor;
+            }
+        }
+        rest: u64 = 0;
+        for i: 0..<a.Digits.Count  if a.Digits[i] != #char "."  rest = (rest * 10 + cast(u64) (a.Digits[i] - 48)) % divisor;
+        return rest == 0;
+    }
+
+    limbs := newArray((b.Count / 9 + 2) * 2, u32, scratch);
+    divisor := limbs[0..<limbs.Count / 2];
+    rest := limbs[limbs.Count / 2..<limbs.Count];
+    for i: 0..<b.Digits.Count  if b.Digits[i] != #char "."  multiplyAdd(divisor, cast(u64) (b.Digits[i] - 48));
+    for factor: u64.[2, 5] {
+        for 0..<shift {
+            if remainder(divisor, factor) != 0  break;
+            divide(divisor, factor);
+        }
+    }
+    for i: 0..<a.Digits.Count {
+        if a.Digits[i] == #char "."  continue;
+        multiplyAdd(rest, cast(u64) (a.Digits[i] - 48));
+        for subtract(rest, divisor)  {}
+    }
+    for rest  if it != 0  return false;
+    return true;
+}
+
+#scope_file
+
+// Digits * 10^Exponent. Digits starts and ends with a digit that is not 0, and can have a '.' that has no meaning.
+// It is empty for 0.
+Decimal :: struct {
+    Digits:   string;
+    Count:    s64;  // without the '.'
+    Exponent: s64;
+    Negative: bool;
+}
+
+EXPONENT_MAX :: 1 << 60;
+
+// buffer has FLOAT_TEXT_MAX bytes for the digits of a number without a text. ok is false for NaN and infinity. An
+// exponent that is above EXPONENT_MAX becomes EXPONENT_MAX.
+decimalOf :: (v: *Value, buffer: [] u8) -> d: Decimal, ok: bool {
+    text := v.Number.Text;
+    if text.Count == 0  text = ifx v.Kind == .Integer then integerText(v.Number.Integer, buffer) else Str.formatF64(v.Number.Float, buffer);
+    negative := text[0] == #char "-";
+    if negative  text = text[1..<text.Count];
+    if !Str.isDigit(text[0])  return .{}, false;
+
+    end := Str.indexOfAny(text, "eE");
+    exponent: s64 = 0;
+    if end < 0 {
+        end = text.Count;
+    } else {
+        fits: bool;
+        exponent, fits = Str.parseS64(Str.trimPrefix(text[end + 1..<text.Count], "+"));
+        if !fits || exponent > EXPONENT_MAX || exponent < -EXPONENT_MAX  exponent = ifx text[end + 1] == #char "-" then -EXPONENT_MAX else EXPONENT_MAX;
+    }
+    dot := Str.indexOf(text[0..<end], cast(u8) #char ".");
+    if dot < 0  dot = end;
+    first: s64 = 0;
+    for first < end && (text[first] == 48 || first == dot)  first += 1;
+    if first == end  return .{}, true;
+    last := end - 1;
+    for text[last] == 48 || last == dot  last -= 1;
+    return .{
+        Digits = text[first..=last],
+        Count = last - first + (ifx first < dot && dot < last then 0 else 1),
+        Exponent = exponent + (ifx last > dot then dot - last else dot - 1 - last),
+        Negative = negative,
+    }, true;
+}
+
+integerText :: (value: s64, buffer: [] u8) -> string {
+    rest := ifx value < 0 then cast(u64) 0 - cast(u64) value else cast(u64) value;
+    i := buffer.Count;
+    for true {
+        i -= 1;
+        buffer[i] = cast(u8) (rest % 10) + 48;
+        rest /= 10;
+        if rest == 0  break;
+    }
+    if value < 0 {
+        i -= 1;
+        buffer[i] = #char "-";
+    }
+    return cast(string) buffer[i..<buffer.Count];
+}
+
+// Compares two numbers without their signs.
+compareSize :: (a: *Decimal, b: *Decimal) -> s64 {
+    if a.Count == 0 || b.Count == 0  return ifx a.Count > 0 then 1 else ifx b.Count > 0 then -1 else 0;
+    topA := a.Exponent + a.Count;
+    topB := b.Exponent + b.Count;
+    if topA != topB  return ifx topA < topB then -1 else 1;
+    i: s64 = 0;
+    k: s64 = 0;
+    for true {
+        if i < a.Digits.Count && a.Digits[i] == #char "."  i += 1;
+        if k < b.Digits.Count && b.Digits[k] == #char "."  k += 1;
+        if i == a.Digits.Count  return ifx k == b.Digits.Count then 0 else -1;
+        if k == b.Digits.Count  return 1;
+        if a.Digits[i] != b.Digits[k]  return ifx a.Digits[i] < b.Digits[k] then -1 else 1;
+        i += 1;
+        k += 1;
+    }
+    return 0;
+}
+
+// Large integers in base 2^32, the lowest part first.
+
+multiplyAdd :: (n: [] u32, digit: u64) {
+    carry := digit;
+    for * n {
+        carry += cast(u64) it.* * 10;
+        it.* = cast(u32) (carry & 0xFFFF_FFFF);
+        carry >>= 32;
+    }
+}
+
+remainder :: (n: [] u32, by: u64) -> u64 {
+    rest: u64 = 0;
+    for < i: 0..<n.Count  rest = ((rest << 32) | cast(u64) n[i]) % by;
+    return rest;
+}
+
+divide :: (n: [] u32, by: u64) {
+    rest: u64 = 0;
+    for < i: 0..<n.Count {
+        rest = (rest << 32) | cast(u64) n[i];
+        n[i] = cast(u32) (rest / by);
+        rest %= by;
+    }
+}
+
+// Subtracts b from a, or returns false when b is larger.
+subtract :: (a: [] u32, b: [] u32) -> bool {
+    i := a.Count - 1;
+    for i > 0 && a[i] == b[i]  i -= 1;
+    if a[i] < b[i]  return false;
+    borrow: u64 = 0;
+    for * a {
+        d := cast(u64) it.* - cast(u64) b[itIndex] - borrow;
+        it.* = cast(u32) (d & 0xFFFF_FFFF);
+        borrow = d >> 63;
+    }
+    return true;
+}
