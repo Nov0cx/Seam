@@ -276,6 +276,38 @@ Notes:
 - `run-many` does not change: the difference of the wall time is in the noise.
 - Before, `builderAppendBytes` was 30 percent of the formatter, `appendU64` with its `builderAppendByte` calls 31 percent and the scan of the format string 17 percent.
 
+## Object batches of release builds and `#run` spaces
+
+- Date: 2026-12-29, Windows, same host and LLVM 23.1.4. `before` is commit `c8e7e5c`
+- Release compilers (stage 2), except in the last row. The sources of the workloads are those of `before`
+- Method: 1 warmup run, then the median of 5 runs (3 runs for `-O2`, `release` and the debug compiler); the two compilers take turns. `-no-cache`, except in the `cache` rows
+- `ui_editor` and `vulkan` are in `examples/15_programs`, `model` in `examples/14_modules`, `hello` in `examples/01_basics`. `multi20` is a generated project of 20 modules
+
+| Workload | `-jobs 1` before (ms) | after (ms) | Change | `-jobs 12` before (ms) | after (ms) | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `self (cold)` | 5,333 | 5,107 | -4.2% | 2,352 | 2,121 | -9.8% |
+| `self (cache, no change)` | 2,452 | 2,091 | -14.7% | 1,920 | 1,533 | -20.2% |
+| `stdlib-lib (-O0)` | 455 | 429 | -5.8% | 220 | 205 | -6.9% |
+| `multi100 (-O0)` | 3,318 | 3,280 | -1.1% | 870 | 869 | -0.1% |
+| `single-93k (-O0)` | 3,086 | 3,045 | -1.3% | 917 | 893 | -2.7% |
+| `ui_editor (-O0)` | 1,347 | 1,321 | -1.9% | 579 | 540 | -6.8% |
+| `model (-O0)` | 2,011 | 2,001 | -0.5% | 676 | 640 | -5.3% |
+| `vulkan (-O0)` | 627 | 615 | -2.0% | 400 | 356 | -11.1% |
+| `hello (cache)` | 105 | 95 | -9.3% | 95 | 83 | -11.8% |
+| `hello (-O0)` | 301 | 291 | -3.5% | 297 | 222 | -25.1% |
+| `run-heavy` | 853 | 846 | -0.7% | 840 | 779 | -7.3% |
+| `run-many` | 771 | 759 | -1.6% | 495 | 481 | -2.9% |
+| `stdlib-lib (-O2)` | 729 | 705 | -3.3% | 642 | 634 | -1.1% |
+| `multi20 (-O2)` | 4,007 | 3,974 | -0.8% | 3,951 | 3,824 | -3.2% |
+| `ui_editor (-O2)` | 6,737 | 6,692 | -0.7% | 6,588 | 5,053 | -23.3% |
+| `model (-O2)` | 11,772 | 11,782 | +0.1% | 11,566 | 8,810 | -23.8% |
+| `self (release)` | 29,625 | 29,480 | -0.5% | 29,228 | 20,162 | -31.0% |
+| `self (cold)`, debug compiler | 9,950 | 8,910 | -10.4% | 4,226 | 3,383 | -19.9% |
+
+- A release build generates the code of its procedures in batches on the threads. The passes still run on the whole module on one thread: 16 s of the 20 s of `self (release)`. The peak memory of `self (release)` with `-jobs 12` goes from 893 MB to 1,714 MB, because each batch has a copy of the module
+- The `#run`s of a workspace of a build metaprogram share one module and one machine: `lower` of `self (cold)` goes from 251 ms to 85 ms with `-jobs 12`
+- A debug build has batches of 64 procedures or more (before: 256)
+
 ## Heap allocators
 
 `tools/bench/heap_bench.sm` compares three allocators through the `Allocator` interface. Each one gives zeroed blocks:

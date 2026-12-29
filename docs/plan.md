@@ -301,7 +301,8 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
     - Unit test `jobsLowerKeepsIR`. The `.ll` of the compiler itself is byte-identical for `-jobs 1`, 2, 8 and 12. Self-build with a release compiler: lower 0.21 s with `-jobs 1` and 0.08 s with `-jobs 12`
   - [x] Parallel backend code generation per module or procedure batch
     - Seam IR to Lowered IR: one worker copy of `Gen` per slot, the registries (signatures, ABIs, runtime procedures, cold wrappers, aggregate globals) behind one lock, then `canonicalize` sorts what the workers added
-    - Lowered IR to objects: `compiler/modules/Backend/LLVM/split.sm` makes one LLVM module and one object file per batch of procedures (`-part-procs N` sets the least batch size, default 256). LLVM does not inline between batches, so a release build and `-jobs 1` keep one module
+    - Lowered IR to objects: `compiler/modules/Backend/LLVM/split.sm` makes one LLVM module and one object file per batch of procedures (`-part-procs N` sets the least batch size, default 64, 256 for a static library). LLVM does not inline between batches, so a release build and `-jobs 1` keep one module
+    - Release builds (`compiler/modules/Backend/LLVM/parts.sm`): the passes run on the whole module, then each batch generates the code of its procedures from a copy of the module. Not with a static library or the thread sanitizer. Unit test `jobsReleaseBatches`. Self-build with `- release`, `-jobs 12`: 29.2 s to 20.2 s (`docs/benchmarks.md`)
     - The debug compiler verifies the Lowered IR of the procedures in batches on the pool (`LIR.verifyOnPool`), with the errors of `LIR.verify` in the same order
   - [x] Deterministic output and diagnostic order: `-jobs 1` and `-jobs N` produce byte-identical `.ll` output and the same diagnostics
     - `-keep-ll` writes the whole module as one text, the same for each `-jobs`. Unit tests `jobsPrefetchKeepsDiagnostics` and `jobsBuildKeepsText`; the `.ll` of the compiler itself is byte-identical for `-jobs 1`, 2 and 8
@@ -348,6 +349,15 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
   - [x] Compiling `seam-sketch` and larger multi-module projects (`seam-sketch -O0`: 357 ms against 144 ms; `multi100`: 3,762 ms against 2,832 ms with `-jobs 1` and 778 ms with `-jobs 12`)
   - [x] Compiling the Seam compiler itself (cold build and incremental build with the content-hash cache) (cold: Odin 4.34 s, Seam 3.10 s with `-jobs 1` and 1.00 s with `-jobs 12`; with the cache: 1.06 s and 0.68 s without a change, 1.12 s and 0.71 s after a change in one file)
   - [x] Heavy `#run` workload comparing the bytecode VM against the Odin IR interpreter (`tools/bench/run_heavy.sm`: `#run` 11,122 ms in the interpreter, 1,012 ms in the VM)
+
+Next steps for the compile time (measured 2026-12-29 on Windows, `docs/benchmarks.md`, "Object batches of release builds and `#run` spaces"):
+
+- [ ] Debug builds of the compiler link LLVM as a DLL; release builds keep the static `LLVM.lib`
+  - The link takes 1.1 s of the 2.1 s debug self-build with `-jobs 12`, and 1.0 s of 1.5 s with all objects from the cache. The number of Seam objects does not change it (1 object: 1.09 s)
+  - Make a prototype and measure the link first; the gain is not known. It needs an LLVM DLL that exports the C API, next to the debug compiler
+- [ ] Release builds run the late LLVM function passes in batches on the threads
+  - The passes take 16 s of the 20 s release self-build with `-jobs 12`, on one thread. The late function passes are about 30 percent of the pass time, so the limit of the gain is about 4 s
+  - Costs to check: the batches lose alias information of the globals, so the code can be slower, and the code depends on `-jobs`
 
 ## Stage D: Swap
 
