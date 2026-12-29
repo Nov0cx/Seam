@@ -1,15 +1,17 @@
-// UI example (zlib license, see LICENSE-ZLIB): retained nodes behind an immediate mode API.
+// UI example (zlib license, see LICENSE-ZLIB): retained nodes behind an immediate mode API,
+// with FontHost (glyph atlas, shaping, font fallback) and Unicode bidirectional text.
 // The module allocates only in its arenas. This program gives it a VirtualArena for the
 // retained nodes and an Arena for the data of each frame.
 //
 // Run: seam run examples/15_programs/ui.sm
 //
-// The program draws three windows for three frames, clicks a button through the input, and
-// counts the draw commands. There is no window on the screen: a renderer would read the draw
-// list. inspect(settings) makes the widgets from the struct fields and their notes (@range,
-// @label, @hide) at compile time. window, row and scroll are macros with a trailing block.
+// The program draws three windows for three frames, clicks a button through the input, attaches
+// a FontHost with a fallback font, resolves bidirectional text, and builds a GPU batch.
+// inspect(settings) makes the widgets from the struct fields and their notes (@range, @label,
+// @hide) at compile time. window, row and scroll are macros with a trailing block.
 
 #import "Core";
+Font :: #import "Font";
 #import "UI"(ARENA_CHUNK = 64 * KiB);
 
 Quality :: enum u8 { Low; Medium; High; }
@@ -142,5 +144,77 @@ main :: () {
         if it.Kind == .Rect  rects += 1;
         if it.Kind == .Text  texts += 1;
     }
-    print("ui ok: % nodes, % rects, % texts\n", uiNodeCount(*ui), rects, texts);
+
+    // FontHost: .smf glyph atlas, shaping and fallback behind UIHost, plus full UAX #9 bidi.
+    primaryBytes := makeDemoFont(true);
+    defer free(primaryBytes.Data, primaryBytes.Count);
+    fallbackBytes := makeDemoFont(false);
+    defer free(fallbackBytes.Data, fallbackBytes.Count);
+
+    fonts: FontHost;
+    fontHostInit(*fonts, .{ AtlasWidth = 256, AtlasHeight = 256, Mode = .Alpha });
+    defer fontHostFree(*fonts);
+    mainFont, err0 := fontHostLoadFontBytes(*fonts, primaryBytes);
+    fbFont, err1 := fontHostLoadFontBytes(*fonts, fallbackBytes);
+    assert(err0 == .None && err1 == .None);
+    fontHostAddFallback(*fonts, mainFont, fbFont);
+    fontHostAttach(*fonts, *ui);
+
+    // Mixed LTR + RTL + paired brackets: UAX #9 resolves nested levels and mirrors brackets.
+    bidiText := "AV (אב)";
+    uiFrame(*ui, input) {
+        window("Text") {
+            label(bidiText, .{ FontSize = 20 });
+        }
+    }
+    batch: Batch;
+    defer freeBatch(*batch);
+    buildBatch(*batch, uiDrawList(*ui), fontHostGlyphProc, *fonts);
+    assert(batch.Vertices.Count > 0 && fontHostPage(*fonts, 0).Dirty);
+
+    print("ui ok: % nodes, % rects, % texts, % batch vertices, % atlas glyphs\n",
+          uiNodeCount(*ui), rects, texts, batch.Vertices.Count, fonts.AtlasMisses);
+}
+
+makeDemoFont :: (primary: bool) -> [] u8 {
+    square := Font.Edge.[
+        .{ Kind = .Line, X0 = 100, Y0 = 0,   X1 = 800, Y1 = 0 },
+        .{ Kind = .Line, X0 = 800, Y0 = 0,   X1 = 800, Y1 = 700 },
+        .{ Kind = .Line, X0 = 800, Y0 = 700, X1 = 100, Y1 = 700 },
+        .{ Kind = .Line, X0 = 100, Y0 = 700, X1 = 100, Y1 = 0 }
+    ];
+    contours := Font.Contour.[ .{ FirstEdge = 0, EdgeCount = 4 } ];
+    glyphs := Font.Glyph.[
+        .{ AdvanceWidth = 500 },
+        .{ AdvanceWidth = 300 },
+        .{ AdvanceWidth = 900, LeftSideBearing = 100, XMin = 100, YMin = 0, XMax = 800, YMax = 700, FirstContour = 0, ContourCount = 1, FirstEdge = 0, EdgeCount = 4 }
+    ];
+    f: Font.Font;
+    f.Metrics = .{ UnitsPerEm = 1000, Weight = 400, Ascent = 800, Descent = -200, LineGap = 100, BoundsMinX = 100, BoundsMinY = 0, BoundsMaxX = 800, BoundsMaxY = 700 };
+    f.Glyphs   = glyphs;
+    f.Contours = contours;
+    f.Edges    = square;
+    if primary {
+        f.Family = "DemoLatin";
+        f.Style  = "Regular";
+        f.Flags  = .HasKerning;
+        f.Cmap = Font.CmapRange.[
+            .{ StartCodepoint = 32, Count = 1, StartGlyph = 1 },
+            .{ StartCodepoint = 40, Count = 1, StartGlyph = 2 }, // '('
+            .{ StartCodepoint = 41, Count = 1, StartGlyph = 2 }, // ')'
+            .{ StartCodepoint = 65, Count = 1, StartGlyph = 2 }, // 'A'
+            .{ StartCodepoint = 86, Count = 1, StartGlyph = 2 }  // 'V'
+        ];
+        f.Kerning = Font.KernPair.[ .{ Left = 2, Right = 2, Advance = -100 } ];
+    } else {
+        f.Family = "DemoHebrew";
+        f.Style  = "Regular";
+        f.Cmap = Font.CmapRange.[
+            .{ StartCodepoint = 0x05D0, Count = 1, StartGlyph = 2 }, // Alef
+            .{ StartCodepoint = 0x05D1, Count = 1, StartGlyph = 2 }  // Bet
+        ];
+    }
+    bytes, err := Font.encode(*f);
+    assert(err == .None);
+    return bytes;
 }
