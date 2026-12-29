@@ -1,0 +1,77 @@
+// The Shader module: GPU shaders written in Seam. The program and its shaders share the structs and the
+// vectors and matrices of Math, and the compiler emits the shaders for each graphics API.
+//
+// Run: seam run examples/14_modules/shader.sm
+
+#import "Core";
+#import "Math";
+#import "Shader";
+
+MAX_LIGHTS :: 4;
+
+// The layout of a uniform struct is checked: a wrong one is a compile error with the missing padding.
+Scene :: struct {
+    ViewProjection: Mat4;
+    Eye:            Vec3;
+    LightCount:     u32;
+}
+
+Light :: struct {
+    Position: Vec3;
+    Strength: f32 = 1;
+}
+
+litShaders :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        VertexIn  :: struct { Position: Vec3 @location(0); Normal: Vec3 @location(1); }
+        VertexOut :: struct { Position: Vec4 @builtin(Builtin.Position); World: Vec3 @location(0); Normal: Vec3 @location(1); }
+        PixelIn   :: struct { World: Vec3 @location(0); Normal: Vec3 @location(1); }
+        PixelOut  :: struct { Color: Vec4 @location(0); }
+        Resources :: struct {
+            Scene:  Scene    @uniform @binding(0);
+            Lights: [] Light @storage @binding(1);
+            Albedo: Texture2D @binding(2);
+        }
+
+        diffuse :: (light: Light, at: Vec3, normal: Vec3) -> f32 {
+            return max(dot(normal, normalize(light.Position - at)), 0) * light.Strength;
+        }
+
+        vertexMain :: (input: VertexIn, res: Resources) -> VertexOut @vertex {
+            return .{ res.Scene.ViewProjection * vec4(input.Position, 1), input.Position, input.Normal };
+        }
+
+        pixelMain :: (input: PixelIn, res: Resources) -> PixelOut @fragment {
+            sum: f32 = 0.1;
+            for light, i: res.Lights {
+                if i >= MAX_LIGHTS || cast(u32) i >= res.Scene.LightCount  break;
+                sum += diffuse(light, input.World, normalize(input.Normal));
+            }
+            color := sampleTexture(res.Albedo, xy(input.World));
+            return .{ vec4(xyz(color) * sum, color.W) };
+        }
+    };
+}
+
+doubleShaders :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        Input :: struct { Id: Vec3u @builtin(Builtin.GlobalInvocationID); }
+        Data  :: struct { Values: [] f32 @storage(write = true) @binding(0); }
+
+        doubleMain :: (input: Input, data: Data) @compute @workgroupSize(64) {
+            i := input.Id.X;
+            if i < cast(u32) data.Values.Count  data.Values[i] *= 2;
+        }
+    };
+}
+
+// The program contains only the emitted code.
+LIT_VERTEX :: #run emitSPIRV(litShaders(), "vertexMain").Words;
+LIT_PIXEL  :: #run emitHLSL(litShaders(), "pixelMain").Text;
+DOUBLE     :: #run emitGLSL(doubleShaders(), "doubleMain").Text;
+
+main :: () {
+    print("vertexMain: % bytes of SPIR-V\n", LIT_VERTEX.Count * 4);
+    print("pixelMain: % characters of HLSL\n\n", LIT_PIXEL.Count);
+    print("%", DOUBLE);
+}

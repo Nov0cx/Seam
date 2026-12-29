@@ -152,6 +152,7 @@ seam build examples/10_build/Build.sm - test
 | `hash_map.sm` | The HashMap module |
 | `math.sm` | Vectors, matrices, quaternions |
 | `solver.sm` | The Solver module: dense and sparse linear solvers, eigenvalues and nonlinear least squares |
+| `shader.sm` | The Shader module: vertex, fragment and compute shaders in Seam, emitted as SPIR-V, HLSL and GLSL |
 | `command_line.sm` | The arguments of the process, command-line parsing from a struct |
 | `files.sm` | The FileSystem module |
 | `ini.sm` | The INI module: read and write configuration text |
