@@ -684,7 +684,7 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
   - [x] Unicode 16: `IgnoreCase` for all letters, `\p` with scripts and script extensions, `UnicodeWords` for `\w` and `\b`, class set operations and `\q{}` (`UnicodeSets`). The tables come from `tools/gen_unicode/main.sm`
   - [x] `#run Regex.precompile(...)` compiles an expression at compile time, with a compile error for a wrong expression; `fromProgram` makes a `Regex` from it
   - Checked against Node.js 22: 4,220 sets (all scripts, categories and case folds) and random expressions, where all engines also give the same result. The differences to ECMA-262 are in `modules/Regex/Regex.sm`
-  - [ ] `\p` with the other binary properties (`Emoji`, `ID_Start`) and with properties of strings (`RGI_Emoji`)
+  - [x] `\p` with all binary properties of ECMA-262 (`Emoji`, `ID_Start`) and, with `UnicodeSets`, the properties of strings (`RGI_Emoji`). The texts of a class share the code of equal starts and equal ends, so `\p{RGI_Emoji}` has 1,067 operations. Checked against Node.js 22 with 3,730 expressions
 
 ### Shaders in Seam (standard modules)
 
