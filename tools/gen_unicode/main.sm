@@ -1,0 +1,266 @@
+// Generates modules/Regex/unicode_table.sm from the Unicode Character Database
+// (Apache 2.0 license, see LICENSE). The generated file uses the zlib license.
+//
+// The input directory has these files of https://www.unicode.org/Public/16.0.0/ucd/: CaseFolding.txt,
+// PropList.txt, PropertyValueAliases.txt, ScriptExtensions.txt, Scripts.txt and
+// extracted/DerivedGeneralCategory.txt (without its folder).
+//
+// Run from the repository root:
+//   seam run tools/gen_unicode/main.sm -- --ucd <directory> [--out modules/Regex/unicode_table.sm]
+
+#import "Core";
+Str    :: #import "Strings";
+OSFS   :: #import "FileSystem"(impl = "OS");
+OSProc :: #import "Process"(impl = "OS");
+
+VERSION    :: "16.0.0";
+CODE_COUNT :: 0x110000;
+
+CATEGORIES :: string.[
+    "Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+    "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co",
+];
+
+HEADER :: #string END
+// Regex: unicode_table.sm (zlib license, see LICENSE-ZLIB).
+//
+// Tables from Unicode %. Made by tools/gen_unicode/main.sm; do not edit.
+
+// The general category of each code point. An entry is the first code point of a range (upper 27 bits) and the
+// index of its category in CATEGORY_NAMES (lower 5 bits). A range ends at the next entry.
+
+END;
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, 8 * MiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    ucd := "";
+    out := "modules/Regex/unicode_table.sm";
+    args := OSProc.arguments(a);
+    i: s64 = 1;
+    for i + 1 < args.Count {
+        if args[i] == "--ucd"       ucd = args[i + 1];
+        else if args[i] == "--out"  out = args[i + 1];
+        i += 2;
+    }
+    if ucd.Count == 0 {
+        print("usage: seam run tools/gen_unicode/main.sm -- --ucd <directory> [--out <file>]\n");
+        exitProcess(1);
+    }
+
+    push_context .{ Allocator = a } {
+        b: StringBuilder;
+        print(*b, HEADER, VERSION);
+        writeCategories(*b, ucd);
+        writeScripts(*b, ucd);
+        writeFolds(*b, ucd);
+        writeProperties(*b, ucd);
+        if OSFS.writeEntireFile(out, cast([] u8) builderStringView(*b)) != .None {
+            print("error: cannot write '%'\n", out);
+            exitProcess(1);
+        }
+    }
+}
+
+readFile :: (directory: string, name: string) -> string {
+    path := tprint("%/%", directory, name);
+    bytes, err := OSFS.readEntireFile(path, context.Allocator);
+    if err != .None {
+        print("error: cannot read '%' (%)\n", path, err);
+        exitProcess(1);
+    }
+    return cast(string) bytes;
+}
+
+// A line without its comment: "0041..005A ; Latin".
+Line :: struct {
+    Low:   u32;
+    High:  u32;
+    Value: string;
+    Third: string;
+}
+
+parseLine :: (text: string) -> line: Line, ok: bool {
+    content, _, _ := Str.cut(text, "#");
+    codes, rest, found := Str.cut(content, ";");
+    if !found  return .{}, false;
+    value, third, _ := Str.cut(rest, ";");
+    first, last, isRange := Str.cut(Str.trimSpace(codes), "..");
+    low, okLow := Str.parseU64(first, 16);
+    if !okLow  return .{}, false;
+    high := low;
+    if isRange  high, _ = Str.parseU64(last, 16);
+    return .{ cast(u32) low, cast(u32) high, Str.trimSpace(value), Str.trimSpace(third) }, true;
+}
+
+indexIn :: (list: [] string, name: string) -> s64 {
+    for list  if it == name  return itIndex;
+    return -1;
+}
+
+writeHex :: (b: *StringBuilder, value: u32) {
+    builderAppend(b, "0x");
+    shift: s32 = 28;
+    for shift > 0 && (value >> cast(u32) shift) == 0  shift -= 4;
+    for shift >= 0 {
+        builderAppendByte(b, "0123456789ABCDEF"[cast(s64) (value >> cast(u32) shift & 15)]);
+        shift -= 4;
+    }
+}
+
+writeTable :: (b: *StringBuilder, name: string, values: [] u32) {
+    print(b, "% :: u32.[", name);
+    lineStart: s64 = -1;
+    for values {
+        if lineStart < 0 || builderLength(b) - lineStart > 105 {
+            builderAppend(b, "\n   ");
+            lineStart = builderLength(b) - 3;
+        }
+        builderAppendByte(b, 32);
+        writeHex(b, it);
+        builderAppendByte(b, 44);
+    }
+    builderAppend(b, "\n];\n");
+}
+
+writeNames :: (b: *StringBuilder, name: string, values: [] string) {
+    print(b, "% :: string.[", name);
+    lineStart: s64 = -1;
+    for values {
+        if lineStart < 0 || builderLength(b) - lineStart + it.Count > 112 {
+            builderAppend(b, "\n   ");
+            lineStart = builderLength(b) - 3;
+        }
+        print(b, " \"%\",", it);
+    }
+    builderAppend(b, "\n];\n");
+}
+
+// The first code point of each range with the same value, and the value in the lower bits.
+packRanges :: (of: [] u8, bits: u32) -> [] u32 {
+    out: [..] u32;
+    for of  if itIndex == 0 || of[itIndex - 1] != it  arrayAdd(*out, (cast(u32) itIndex << bits) | cast(u32) it);
+    return out[0..<out.Count];
+}
+
+writeCategories :: (b: *StringBuilder, ucd: string) {
+    of := newArray(CODE_COUNT, u8);
+    names := CATEGORIES;
+    for text: Str.splitLines(readFile(ucd, "DerivedGeneralCategory.txt")) {
+        line, ok := parseLine(text);
+        if !ok  continue;
+        category := cast(u8) indexIn(names, line.Value);
+        for cp: line.Low..=line.High  of[cp] = category;
+    }
+    writeNames(b, "CATEGORY_NAMES", names);
+    builderAppendByte(b, 10);
+    writeTable(b, "CATEGORY_RANGES", packRanges(of, 5));
+}
+
+writeScripts :: (b: *StringBuilder, ucd: string) {
+    names: [..] string;
+    codes: [..] string;
+    arrayAdd(*names, "Unknown");
+    arrayAdd(*codes, "Zzzz");
+    for text: Str.splitLines(readFile(ucd, "PropertyValueAliases.txt")) {
+        if !Str.startsWith(text, "sc ;")  continue;
+        _, rest, _ := Str.cut(text, ";");
+        code, tail, _ := Str.cut(rest, ";");
+        name, _, _ := Str.cut(tail, ";");
+        name = Str.trimSpace(name);
+        // No code point has the script Katakana_Or_Hiragana.
+        if name == "Unknown" || name == "Katakana_Or_Hiragana"  continue;
+        arrayAdd(*names, name);
+        arrayAdd(*codes, Str.trimSpace(code));
+    }
+
+    of := newArray(CODE_COUNT, u8);
+    for text: Str.splitLines(readFile(ucd, "Scripts.txt")) {
+        line, ok := parseLine(text);
+        if !ok  continue;
+        script := cast(u8) indexIn(names[0..<names.Count], line.Value);
+        for cp: line.Low..=line.High  of[cp] = script;
+    }
+    extensions: [..] u32;
+    for text: Str.splitLines(readFile(ucd, "ScriptExtensions.txt")) {
+        line, ok := parseLine(text);
+        if !ok  continue;
+        for code: Str.split(line.Value, " ") {
+            arrayAdd(*extensions, (line.Low << 8) | cast(u32) indexIn(codes[0..<codes.Count], code));
+            arrayAdd(*extensions, line.High);
+        }
+    }
+
+    builderAppend(b, "\n// The scripts, with their codes of 4 letters in the same order.\n");
+    writeNames(b, "SCRIPT_NAMES", names[0..<names.Count]);
+    builderAppendByte(b, 10);
+    writeNames(b, "SCRIPT_CODES", codes[0..<codes.Count]);
+    builderAppend(b, "\n// The script of each code point. An entry is the first code point of a range (upper 24 bits) and the index of\n");
+    builderAppend(b, "// its script (lower 8 bits). A range ends at the next entry.\n");
+    writeTable(b, "SCRIPT_RANGES", packRanges(of, 8));
+    builderAppend(b, "\n// The code points that more than one script uses. Two entries for each script of a range: the first code point\n");
+    builderAppend(b, "// (upper 24 bits) with the index of the script, and the last code point.\n");
+    writeTable(b, "SCRIPT_EXTENSIONS", extensions[0..<extensions.Count]);
+}
+
+Fold :: struct {
+    Low:    u32;
+    High:   u32;
+    Step:   u32;  // 0 while the range has one code point
+    Target: u32;
+}
+
+writeFolds :: (b: *StringBuilder, ucd: string) {
+    folds: [..] Fold;
+    for text: Str.splitLines(readFile(ucd, "CaseFolding.txt")) {
+        line, ok := parseLine(text);
+        if !ok || (line.Value != "C" && line.Value != "S")  continue;
+        value, okTarget := Str.parseU64(Str.trimRight(line.Third, "; "), 16);
+        assert(okTarget, "CaseFolding.txt has a line without a target");
+        target := cast(u32) value;
+        if folds.Count > 0 {
+            last := *folds[folds.Count - 1];
+            step := line.Low - last.High;
+            if step <= 2 && (last.Step == 0 || last.Step == step) && target - last.Target == line.Low - last.Low {
+                last.High = line.Low;
+                last.Step = step;
+                continue;
+            }
+        }
+        arrayAdd(*folds, Fold.{ line.Low, line.Low, 0, target });
+    }
+    values: [..] u32;
+    for folds {
+        arrayAdd(*values, (it.Low << 1) | (ifx it.Step == 2 then cast(u32) 1 else 0));
+        arrayAdd(*values, it.High);
+        arrayAdd(*values, it.Target);
+    }
+    builderAppend(b, "\n// Simple case folding, three entries for each range: the first code point times 2, plus 1 when only each second\n");
+    builderAppend(b, "// code point of the range folds; the last code point; the code point that the first one folds to.\n");
+    writeTable(b, "CASE_FOLDS", values[0..<values.Count]);
+}
+
+writeProperties :: (b: *StringBuilder, ucd: string) {
+    PROPERTIES :: string.["White_Space", "Other_Alphabetic", "Other_Uppercase", "Other_Lowercase"];
+    TABLES     :: string.["WHITE_SPACE", "OTHER_ALPHABETIC", "OTHER_UPPERCASE", "OTHER_LOWERCASE"];
+    text := readFile(ucd, "PropList.txt");
+    builderAppend(b, "\n// Properties: the first and the last code point of each range.\n");
+    for property, i: PROPERTIES {
+        values: [..] u32;
+        for lineText: Str.splitLines(text) {
+            line, ok := parseLine(lineText);
+            if !ok || line.Value != property  continue;
+            if values.Count > 0 && values[values.Count - 1] + 1 == line.Low {
+                values[values.Count - 1] = line.High;
+                continue;
+            }
+            arrayAdd(*values, line.Low);
+            arrayAdd(*values, line.High);
+        }
+        if i > 0  builderAppendByte(b, 10);
+        writeTable(b, TABLES[i], values[0..<values.Count]);
+    }
+}
