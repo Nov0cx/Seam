@@ -1,7 +1,7 @@
 // Regex: sets.sm (zlib license, see LICENSE-ZLIB).
 //
 // Sets of code points, Unicode properties and case folding. A set is a list of ranges. After normalizeSet the
-// ranges are in order, and there is a gap between two ranges.
+// ranges are in order, and there is a gap between two ranges. A set of a class can also have texts.
 
 CodeRange :: struct {
     Low:  u32;
@@ -107,7 +107,7 @@ closeCase :: (set: *[..] CodeRange) {
     normalizeSet(set);
 }
 
-// Adds the code points of the property name (the text in '\p{}'). False: the name is not known.
+// Adds the code points of the property name (the text in '\p{}') to an empty set. False: the name is not known.
 addProperty :: (set: *[..] CodeRange, name: string, syntax: Syntax) -> bool {
     key, value, hasValue := Str.cut(name, "=");
     if syntax == .ECMA && hasValue {
@@ -121,22 +121,15 @@ addProperty :: (set: *[..] CodeRange, name: string, syntax: Syntax) -> bool {
         return true;
     }
     if hasValue || syntax != .ECMA  return false;
-    if name == {
-        case "ASCII";                 addRange(set, 0, 127);
-        case "Assigned";              addCategories(set, ALL_CATEGORIES & ~cast(u32) 1);
-        case "White_Space", "space";  addPairs(set, WHITE_SPACE);
-        case "Alphabetic", "Alpha";
-            addCategories(set, categoryMask("L") | categoryMask("Nl"));
-            addPairs(set, OTHER_ALPHABETIC);
-        case "Uppercase", "Upper";
-            addCategories(set, categoryMask("Lu"));
-            addPairs(set, OTHER_UPPERCASE);
-        case "Lowercase", "Lower";
-            addCategories(set, categoryMask("Ll"));
-            addPairs(set, OTHER_LOWERCASE);
-        case;  return false;
+    if name == "ASCII" {
+        addRange(set, 0, 127);
+        return true;
     }
-    return true;
+    if name == "Assigned" {
+        addCategories(set, ALL_CATEGORIES & ~cast(u32) 1);
+        return true;
+    }
+    return addBinaryProperty(set, ifx name == "space" then "White_Space" else name);
 }
 
 // The characters of words: ASCII, or those of Unicode (UTS #18, "Compatibility Properties").
@@ -153,7 +146,176 @@ addWord :: (set: *[..] CodeRange, unicode: bool) {
     addRange(set, 97, 122);
 }
 
+// Texts that are empty or have more than one code point. The code points of a text are
+// Codes[First..<First + Count].
+ClassText :: struct {
+    First: s64;
+    Count: s64;
+}
+
+ClassSet :: struct {
+    Ranges: [..] CodeRange;
+    Texts:  [..] ClassText;
+    Codes:  [..] u32;
+}
+
+setFree :: (set: *ClassSet) {
+    arrayFree(*set.Ranges);
+    arrayFree(*set.Texts);
+    arrayFree(*set.Codes);
+}
+
+addText :: (set: *ClassSet, codes: [] u32) {
+    arrayAdd(*set.Texts, ClassText.{ set.Codes.Count, codes.Count });
+    for codes  arrayAdd(*set.Codes, it);
+}
+
+textCodes :: (set: *ClassSet, text: ClassText) -> [] u32 {
+    return set.Codes[text.First..<text.First + text.Count];
+}
+
+// Less than 0 when a is before b: the first different code point decides, and a text is after its own start.
+compareTexts :: (a: [] u32, b: [] u32) -> s64 {
+    for a {
+        if itIndex >= b.Count  return 1;
+        if it != b[itIndex]    return ifx it < b[itIndex] then -1 else 1;
+    }
+    return ifx a.Count < b.Count then -1 else 0;
+}
+
+// Puts the texts in order and removes equal ones.
+normalizeTexts :: (set: *ClassSet) {
+    list := set.Texts[0..<set.Texts.Count];
+    for i: 1..<list.Count {
+        if compareTexts(textCodes(set, list[i - 1]), textCodes(set, list[i])) <= 0  continue;
+        sortTexts(set, list);
+        break;
+    }
+    n: s64 = 0;
+    for list {
+        if n > 0 && compareTexts(textCodes(set, list[n - 1]), textCodes(set, it)) == 0  continue;
+        list[n] = it;
+        n += 1;
+    }
+    set.Texts.Count = n;
+}
+
+// Keeps the texts of set that other has, or with not those that other does not have. Both must be normalized.
+filterTexts :: (set: *ClassSet, other: *ClassSet, not: bool) {
+    n: s64 = 0;
+    k: s64 = 0;
+    for i: 0..<set.Texts.Count {
+        text := set.Texts[i];
+        codes := textCodes(set, text);
+        for k < other.Texts.Count && compareTexts(textCodes(other, other.Texts[k]), codes) < 0  k += 1;
+        found := k < other.Texts.Count && compareTexts(textCodes(other, other.Texts[k]), codes) == 0;
+        if found == not  continue;
+        set.Texts[n] = text;
+        n += 1;
+    }
+    set.Texts.Count = n;
+}
+
+isTextProperty :: (name: string) -> bool {
+    if name == "RGI_Emoji"  return true;
+    for EMOJI_NAMES  if it == name  return true;
+    return false;
+}
+
+// Adds the texts of a property for which isTextProperty is true, and its code points to ranges, which must be
+// empty. With fold, the texts have the code points that stand for all cases.
+addTextProperty :: (set: *ClassSet, ranges: *[..] CodeRange, name: string, fold: bool) {
+    all := name == "RGI_Emoji";
+    if all || name == "Basic_Emoji" {
+        _ = addBinaryProperty(ranges, "Emoji_Presentation");
+        indicators: [..] CodeRange;
+        defer arrayFree(*indicators);
+        _ = addBinaryProperty(*indicators, "Regional_Indicator");
+        complementSet(*indicators);
+        intersectSet(ranges, indicators[0..<indicators.Count]);
+    }
+    first: s64 = 0;
+    for EMOJI_NAMES {
+        end := cast(s64) EMOJI_ENDS[itIndex];
+        if all || it == name  addEmojiTexts(set, EMOJI_TEXTS[first..<end], fold);
+        first = end;
+    }
+}
+
 #scope_file
+
+TONE_FIRST :: 0x1F3FB;
+TONE_COUNT :: 5;
+
+addEmojiTexts :: (set: *ClassSet, entries: [] u32, fold: bool) {
+    first: s64 = 0;
+    for entry, i: entries {
+        if (entry & 1) == 0  continue;
+        variants: s64 = 1;
+        for entries[first..=i]  if it >> 1 == 0  variants *= TONE_COUNT;
+        for variant: 0..<variants {
+            arrayAdd(*set.Texts, ClassText.{ set.Codes.Count, i + 1 - first });
+            tones := variant;
+            for entries[first..=i] {
+                cp := it >> 1;
+                if cp == 0 {
+                    cp = TONE_FIRST + cast(u32) (tones % TONE_COUNT);
+                    tones /= TONE_COUNT;
+                }
+                arrayAdd(*set.Codes, ifx fold then foldCase(cp) else cp);
+            }
+        }
+        first = i + 1;
+    }
+}
+
+// Heap sort.
+sortTexts :: (set: *ClassSet, list: [] ClassText) {
+    n := list.Count;
+    for < i: 0..<n / 2  siftTextDown(set, list, i, n);
+    for < end: 1..<n {
+        swap := list[0];
+        list[0] = list[end];
+        list[end] = swap;
+        siftTextDown(set, list, 0, end);
+    }
+}
+
+siftTextDown :: (set: *ClassSet, list: [] ClassText, start: s64, end: s64) {
+    i := start;
+    for true {
+        child := i * 2 + 1;
+        if child >= end  return;
+        if child + 1 < end && compareTexts(textCodes(set, list[child + 1]), textCodes(set, list[child])) > 0  child += 1;
+        if compareTexts(textCodes(set, list[child]), textCodes(set, list[i])) <= 0  return;
+        swap := list[i];
+        list[i] = list[child];
+        list[child] = swap;
+        i = child;
+    }
+}
+
+// Adds a property of PROPERTY_NAMES to an empty set, and normalizes the set.
+addBinaryProperty :: (set: *[..] CodeRange, name: string) -> bool {
+    property: s64 = -1;
+    for PROPERTY_NAMES  if it == name || PROPERTY_ALIASES[itIndex] == name  property = itIndex;
+    if property < 0  return false;
+    first := ifx property > 0 then cast(s64) PROPERTY_INFOS[property * 2 - 1] else 0;
+    pairs := PROPERTY_RANGES[first..<cast(s64) PROPERTY_INFOS[property * 2 + 1]];
+    addCategories(set, PROPERTY_INFOS[property * 2]);
+    normalizeSet(set);
+
+    // The code points that only one of the categories and the pairs has.
+    both: [..] CodeRange;
+    defer arrayFree(*both);
+    addPairs(*both, pairs);
+    intersectSet(*both, set.*[0..<set.*.Count]);
+    complementSet(*both);
+    addPairs(set, pairs);
+    normalizeSet(set);
+    intersectSet(set, both[0..<both.Count]);
+    return true;
+}
 
 ALL_CATEGORIES :: 0x3FFF_FFFF;
 

@@ -199,11 +199,11 @@ moveLast :: (code: [] Op, count: s64) {
     reverse(code[count..<code.Count]);
 }
 
-reverse :: (code: [] Op) {
-    for i: 0..<code.Count / 2 {
-        swap := code[i];
-        code[i] = code[code.Count - 1 - i];
-        code[code.Count - 1 - i] = swap;
+reverse :: (list: [] $T) {
+    for i: 0..<list.Count / 2 {
+        swap := list[i];
+        list[i] = list[list.Count - 1 - i];
+        list[list.Count - 1 - i] = swap;
     }
 }
 
@@ -331,10 +331,10 @@ term :: (c: *PatternParser, depth: s64) -> bool {
         empty = true;
         backReference(c);
     } else if ch == #char "\\" {
-        set: [..] CodeRange;
-        defer arrayFree(*set);
+        set: ClassSet;
+        defer setFree(*set);
         cp, isSet := escapeSequence(c, *set, false);
-        if isSet  emitSet(c, *set);
+        if isSet  empty = emitClass(c, *set);
         else      emitCharacter(c, cp);
     } else if ch == #char "*" || ch == #char "+" || ch == #char "?" || ch == #char "{" || ch == #char "}" || ch == #char "]" {
         fail(c, "the character needs a '\\' before it");
@@ -529,7 +529,7 @@ repeat :: (c: *PatternParser, start: s64, low: s64, high: s64, lazy: bool, empty
 }
 
 // Reads an escape. A character gives its code point; a set of characters is added to set and gives true.
-escapeSequence :: (c: *PatternParser, set: *[..] CodeRange, inClass: bool) -> u32, bool {
+escapeSequence :: (c: *PatternParser, set: *ClassSet, inClass: bool) -> u32, bool {
     c.Pos += 1;
     if c.Pos >= c.Text.Count {
         fail(c, "'\\' at the end");
@@ -591,7 +591,7 @@ escapeSequence :: (c: *PatternParser, set: *[..] CodeRange, inClass: bool) -> u3
 }
 
 // Adds the set of an escape such as \d; an upper case letter gives the other characters. name is that of \p{}.
-escapeSet :: (c: *PatternParser, set: *[..] CodeRange, letter: u8, name: string) -> bool {
+escapeSet :: (c: *PatternParser, set: *ClassSet, letter: u8, name: string) -> bool {
     own: [..] CodeRange;
     defer arrayFree(*own);
     kind := Str.toLower(letter);
@@ -603,7 +603,14 @@ escapeSet :: (c: *PatternParser, set: *[..] CodeRange, letter: u8, name: string)
                            0x3000, 0x3000, 0xFEFF, 0xFEFF];
             for i: 0..<SPACES.Count / 2  addRange(*own, SPACES[i * 2], SPACES[i * 2 + 1]);
         case;
-            if !addProperty(*own, name, c.Options.Syntax)  return false;
+            if c.Options.Syntax == .ECMA && isTextProperty(name) {
+                if !c.Options.UnicodeSets  fail(c, "a property of texts needs Options.UnicodeSets");
+                if letter != kind          fail(c, "'\\P' cannot have a property of texts");
+                if failed(c)  return false;
+                addTextProperty(set, *own, name, c.Options.IgnoreCase);
+            } else if !addProperty(*own, name, c.Options.Syntax) {
+                return false;
+            }
     }
     if c.Options.IgnoreCase && (kind == #char "w" || c.Options.UnicodeSets)  closeCase(*own);
     if letter != kind {
@@ -611,7 +618,7 @@ escapeSet :: (c: *PatternParser, set: *[..] CodeRange, letter: u8, name: string)
         complementSet(*own);
     }
     if c.Options.IgnoreCase  closeCase(*own);
-    addRanges(set, own[0..<own.Count]);
+    addRanges(*set.Ranges, own[0..<own.Count]);
     return true;
 }
 
@@ -623,65 +630,121 @@ hex :: (c: *PatternParser, digits: s64) -> u32, bool {
     return cast(u32) v, ok;
 }
 
-// Code points, and texts that are empty or have more than one code point ('\q{}').
-ClassSet :: struct {
-    Ranges: [..] CodeRange;
-    Texts:  [..] ClassText;
-}
-
-ClassText :: struct {
-    Codes: [..] u32;
-}
-
-setFree :: (set: *ClassSet) {
-    arrayFree(*set.Ranges);
-    for * set.Texts  arrayFree(*it.Codes);
-    arrayFree(*set.Texts);
-}
-
 class :: (c: *PatternParser) -> bool {
     set: ClassSet;
     defer setFree(*set);
     if c.Options.UnicodeSets  unicodeSet(c, *set, 0);
-    else                      plainSet(c, *set.Ranges);
+    else                      plainSet(c, *set);
+    return emitClass(c, *set);
+}
+
+// Returns true when the set has the empty text. The set becomes normalized, and with Behind its texts turn around.
+emitClass :: (c: *PatternParser, set: *ClassSet) -> bool {
     if failed(c)  return true;
     if set.Texts.Count == 0 {
         emitSet(c, *set.Ranges);
         return false;
     }
 
-    // The longest text goes first, and the single code points between those of 2 and 0.
-    longest: s64 = 0;
-    for * set.Texts  if it.Codes.Count > longest  longest = it.Codes.Count;
-    jumps: [..] s64;
-    defer arrayFree(*jumps);
-    empty := false;
-    for < size: 0..=longest {
-        if size == 1 && set.Ranges.Count > 0 {
-            arrayAdd(*jumps, c.Code.Count);
-            emitSet(c, *set.Ranges);
-        }
-        for * set.Texts {
-            if it.Codes.Count != size  continue;
-            arrayAdd(*jumps, c.Code.Count);
-            for k: 0..<size  emitCharacter(c, it.Codes[ifx c.Behind then size - 1 - k else k]);
-            empty = size == 0;
-        }
+    // The longest text goes first, so the single code points are between the texts and the empty text.
+    if c.Behind  for set.Texts  reverse(textCodes(set, it));
+    normalizeTexts(set);
+    empty := set.Texts[0].Count == 0;
+    first: s64 = ifx empty then 1 else 0;
+    starts: [..] s64;
+    defer arrayFree(*starts);
+    if first < set.Texts.Count {
+        arrayAdd(*starts, c.Code.Count);
+        emitTexts(c, set, first, set.Texts.Count, 0);
     }
-    if failed(c)  return true;
-    // jumps has the start of each alternative; now each one gets its Split and its Jump.
-    count := jumps.Count;
-    for < i: 0..<count - 1 {
-        first := jumps[i];
-        next := jumps[i + 1];
-        insertOp(c, next, .Jump, c.Code.Count - next + 1, 0);
-        insertOp(c, first, .Split, 1, next - first + 2);
-        if failed(c)  return true;
+    if set.Ranges.Count > 0 {
+        arrayAdd(*starts, c.Code.Count);
+        emitSet(c, *set.Ranges);
     }
+    if empty  arrayAdd(*starts, c.Code.Count);
+    emitChoice(c, starts[0..<starts.Count]);
     return empty;
 }
 
-plainSet :: (c: *PatternParser, set: *[..] CodeRange) {
+// Makes alternatives from the parts of the code that begin at starts. The last one ends at the end of the code.
+emitChoice :: (c: *PatternParser, starts: [] s64) {
+    for < i: 0..<starts.Count - 1 {
+        first := starts[i];
+        next := starts[i + 1];
+        insertOp(c, next, .Jump, c.Code.Count - next + 1, 0);
+        insertOp(c, first, .Split, 1, next - first + 2);
+        if failed(c)  return;
+    }
+}
+
+// Texts[First..<End], which have the same next code point.
+TextBranch :: struct {
+    First: s64;
+    End:   s64;
+    Same:  s64;  // the first branch that has the same texts after this code point
+}
+
+// Makes code for Texts[first..<end], which are normalized and have the same first depth code points. Texts share
+// the code of their common start, and the longest text goes first.
+emitTexts :: (c: *PatternParser, set: *ClassSet, first: s64, end: s64, depth: s64) {
+    codes := set.Codes[0..<set.Codes.Count];
+    texts := set.Texts[0..<set.Texts.Count];
+    level := depth;
+    for !failed(c) && texts[first].Count > level && codes[texts[first].First + level] == codes[texts[end - 1].First + level] {
+        emitCharacter(c, codes[texts[first].First + level]);
+        level += 1;
+    }
+    optional := texts[first].Count == level;
+    i := ifx optional then first + 1 else first;
+    if i == end || failed(c)  return;
+
+    branches: [..] TextBranch;
+    defer arrayFree(*branches);
+    for i < end {
+        branch := TextBranch.{ First = i, End = i + 1, Same = branches.Count };
+        cp := codes[texts[i].First + level];
+        for branch.End < end && codes[texts[branch.End].First + level] == cp  branch.End += 1;
+        for branches {
+            if it.Same != itIndex || !sameTails(set, it, branch, level + 1)  continue;
+            branch.Same = itIndex;
+            break;
+        }
+        arrayAdd(*branches, branch);
+        i = branch.End;
+    }
+
+    starts: [..] s64;
+    defer arrayFree(*starts);
+    for branch, k: branches {
+        if branch.Same != k  continue;
+        next: [..] CodeRange;
+        defer arrayFree(*next);
+        for branches[k..<branches.Count] {
+            cp := codes[texts[it.First].First + level];
+            if it.Same == k  addRange(*next, cp, cp);
+        }
+        if c.Options.IgnoreCase  closeCase(*next);
+        arrayAdd(*starts, c.Code.Count);
+        emitSet(c, *next);
+        emitTexts(c, set, branch.First, branch.End, level + 1);
+    }
+    if optional  arrayAdd(*starts, c.Code.Count);
+    emitChoice(c, starts[0..<starts.Count]);
+}
+
+// True when the texts of the branches are equal from level.
+sameTails :: (set: *ClassSet, a: TextBranch, b: TextBranch, level: s64) -> bool {
+    if a.End - a.First != b.End - b.First  return false;
+    for i: 0..<a.End - a.First {
+        x := set.Texts[a.First + i];
+        y := set.Texts[b.First + i];
+        if x.Count != y.Count  return false;
+        for k: level..<x.Count  if set.Codes[x.First + k] != set.Codes[y.First + k]  return false;
+    }
+    return true;
+}
+
+plainSet :: (c: *PatternParser, set: *ClassSet) {
     c.Pos += 1;
     negated := accept(c, #char "^");
     for !accept(c, #char "]") {
@@ -698,16 +761,16 @@ plainSet :: (c: *PatternParser, set: *[..] CodeRange) {
                 return;
             }
         }
-        addRange(set, low, high);
+        addRange(*set.Ranges, low, high);
     }
-    if c.Options.IgnoreCase  closeCase(set);
+    if c.Options.IgnoreCase  closeCase(*set.Ranges);
     if negated {
-        normalizeSet(set);
-        complementSet(set);
+        normalizeSet(*set.Ranges);
+        complementSet(*set.Ranges);
     }
 }
 
-classCharacter :: (c: *PatternParser, set: *[..] CodeRange) -> u32, bool {
+classCharacter :: (c: *PatternParser, set: *ClassSet) -> u32, bool {
     if c.Pos >= c.Text.Count {
         fail(c, "'[' without ']'");
         return 0, false;
@@ -748,7 +811,7 @@ unicodeSet :: (c: *PatternParser, set: *ClassSet, depth: s64) {
         if failed(c)  return;
         if count == 0  firstIsRange = isRange;
         count += 1;
-        combine(c, set, *part, next);
+        combine(set, *part, next);
     }
     normalizeSet(*set.Ranges);
     if !negated  return;
@@ -763,32 +826,30 @@ setOperand :: (c: *PatternParser, part: *ClassSet, depth: s64) -> bool {
         return false;
     }
     if accept(c, "\\q{") {
+        text: [..] u32;
+        defer arrayFree(*text);
         for true {
-            text: ClassText;
+            text.Count = 0;
             for !failed(c) && !nextIs(c, #char "|") && !nextIs(c, #char "}") {
-                cp, isSet := setCharacter(c, *part.Ranges);
+                cp, isSet := setCharacter(c, part);
                 if isSet  fail(c, "a text in '\\q{}' can have only characters");
-                arrayAdd(*text.Codes, cp);
+                arrayAdd(*text, ifx c.Options.IgnoreCase then foldCase(cp) else cp);
             }
-            if text.Codes.Count == 1 {
-                addRange(*part.Ranges, text.Codes[0], text.Codes[0]);
-                arrayFree(*text.Codes);
-            } else {
-                arrayAdd(*part.Texts, text);
-            }
+            if text.Count == 1  addRange(*part.Ranges, text[0], text[0]);
+            else                addText(part, text[0..<text.Count]);
             if failed(c) || accept(c, #char "}")  break;
             c.Pos += 1;
         }
         if c.Options.IgnoreCase  closeCase(*part.Ranges);
         return false;
     }
-    low, isSet := setCharacter(c, *part.Ranges);
+    low, isSet := setCharacter(c, part);
     if isSet || failed(c)  return false;
     high := low;
     isRange := nextIs(c, #char "-") && !Str.startsWith(c.Text[c.Pos..<c.Text.Count], "--");
     if isRange {
         c.Pos += 1;
-        high, isSet = setCharacter(c, *part.Ranges);
+        high, isSet = setCharacter(c, part);
         if isSet || high < low  fail(c, "the range of the character class is not correct");
     }
     addRange(*part.Ranges, low, high);
@@ -796,7 +857,7 @@ setOperand :: (c: *PatternParser, part: *ClassSet, depth: s64) -> bool {
     return isRange;
 }
 
-setCharacter :: (c: *PatternParser, set: *[..] CodeRange) -> u32, bool {
+setCharacter :: (c: *PatternParser, set: *ClassSet) -> u32, bool {
     if c.Pos < c.Text.Count {
         ch := c.Text[c.Pos];
         double := c.Pos + 1 < c.Text.Count && c.Text[c.Pos + 1] == ch && ch < 128 && Str.indexOf("&!#$%*+,.:;<=>?@^`~", ch) >= 0;
@@ -809,37 +870,17 @@ setCharacter :: (c: *PatternParser, set: *[..] CodeRange) -> u32, bool {
     return cp, isSet;
 }
 
-// Puts part into set. The texts of a union move to set.
-combine :: (c: *PatternParser, set: *ClassSet, part: *ClassSet, join: SetOperator) {
+combine :: (set: *ClassSet, part: *ClassSet, join: SetOperator) {
     if join == .Union {
         addRanges(*set.Ranges, part.Ranges[0..<part.Ranges.Count]);
-        for part.Texts  arrayAdd(*set.Texts, it);
-        part.Texts.Count = 0;
+        for part.Texts  addText(set, textCodes(part, it));
         return;
     }
     normalizeSet(*set.Ranges);
     normalizeSet(*part.Ranges);
     if join == .Subtraction  complementSet(*part.Ranges);
     intersectSet(*set.Ranges, part.Ranges[0..<part.Ranges.Count]);
-    n: s64 = 0;
-    for * text: set.Texts {
-        found := false;
-        for * part.Texts  found = found || sameText(c, text.Codes[0..<text.Codes.Count], it.Codes[0..<it.Codes.Count]);
-        if found == (join == .Intersection) {
-            set.Texts[n] = text.*;
-            n += 1;
-        } else {
-            arrayFree(*text.Codes);
-        }
-    }
-    set.Texts.Count = n;
-}
-
-sameText :: (c: *PatternParser, a: [] u32, b: [] u32) -> bool {
-    if a.Count != b.Count  return false;
-    for a {
-        other := b[itIndex];
-        if it != other && (!c.Options.IgnoreCase || foldCase(it) != foldCase(other))  return false;
-    }
-    return true;
+    normalizeTexts(set);
+    normalizeTexts(part);
+    filterTexts(set, part, join == .Subtraction);
 }
