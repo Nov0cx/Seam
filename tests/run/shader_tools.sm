@@ -1,0 +1,186 @@
+// suite: llvm-only
+// The outputs of the Shader module through the tools of the targets: spirv-val, glslangValidator and
+// dxc. A tool that is not installed is skipped. No tool checks the MSL.
+#no_warnings("case_collision");
+
+#import "Core";
+#import "Math";
+#import "Shader";
+Strings :: #import "Strings";
+ShaderDXC :: #import "ShaderDXC";
+F :: #import "FileSystem"(impl = "OS");
+P :: #import "Process"(impl = "OS");
+
+LIGHTS :: 4;
+TINT :: Vec3.{0.5, 0.25, 1.0};
+Mode :: enum u32 { Plain; Lit; Off :: 9; }
+Camera :: struct { ViewProjection: Mat4; Eye: Vec3; Time: f32 = 1.0; Weights: [2] Vec4; }
+Light :: struct { Position: Vec3; Radius: f32; Color: Vec4; }
+Particle :: struct { Position: Vec4; Velocity: Vec4; Count: u32; Id: s32; Pad: Vec2; }
+Push :: struct { Index: u32; Scale: f32; Offset: Vec2; }
+
+lit :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        VertexIn  :: struct { Position: Vec3 @location(0); Normal: Vec3 @location(1); Id: u32 @builtin(Builtin.VertexIndex); }
+        VertexOut :: struct { Position: Vec4 @builtin(Builtin.Position); Normal: Vec3 @location(0); Material: u32 @location(2); Uv: Vec2 @location(1) @interpolate(Interpolation.Linear); }
+        FragmentIn :: struct { Normal: Vec3 @location(0); Material: u32 @location(2); Uv: Vec2 @location(1) @interpolate(Interpolation.Linear); Pixel: Vec4 @builtin(Builtin.Position); Front: bool @builtin(Builtin.FrontFacing); Prim: u32 @builtin(Builtin.PrimitiveIndex); }
+        FragmentOut :: struct { Color: Vec4 @location(0); Depth: f32 @builtin(Builtin.FragDepth); }
+        Resources :: struct {
+            Camera: Camera @uniform @binding(0); Lights: [] Light @storage @binding(1);
+            Albedo: Texture2D @binding(2); Layers: Texture2DArray @binding(3); Volume: Texture3D @binding(4); Sky: TextureCube @binding(5); Shadow: DepthTexture2D @binding(6);
+            Push: Push @pushConstant;
+        }
+        State :: struct { Total: Vec3; Weight: f32 = 0.5; Items: [3] f32; }
+
+        shade :: (res: Resources, n: Vec3, mode: Mode) -> f32 {
+            sum: f32 = 0;
+            for l, i: res.Lights {
+                if i >= LIGHTS  break;
+                if l.Radius <= 0  continue;
+                sum += max(dot(n, l.Position), 0) * PI;
+            }
+            if mode == {
+                case .Plain; sum = 1;
+                case .Lit, .Off; sum = clamp(sum, 0, 2);
+                case; sum = -sum;
+            }
+            return sum;
+        }
+        accumulate :: (s: State, v: Vec3) -> State {
+            r := s;
+            r.Total += v * TINT;
+            r.Items[1] = r.Weight;
+            for * r.Items  it.* += 1;
+            return r;
+        }
+        vertexMain :: (input: VertexIn, res: Resources) -> VertexOut @vertex {
+            m := res.Camera.ViewProjection * MAT4_IDENTITY;
+            out: VertexOut;
+            out.Position = m * vec4(input.Position, 1) + res.Camera.Weights[input.Id % 2];
+            out.Normal = normalize(input.Normal);
+            out.Material = input.Id / res.Push.Index << 2;
+            return out;
+        }
+        fragmentMain :: (input: FragmentIn, res: Resources) -> FragmentOut @fragment {
+            c := sampleTexture(res.Albedo, input.Uv);
+            if c.W < 0.5 && !input.Front  discard();
+            c += sampleTexture(res.Layers, input.Uv, 1) + sampleTextureLevel(res.Volume, input.Normal, 0) + sampleTexture(res.Sky, input.Normal);
+            c.X *= shade(res, input.Normal, ifx input.Material > 2 then Mode.Lit else Mode.Off);
+            c.Y = sampleTextureCompare(res.Shadow, input.Uv, 0.5) + ddx(input.Uv).X;
+            s: State;
+            s = accumulate(s, input.Normal);
+            size := textureSize(res.Albedo, 0);
+            c.Z = s.Total.X + s.Items[1] + cast(f32) size.X + loadTexel(res.Albedo, vec2i(cast(s32) input.Pixel.X, 3), 0).X;
+            n := cast(s32) input.Material - 5;
+            q := n / cast(s32) res.Push.Index + n % 3;
+            e: Mode = .Lit;
+            if e != .Plain || res.Lights.Count > 3 && res.Lights[3].Radius > 1  c.X += cast(f32) q;
+            ok := c == vec4(1) || round(c.X) >= smoothstep(0, 1, c.Y);
+            return .{ Color = lerp(c, vec4(1), 0.5), Depth = ifx ok then 0.5 else 1 };
+        }
+    };
+}
+sim :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        In :: struct { Id: Vec3u @builtin(Builtin.GlobalInvocationID); Local: u32 @builtin(Builtin.LocalInvocationIndex); }
+        R :: struct {
+            Particles: [] Particle @storage(write = true) @binding(0);
+            Counter: [] u32 @storage(write = true) @binding(1, 1);
+            Image: StorageTexture2D @binding(2) @format(TextureFormat.RGBA8);
+            Depth: StorageTexture2D @binding(3) @format(TextureFormat.R32F);
+            Bins: [16] u32 @workgroup;
+        }
+        step :: (r: R, i: u32) -> u32 {
+            r.Particles[i].Position += r.Particles[i].Velocity * 0.016;
+            return gpuAtomicAdd(*r.Counter[0], 1);
+        }
+        computeMain :: (input: In, r: R) @compute @workgroupSize(8, LIGHTS) {
+            if input.Id.X >= cast(u32) r.Particles.Count  return;
+            before := r.Counter[1] + step(r, input.Id.X);
+            _ = gpuAtomicMax(*r.Bins[input.Local], before);
+            old := gpuAtomicCompareExchange(*r.Counter[2], 5, 6);
+            workgroupBarrier();
+            storageBarrier();
+            p := r.Particles[input.Id.X];
+            p.Count = r.Bins[3] + old;
+            r.Particles[input.Id.X] = p;
+            for i: 0..=3  r.Bins[i * 4 + 1] = cast(u32) i;
+            for < i: 0..<4  r.Bins[i] += 1;
+            at := Vec2i.{ cast(s32) input.Id.X, cast(s32) input.Id.Y };
+            storeTexel(r.Image, at, loadTexel(r.Depth, at) * 2);
+            storeTexel(r.Depth, at, vec4(1));
+            t := 0.0;
+            for t < 3  t += 1;
+            for true { t += 1; if t > 9  break; }
+        }
+    };
+}
+mesh :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        V :: struct { Position: Vec4 @builtin(Builtin.Position); Color: Vec3 @location(0); }
+        P :: struct { Id: u32 @builtin(Builtin.PrimitiveIndex); Face: Vec3 @location(1); }
+        In :: struct { Group: Vec3u @builtin(Builtin.WorkgroupID); }
+        FIn :: struct { Color: Vec3 @location(0); Face: Vec3 @location(1) @perPrimitive; }
+        FOut :: struct { Color: Vec4 @location(0); }
+        meshMain :: (input: In, out: MeshOutput(V, P)) @mesh @workgroupSize(1) @meshLimits(3, 1) {
+            setMeshCounts(3, 1);
+            corners := Vec2.[vec2(0, -0.5), vec2(0.5, 0.5), vec2(-0.5, 0.5)];
+            for c, i: corners  out.Vertices[i] = .{ vec4(c.X + cast(f32) input.Group.X, c.Y, 0, 1), vec3(1, 0, 0) };
+            out.Triangles[0] = vec3u(0, 1, 2);
+            out.Primitives[0] = .{ 7, vec3(1) };
+        }
+        meshPixel :: (input: FIn) -> FOut @fragment { return .{ vec4(input.Color * input.Face, 1) }; }
+    };
+}
+LIT :: #run lit();
+SIMULATION :: #run sim();
+MESH :: #run mesh();
+
+path:   string;
+object: string;
+
+// Runs the tool on the file.
+validate :: (name: string, data: [] u8, command: ..string) {
+    assert(F.writeEntireFile(path, data) == .None);
+    r := P.run(command);
+    if r.Started && r.ExitCode != 0  print("% failed for %:\n%\n%\n", command[0], name, r.Output, cast(string) data);
+    _ = F.remove(path);
+}
+
+check :: (m: ShaderModule, entry: string, stage: string, hasOpenGL := true) {
+    s := emitSPIRV(m, entry);
+    assert(s.Error.Count == 0);
+    validate(entry, (cast(*u8) s.Words.Data)[0..<s.Words.Count * 4], "spirv-val", "--target-env", "vulkan1.2", path);
+
+    vulkan := emitGLSL(m, entry, .Vulkan);
+    assert(vulkan.Error.Count == 0);
+    // '-l' links, so the stage has its entry point.
+    validate(entry, cast([] u8) vulkan.Text, "glslangValidator", "--target-env", "vulkan1.2", "-l", "-S", stage, "-o", object, path);
+    _ = F.remove(object);
+    gl := emitGLSL(m, entry);
+    assert((gl.Error.Count == 0) == hasOpenGL);
+    if hasOpenGL  validate(entry, cast([] u8) gl.Text, "glslangValidator", "-l", "-S", stage, path);
+
+    dxil := ShaderDXC.compileDXIL(m, entry, .{ TempDir = "build" });
+    if dxil.Error.Count > 0 && !Strings.startsWith(dxil.Error, "dxc did not start")  print("%\n", dxil.Error);
+    if dxil.Error.Count == 0  assert(cast(string) dxil.Bytes[0..<4] == "DXBC");
+
+    metal := emitMSL(m, entry);
+    assert(metal.Error.Count == 0 && metal.Text.Count > 0);
+}
+
+main :: () {
+    _ = F.makeDirectory("build");
+    path = tprint("build/_shader_tools_%.tmp", P.currentId());
+    object = tprint("%.spv", path);
+    check(LIT, "vertexMain", "vert");
+    check(LIT, "fragmentMain", "frag");
+    check(SIMULATION, "computeMain", "comp", false);
+    check(MESH, "meshMain", "mesh", false);
+    check(MESH, "meshPixel", "frag", false);
+    print("done\n");
+}
+
+/* expected
+done
+*/

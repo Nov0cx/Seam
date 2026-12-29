@@ -1,0 +1,60 @@
+// The shaders of the Shader module through a #compile_time procedure of a graphics interface: each
+// impl gives the code of its API.
+#no_warnings("case_collision");
+
+#import "Core";
+#import "Math";
+#import "Shader";
+Strings   :: #import "Strings";
+ShaderGfx :: #interface "ShaderGfx";
+Vulkan    :: #import "ShaderGfx"(impl = "Vulkan");
+D3D12     :: #import "ShaderGfx"(impl = "D3D12");
+Metal     :: #import "ShaderGfx"(impl = "Metal");
+OpenGL    :: #import "ShaderGfx"(impl = "OpenGL");
+
+shaders :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        VertexOut :: struct { Position: Vec4 @builtin(Builtin.Position); Color: Vec3 @location(0); }
+        VertexIn  :: struct { Position: Vec3 @location(0); Color: Vec3 @location(1); }
+        PixelIn   :: struct { Color: Vec3 @location(0); }
+        PixelOut  :: struct { Color: Vec4 @location(0); }
+
+        vertexMain   :: (input: VertexIn) -> VertexOut @vertex { return .{ vec4(input.Position, 1), input.Color }; }
+        fragmentMain :: (input: PixelIn) -> PixelOut @fragment { return .{ vec4(input.Color, 1) }; }
+        meshMain :: (out: MeshOutput(VertexOut, NoOutput)) @mesh @workgroupSize(1) @meshLimits(3, 1) {
+            setMeshCounts(3, 1);
+            for i: 0..<3  out.Vertices[i] = .{ vec4(cast(f32) i, 0, 0, 1), vec3(1) };
+            out.Triangles[0] = vec3u(0, 1, 2);
+        }
+    };
+}
+SHADERS :: #run shaders();
+
+conform :: ($G: ShaderGfx, name: string) {
+    VERTEX   :: #run G.compileShader(SHADERS, "vertexMain");
+    FRAGMENT :: #run G.compileShader(SHADERS, "fragmentMain");
+    MESH     :: #run G.compileShader(SHADERS, "meshMain");
+    MISSING  :: #run G.compileShader(SHADERS, "nothing");
+    for blob: ShaderGfx.ShaderBlob.[VERTEX, FRAGMENT] {
+        assert(blob.Error.Count == 0);
+        // Each code has the name of its entry point.
+        assert(Strings.contains(cast(string) blob.Code, blob.Entry));
+    }
+    assert((MESH.Error.Count == 0) == G.SUPPORTS_MESH_SHADERS);
+    assert(MISSING.Code.Count == 0);
+    print("% mesh '%' missing '%'\n", name, MESH.Error, MISSING.Error);
+}
+
+main :: () {
+    conform(Vulkan, "Vulkan");
+    conform(D3D12, "D3D12");
+    conform(Metal, "Metal");
+    conform(OpenGL, "OpenGL");
+}
+
+/* expected
+Vulkan mesh '' missing 'the shader module has no entry procedure 'nothing''
+D3D12 mesh '' missing 'the shader module has no entry procedure 'nothing''
+Metal mesh '' missing 'the shader module has no entry procedure 'nothing''
+OpenGL mesh 'OpenGL has no mesh shaders' missing 'the shader module has no entry procedure 'nothing''
+*/
