@@ -678,11 +678,13 @@ The switch came before these targets were met (decided 2026-12-25). Measure befo
   - [ ] The full Unicode bidirectional algorithm: now each run has one direction and nested levels are not resolved
 - [ ] Regular expression library
   - [x] `Regex` (zlib): ECMA-262 syntax with Unicode general categories, groups and named groups, lazy quantifiers, `IgnoreCase` (ASCII), `MultiLine`, `DotAll` and the I-Regexp syntax (RFC 9485); `isMatch`, `matchesAll`, `find`, `captures`, `for Regex.matches(*r, text)`, `replaceAll`, `escape`. A search takes linear time: SIMD search for the first bytes, an automaton over UTF-8 bytes that is made during the search, and a simulation of all threads for the groups. Checked against Python `re` with 8,761 random expressions. Test `tests/run/regex.sm`, example `examples/14_modules/regex.sm`
-  - [ ] Backtracking mode, selected with a field of `Options` (the linear mode stays the default): lookahead, lookbehind, back references, atomic groups and possessive quantifiers, with a step limit so that a search always ends
-  - [ ] Faster groups: bounded backtracking and a one-pass automaton for short matches in place of the simulation of all threads
-  - [ ] Search for more than one literal at the same time (`fox|dog|cat`), and for a literal inside the expression
-  - [ ] Unicode: `IgnoreCase` for all letters, `\p` with scripts, `\w` and `\b` for Unicode letters, class set operations (flag `v`)
-  - [ ] Compile an expression at compile time with `#run`
+  - [x] Backtracking mode (`Options.Backtrack`): lookahead, lookbehind, back references, atomic groups and possessive quantifiers. `Options.StepLimit` ends a search, and `StepLimitReached` tells it. An expression without these parts stays in linear time
+  - [x] Faster groups: a one-pass table for expressions where the next byte tells the way, and bounded backtracking for short matches. 2 to 5 times faster than before in a benchmark with 4 MB of text
+  - [x] Search for up to 48 texts at the same time (`fox|dog|cat`), and for a text that each match has (`\w+@\w+`)
+  - [x] Unicode 16: `IgnoreCase` for all letters, `\p` with scripts and script extensions, `UnicodeWords` for `\w` and `\b`, class set operations and `\q{}` (`UnicodeSets`). The tables come from `tools/gen_unicode/main.sm`
+  - [x] `#run Regex.precompile(...)` compiles an expression at compile time, with a compile error for a wrong expression; `fromProgram` makes a `Regex` from it
+  - Checked against Node.js 22: 4,220 sets (all scripts, categories and case folds) and random expressions, where all engines also give the same result. The differences to ECMA-262 are in `modules/Regex/Regex.sm`
+  - [ ] `\p` with the other binary properties (`Emoji`, `ID_Start`) and with properties of strings (`RGI_Emoji`)
 
 ### Shaders in Seam (standard modules)
 
