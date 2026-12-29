@@ -13,19 +13,34 @@
 //     groups: [3] Regex.Match;
 //     if Regex.captures(*r, text, groups)  print("%\n", Regex.slice(text, groups[1]));
 //
-// The syntax is that of ECMA-262 with the flag u: classes, \d \w \s, \p{Lu}, groups, named groups, greedy and
-// lazy quantifiers, ^ $ \b \B. A match is the one that a backtracking engine finds first. The time of a search
-// grows with the length of the text times the size of the expression, never exponentially. So there is no
-// lookahead, no lookbehind and no back reference: compile gives an error for them.
+// The syntax is that of ECMA-262 with the flag u: classes, \d \w \s, \p{Lu}, \p{Script=Greek}, groups, named
+// groups, greedy and lazy quantifiers, ^ $ \b \B. Options.UnicodeSets adds the classes of the flag v. A match is
+// the one that a backtracking engine finds first. The time of a search grows with the length of the text times
+// the size of the expression, never exponentially.
+//
+// Lookahead, lookbehind and back references cannot have this limit, so they need Options.Backtrack, as do atomic
+// groups (?>a) and possessive quantifiers a*+. An expression that has one of them is slower, and its time can be
+// exponential: Options.StepLimit ends the search. An expression without them does not change with the option.
+//
+// The compiler can compile an expression. An error in it is then a compile error:
+//
+//     WORD :: #run Regex.precompile("\\w+");
+//     r := Regex.fromProgram(WORD);                     // no work and no allocation
 //
 // A search goes through these steps, and uses the first that gives the result:
-// 1. The bytes that a match must start with skip text (prefilter.sm).
+// 1. SIMD instructions look for the texts or bytes that a match must have (prefilter.sm).
 // 2. A deterministic automaton over bytes, made during the search (dfa.sm). It finds the end of a match, and a
 //    second one that goes back finds its start.
-// 3. A simulation of all threads (threads.sm) finds the groups in the match. It also does the search when the
-//    automaton has too many states.
+// 3. The groups in the match come from a table (onepass.sm), from one thread after the other with a bit for each
+//    place (backtrack.sm), or for a long match from a simulation of all threads (threads.sm). The last two also
+//    do the search when the automaton cannot.
+// An expression that needs backtracking uses only 1 and backtrack.sm.
 //
-// Text that is not UTF-8 matches nothing. A group keeps its last match when a loop goes around it again.
+// Text that is not UTF-8 matches nothing. Differences to ECMA-262:
+// - A group keeps its last match when a loop goes around it again.
+// - When the body of a loop can be empty, as in (a*?)+, a search without backtracking can stop the loop earlier,
+//   and an optional part such as (a*)? can match the empty text.
+// - \b uses the letters of ASCII also with IgnoreCase, unless Options.UnicodeWords is set.
 //
 // A Regex has a cache that a search writes: use one Regex per thread (cloneRegex).
 
@@ -34,10 +49,13 @@ Str :: #import "Strings";
 Simd :: #import "Simd";
 
 #load "unicode_table.sm";
+#load "sets.sm";
 #load "parse.sm";
 #load "bytes.sm";
 #load "threads.sm";
 #load "dfa.sm";
+#load "onepass.sm";
+#load "backtrack.sm";
 #load "prefilter.sm";
 
 Syntax :: enum u8 {
@@ -46,10 +64,14 @@ Syntax :: enum u8 {
 }
 
 Options :: struct {
-    Syntax:     Syntax;
-    IgnoreCase: bool;  // ASCII letters
-    MultiLine:  bool;  // '^' and '$' also match at line ends
-    DotAll:     bool;  // '.' also matches line ends
+    Syntax:       Syntax;
+    IgnoreCase:   bool;  // for all letters of Unicode, with simple case folding
+    MultiLine:    bool;  // '^' and '$' also match at line ends
+    DotAll:       bool;  // '.' also matches line ends
+    UnicodeWords: bool;  // \w and \b use the letters, marks and digits of Unicode, not only those of ASCII
+    UnicodeSets:  bool;  // classes as with the flag v: [\w--[aeiou]], [\p{L}&&\p{ASCII}], [\q{abc|d}]
+    Backtrack:    bool;  // allows (?=a) (?!a) (?<=a) (?<!a) \1 \k<name> (?>a) a*+
+    StepLimit:    s64 = 10_000_000;  // of a search with backtracking; it gets 32 more for each byte of the text
 }
 
 // Message is empty when there is no error. Offset is in bytes.
@@ -64,84 +86,111 @@ Match :: struct {
     End:   s64 = -1;
 }
 
-Regex :: struct {
-    Options:       Options;
-    GroupCount:    s64;           // with group 0, the whole match
-    GroupNames:    [..] string;   // by group; empty for a group without a name
-    Code:          [..] Op;       // over code points, with the groups
-    Items:         [..] ClassItem;
-    Forward:       Graph;         // over bytes, for the automaton
-    Backward:      Graph;
-    ByteClass:     [256] u8;      // the class of each byte: the automaton has one transition for each class
-    ClassByte:     [256] u8;      // one byte of each class
-    ClassCount:    s64;
-    HasAssertions: bool;
-    Anchored:      bool;          // each match starts at the start of the text
-    Prefilter:     Prefilter;
-    Cache:         Cache;
-    Allocator:     Allocator;
+// A compiled expression. It has no state, so a #run can make it.
+Program :: struct {
+    Options:           Options;
+    GroupCount:        s64;           // with group 0, the whole match
+    GroupNames:        [] string;     // by group; empty for a group without a name
+    Code:              [] Op;         // over code points, with the groups
+    Classes:           [] CharClass;
+    Ranges:            [] CodeRange;
+    SlotCount:         s64;           // positions that Code writes: 2 for each group, and those of loops
+    Forward:           Graph;         // over bytes, for the automaton
+    Backward:          Graph;
+    ByteClass:         [256] u8;      // the class of each byte: the automaton has one transition for each class
+    ClassByte:         [256] u8;      // one byte of each class
+    ClassCount:        s64;
+    WordClass:         s32;           // with UnicodeBoundary: the characters of words
+    UnicodeBoundary:   bool;          // has \b for the letters of Unicode
+    HasAssertions:     bool;
+    Anchored:          bool;          // each match starts at the start of the text
+    NeedsBacktracking: bool;
+    Prefilter:         Prefilter;
 }
 
+Regex :: struct {
+    using Program:    Program;
+    Cache:            Cache;
+    Allocator:        Allocator;
+    IsStatic:         bool;     // the memory of Program belongs to someone else
+    StepLimitReached: bool;     // the last search stopped at Options.StepLimit, so its result is not known
+    Disabled:         Engines;  // for tests
+}
+
+Engines :: enum_flags u8 { Automaton; OnePass; Backtracking; }
+
 compile :: (pattern: string, options := Options.{}, allocator := context.Allocator) -> regex: Regex, err: Error {
-    r := Regex.{ Options = options, Allocator = allocator };
-    r.GroupNames.Allocator = allocator;
-    r.Code.Allocator = allocator;
-    r.Items.Allocator = allocator;
-    graphInit(*r.Forward, allocator);
-    graphInit(*r.Backward, allocator);
+    r := Regex.{ Allocator = allocator };
+    r.Options = options;
     err := parsePattern(*r, pattern);
-    if err.Message.Count > 0 {
-        freeRegex(*r);
-        return .{}, err;
-    }
-    compileBytes(*r);
+    if err.Message.Count > 0  return .{}, err;
+    if !r.NeedsBacktracking  compileBytes(*r);
     makePrefilter(*r);
     cacheInit(*r.Cache, allocator);
     return r, .{};
 }
 
+// Compiles an expression in a #run. An error in the expression is a compile error at the call.
+precompile :: (pattern: string, options := Options.{}, loc := #caller_location) -> Program #compile_time {
+    r, err := compile(pattern, options);
+    if err.Message.Count > 0  compilerReport(tprint("regular expression, byte %: %", err.Offset, err.Message), loc);
+    return r.Program;
+}
+
+// A Regex that uses the memory of program. allocator is for its cache.
+fromProgram :: (program: Program, allocator := context.Allocator) -> Regex {
+    r := Regex.{ Program = program, Allocator = allocator, IsStatic = true };
+    cacheInit(*r.Cache, allocator);
+    return r;
+}
+
 freeRegex :: (r: *Regex) {
-    for r.GroupNames  if it.Count > 0  free(it.Data, it.Count, r.Allocator);
-    arrayFree(*r.GroupNames);
-    arrayFree(*r.Code);
-    arrayFree(*r.Items);
-    graphFree(*r.Forward);
-    graphFree(*r.Backward);
+    if !r.IsStatic {
+        for r.GroupNames  if it.Count > 0  free(it.Data, it.Count, r.Allocator);
+        freeSlice(r.GroupNames, r.Allocator);
+        freeSlice(r.Code, r.Allocator);
+        freeSlice(r.Classes, r.Allocator);
+        freeSlice(r.Ranges, r.Allocator);
+        graphFree(*r.Forward, r.Allocator);
+        graphFree(*r.Backward, r.Allocator);
+    }
     cacheFree(*r.Cache);
     r.* = .{};
 }
 
 // A copy with its own cache, for another thread.
 cloneRegex :: (r: *Regex, allocator := context.Allocator) -> Regex {
-    c := Regex.{
-        Options = r.Options, GroupCount = r.GroupCount, ByteClass = r.ByteClass, ClassByte = r.ClassByte, ClassCount = r.ClassCount,
-        HasAssertions = r.HasAssertions, Anchored = r.Anchored, Prefilter = r.Prefilter, Allocator = allocator,
-        Forward = graphClone(*r.Forward, allocator), Backward = graphClone(*r.Backward, allocator),
-    };
-    c.GroupNames.Allocator = allocator;
-    c.Code.Allocator = allocator;
-    c.Items.Allocator = allocator;
-    for r.GroupNames  arrayAdd(*c.GroupNames, Str.clone(it, allocator));
-    for r.Code        arrayAdd(*c.Code, it);
-    for r.Items       arrayAdd(*c.Items, it);
-    cacheInit(*c.Cache, allocator);
+    c := fromProgram(r.Program, allocator);
+    if r.IsStatic  return c;
+    c.IsStatic = false;
+    c.GroupNames = cloneSlice(r.GroupNames, allocator);
+    for * c.GroupNames  if it.*.Count > 0  it.* = Str.clone(it.*, allocator);
+    c.Code = cloneSlice(r.Code, allocator);
+    c.Classes = cloneSlice(r.Classes, allocator);
+    c.Ranges = cloneSlice(r.Ranges, allocator);
+    c.Forward = graphClone(*r.Forward, allocator);
+    c.Backward = graphClone(*r.Backward, allocator);
     return c;
 }
 
 // True when a part of text matches.
 isMatch :: (r: *Regex, text: string) -> bool {
-    start := skipTo(r, text, 0);
+    if r.NeedsBacktracking  return fullSearch(r, text, 0, .{}, .Any);
+    skip: Skip;
+    start := skipTo(r, text, 0, *skip);
     if start < 0  return false;
-    end, ok := dfaSearch(r, text, start, .Any);
+    end, ok := dfaSearch(r, text, start, .Any, *skip);
     if ok  return end >= 0;
-    return threadSearch(r, text, start, .{}, .Any);
+    return slowSearch(r, text, start, .{}, .Any);
 }
 
 // True when all of text matches.
 matchesAll :: (r: *Regex, text: string) -> bool {
-    end, ok := dfaSearch(r, text, 0, .Whole);
+    if r.NeedsBacktracking  return fullSearch(r, text, 0, .{}, .Whole);
+    skip: Skip;
+    end, ok := dfaSearch(r, text, 0, .Whole, *skip);
     if ok  return end >= 0;
-    return threadSearch(r, text, 0, .{}, .Whole);
+    return slowSearch(r, text, 0, .{}, .Whole);
 }
 
 // The first match at or after from.
@@ -155,22 +204,23 @@ find :: (r: *Regex, text: string, from: s64 = 0) -> match: Match, found: bool {
 // elements than the expression has groups.
 captures :: (r: *Regex, text: string, groups: [] Match, from: s64 = 0) -> bool {
     for * groups  it.* = .{};
-    start := skipTo(r, text, from);
+    if r.NeedsBacktracking  return fullSearch(r, text, from, groups, .Leftmost);
+    skip: Skip;
+    start := skipTo(r, text, from, *skip);
     if start < 0  return false;
-    end, ok := dfaSearch(r, text, start, .Leftmost);
-    if ok {
-        if end < 0  return false;
-        first := start;
-        if !r.Anchored  first, ok = dfaSearchBack(r, text, end, start);
-        if ok {
-            if groups.Count == 1 || r.GroupCount == 1 {
-                if groups.Count > 0  groups[0] = .{ first, end };
-                return true;
-            }
-            return threadSearch(r, text, first, groups, .Leftmost, anchored = true, stop = end);
-        }
+    end, ok := dfaSearch(r, text, start, .Leftmost, *skip);
+    if !ok       return slowSearch(r, text, start, groups, .Leftmost);
+    if end < 0   return false;
+    first := start;
+    if !r.Anchored  first, ok = dfaSearchBack(r, text, end, start);
+    if !ok       return slowSearch(r, text, start, groups, .Leftmost);
+    if groups.Count <= 1 || r.GroupCount == 1 {
+        if groups.Count > 0  groups[0] = .{ first, end };
+        return true;
     }
-    return threadSearch(r, text, start, groups, .Leftmost);
+    if (r.Disabled & .OnePass) == 0 && onePassGroups(r, text, first, end, groups)  return true;
+    if boundedFits(r, end - first)  return boundedSearch(r, text, first, groups, .Leftmost, anchored = true, stop = end);
+    return threadSearch(r, text, first, groups, .Leftmost, anchored = true, stop = end);
 }
 
 // The index of the group with this name, or -1.
@@ -196,12 +246,19 @@ matches :: (r: *Regex, text: string) -> MatchIter {
 }
 
 matchNext :: (list: *MatchIter) -> match: Match, found: bool {
-    if list.Pos > list.Text.Count  return .{}, false;
-    m, found := find(list.Regex, list.Text, list.Pos);
-    if !found {
+    m: [1] Match;
+    found := capturesNext(list, m);
+    return m[0], found;
+}
+
+// As matchNext, with the groups of the match (see captures).
+capturesNext :: (list: *MatchIter, groups: [] Match) -> bool {
+    if list.Pos > list.Text.Count  return false;
+    if !captures(list.Regex, list.Text, groups, list.Pos) {
         list.Pos = list.Text.Count + 1;
-        return m, false;
+        return false;
     }
+    m := groups[0];
     list.Pos = m.End;
     if m.End == m.Start {
         // After an empty match the search goes on at the next code point.
@@ -209,7 +266,7 @@ matchNext :: (list: *MatchIter) -> match: Match, found: bool {
         if m.End < list.Text.Count  _, size, _ = Str.decode(list.Text[m.End..<list.Text.Count]);
         list.Pos += size;
     }
-    return m, true;
+    return true;
 }
 
 forExpansion :: (list: MatchIter, body: Code, flags: ForFlags) #expand {
@@ -234,14 +291,10 @@ replaceAll :: (r: *Regex, text: string, replacement: string, allocator := contex
     defer free(groups.Data, groups.Count * sizeOf(Match));
     iter := matches(r, text);
     last: s64 = 0;
-    for iter.Pos <= text.Count {
-        from := iter.Pos;
-        m, found := matchNext(*iter);
-        if !found  break;
-        captures(r, text, groups, from);
-        builderAppend(*b, text[last..<m.Start]);
+    for capturesNext(*iter, groups) {
+        builderAppend(*b, text[last..<groups[0].Start]);
         appendReplacement(*b, r, text, groups, replacement);
-        last = m.End;
+        last = groups[0].End;
     }
     builderAppend(*b, text[last..<text.Count]);
     return builderTakeString(*b);
@@ -256,6 +309,12 @@ escape :: (b: *StringBuilder, text: string) {
 }
 
 #scope_file
+
+// Searches without the automaton.
+slowSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: SearchKind) -> bool {
+    if boundedFits(r, text.Count - start)  return boundedSearch(r, text, start, groups, kind);
+    return threadSearch(r, text, start, groups, kind);
+}
 
 appendReplacement :: (b: *StringBuilder, r: *Regex, text: string, groups: [] Match, replacement: string) {
     i: s64 = 0;

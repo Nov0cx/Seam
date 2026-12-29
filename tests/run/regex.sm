@@ -1,4 +1,4 @@
-// Regex module: matches, groups, assertions, options, Unicode, iteration, replacement and errors.
+// Regex module: matches, groups, engines, options, backtracking, Unicode, iteration, replacement and errors.
 #import "Core";
 Regex :: #import "Regex";
 
@@ -16,12 +16,118 @@ show :: (pattern: string, text: string, options := Regex.Options.{}) {
     if !found  print(" -");
     else for i: 0..<r.GroupCount  print(" [%]", ifx groups[i].Start < 0 then "none" else Regex.slice(text, groups[i]));
 
-    // The thread simulation must give the same groups as the automaton.
-    r.Forward.Nodes.Count = 0;
-    again: [8] Regex.Match;
-    assert(Regex.captures(*r, text, again) == found);
-    for groups  assert(it.Start == again[itIndex].Start && it.End == again[itIndex].End);
+    // Each engine must give the same groups.
+    ENGINES :: Regex.Engines.[.OnePass, .OnePass | .Backtracking, .Automaton, .Automaton | .Backtracking];
+    for ENGINES {
+        r.Disabled = it;
+        again: [8] Regex.Match;
+        assert(Regex.captures(*r, text, again) == found);
+        for groups  assert(it.Start == again[itIndex].Start && it.End == again[itIndex].End);
+    }
     print("\n");
+}
+
+testBacktracking :: () {
+    print("-- backtracking\n");
+    B :: Regex.Options.{ Backtrack = true };
+    show("\\w+(?=\\()", "a + max(b)", B);
+    show("\\b(?!end)\\w+", "end start", B);
+    show("(?<=\\$)\\d+", "5 $42", B);
+    show("(?<![\\d$])\\d+", "$42 17", B);
+    show("(?<=(\\d+)(\\d+))$", "1053", B);
+    show("(['\"]).*?\\1", "say \"it's\" now", B);
+    show("(?<a>\\w)\\k<a>", "hello", B);
+    show("\\k<n>(?<n>a)", "a", B);
+    show("(\\w)(?<=\\1\\1)", "abccd", B);
+    show("(ä+) \\1", "äÄ Ää", .{ Backtrack = true, IgnoreCase = true });
+    show("(?>a+)ab", "aaab", B);
+    show("(?>a+)b", "aaab", B);
+    show("\"[^\"]*+\"", "\"open and \"closed", B);
+    show("(?!(a))b", "b", B);
+    show("(?=(a+))a*b\\1", "baaabac", B);
+    show("(?:a*)*(?=c)", "aac", B);
+    show("a+b", "xaab", B);
+    BAD :: string.["(a)\\2", "\\k<x>", "\\k", "(?=a)*", "(?=a", "(?*a)"];
+    for BAD  show(it, "", B);
+
+    r, _ := Regex.compile("(a+)+\\1b", .{ Backtrack = true, StepLimit = 100_000 });
+    print("% %, ", Regex.isMatch(*r, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"), r.StepLimitReached);
+    print("% %\n", Regex.isMatch(*r, "aab"), r.StepLimitReached);
+    Regex.freeRegex(*r);
+}
+
+testUnicode :: () {
+    print("-- unicode\n");
+    I :: Regex.Options.{ IgnoreCase = true };
+    W :: Regex.Options.{ UnicodeWords = true };
+    V :: Regex.Options.{ UnicodeSets = true };
+    show("über ΣΊΣΥΦΟΣ", "ÜBER σίσυφος", I);
+    show("[à-ý]+", "ÉÈ×", I);
+    show("[^k]", "KKkx", I);
+    show("\\p{Lu}", "a", I);
+    show("\\p{Script=Greek}+", "abc αβγ", .{});
+    show("\\p{sc=Han}+", "かな漢字", .{});
+    show("\\p{scx=Deva}", "x।", .{});
+    show("\\p{sc=Deva}", "x।", .{});
+    show("\\P{Alphabetic}+", "ab12c", .{});
+    show("\\w+", "ünder_1 x", W);
+    show("\\bd\\b", "süd", W);
+    show("\\bd\\b", "süd", .{});
+    show("\\w\\b", "naïve", W);
+    show("[\\w--[aeiou\\d]]+", "a1xyz", V);
+    show("[\\p{L}&&\\p{ASCII}]+", "éabé", V);
+    show("[^\\p{L}[0-9]_]+", "a1_ -b", V);
+    show("[\\q{abc|ab|d|}x]", "zabcd", V);
+    show("[\\q{abc|ab|d}x]+", "zabcxdab", V);
+    show("[\\q{ab|c}--\\q{AB}]", "abc", .{ UnicodeSets = true, IgnoreCase = true });
+    BAD :: string.["[a-z--b]", "[a--b&&c]", "[&&a]", "[(]", "[a-]", "[^\\q{ab}]", "[a", "[\\q{a", "\\p{Script=Foo}"];
+    for BAD  show(it, "", V);
+}
+
+// The search for a text that each match has must not change the result.
+testPrefilter :: () {
+    print("-- prefilter\n");
+    LINE :: "the quick brown fox jumps over 12 lazy dogs; mail ann@seam.com and bob@seam.org, key=value end\n";
+    b: StringBuilder;
+    defer builderFree(*b);
+    for 0..<20  builderAppend(*b, LINE);
+    builderAppend(*b, "Fox foxes=1");
+    text := builderStringView(*b);
+    PATTERNS :: string.["fox|dogs|lazy", "\\w+@\\w+", "\\bfox\\b|\\bend\\b", "[a-z]+ =|\\w+=\\w", "\\w+(?: \\d+)? lazy", "(?:fo|do)[a-z]", "a|b|z", "zebra|lion", "\\w+ zebra", "(?:\\w*x)+es"];
+    KINDS :: Regex.PrefilterKind.[.Literals, .Inner, .Literals, .None, .Inner, .Literals, .Bytes, .Literals, .Inner, .Inner];
+    for pattern, i: PATTERNS {
+        r, _ := Regex.compile(pattern);
+        assert(r.Prefilter.Kind == KINDS[i], pattern);
+        count: s64 = 0;
+        sum: s64 = 0;
+        for Regex.matches(*r, text) { count += 1; sum += it.Start * 3 + it.End; }
+        r.Prefilter.Kind = .None;
+        for Regex.matches(*r, text) { count -= 1; sum -= it.Start * 3 + it.End; }
+        assert(count == 0 && sum == 0, pattern);
+        for Regex.matches(*r, text)  count += 1;
+        print("% %\n", count, pattern);
+        Regex.freeRegex(*r);
+    }
+}
+
+DATE     :: #run Regex.precompile("(?<year>\\d{4})-(?<month>\\d\\d)");
+REPEATED :: #run Regex.precompile("(\\w)\\1", .{ Backtrack = true });
+
+testCompileTime :: () {
+    print("-- compile time\n");
+    date := Regex.fromProgram(DATE);
+    groups: [3] Regex.Match;
+    TEXT :: "on 2026-12-29";
+    print("%", Regex.captures(*date, TEXT, groups));
+    print(" % %\n", Regex.slice(TEXT, groups[Regex.groupIndex(*date, "month")]), Regex.slice(TEXT, groups[1]));
+    copy := Regex.cloneRegex(*date);
+    Regex.freeRegex(*date);
+    print("%\n", Regex.matchesAll(*copy, "1999-01"));
+    Regex.freeRegex(*copy);
+    repeated := Regex.fromProgram(REPEATED);
+    m, _ := Regex.find(*repeated, "hello");
+    print("% %\n", m.Start, m.End);
+    Regex.freeRegex(*repeated);
 }
 
 testMatches :: () {
@@ -67,6 +173,10 @@ main :: () {
     push_context ctx {
         testMatches();
         testErrors();
+        testBacktracking();
+        testUnicode();
+        testPrefilter();
+        testCompileTime();
 
         print("-- iteration\n");
         r, _ := Regex.compile("(\\w)(\\d*)");
@@ -152,16 +262,85 @@ c]
 '\' '\' at the end at 1
 '\q' the escape is not correct at 2
 '[b-a]' the range of the character class is not correct at 4
-'(?=a)' lookahead and lookbehind are not supported at 2
-'(?<!a)' lookahead and lookbehind are not supported at 2
-'(a)\1' the escape is not correct at 5
-'\p{Foo}' expected the name of a general category at 6
-'\p{L' expected the name of a general category at 4
+'(?=a)' lookahead and lookbehind need Options.Backtrack at 2
+'(?<!a)' lookahead and lookbehind need Options.Backtrack at 2
+'(a)\1' a back reference needs Options.Backtrack at 5
+'\p{Foo}' the name of the property is not known at 6
+'\p{L' the name of the property is not known at 4
 '(?<n>a)(?<n>b)' two groups have the same name at 12
 '((a{1000}){1000}){1000}' the regular expression is too large at 16
 '^*' an assertion cannot have a quantifier at 1
 '\u{110000}' the escape is not correct at 9
 ']' the character needs a '\' before it at 0
+-- backtracking
+'\w+(?=\()' [max]
+'\b(?!end)\w+' [start]
+'(?<=\$)\d+' [42]
+'(?<![\d$])\d+' [17]
+'(?<=(\d+)(\d+))$' [] [1] [053]
+'(['"]).*?\1' ["it's"] ["]
+'(?<a>\w)\k<a>' [ll] [l]
+'\k<n>(?<n>a)' [a] [a]
+'(\w)(?<=\1\1)' [c] [c]
+'(ä+) \1' [äÄ Ää] [äÄ]
+'(?>a+)ab' -
+'(?>a+)b' [aaab]
+'"[^"]*+"' ["open and "]
+'(?!(a))b' [b] [none]
+'(?=(a+))a*b\1' [aba] [a]
+'(?:a*)*(?=c)' [aa]
+'a+b' [aab]
+'(a)\2' the back reference has no group at 3
+'\k<x>' the back reference has no group at 0
+'\k' expected the name of a group: '\k<name>' at 2
+'(?=a)*' an assertion cannot have a quantifier at 5
+'(?=a' '(' without ')' at 0
+'(?*a)' the group is not correct after '(?' at 2
+false true, true false
+-- unicode
+'über ΣΊΣΥΦΟΣ' [ÜBER σίσυφος]
+'[à-ý]+' [ÉÈ]
+'[^k]' [x]
+'\p{Lu}' [a]
+'\p{Script=Greek}+' [αβγ]
+'\p{sc=Han}+' [漢字]
+'\p{scx=Deva}' [।]
+'\p{sc=Deva}' -
+'\P{Alphabetic}+' [12]
+'\w+' [ünder_1]
+'\bd\b' -
+'\bd\b' [d]
+'\w\b' [e]
+'[\w--[aeiou\d]]+' [xyz]
+'[\p{L}&&\p{ASCII}]+' [ab]
+'[^\p{L}[0-9]_]+' [ -]
+'[\q{abc|ab|d|}x]' []
+'[\q{abc|ab|d}x]+' [abcxdab]
+'[\q{ab|c}--\q{AB}]' [c]
+'[a-z--b]' a character class can have only one kind of operator; put '[]' around an operand at 6
+'[a--b&&c]' a character class can have only one kind of operator; put '[]' around an operand at 7
+'[&&a]' expected an operand in the character class at 3
+'[(]' the character needs a '\' before it at 1
+'[a-]' the character needs a '\' before it at 3
+'[^\q{ab}]' a negated character class cannot have texts at 9
+'[a' '[' without ']' at 2
+'[\q{a' '[' without ']' at 5
+'\p{Script=Foo}' the name of the property is not known at 13
+-- prefilter
+61 fox|dogs|lazy
+40 \w+@\w+
+40 \bfox\b|\bend\b
+21 [a-z]+ =|\w+=\w
+20 \w+(?: \d+)? lazy
+41 (?:fo|do)[a-z]
+220 a|b|z
+0 zebra|lion
+0 \w+ zebra
+1 (?:\w*x)+es
+-- compile time
+true 12 2026
+true
+2 4
 -- iteration
 0 a1, 1 b22, 2 c, 4 7 true true
 <1a$a1$9>, <22b$b22$9> é <c$c$9>

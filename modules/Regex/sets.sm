@@ -1,0 +1,293 @@
+// Regex: sets.sm (zlib license, see LICENSE-ZLIB).
+//
+// Sets of code points, Unicode properties and case folding. A set is a list of ranges. After normalizeSet the
+// ranges are in order, and there is a gap between two ranges.
+
+CodeRange :: struct {
+    Low:  u32;
+    High: u32;
+}
+
+CODE_LAST :: 0x10FFFF;
+
+addRange :: (set: *[..] CodeRange, low: u32, high: u32) {
+    arrayAdd(set, CodeRange.{ low, high });
+}
+
+addRanges :: (set: *[..] CodeRange, ranges: [] CodeRange) {
+    for ranges  arrayAdd(set, it);
+}
+
+normalizeSet :: (set: *[..] CodeRange) {
+    list := set.*[0..<set.*.Count];
+    sorted := true;
+    for i: 1..<list.Count {
+        if list[i].Low >= list[i - 1].Low  continue;
+        sorted = false;
+        break;
+    }
+    if !sorted  sortRanges(list);
+    n: s64 = 0;
+    for i: 0..<list.Count {
+        if n > 0 && list[i].Low <= list[n - 1].High + 1 {
+            if list[i].High > list[n - 1].High  list[n - 1].High = list[i].High;
+        } else {
+            list[n] = list[i];
+            n += 1;
+        }
+    }
+    set.*.Count = n;
+}
+
+// set must be normalized.
+complementSet :: (set: *[..] CodeRange) {
+    n := set.*.Count;
+    low: u32 = 0;
+    count: s64 = 0;
+    for i: 0..<n {
+        range := set.*[i];
+        if range.Low > low {
+            set.*[count] = .{ low, range.Low - 1 };
+            count += 1;
+        }
+        low = range.High + 1;
+    }
+    set.*.Count = count;
+    if low <= CODE_LAST  addRange(set, low, CODE_LAST);
+}
+
+// Removes the code points from a that b does not have. Both must be normalized.
+intersectSet :: (a: *[..] CodeRange, b: [] CodeRange) {
+    out: [..] CodeRange;
+    defer arrayFree(*out);
+    i: s64 = 0;
+    k: s64 = 0;
+    for i < a.*.Count && k < b.Count {
+        x := a.*[i];
+        y := b[k];
+        low := ifx x.Low > y.Low then x.Low else y.Low;
+        high := ifx x.High < y.High then x.High else y.High;
+        if low <= high  addRange(*out, low, high);
+        if x.High < y.High  i += 1;
+        else                k += 1;
+    }
+    a.*.Count = 0;
+    addRanges(a, out[0..<out.Count]);
+}
+
+rangesHave :: (ranges: [] CodeRange, cp: u32) -> bool {
+    i := firstAtOrAfter(ranges, cp);
+    return i < ranges.Count && ranges[i].Low <= cp;
+}
+
+// The code point that stands for all cases of cp.
+foldCase :: (cp: u32) -> u32 {
+    if cp < 128  return ifx cp >= 65 && cp <= 90 then cp + 32 else cp;
+    low: s64 = 0;
+    high := CASE_FOLDS.Count / 3;
+    for low < high {
+        middle := (low + high) / 2;
+        if CASE_FOLDS[middle * 3 + 1] < cp  low = middle + 1;
+        else                                high = middle;
+    }
+    if low * 3 >= CASE_FOLDS.Count  return cp;
+    entry := CASE_FOLDS[low * 3];
+    first := entry >> 1;
+    if cp < first || ((entry & 1) != 0 && ((cp - first) & 1) != 0)  return cp;
+    return CASE_FOLDS[low * 3 + 2] + (cp - first);
+}
+
+// Adds the code points that are equal to one of the set when case is ignored, and normalizes the set.
+closeCase :: (set: *[..] CodeRange) {
+    normalizeSet(set);
+    // First the code point that each member folds to, then each code point that folds to a member.
+    addFolds(set, true);
+    normalizeSet(set);
+    addFolds(set, false);
+    normalizeSet(set);
+}
+
+// Adds the code points of the property name (the text in '\p{}'). False: the name is not known.
+addProperty :: (set: *[..] CodeRange, name: string, syntax: Syntax) -> bool {
+    key, value, hasValue := Str.cut(name, "=");
+    if syntax == .ECMA && hasValue {
+        extensions := key == "scx" || key == "Script_Extensions";
+        if extensions || key == "sc" || key == "Script"  return addScript(set, value, extensions);
+    }
+    if hasValue && key != "gc" && key != "General_Category"  return false;
+    mask := categoryMask(ifx hasValue then value else name);
+    if mask != 0 {
+        addCategories(set, mask);
+        return true;
+    }
+    if hasValue || syntax != .ECMA  return false;
+    if name == {
+        case "ASCII";                 addRange(set, 0, 127);
+        case "Assigned";              addCategories(set, ALL_CATEGORIES & ~cast(u32) 1);
+        case "White_Space", "space";  addPairs(set, WHITE_SPACE);
+        case "Alphabetic", "Alpha";
+            addCategories(set, categoryMask("L") | categoryMask("Nl"));
+            addPairs(set, OTHER_ALPHABETIC);
+        case "Uppercase", "Upper";
+            addCategories(set, categoryMask("Lu"));
+            addPairs(set, OTHER_UPPERCASE);
+        case "Lowercase", "Lower";
+            addCategories(set, categoryMask("Ll"));
+            addPairs(set, OTHER_LOWERCASE);
+        case;  return false;
+    }
+    return true;
+}
+
+// The characters of words: ASCII, or those of Unicode (UTS #18, "Compatibility Properties").
+addWord :: (set: *[..] CodeRange, unicode: bool) {
+    if unicode {
+        _ = addProperty(set, "Alphabetic", .ECMA);
+        addCategories(set, categoryMask("M") | categoryMask("Nd") | categoryMask("Pc"));
+        addRange(set, 0x200C, 0x200D);
+        return;
+    }
+    addRange(set, 48, 57);
+    addRange(set, 65, 90);
+    addRange(set, 95, 95);
+    addRange(set, 97, 122);
+}
+
+#scope_file
+
+ALL_CATEGORIES :: 0x3FFF_FFFF;
+
+addPairs :: (set: *[..] CodeRange, pairs: [] u32) {
+    for i: 0..<pairs.Count / 2  addRange(set, pairs[i * 2], pairs[i * 2 + 1]);
+}
+
+addCategories :: (set: *[..] CodeRange, mask: u32) {
+    if mask == ALL_CATEGORIES {
+        addRange(set, 0, CODE_LAST);
+        return;
+    }
+    for CATEGORY_RANGES {
+        if (mask >> (it & 31) & 1) == 0  continue;
+        last: u32 = ifx itIndex + 1 < CATEGORY_RANGES.Count then (CATEGORY_RANGES[itIndex + 1] >> 5) - 1 else CODE_LAST;
+        addRange(set, it >> 5, last);
+    }
+}
+
+addScript :: (set: *[..] CodeRange, name: string, extensions: bool) -> bool {
+    script: s64 = -1;
+    for SCRIPT_NAMES  if it == name || SCRIPT_CODES[itIndex] == name  script = itIndex;
+    if name == "Qaac"  return addScript(set, "Coptic", extensions);
+    if name == "Qaai"  return addScript(set, "Inherited", extensions);
+    if script < 0      return false;
+    if extensions {
+        // A code point with a list of scripts does not have its own script, unless it is in the list.
+        for i: 0..<SCRIPT_EXTENSIONS.Count / 2  addRange(set, SCRIPT_EXTENSIONS[i * 2] >> 8, SCRIPT_EXTENSIONS[i * 2 + 1]);
+        normalizeSet(set);
+        complementSet(set);
+    }
+    own: [..] CodeRange;
+    defer arrayFree(*own);
+    for SCRIPT_RANGES {
+        if cast(s64) (it & 255) != script  continue;
+        last: u32 = ifx itIndex + 1 < SCRIPT_RANGES.Count then (SCRIPT_RANGES[itIndex + 1] >> 8) - 1 else CODE_LAST;
+        addRange(*own, it >> 8, last);
+    }
+    if !extensions {
+        addRanges(set, own[0..<own.Count]);
+        return true;
+    }
+    intersectSet(set, own[0..<own.Count]);
+    for i: 0..<SCRIPT_EXTENSIONS.Count / 2 {
+        entry := SCRIPT_EXTENSIONS[i * 2];
+        if cast(s64) (entry & 255) == script  addRange(set, entry >> 8, SCRIPT_EXTENSIONS[i * 2 + 1]);
+    }
+    return true;
+}
+
+// The categories of a name such as "Lu", "L" or "Uppercase_Letter", as bits; 0 for an unknown name.
+categoryMask :: (text: string) -> u32 {
+    LONG_NAMES :: string.[
+        "Unassigned", "Uppercase_Letter", "Lowercase_Letter", "Titlecase_Letter", "Modifier_Letter", "Other_Letter",
+        "Nonspacing_Mark", "Spacing_Mark", "Enclosing_Mark", "Decimal_Number", "Letter_Number", "Other_Number",
+        "Connector_Punctuation", "Dash_Punctuation", "Open_Punctuation", "Close_Punctuation", "Initial_Punctuation",
+        "Final_Punctuation", "Other_Punctuation", "Math_Symbol", "Currency_Symbol", "Modifier_Symbol", "Other_Symbol",
+        "Space_Separator", "Line_Separator", "Paragraph_Separator", "Control", "Format", "Surrogate", "Private_Use",
+    ];
+    GROUPS :: string.["Letter", "Mark", "Number", "Punctuation", "Symbol", "Separator", "Other"];
+    name := text;
+    if name == "Any"             return ALL_CATEGORIES;
+    if name == "digit"           name = "Nd";
+    if name == "punct"           name = "P";
+    if name == "cntrl"           name = "Cc";
+    if name == "Combining_Mark"  name = "M";
+    for GROUPS  if it == name  name = ifx it == "Separator" then "Z" else ifx it == "Other" then "C" else it[0..<1];
+    if name == "LC" || name == "Cased_Letter"  return 0xE;
+    mask: u32 = 0;
+    for CATEGORY_NAMES {
+        if it == name || LONG_NAMES[itIndex] == name || (name.Count == 1 && it[0] == name[0])  mask |= cast(u32) 1 << cast(u32) itIndex;
+    }
+    return mask;
+}
+
+// With forward, adds what the members of the set fold to; else adds what folds to a member. The set must be
+// normalized; the new ranges are after the old ones.
+addFolds :: (set: *[..] CodeRange, forward: bool) {
+    n := set.*.Count;
+    for f: 0..<CASE_FOLDS.Count / 3 {
+        entry := CASE_FOLDS[f * 3];
+        first := entry >> 1;
+        last := CASE_FOLDS[f * 3 + 1];
+        target := CASE_FOLDS[f * 3 + 2];
+        from := ifx forward then first else target;
+        to := ifx forward then target else first;
+        for i: firstAtOrAfter(set.*[0..<n], from)..<n {
+            range := set.*[i];
+            if range.Low > from + (last - first)  break;
+            low := ifx range.Low > from then range.Low - from else cast(u32) 0;
+            high := ifx range.High - from < last - first then range.High - from else last - first;
+            if (entry & 1) == 0 {
+                addRange(set, to + low, to + high);
+                continue;
+            }
+            for k: low..=high  if (k & 1) == 0  addRange(set, to + k, to + k);
+        }
+    }
+}
+
+// The index of the first range that ends at or after cp.
+firstAtOrAfter :: (ranges: [] CodeRange, cp: u32) -> s64 {
+    low: s64 = 0;
+    high := ranges.Count;
+    for low < high {
+        middle := (low + high) / 2;
+        if ranges[middle].High < cp  low = middle + 1;
+        else                         high = middle;
+    }
+    return low;
+}
+
+// Heap sort by Low.
+sortRanges :: (list: [] CodeRange) {
+    n := list.Count;
+    for < i: 0..<n / 2  siftDown(list, i, n);
+    for < end: 1..<n {
+        swap := list[0];
+        list[0] = list[end];
+        list[end] = swap;
+        siftDown(list, 0, end);
+    }
+}
+
+siftDown :: (list: [] CodeRange, start: s64, end: s64) {
+    i := start;
+    for true {
+        child := i * 2 + 1;
+        if child >= end  return;
+        if child + 1 < end && list[child + 1].Low > list[child].Low  child += 1;
+        if list[child].Low <= list[i].Low  return;
+        swap := list[i];
+        list[i] = list[child];
+        list[child] = swap;
+        i = child;
+    }
+}

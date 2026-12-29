@@ -1,0 +1,109 @@
+// Regex: onepass.sm (zlib license, see LICENSE-ZLIB).
+//
+// Finds the groups in a match with one table read for each byte. It works for an expression in which the next
+// byte always tells which way to go, such as (\d+)-(\d+). The automaton has found the start and the end of the
+// match, so there is a way from one to the other, and the table has only this one: it does not have to look at
+// the assertions.
+
+OnePass :: struct {
+    State:   OnePassState;
+    Edges:   [..] OnePassEdge;  // by state * ClassCount + class of the byte
+    AtMatch: [..] u32;          // by state: the slots to write at the end of the match
+}
+
+OnePassState :: enum u8 { Unknown; Usable; NotUsable; }
+
+OnePassEdge :: struct {
+    Slots: u32;  // bit i: write the position before the byte to slot i
+    Next:  s32;  // -1: no way
+}
+
+// Writes the groups of the match from start to end. False: the expression has more than one way.
+onePassGroups :: (r: *Regex, text: string, start: s64, end: s64, groups: [] Match) -> bool #no_bounds_check {
+    o := *r.Cache.OnePass;
+    if o.State == .Unknown    makeOnePass(r);
+    if o.State == .NotUsable  return false;
+    slots: [SLOTS_MAX] s64;
+    for * slots  it.* = -1;
+    state: s64 = 0;
+    for pos: start..<end {
+        edge := o.Edges[state * r.ClassCount + cast(s64) r.ByteClass[text[pos]]];
+        if edge.Next < 0  return false;
+        if edge.Slots != 0  writeSlots(*slots, edge.Slots, pos);
+        state = cast(s64) edge.Next;
+    }
+    writeSlots(*slots, o.AtMatch[state], end);
+    for * groups  if itIndex < r.GroupCount  it.* = .{ slots[itIndex * 2], slots[itIndex * 2 + 1] };
+    return true;
+}
+
+#scope_file
+
+SLOTS_MAX :: 32;
+EDGES_MAX :: 8 * 1024;
+
+writeSlots :: (slots: *[SLOTS_MAX] s64, mask: u32, pos: s64) #force_inline #no_bounds_check {
+    left := mask;
+    i: s64 = 0;
+    for left != 0 {
+        if (left & 1) != 0  slots.*[i] = pos;
+        left >>= 1;
+        i += 1;
+    }
+}
+
+Step :: struct {
+    Node:  s32;
+    Slots: u32;
+}
+
+makeOnePass :: (r: *Regex) {
+    o := *r.Cache.OnePass;
+    o.State = .NotUsable;
+    g := *r.Forward;
+    if g.Nodes.Count == 0 || r.GroupCount * 2 > SLOTS_MAX  return;
+    stateOfNode := newArray(g.Nodes.Count, s32);
+    defer freeSlice(stateOfNode, context.Allocator);
+    seen := newArray(g.Nodes.Count, s32);
+    defer freeSlice(seen, context.Allocator);
+    nodes: [..] s32;
+    defer arrayFree(*nodes);
+    stack: [..] Step;
+    defer arrayFree(*stack);
+    for * stateOfNode  it.* = -1;
+    arrayAdd(*nodes, 0);
+    stateOfNode[0] = 0;
+    state: s64 = 0;
+    for state < nodes.Count {
+        if (state + 1) * r.ClassCount > EDGES_MAX  return;
+        for 0..<r.ClassCount  arrayAdd(*o.Edges, OnePassEdge.{ Next = -1 });
+        arrayAdd(*o.AtMatch, 0);
+        arrayAdd(*stack, Step.{ Node = nodes[state] });
+        for stack.Count > 0 {
+            step := stack[stack.Count - 1];
+            stack.Count -= 1;
+            // Two ways to a node that take the same bytes.
+            if seen[step.Node] == cast(s32) state + 1  return;
+            seen[step.Node] = cast(s32) state + 1;
+            node := *g.Nodes[step.Node];
+            slots := step.Slots;
+            if cast(s64) step.Node < r.Code.Count && r.Code[step.Node].Kind == .Save  slots |= cast(u32) 1 << cast(u32) r.Code[step.Node].A;
+            if node.Kind == .Match  o.AtMatch[state] = slots;
+            for k: 0..<node.LinkCount  arrayAdd(*stack, Step.{ g.Links[node.FirstLink + k], slots });
+            for k: 0..<node.EdgeCount {
+                edge := g.Edges[node.FirstEdge + k];
+                for class: cast(s64) r.ByteClass[edge.Low]..=cast(s64) r.ByteClass[edge.High] {
+                    out := *o.Edges[state * r.ClassCount + class];
+                    if out.Next >= 0  return;
+                    if stateOfNode[edge.To] < 0 {
+                        stateOfNode[edge.To] = cast(s32) nodes.Count;
+                        arrayAdd(*nodes, edge.To);
+                    }
+                    out.* = .{ slots, stateOfNode[edge.To] };
+                }
+            }
+        }
+        state += 1;
+    }
+    o.State = .Usable;
+}

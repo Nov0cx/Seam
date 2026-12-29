@@ -5,10 +5,18 @@
 OpKind :: enum u8 {
     Match;
     Char;             // the code point A
-    Class;            // Items[A..<A + B]
+    Class;            // Classes[A]
     Split;            // continues at A, and at B when A gives no match
     Jump;             // continues at A
     Save;             // writes the position to slot A: 2 * group for its start, + 1 for its end
+    // Only in an expression that needs backtracking.
+    Look;             // the operations up to End must match here (not match: Negated); continues at A
+    Atomic;           // the operations up to End, without a second try; continues at A
+    End;
+    BackReference;    // the text of group A
+    LoopStart;        // writes the position to slot A
+    LoopEnd;          // the position must be another one than in slot A
+    // Assertions.
     TextStart;
     TextEnd;
     LineStart;
@@ -18,54 +26,65 @@ OpKind :: enum u8 {
     CharacterStart;   // only in the graph: not between two bytes of a character
 }
 
-// A and B of Split and Jump are relative to the operation.
+// A and B of Split, Jump, Look and Atomic are relative to the operation.
 Op :: struct {
     Kind:    OpKind;
-    Negated: bool;  // Class
+    Negated: bool;  // Look
+    Back:    bool;  // Char, Class and BackReference: takes the text before the position
     A:       s32;
     B:       s32;
 }
 
-// Code points from Low to High, or the code points of a set of general categories.
-ClassItem :: struct {
-    Low:        u32;
-    High:       u32;
-    Categories: u32;
-    Negated:    bool;
+// Ranges[First..<First + Count], in order.
+CharClass :: struct {
+    First: s32;
+    Count: s32;
+    ASCII: [2] u64;  // a bit for each of the first 128 code points
 }
 
+// Writes the operations, classes and group names of the expression to r.
 parsePattern :: (r: *Regex, pattern: string) -> Error {
-    c := PatternParser.{ R = r, Text = pattern };
-    r.GroupCount = 1;
-    arrayAdd(*r.GroupNames, "");
-    emitOp(*c, .Save, 0);
-    alternatives(*c, 0);
-    if c.Error.Message.Count == 0 && c.Pos < pattern.Count  fail(*c, "')' without '('");
-    emitOp(*c, .Save, 1);
-    emitOp(*c, .Match);
-    return c.Error;
+    c := PatternParser.{ R = r, Text = pattern, Options = r.Options };
+    defer parserFree(*c);
+    parseAll(*c);
+    if c.NeedsFull {
+        // The first operation that needs backtracking changes the code of the loops before it.
+        parserFree(*c);
+        c = .{ R = r, Text = pattern, Options = r.Options, Full = true };
+        c.GroupTotal = scanGroups(*c, "");
+        parseAll(*c);
+    }
+    if c.Error.Message.Count > 0  return c.Error;
+    r.GroupCount = c.Names.Count;
+    r.NeedsBacktracking = c.Full;
+    r.SlotCount = ifx c.Full then c.GroupTotal * 2 + c.Loops else c.Names.Count * 2;
+    r.UnicodeBoundary = c.UnicodeBoundary;
+    r.GroupNames = newArray(c.Names.Count, string, r.Allocator);
+    for c.Names  r.GroupNames[itIndex] = ifx it.Count > 0 then Str.clone(it, r.Allocator) else "";
+    r.Code = takeSlice(*c.Code, r.Allocator);
+    if c.UnicodeBoundary {
+        set: [..] CodeRange;
+        defer arrayFree(*set);
+        addWord(*set, true);
+        r.WordClass = cast(s32) classOf(*c, *set);
+    }
+    r.Classes = takeSlice(*c.Classes, r.Allocator);
+    r.Ranges = takeSlice(*c.Ranges, r.Allocator);
+    return .{};
 }
 
-// The index of the general category of cp in CATEGORY_NAMES.
-categoryOf :: (cp: u32) -> s64 {
-    low: s64 = 0;
-    high := CATEGORY_RANGES.Count;
-    for low + 1 < high {
-        middle := (low + high) / 2;
-        if (CATEGORY_RANGES[middle] >> 5) <= cp  low = middle;
-        else                                     high = middle;
-    }
-    return cast(s64) (CATEGORY_RANGES[low] & 31);
+// The elements of list in memory of their size; frees list.
+takeSlice :: (list: *[..] $T, allocator: Allocator) -> [] T {
+    out := newArray(list.*.Count, T, allocator);
+    for * out  it.* = list.*[itIndex];
+    arrayFree(list);
+    return out;
 }
 
-classHas :: (r: *Regex, op: Op, cp: u32) -> bool {
-    for i: cast(s64) op.A..<cast(s64) (op.A + op.B) {
-        item := *r.Items[i];
-        found := cp >= item.Low && cp <= item.High;
-        if item.Categories != 0  found = (item.Categories >> cast(u32) categoryOf(cp) & 1) != 0;
-        if found != item.Negated  return !op.Negated;
-    }
-    return op.Negated;
+classHas :: (r: *Regex, class: s32, cp: u32) -> bool #no_bounds_check {
+    k := *r.Classes[class];
+    if cp < 128  return (k.ASCII[cp >> 6] >> cast(u64) (cp & 63) & 1) != 0;
+    return rangesHave(r.Ranges[k.First..<k.First + k.Count], cp);
 }
 
 #scope_file
@@ -74,10 +93,37 @@ CODE_MAX  :: 100_000;
 DEPTH_MAX :: 200;
 
 PatternParser :: struct {
-    R:     *Regex;
-    Text:  string;
-    Pos:   s64;
-    Error: Error;
+    R:               *Regex;
+    Text:            string;
+    Options:         Options;
+    Pos:             s64;
+    Error:           Error;
+    Code:            [..] Op;
+    Classes:         [..] CharClass;
+    Ranges:          [..] CodeRange;
+    Names:           [..] string;  // by group, in Text
+    Full:            bool;         // makes code for backtracking
+    NeedsFull:       bool;
+    Behind:          bool;         // in a lookbehind: the operations are in the order from right to left
+    UnicodeBoundary: bool;
+    GroupTotal:      s64;          // of all of Text; only with Full
+    Loops:           s64;
+}
+
+parserFree :: (c: *PatternParser) {
+    arrayFree(*c.Code);
+    arrayFree(*c.Classes);
+    arrayFree(*c.Ranges);
+    arrayFree(*c.Names);
+}
+
+parseAll :: (c: *PatternParser) {
+    arrayAdd(*c.Names, "");
+    emitOp(c, .Save, 0);
+    _ = alternatives(c, 0);
+    if !failed(c) && c.Pos < c.Text.Count  fail(c, "')' without '('");
+    emitOp(c, .Save, 1);
+    emitOp(c, .Match);
 }
 
 fail :: (c: *PatternParser, message: string) #cold {
@@ -87,22 +133,122 @@ fail :: (c: *PatternParser, message: string) #cold {
 
 failed :: (c: *PatternParser) -> bool #force_inline { return c.Error.Message.Count > 0; }
 
+// True when the parser can make an operation for backtracking. Without the option it is an error; else the
+// parser stops, and parsePattern starts it again with Full.
+needFull :: (c: *PatternParser, message: string) -> bool {
+    if c.Full  return true;
+    if c.Options.Backtrack && !failed(c)  c.NeedsFull = true;
+    fail(c, message);
+    return false;
+}
+
+// The number of groups in Text, or the index of the group with this name (-1: no such group).
+scanGroups :: (c: *PatternParser, name: string) -> s64 {
+    text := c.Text;
+    count: s64 = 1;
+    level: s64 = 0;
+    i: s64 = 0;
+    for i < text.Count {
+        ch := text[i];
+        i += 1;
+        if ch == #char "\\" {
+            i += 1;
+        } else if ch == #char "[" {
+            if level == 0 || c.Options.UnicodeSets  level += 1;
+        } else if ch == #char "]" {
+            if level > 0  level -= 1;
+        } else if ch == #char "(" && level == 0 {
+            named := i + 2 < text.Count && text[i] == #char "?" && text[i + 1] == #char "<" && text[i + 2] != #char "=" && text[i + 2] != #char "!";
+            if !named && i < text.Count && text[i] == #char "?"  continue;
+            if named && name.Count > 0 {
+                own, _, _ := Str.cut(text[i + 2..<text.Count], ">");
+                if own == name  return count;
+            }
+            count += 1;
+        }
+    }
+    return ifx name.Count > 0 then -1 else count;
+}
+
 emitOp :: (c: *PatternParser, kind: OpKind, a: s64 = 0, b: s64 = 0) {
-    if c.R.Code.Count >= CODE_MAX {
+    if c.Code.Count >= CODE_MAX {
         fail(c, "the regular expression is too large");
         return;
     }
-    arrayAdd(*c.R.Code, Op.{ Kind = kind, A = cast(s32) a, B = cast(s32) b });
+    back := c.Behind && (kind == .Char || kind == .Class || kind == .BackReference);
+    arrayAdd(*c.Code, Op.{ Kind = kind, Back = back, A = cast(s32) a, B = cast(s32) b });
 }
 
 // Inserts an operation at index. The operations after it have only relative targets inside their own block.
 insertOp :: (c: *PatternParser, index: s64, kind: OpKind, a: s64, b: s64) {
     emitOp(c, kind, a, b);
     if failed(c)  return;
-    code := c.R.Code[0..<c.R.Code.Count];
-    op := code[code.Count - 1];
-    for < i: index + 1..<code.Count  code[i] = code[i - 1];
-    code[index] = op;
+    moveLast(c.Code[index..<c.Code.Count], 1);
+}
+
+// Moves the last count operations to the start.
+moveLast :: (code: [] Op, count: s64) {
+    if count == 1 {
+        op := code[code.Count - 1];
+        for < i: 1..<code.Count  code[i] = code[i - 1];
+        code[0] = op;
+        return;
+    }
+    reverse(code);
+    reverse(code[0..<count]);
+    reverse(code[count..<code.Count]);
+}
+
+reverse :: (code: [] Op) {
+    for i: 0..<code.Count / 2 {
+        swap := code[i];
+        code[i] = code[code.Count - 1 - i];
+        code[code.Count - 1 - i] = swap;
+    }
+}
+
+// The index of the class with these code points. set becomes normalized.
+classOf :: (c: *PatternParser, set: *[..] CodeRange) -> s64 {
+    normalizeSet(set);
+    list := set.*[0..<set.*.Count];
+    for * known, i: c.Classes {
+        if cast(s64) known.Count != list.Count  continue;
+        same := true;
+        for list {
+            other := c.Ranges[cast(s64) known.First + itIndex];
+            same = other.Low == it.Low && other.High == it.High;
+            if !same  break;
+        }
+        if same  return i;
+    }
+    class := CharClass.{ First = cast(s32) c.Ranges.Count, Count = cast(s32) list.Count };
+    for list {
+        for cp: it.Low..=it.High {
+            if cp >= 128  break;
+            class.ASCII[cp >> 6] |= cast(u64) 1 << cast(u64) (cp & 63);
+        }
+        arrayAdd(*c.Ranges, it);
+    }
+    arrayAdd(*c.Classes, class);
+    return c.Classes.Count - 1;
+}
+
+emitSet :: (c: *PatternParser, set: *[..] CodeRange) {
+    normalizeSet(set);
+    if set.*.Count == 1 && set.*[0].Low == set.*[0].High  emitOp(c, .Char, cast(s64) set.*[0].Low);
+    else                                                  emitOp(c, .Class, classOf(c, set));
+}
+
+emitCharacter :: (c: *PatternParser, cp: u32) {
+    if !c.Options.IgnoreCase {
+        emitOp(c, .Char, cast(s64) cp);
+        return;
+    }
+    set: [..] CodeRange;
+    defer arrayFree(*set);
+    addRange(*set, cp, cp);
+    closeCase(*set);
+    emitSet(c, *set);
 }
 
 nextIs :: (c: *PatternParser, byte: u8) -> bool {
@@ -115,112 +261,174 @@ accept :: (c: *PatternParser, byte: u8) -> bool {
     return true;
 }
 
-alternatives :: (c: *PatternParser, depth: s64) {
+accept :: (c: *PatternParser, text: string) -> bool {
+    if !Str.startsWith(c.Text[c.Pos..<c.Text.Count], text)  return false;
+    c.Pos += text.Count;
+    return true;
+}
+
+// Returns true when the alternatives can match the empty text. So do the procedures for their parts.
+alternatives :: (c: *PatternParser, depth: s64) -> bool {
     if depth > DEPTH_MAX {
         fail(c, "the regular expression has too many levels");
-        return;
+        return true;
     }
+    empty := false;
     jumps: [..] s64;
     defer arrayFree(*jumps);
     for true {
-        start := c.R.Code.Count;
-        for !failed(c) && c.Pos < c.Text.Count && !nextIs(c, #char "|") && !nextIs(c, #char ")")  term(c, depth);
+        start := c.Code.Count;
+        allEmpty := true;
+        for !failed(c) && c.Pos < c.Text.Count && !nextIs(c, #char "|") && !nextIs(c, #char ")") {
+            termStart := c.Code.Count;
+            if !term(c, depth)  allEmpty = false;
+            if c.Behind && !failed(c) && termStart > start && c.Code.Count > termStart {
+                moveLast(c.Code[start..<c.Code.Count], c.Code.Count - termStart);
+            }
+        }
+        empty = empty || allEmpty;
         if failed(c) || !accept(c, #char "|")  break;
-        insertOp(c, start, .Split, 1, c.R.Code.Count - start + 2);
-        arrayAdd(*jumps, c.R.Code.Count);
+        insertOp(c, start, .Split, 1, c.Code.Count - start + 2);
+        arrayAdd(*jumps, c.Code.Count);
         emitOp(c, .Jump);
     }
-    if failed(c)  return;
-    for jumps  c.R.Code[it].A = cast(s32) (c.R.Code.Count - it);
+    if failed(c)  return true;
+    for jumps  c.Code[it].A = cast(s32) (c.Code.Count - it);
+    return empty;
 }
 
-term :: (c: *PatternParser, depth: s64) {
-    start := c.R.Code.Count;
+term :: (c: *PatternParser, depth: s64) -> bool {
+    start := c.Code.Count;
     ch := c.Text[c.Pos];
+    empty := false;
     assertion := false;
     if ch == #char "(" {
-        open := c.Pos;
-        c.Pos += 1;
-        group: s64 = -1;
-        name := "";
-        if !accept(c, #char "?") {
-            group = c.R.GroupCount;
-        } else {
-            if nextIs(c, #char "<") && c.Pos + 1 < c.Text.Count && c.Text[c.Pos + 1] != #char "=" && c.Text[c.Pos + 1] != #char "!" {
-                c.Pos += 1;
-                first := c.Pos;
-                for c.Pos < c.Text.Count && (Str.isAlnum(c.Text[c.Pos]) || c.Text[c.Pos] == 95 || c.Text[c.Pos] == 36 || c.Text[c.Pos] >= 128)  c.Pos += 1;
-                name = c.Text[first..<c.Pos];
-                if name.Count == 0 || Str.isDigit(name[0]) || !accept(c, #char ">")  fail(c, "the name of the group is not correct");
-                else if groupIndex(c.R, name) >= 0                                  fail(c, "two groups have the same name");
-                group = c.R.GroupCount;
-            } else if !accept(c, #char ":") {
-                fail(c, "lookahead and lookbehind are not supported");
-            }
-            if failed(c)  return;
-        }
-        if group >= 0 {
-            c.R.GroupCount += 1;
-            arrayAdd(*c.R.GroupNames, Str.clone(name, c.R.Allocator));
-            emitOp(c, .Save, group * 2);
-        }
-        alternatives(c, depth + 1);
-        if !failed(c) && !accept(c, #char ")") {
-            c.Pos = open;
-            fail(c, "'(' without ')'");
-        }
-        if group >= 0  emitOp(c, .Save, group * 2 + 1);
+        empty, assertion = group(c, depth);
     } else if ch == #char "[" {
-        class(c);
+        empty = class(c);
     } else if ch == #char "." {
         c.Pos += 1;
-        first := c.R.Items.Count;
-        if c.R.Options.DotAll {
-            addRange(c, 0, 0x10FFFF);
-        } else {
-            addRange(c, 0, 9);
-            addRange(c, 11, 12);
-            if c.R.Options.Syntax == .IRegexp {
-                addRange(c, 14, 0x10FFFF);
-            } else {
-                addRange(c, 14, 0x2027);
-                addRange(c, 0x202A, 0x10FFFF);
-            }
+        set: [..] CodeRange;
+        defer arrayFree(*set);
+        if !c.Options.DotAll {
+            addRange(*set, 10, 10);
+            addRange(*set, 13, 13);
+            if c.Options.Syntax == .ECMA  addRange(*set, 0x2028, 0x2029);
         }
-        emitOp(c, .Class, first, c.R.Items.Count - first);
-    } else if c.R.Options.Syntax == .ECMA && (ch == #char "^" || ch == #char "$") {
+        complementSet(*set);
+        emitSet(c, *set);
+    } else if c.Options.Syntax == .ECMA && (ch == #char "^" || ch == #char "$") {
         c.Pos += 1;
         assertion = true;
-        if c.R.Options.MultiLine  emitOp(c, ifx ch == #char "^" then OpKind.LineStart else OpKind.LineEnd);
-        else                      emitOp(c, ifx ch == #char "^" then OpKind.TextStart else OpKind.TextEnd);
+        if c.Options.MultiLine  emitOp(c, ifx ch == #char "^" then OpKind.LineStart else OpKind.LineEnd);
+        else                    emitOp(c, ifx ch == #char "^" then OpKind.TextStart else OpKind.TextEnd);
     } else if ch == #char "\\" && c.Pos + 1 < c.Text.Count && (c.Text[c.Pos + 1] | 32) == #char "b" {
         assertion = true;
+        c.UnicodeBoundary = c.Options.UnicodeWords;
         emitOp(c, ifx c.Text[c.Pos + 1] == #char "b" then OpKind.WordBoundary else OpKind.NoWordBoundary);
         c.Pos += 2;
+    } else if ch == #char "\\" && c.Pos + 1 < c.Text.Count && (c.Text[c.Pos + 1] == #char "k" || (Str.isDigit(c.Text[c.Pos + 1]) && c.Text[c.Pos + 1] != #char "0")) {
+        empty = true;
+        backReference(c);
     } else if ch == #char "\\" {
-        first := c.R.Items.Count;
-        cp, set := escapeSequence(c, false);
-        if set  emitOp(c, .Class, first, c.R.Items.Count - first);
-        else    character(c, cp);
+        set: [..] CodeRange;
+        defer arrayFree(*set);
+        cp, isSet := escapeSequence(c, *set, false);
+        if isSet  emitSet(c, *set);
+        else      emitCharacter(c, cp);
     } else if ch == #char "*" || ch == #char "+" || ch == #char "?" || ch == #char "{" || ch == #char "}" || ch == #char "]" {
         fail(c, "the character needs a '\\' before it");
     } else {
-        character(c, codepoint(c));
+        emitCharacter(c, codepoint(c));
     }
-    if failed(c)  return;
-    quantifier(c, start, assertion);
+    if failed(c)  return true;
+    return quantifier(c, start, empty || assertion, assertion);
 }
 
-// A letter with IgnoreCase becomes a class of two characters.
-character :: (c: *PatternParser, cp: u32) {
-    if !c.R.Options.IgnoreCase || cp >= 128 || !Str.isAlpha(cast(u8) cp) {
-        emitOp(c, .Char, cast(s64) cp);
+// Reads a group, or a lookahead or lookbehind, which is an assertion.
+group :: (c: *PatternParser, depth: s64) -> empty: bool, assertion: bool {
+    open := c.Pos;
+    start := c.Code.Count;
+    c.Pos += 1;
+    index: s64 = -1;
+    name := "";
+    kind: OpKind = .Match;
+    negated := false;
+    behind := c.Behind;
+    if !accept(c, #char "?") {
+        index = c.Names.Count;
+    } else if nextIs(c, #char "=") || nextIs(c, #char "!") || Str.startsWith(c.Text[c.Pos..<c.Text.Count], "<=") || Str.startsWith(c.Text[c.Pos..<c.Text.Count], "<!") {
+        if !needFull(c, "lookahead and lookbehind need Options.Backtrack")  return true, true;
+        c.Behind = accept(c, #char "<");
+        negated = nextIs(c, #char "!");
+        c.Pos += 1;
+        kind = .Look;
+    } else if nextIs(c, #char ">") {
+        if !needFull(c, "an atomic group needs Options.Backtrack")  return true, false;
+        c.Pos += 1;
+        kind = .Atomic;
+    } else if accept(c, #char "<") {
+        first := c.Pos;
+        for c.Pos < c.Text.Count && isNameByte(c.Text[c.Pos])  c.Pos += 1;
+        name = c.Text[first..<c.Pos];
+        if name.Count == 0 || Str.isDigit(name[0]) || !accept(c, #char ">")  fail(c, "the name of the group is not correct");
+        for c.Names  if it == name && it.Count > 0  fail(c, "two groups have the same name");
+        index = c.Names.Count;
+    } else if !accept(c, #char ":") {
+        fail(c, "the group is not correct after '(?'");
+    }
+    if failed(c)  return true, false;
+
+    if kind != .Match {
+        emitOp(c, kind);
+        if !failed(c)  c.Code[start].Negated = negated;
+    }
+    if index >= 0 {
+        arrayAdd(*c.Names, name);
+        emitOp(c, .Save, index * 2 + (ifx c.Behind then 1 else 0));
+    }
+    empty := alternatives(c, depth + 1);
+    if !failed(c) && !accept(c, #char ")") {
+        c.Pos = open;
+        fail(c, "'(' without ')'");
+    }
+    if index >= 0  emitOp(c, .Save, index * 2 + (ifx c.Behind then 0 else 1));
+    if kind != .Match {
+        emitOp(c, .End);
+        if !failed(c)  c.Code[start].A = cast(s32) (c.Code.Count - start);
+    }
+    c.Behind = behind;
+    return empty, kind == .Look;
+}
+
+isNameByte :: (b: u8) -> bool { return Str.isAlnum(b) || b == 95 || b == 36 || b >= 128; }
+
+// Reads '\1' or '\k<name>'. The group can be after it.
+backReference :: (c: *PatternParser) {
+    start := c.Pos;
+    c.Pos += 1;
+    index: s64 = 0;
+    if accept(c, #char "k") {
+        first := c.Pos + 1;
+        if accept(c, #char "<")  for c.Pos < c.Text.Count && isNameByte(c.Text[c.Pos])  c.Pos += 1;
+        name := ifx c.Pos > first then c.Text[first..<c.Pos] else "";
+        if name.Count == 0 || !accept(c, #char ">") {
+            fail(c, "expected the name of a group: '\\k<name>'");
+            return;
+        }
+        if !needFull(c, "a back reference needs Options.Backtrack")  return;
+        index = scanGroups(c, name);
+    } else {
+        index = number(c);
+        if !needFull(c, "a back reference needs Options.Backtrack")  return;
+        if index >= c.GroupTotal  index = -1;
+    }
+    if index < 0 {
+        c.Pos = start;
+        fail(c, "the back reference has no group");
         return;
     }
-    first := c.R.Items.Count;
-    addRange(c, cp, cp);
-    addRange(c, cp ^ 32, cp ^ 32);
-    emitOp(c, .Class, first, 2);
+    emitOp(c, .BackReference, index);
 }
 
 codepoint :: (c: *PatternParser) -> u32 {
@@ -243,8 +451,8 @@ number :: (c: *PatternParser) -> s64 {
     return n;
 }
 
-// Repeats the code from start as the quantifier at the position says.
-quantifier :: (c: *PatternParser, start: s64, assertion: bool) {
+// Repeats the code from start as the quantifier at the position says. empty: the code can match the empty text.
+quantifier :: (c: *PatternParser, start: s64, empty: bool, assertion: bool) -> bool {
     low: s64 = 0;
     high: s64 = -1;
     at := c.Pos;
@@ -260,43 +468,68 @@ quantifier :: (c: *PatternParser, start: s64, assertion: bool) {
         if !failed(c) && !accept(c, #char "}")  fail(c, "'{' without '}'");
         if high >= 0 && high < low  fail(c, "the numbers in '{}' are not in order");
     } else {
-        return;
+        return empty;
     }
     if assertion {
         c.Pos = at;
         fail(c, "an assertion cannot have a quantifier");
     }
     lazy := accept(c, #char "?");
-    size := c.R.Code.Count - start;
+    if !lazy && c.Options.Backtrack && nextIs(c, #char "+") {
+        if !needFull(c, "a possessive quantifier needs Options.Backtrack")  return true;
+        c.Pos += 1;
+        repeat(c, start, low, high, false, empty);
+        insertOp(c, start, .Atomic, c.Code.Count - start + 2, 0);
+        emitOp(c, .End);
+    } else {
+        repeat(c, start, low, high, lazy, empty);
+    }
+    return empty || low == 0;
+}
+
+repeat :: (c: *PatternParser, start: s64, low: s64, high: s64, lazy: bool, empty: bool) {
+    size := c.Code.Count - start;
+    // With backtracking, a loop without end stops at an iteration that takes no text.
+    checked := c.Full && empty && high < 0;
     copies := ifx high < 0 then low else high;
     if size > 0 && copies > CODE_MAX / size  fail(c, "the regular expression is too large");
     if failed(c)  return;
 
-    if copies == 0 {
-        if high == 0 {
-            c.R.Code.Count = start;
-            return;
-        }
+    if copies == 0 && high == 0 {
+        c.Code.Count = start;
+        return;
+    }
+    if copies == 0 && !checked {
         insertOp(c, start, .Split, ifx lazy then size + 2 else 1, ifx lazy then 1 else size + 2);
         emitOp(c, .Jump, -(size + 1));
         return;
     }
     body := newArray(size, Op);
     defer free(body.Data, size * sizeOf(Op));
-    for * body  it.* = c.R.Code[start + itIndex];
-    c.R.Code.Count = start;
+    for * body  it.* = c.Code[start + itIndex];
+    c.Code.Count = start;
     for i: 0..<copies {
         if i >= low {
             skip := (copies - i) * (size + 1);
             emitOp(c, .Split, ifx lazy then skip else 1, ifx lazy then 1 else skip);
         }
-        for body  arrayAdd(*c.R.Code, it);
+        for body  arrayAdd(*c.Code, it);
     }
-    if high < 0  emitOp(c, .Split, ifx lazy then 1 else -size, ifx lazy then -size else 1);
+    if checked {
+        slot := c.GroupTotal * 2 + c.Loops;
+        c.Loops += 1;
+        emitOp(c, .Split, ifx lazy then size + 4 else 1, ifx lazy then 1 else size + 4);
+        emitOp(c, .LoopStart, slot);
+        for body  arrayAdd(*c.Code, it);
+        emitOp(c, .LoopEnd, slot);
+        emitOp(c, .Jump, -(size + 3));
+    } else if high < 0 {
+        emitOp(c, .Split, ifx lazy then 1 else -size, ifx lazy then -size else 1);
+    }
 }
 
-// Reads an escape. A character gives its code point; a set of characters adds its items and gives true.
-escapeSequence :: (c: *PatternParser, inClass: bool) -> u32, bool {
+// Reads an escape. A character gives its code point; a set of characters is added to set and gives true.
+escapeSequence :: (c: *PatternParser, set: *[..] CodeRange, inClass: bool) -> u32, bool {
     c.Pos += 1;
     if c.Pos >= c.Text.Count {
         fail(c, "'\\' at the end");
@@ -337,53 +570,49 @@ escapeSequence :: (c: *PatternParser, inClass: bool) -> u32, bool {
                 }
                 if ok  return cp, false;
             }
-        case #char "d", #char "D";
-            arrayAdd(*c.R.Items, ClassItem.{ Low = 48, High = 57, Negated = e == #char "D" });
-            return 0, true;
-        case #char "w";
-            addRange(c, 48, 57);
-            addRange(c, 65, 90);
-            addRange(c, 95, 95);
-            addRange(c, 97, 122);
-            return 0, true;
-        case #char "W";
-            addRange(c, 0, 47);
-            addRange(c, 58, 64);
-            addRange(c, 91, 94);
-            addRange(c, 96, 96);
-            addRange(c, 123, 0x10FFFF);
-            return 0, true;
-        case #char "s";
-            SPACES :: u32.[9, 13, 32, 32, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F,
-                           0x3000, 0x3000, 0xFEFF, 0xFEFF];
-            for i: 0..<SPACES.Count / 2  addRange(c, SPACES[i * 2], SPACES[i * 2 + 1]);
-            return 0, true;
-        case #char "S";
-            GAPS :: u32.[0, 8, 14, 31, 33, 0x9F, 0xA1, 0x167F, 0x1681, 0x1FFF, 0x200B, 0x2027, 0x202A, 0x202E, 0x2030, 0x205E,
-                         0x2060, 0x2FFF, 0x3001, 0xFEFE, 0xFF00, 0x10FFFF];
-            for i: 0..<GAPS.Count / 2  addRange(c, GAPS[i * 2], GAPS[i * 2 + 1]);
+        case #char "d", #char "D", #char "w", #char "W", #char "s", #char "S";
+            escapeSet(c, set, e, "");
             return 0, true;
         case #char "p", #char "P";
             if accept(c, #char "{") {
                 start := c.Pos;
                 for c.Pos < c.Text.Count && !nextIs(c, #char "}")  c.Pos += 1;
-                mask := categoryMask(c.Text[start..<c.Pos]);
-                if mask != 0 && accept(c, #char "}") {
-                    arrayAdd(*c.R.Items, ClassItem.{ Categories = mask, Negated = e == #char "P" });
-                    return 0, true;
-                }
+                name := c.Text[start..<c.Pos];
+                if escapeSet(c, set, e, name) && accept(c, #char "}")  return 0, true;
             }
-            fail(c, "expected the name of a general category");
+            fail(c, "the name of the property is not known");
             return 0, false;
         case;
-            if e < 128 && Str.indexOf("^$\\.*+?()[]{}|/-", e) >= 0  return cast(u32) e, false;
+            if e < 128 && Str.indexOf("^$\\.*+?()[]{}|/-", e) >= 0                                       return cast(u32) e, false;
+            if inClass && c.Options.UnicodeSets && Str.indexOf("&!#%,:;<=>@`~", e) >= 0  return cast(u32) e, false;
     }
     fail(c, "the escape is not correct");
     return 0, false;
 }
 
-addRange :: (c: *PatternParser, low: u32, high: u32) {
-    arrayAdd(*c.R.Items, ClassItem.{ Low = low, High = high });
+// Adds the set of an escape such as \d; an upper case letter gives the other characters. name is that of \p{}.
+escapeSet :: (c: *PatternParser, set: *[..] CodeRange, letter: u8, name: string) -> bool {
+    own: [..] CodeRange;
+    defer arrayFree(*own);
+    kind := Str.toLower(letter);
+    if kind == {
+        case #char "d";  addRange(*own, 48, 57);
+        case #char "w";  addWord(*own, c.Options.UnicodeWords);
+        case #char "s";
+            SPACES :: u32.[9, 13, 32, 32, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F,
+                           0x3000, 0x3000, 0xFEFF, 0xFEFF];
+            for i: 0..<SPACES.Count / 2  addRange(*own, SPACES[i * 2], SPACES[i * 2 + 1]);
+        case;
+            if !addProperty(*own, name, c.Options.Syntax)  return false;
+    }
+    if c.Options.IgnoreCase && (kind == #char "w" || c.Options.UnicodeSets)  closeCase(*own);
+    if letter != kind {
+        normalizeSet(*own);
+        complementSet(*own);
+    }
+    if c.Options.IgnoreCase  closeCase(*own);
+    addRanges(set, own[0..<own.Count]);
+    return true;
 }
 
 hex :: (c: *PatternParser, digits: s64) -> u32, bool {
@@ -394,75 +623,223 @@ hex :: (c: *PatternParser, digits: s64) -> u32, bool {
     return cast(u32) v, ok;
 }
 
-// The categories of a name such as "Lu", "L" or "Uppercase_Letter", as bits; 0 for an unknown name.
-categoryMask :: (text: string) -> u32 {
-    LONG_NAMES :: string.[
-        "Unassigned", "Uppercase_Letter", "Lowercase_Letter", "Titlecase_Letter", "Modifier_Letter", "Other_Letter",
-        "Nonspacing_Mark", "Spacing_Mark", "Enclosing_Mark", "Decimal_Number", "Letter_Number", "Other_Number",
-        "Connector_Punctuation", "Dash_Punctuation", "Open_Punctuation", "Close_Punctuation", "Initial_Punctuation",
-        "Final_Punctuation", "Other_Punctuation", "Math_Symbol", "Currency_Symbol", "Modifier_Symbol", "Other_Symbol",
-        "Space_Separator", "Line_Separator", "Paragraph_Separator", "Control", "Format", "Surrogate", "Private_Use",
-    ];
-    GROUPS :: string.["Letter", "Mark", "Number", "Punctuation", "Symbol", "Separator", "Other"];
-    name := Str.trimPrefix(Str.trimPrefix(text, "General_Category="), "gc=");
-    if name == "Any"    return 0x3FFF_FFFF;
-    if name == "digit"  name = "Nd";
-    if name == "punct"  name = "P";
-    for GROUPS  if it == name  name = ifx it == "Separator" then "Z" else ifx it == "Other" then "C" else it[0..<1];
-    if name == "LC" || name == "Cased_Letter"  return 0xE;
-    mask: u32 = 0;
-    for CATEGORY_NAMES {
-        if it == name || LONG_NAMES[itIndex] == name || (name.Count == 1 && it[0] == name[0])  mask |= cast(u32) 1 << cast(u32) itIndex;
-    }
-    return mask;
+// Code points, and texts that are empty or have more than one code point ('\q{}').
+ClassSet :: struct {
+    Ranges: [..] CodeRange;
+    Texts:  [..] ClassText;
 }
 
-class :: (c: *PatternParser) {
+ClassText :: struct {
+    Codes: [..] u32;
+}
+
+setFree :: (set: *ClassSet) {
+    arrayFree(*set.Ranges);
+    for * set.Texts  arrayFree(*it.Codes);
+    arrayFree(*set.Texts);
+}
+
+class :: (c: *PatternParser) -> bool {
+    set: ClassSet;
+    defer setFree(*set);
+    if c.Options.UnicodeSets  unicodeSet(c, *set, 0);
+    else                      plainSet(c, *set.Ranges);
+    if failed(c)  return true;
+    if set.Texts.Count == 0 {
+        emitSet(c, *set.Ranges);
+        return false;
+    }
+
+    // The longest text goes first, and the single code points between those of 2 and 0.
+    longest: s64 = 0;
+    for * set.Texts  if it.Codes.Count > longest  longest = it.Codes.Count;
+    jumps: [..] s64;
+    defer arrayFree(*jumps);
+    empty := false;
+    for < size: 0..=longest {
+        if size == 1 && set.Ranges.Count > 0 {
+            arrayAdd(*jumps, c.Code.Count);
+            emitSet(c, *set.Ranges);
+        }
+        for * set.Texts {
+            if it.Codes.Count != size  continue;
+            arrayAdd(*jumps, c.Code.Count);
+            for k: 0..<size  emitCharacter(c, it.Codes[ifx c.Behind then size - 1 - k else k]);
+            empty = size == 0;
+        }
+    }
+    if failed(c)  return true;
+    // jumps has the start of each alternative; now each one gets its Split and its Jump.
+    count := jumps.Count;
+    for < i: 0..<count - 1 {
+        first := jumps[i];
+        next := jumps[i + 1];
+        insertOp(c, next, .Jump, c.Code.Count - next + 1, 0);
+        insertOp(c, first, .Split, 1, next - first + 2);
+        if failed(c)  return true;
+    }
+    return empty;
+}
+
+plainSet :: (c: *PatternParser, set: *[..] CodeRange) {
     c.Pos += 1;
     negated := accept(c, #char "^");
-    first := c.R.Items.Count;
     for !accept(c, #char "]") {
-        low, set := classCharacter(c);
+        low, isSet := classCharacter(c, set);
         if failed(c)  return;
-        if set  continue;
+        if isSet  continue;
         high := low;
         if nextIs(c, #char "-") && c.Pos + 1 < c.Text.Count && c.Text[c.Pos + 1] != #char "]" {
             c.Pos += 1;
-            high, set = classCharacter(c);
+            high, isSet = classCharacter(c, set);
             if failed(c)  return;
-            if set || high < low {
+            if isSet || high < low {
                 fail(c, "the range of the character class is not correct");
                 return;
             }
         }
-        addRange(c, low, high);
+        addRange(set, low, high);
     }
-    if c.R.Options.IgnoreCase  addOtherCase(c, first);
-    emitOp(c, .Class, first, c.R.Items.Count - first);
-    if !failed(c)  c.R.Code[c.R.Code.Count - 1].Negated = negated;
+    if c.Options.IgnoreCase  closeCase(set);
+    if negated {
+        normalizeSet(set);
+        complementSet(set);
+    }
 }
 
-classCharacter :: (c: *PatternParser) -> u32, bool {
+classCharacter :: (c: *PatternParser, set: *[..] CodeRange) -> u32, bool {
     if c.Pos >= c.Text.Count {
         fail(c, "'[' without ']'");
         return 0, false;
     }
     if nextIs(c, #char "\\") {
-        cp, set := escapeSequence(c, true);
-        return cp, set;
+        cp, isSet := escapeSequence(c, set, true);
+        return cp, isSet;
     }
     return codepoint(c), false;
 }
 
+SetOperator :: enum u8 { Union; Intersection; Subtraction; }
 
-// Adds the ASCII letters of the other case for the ranges from first.
-addOtherCase :: (c: *PatternParser, first: s64) {
-    for i: first..<c.R.Items.Count {
-        item := c.R.Items[i];
-        if item.Categories != 0 || item.Negated  continue;
-        for letter: cast(u32) 65..<cast(u32) 91 {
-            if letter >= item.Low && letter <= item.High            addRange(c, letter + 32, letter + 32);
-            if letter + 32 >= item.Low && letter + 32 <= item.High  addRange(c, letter, letter);
+// Reads a class with the syntax of the flag v: '[a-z\\d[_]]', '[\\w&&\\p{L}]' or '[\\w--[aeiou]]'.
+unicodeSet :: (c: *PatternParser, set: *ClassSet, depth: s64) {
+    if depth > DEPTH_MAX {
+        fail(c, "the regular expression has too many levels");
+        return;
+    }
+    c.Pos += 1;
+    negated := accept(c, #char "^");
+    count: s64 = 0;
+    join: SetOperator = .Union;
+    firstIsRange := false;
+    for !accept(c, #char "]") {
+        next: SetOperator = .Union;
+        if accept(c, "&&")       next = .Intersection;
+        else if accept(c, "--")  next = .Subtraction;
+        if next != .Union && (count == 0 || nextIs(c, #char "&"))  fail(c, "expected an operand in the character class");
+        if count == 1 && !firstIsRange  join = next;
+        if next != join  fail(c, "a character class can have only one kind of operator; put '[]' around an operand");
+        if failed(c)  return;
+
+        part: ClassSet;
+        defer setFree(*part);
+        isRange := setOperand(c, *part, depth);
+        if isRange && join != .Union  fail(c, "a range needs '[]' around it here");
+        if failed(c)  return;
+        if count == 0  firstIsRange = isRange;
+        count += 1;
+        combine(c, set, *part, next);
+    }
+    normalizeSet(*set.Ranges);
+    if !negated  return;
+    if set.Texts.Count > 0  fail(c, "a negated character class cannot have texts");
+    complementSet(*set.Ranges);
+}
+
+// Reads a class, an escape, a character or a range. Returns true for a range.
+setOperand :: (c: *PatternParser, part: *ClassSet, depth: s64) -> bool {
+    if nextIs(c, #char "[") {
+        unicodeSet(c, part, depth + 1);
+        return false;
+    }
+    if accept(c, "\\q{") {
+        for true {
+            text: ClassText;
+            for !failed(c) && !nextIs(c, #char "|") && !nextIs(c, #char "}") {
+                cp, isSet := setCharacter(c, *part.Ranges);
+                if isSet  fail(c, "a text in '\\q{}' can have only characters");
+                arrayAdd(*text.Codes, cp);
+            }
+            if text.Codes.Count == 1 {
+                addRange(*part.Ranges, text.Codes[0], text.Codes[0]);
+                arrayFree(*text.Codes);
+            } else {
+                arrayAdd(*part.Texts, text);
+            }
+            if failed(c) || accept(c, #char "}")  break;
+            c.Pos += 1;
+        }
+        if c.Options.IgnoreCase  closeCase(*part.Ranges);
+        return false;
+    }
+    low, isSet := setCharacter(c, *part.Ranges);
+    if isSet || failed(c)  return false;
+    high := low;
+    isRange := nextIs(c, #char "-") && !Str.startsWith(c.Text[c.Pos..<c.Text.Count], "--");
+    if isRange {
+        c.Pos += 1;
+        high, isSet = setCharacter(c, *part.Ranges);
+        if isSet || high < low  fail(c, "the range of the character class is not correct");
+    }
+    addRange(*part.Ranges, low, high);
+    if c.Options.IgnoreCase  closeCase(*part.Ranges);
+    return isRange;
+}
+
+setCharacter :: (c: *PatternParser, set: *[..] CodeRange) -> u32, bool {
+    if c.Pos < c.Text.Count {
+        ch := c.Text[c.Pos];
+        double := c.Pos + 1 < c.Text.Count && c.Text[c.Pos + 1] == ch && ch < 128 && Str.indexOf("&!#$%*+,.:;<=>?@^`~", ch) >= 0;
+        if double || (ch < 128 && Str.indexOf("()[]{}/-|", ch) >= 0) {
+            fail(c, "the character needs a '\\' before it");
+            return 0, false;
         }
     }
+    cp, isSet := classCharacter(c, set);
+    return cp, isSet;
+}
+
+// Puts part into set. The texts of a union move to set.
+combine :: (c: *PatternParser, set: *ClassSet, part: *ClassSet, join: SetOperator) {
+    if join == .Union {
+        addRanges(*set.Ranges, part.Ranges[0..<part.Ranges.Count]);
+        for part.Texts  arrayAdd(*set.Texts, it);
+        part.Texts.Count = 0;
+        return;
+    }
+    normalizeSet(*set.Ranges);
+    normalizeSet(*part.Ranges);
+    if join == .Subtraction  complementSet(*part.Ranges);
+    intersectSet(*set.Ranges, part.Ranges[0..<part.Ranges.Count]);
+    n: s64 = 0;
+    for * text: set.Texts {
+        found := false;
+        for * part.Texts  found = found || sameText(c, text.Codes[0..<text.Codes.Count], it.Codes[0..<it.Codes.Count]);
+        if found == (join == .Intersection) {
+            set.Texts[n] = text.*;
+            n += 1;
+        } else {
+            arrayFree(*text.Codes);
+        }
+    }
+    set.Texts.Count = n;
+}
+
+sameText :: (c: *PatternParser, a: [] u32, b: [] u32) -> bool {
+    if a.Count != b.Count  return false;
+    for a {
+        other := b[itIndex];
+        if it != other && (!c.Options.IgnoreCase || foldCase(it) != foldCase(other))  return false;
+    }
+    return true;
 }

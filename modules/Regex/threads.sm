@@ -35,6 +35,34 @@ contextAt :: (text: string, pos: s64) -> u8 {
     return ifx pos < 0 || pos >= text.Count then cast(u8) CONTEXT_EDGE else byteContext(text[pos]);
 }
 
+contextBefore :: (r: *Regex, text: string, pos: s64) -> u8 {
+    if !r.UnicodeBoundary || pos == 0 || text[pos - 1] < 128  return contextAt(text, pos - 1);
+    cp, _, ok := decodeBefore(text, pos);
+    return ifx ok && classHas(r, r.WordClass, cp) then cast(u8) CONTEXT_WORD else 0;
+}
+
+contextAfter :: (r: *Regex, text: string, pos: s64) -> u8 {
+    if !r.UnicodeBoundary || pos >= text.Count || text[pos] < 128  return contextAt(text, pos);
+    cp, _, ok := Str.decode(text[pos..<text.Count]);
+    return ifx ok && classHas(r, r.WordClass, cp) then cast(u8) CONTEXT_WORD else 0;
+}
+
+// A match does not start in the middle of a character.
+isCharacterStart :: (text: string, pos: s64) -> bool {
+    return pos >= text.Count || (text[pos] & 0xC0) != 0x80;
+}
+
+// Decodes the character that ends at pos.
+decodeBefore :: (text: string, pos: s64) -> cp: u32, size: s64, ok: bool {
+    if pos <= 0  return 0, 0, false;
+    if text[pos - 1] < 128  return cast(u32) text[pos - 1], 1, true;
+    start := pos - 1;
+    for start > 0 && pos - start < 4 && (text[start] & 0xC0) == 0x80  start -= 1;
+    cp, size, ok := Str.decode(text[start..<pos]);
+    if !ok || size != pos - start  return 0, 1, false;
+    return cp, size, true;
+}
+
 // Searches text from start. With anchored, a match starts at start. The search ends at stop, but the text after
 // it is there for the assertions. groups gets the match and its groups.
 threadSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: SearchKind, anchored := false, stop: s64 = -1) -> bool {
@@ -54,13 +82,14 @@ threadSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: Se
 
     once := anchored || kind == .Whole || r.Anchored;
     found := false;
+    skip: Skip;
     pos := start;
     for true {
         // The threads of now are at pos, before their assertions; follow puts them in next in their order.
         s.Step += 1;
         s.Pos = pos;
-        s.Before = contextAt(text, pos - 1);
-        s.After = contextAt(text, pos);
+        s.Before = contextBefore(r, text, pos);
+        s.After = contextAfter(r, text, pos);
         cp: u32 = NO_CHARACTER;
         size: s64 = 0;
         if pos < limit {
@@ -77,7 +106,7 @@ threadSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: Se
                 for k: 0..<slotCount  s.Slots[k] = now.Slots[i * slotCount + k];
             } else {
                 // A new thread, with the lowest priority.
-                if found || (once && pos != start)  break;
+                if found || (ifx once then pos != start else !isCharacterStart(text, pos))  break;
                 for k: 0..<slotCount  s.Slots[k] = -1;
             }
             if follow(*s, *next, code, kind) {
@@ -99,7 +128,7 @@ threadSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: Se
         for i: 0..<next.Count {
             code := next.Code[i];
             op := r.Code[code];
-            takes := ifx op.Kind == .Char then cast(u32) op.A == cp else cp != NO_CHARACTER && classHas(r, op, cp);
+            takes := ifx op.Kind == .Char then cast(u32) op.A == cp else cp != NO_CHARACTER && classHas(r, op.A, cp);
             if !takes  continue;
             now.Code[now.Count] = code + 1;
             for k: 0..<slotCount  now.Slots[now.Count * slotCount + k] = next.Slots[i * slotCount + k];
@@ -107,6 +136,10 @@ threadSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: Se
         }
         if now.Count == 0 && (found || once)  break;
         pos += size;
+        if now.Count == 0 {
+            pos = skipTo(r, text, pos, *skip);
+            if pos < 0 || pos > limit  break;
+        }
     }
     return found;
 }

@@ -4,16 +4,39 @@
 
 PrefilterKind :: enum u8 {
     None;
-    Bytes;    // a match starts with one of at most 3 bytes
-    Literal;  // a match starts with a text of at least 2 bytes
+    Literal;   // a match starts with Text
+    Literals;  // a match starts with one of List
+    Bytes;     // a match starts with one of at most 3 bytes
+    Inner;     // each match has Text in it
 }
 
-LITERAL_MAX :: 32;
+TEXT_MAX :: 32;
+LIST_MAX :: 48;
 
 Prefilter :: struct {
-    Kind:  PrefilterKind;
-    Count: s64;
-    Bytes: [LITERAL_MAX] u8;
+    Kind:      PrefilterKind;
+    Text:      [TEXT_MAX] u8;
+    TextCount: s64;
+    // Literals. A match has one of Needles[i] at byte i. Bytes: the first position.
+    List:      [LIST_MAX] Literal;
+    ListCount: s64;
+    Needles:   [3] [NEEDLES_MAX] u8;
+    Counts:    [3] s64;
+    // Inner: the bytes that can be between the start of a match and Text.
+    Before:    [4] u64;
+}
+
+// The bytes of a text of at most 4 bytes, the first one in the lowest bits.
+Literal :: struct {
+    Value: u32;
+    Mask:  u32;
+    Size:  s64;
+}
+
+// The last place of an inner text, so that no byte is searched twice.
+Skip :: struct {
+    At:  s64 = -1;
+    Low: s64;  // a match that starts before At starts at Low or after it
 }
 
 makePrefilter :: (r: *Regex) {
@@ -21,71 +44,298 @@ makePrefilter :: (r: *Regex) {
     code: s64 = 0;
     for r.Code[code].Kind == .Save  code += 1;
     r.Anchored = r.Code[code].Kind == .TextStart;
+    if r.Anchored  return;
 
     // The characters that each match starts with.
-    for true {
-        op := r.Code[code];
-        code += 1;
-        if op.Kind == .Save || op.Kind >= .TextStart  continue;
-        if op.Kind != .Char  break;
-        bytes, count, _ := Str.encode(cast(u32) op.A);
-        if p.Count + count > LITERAL_MAX  break;
-        for i: 0..<count  p.Bytes[p.Count + i] = bytes[i];
-        p.Count += count;
-    }
-    if p.Count >= 2 {
+    p.TextCount = readText(r, 0, *p.Text);
+    if p.TextCount >= 2 {
         p.Kind = .Literal;
         return;
     }
-    p.Count = 0;
-    if r.Forward.Nodes.Count == 0  return;
-
-    // The bytes that the threads at the start take.
-    g := *r.Forward;
-    seen := newArray(g.Nodes.Count, bool);
-    defer free(seen.Data, seen.Count * sizeOf(bool));
-    stack: [..] s32;
-    defer arrayFree(*stack);
-    arrayAdd(*stack, 0);
-    has: [256] bool;
-    for stack.Count > 0 {
-        n := stack[stack.Count - 1];
-        stack.Count -= 1;
-        if seen[n]  continue;
-        seen[n] = true;
-        node := *g.Nodes[n];
-        if node.Kind == .Match  return;
-        for k: 0..<node.LinkCount  arrayAdd(*stack, g.Links[node.FirstLink + k]);
-        for k: 0..<node.EdgeCount {
-            edge := g.Edges[node.FirstEdge + k];
-            for b: cast(s64) edge.Low..<cast(s64) edge.High + 1  has[b] = true;
-        }
+    if makeList(r) {
+        p.Kind = .Literals;
+        return;
     }
-    count: s64 = 0;
-    for b: 0..<256 {
-        if !has[b]  continue;
-        if count == 3  return;
-        p.Bytes[count] = cast(u8) b;
-        count += 1;
+    p.Counts = .{};
+    if firstBytes(r) {
+        p.Kind = .Bytes;
+        return;
     }
-    if count == 0  return;
-    for i: count..<3  p.Bytes[i] = p.Bytes[0];
-    p.Count = 3;
-    p.Kind = .Bytes;
+    if innerText(r)  p.Kind = .Inner;
 }
 
-// The first position from pos where a match can start, or -1.
-skipTo :: (r: *Regex, text: string, pos: s64) -> s64 #no_bounds_check {
-    if pos > text.Count                   return -1;
-    if r.Anchored                         return ifx pos == 0 then 0 else -1;
-    if r.Prefilter.Kind == .None          return pos;
-    if r.Prefilter.Kind == .Bytes         return findByte(*r.Prefilter, text, pos);
-    return findLiteral(*r.Prefilter, text, pos);
+// The first position from pos where a match can start, or -1. skip belongs to one search from left to right.
+skipTo :: (r: *Regex, text: string, pos: s64, skip: *Skip) -> s64 #no_bounds_check {
+    if pos > text.Count  return -1;
+    if r.Anchored        return ifx pos == 0 then 0 else -1;
+    p := *r.Prefilter;
+    if p.Kind == {
+        case .None;      return pos;
+        case .Literal;   return findText(p, text, pos);
+        case .Literals;  return findList(p, text, pos);
+        case .Bytes;     return findByte(p, text, pos);
+        case .Inner;
+            if skip.At < pos {
+                at := findText(p, text, pos);
+                if at < 0  return -1;
+                low := at;
+                for low > pos && (p.Before[text[low - 1] >> 6] >> cast(u64) (text[low - 1] & 63) & 1) != 0  low -= 1;
+                skip.At = at;
+                skip.Low = low;
+            }
+            return ifx skip.Low > pos then skip.Low else pos;
+    }
+    return pos;
 }
 
 #scope_file
 
 Block :: #simd [16] u8;
+
+NEEDLES_MAX  :: 8;   // at one position
+COMPARES_MAX :: 12;  // at all positions
+STEPS_MAX    :: 1000;
+CHOICES_MAX  :: 8;   // code points of a class
+
+// Reads the characters from code that follow each other. Returns the number of bytes.
+readText :: (r: *Regex, first: s64, out: *[TEXT_MAX] u8) -> s64 {
+    count: s64 = 0;
+    for i: first..<r.Code.Count {
+        op := r.Code[i];
+        if op.Kind == .Save || op.Kind >= .TextStart  continue;
+        if op.Kind != .Char || op.Back  break;
+        bytes, size, _ := Str.encode(cast(u32) op.A);
+        if size == 0 || count + size > TEXT_MAX  break;
+        for k: 0..<size  out.*[count + k] = bytes[k];
+        count += size;
+    }
+    return count;
+}
+
+ListMaker :: struct {
+    R:      *Regex;
+    Cap:    s64;  // bytes of a text at most
+    Steps:  s64;
+    Failed: bool;
+}
+
+// Collects the texts that a match starts with. Fails when they are too many or too short.
+makeList :: (r: *Regex) -> bool {
+    p := *r.Prefilter;
+    for < cap: 2..<5 {
+        m := ListMaker.{ R = r, Cap = cap };
+        p.ListCount = 0;
+        collect(*m, 0, .{});
+        if m.Failed  continue;
+        least: s64 = 3;
+        for i: 0..<p.ListCount  if p.List[i].Size < least  least = p.List[i].Size;
+        if least < 2  return false;
+        for < positions: 2..=least {
+            if makeNeedles(p, positions)  return true;
+        }
+    }
+    p.ListCount = 0;
+    return false;
+}
+
+makeNeedles :: (p: *Prefilter, positions: s64) -> bool {
+    p.Counts = .{};
+    total: s64 = 0;
+    for position: 0..<positions {
+        for i: 0..<p.ListCount {
+            byte := cast(u8) (p.List[i].Value >> cast(u32) (position * 8) & 255);
+            known := false;
+            for k: 0..<p.Counts[position]  known = known || p.Needles[position][k] == byte;
+            if known  continue;
+            if p.Counts[position] == NEEDLES_MAX || total == COMPARES_MAX  return false;
+            p.Needles[position][p.Counts[position]] = byte;
+            p.Counts[position] += 1;
+            total += 1;
+        }
+    }
+    return true;
+}
+
+collect :: (m: *ListMaker, first: s64, start: Literal) {
+    code := first;
+    for !m.Failed {
+        m.Steps += 1;
+        if m.Steps > STEPS_MAX {
+            m.Failed = true;
+            return;
+        }
+        op := m.R.Code[code];
+        if op.Kind == {
+            case .Jump, .Look;
+                code += cast(s64) op.A;
+            case .Split;
+                collect(m, code + op.A, start);
+                code += cast(s64) op.B;
+            case .Char;
+                extend(m, code, start, cast(u32) op.A);
+                return;
+            case .Class;
+                class := m.R.Classes[op.A];
+                ranges := m.R.Ranges[class.First..<class.First + class.Count];
+                count: s64 = 0;
+                for ranges {
+                    count += cast(s64) (it.High - it.Low) + 1;
+                    if count > CHOICES_MAX  break;
+                }
+                if count > CHOICES_MAX {
+                    addLiteral(m, start);
+                    return;
+                }
+                for ranges  for cp: it.Low..=it.High  extend(m, code, start, cp);
+                return;
+            case .Match, .BackReference;
+                addLiteral(m, start);
+                return;
+            case;
+                code += 1;
+        }
+    }
+}
+
+extend :: (m: *ListMaker, code: s64, start: Literal, cp: u32) {
+    bytes, size, _ := Str.encode(cp);
+    if size == 0  return;
+    literal := start;
+    for i: 0..<size {
+        if literal.Size == m.Cap  break;
+        shift := cast(u32) (literal.Size * 8);
+        literal.Value |= cast(u32) bytes[i] << shift;
+        literal.Mask |= cast(u32) 255 << shift;
+        literal.Size += 1;
+    }
+    if literal.Size == m.Cap  addLiteral(m, literal);
+    else                      collect(m, code + 1, literal);
+}
+
+// Keeps only the shorter one of two texts when one starts with the other.
+addLiteral :: (m: *ListMaker, literal: Literal) {
+    p := *m.R.Prefilter;
+    if literal.Size < 2 {
+        m.Failed = true;
+        return;
+    }
+    n: s64 = 0;
+    for i: 0..<p.ListCount {
+        other := p.List[i];
+        if other.Size <= literal.Size && (literal.Value & other.Mask) == other.Value  return;
+        if (other.Value & literal.Mask) == literal.Value && other.Size > literal.Size  continue;
+        p.List[n] = other;
+        n += 1;
+    }
+    if n == LIST_MAX {
+        m.Failed = true;
+        return;
+    }
+    p.List[n] = literal;
+    p.ListCount = n + 1;
+}
+
+// Collects the first bytes of a match. False when there are more than 3 or a match can be empty.
+firstBytes :: (r: *Regex) -> bool {
+    p := *r.Prefilter;
+    seen := newArray(r.Code.Count, bool);
+    defer free(seen.Data, seen.Count * sizeOf(bool));
+    stack: [..] s64;
+    defer arrayFree(*stack);
+    arrayAdd(*stack, 0);
+    has: [4] u64;
+    for stack.Count > 0 {
+        code := stack[stack.Count - 1];
+        stack.Count -= 1;
+        if seen[code]  continue;
+        seen[code] = true;
+        op := r.Code[code];
+        if op.Kind == {
+            case .Match, .BackReference;  return false;
+            case .Jump, .Look;            arrayAdd(*stack, code + op.A);
+            case .Split;
+                arrayAdd(*stack, code + op.A);
+                arrayAdd(*stack, code + op.B);
+            case .Char, .Class;           addBytes(r, op, *has, false);
+            case;                         arrayAdd(*stack, code + 1);
+        }
+    }
+    count: s64 = 0;
+    for b: 0..<256 {
+        if (has[b >> 6] >> cast(u64) (b & 63) & 1) == 0  continue;
+        if count == 3  return false;
+        p.Needles[0][count] = cast(u8) b;
+        count += 1;
+    }
+    p.Counts[0] = count;
+    return count > 0;
+}
+
+// Adds the first bytes of the characters of op. With all, adds also each byte that is not ASCII when op has
+// such a character.
+addBytes :: (r: *Regex, op: Op, has: *[4] u64, all: bool) {
+    single := CodeRange.{ cast(u32) op.A, cast(u32) op.A };
+    ranges := ifx op.Kind == .Char then (*single)[0..<1] else r.Ranges[r.Classes[op.A].First..<r.Classes[op.A].First + r.Classes[op.A].Count];
+    for range: ranges {
+        for b: 0..<256 {
+            // The code points of the first byte b.
+            low := cast(u32) b;
+            high := low;
+            if b >= 0xF0      { low = (low & 7) << 18;  high = low | 0x3FFFF; }
+            else if b >= 0xE0 { low = (low & 15) << 12; high = low | 0xFFF; }
+            else if b >= 0xC0 { low = (low & 31) << 6;  high = low | 0x3F; }
+            if b == 0xE0  low = 0x800;
+            if b == 0xF0  low = 0x10000;
+            matches := ifx (b >= 0x80 && b < 0xC2) || b > 0xF4 then false else range.Low <= high && range.High >= low;
+            if all && b >= 0x80  matches = range.High >= 0x80;
+            if matches  has.*[b >> 6] |= cast(u64) 1 << cast(u64) (b & 63);
+        }
+    }
+}
+
+// Finds the longest text that each match has. An operation is in each match when no Split or Jump before it goes
+// to a place after it.
+innerText :: (r: *Regex) -> bool {
+    p := *r.Prefilter;
+    p.TextCount = 0;
+    reach: s64 = 0;
+    before: [4] u64;
+    code: s64 = 0;
+    for code < r.Code.Count {
+        op := r.Code[code];
+        if op.Kind == {
+            case .Char, .Class;
+                if op.Kind == .Char && reach <= code {
+                    text: [TEXT_MAX] u8;
+                    count := readText(r, code, *text);
+                    if count > p.TextCount && (count > 1 || isRare(text[0])) {
+                        p.Text = text;
+                        p.TextCount = count;
+                        p.Before = before;
+                    }
+                }
+                addBytes(r, op, *before, true);
+            case .BackReference;
+                for * before  it.* = ~cast(u64) 0;
+            case .Split;
+                if code + op.A > reach  reach = code + op.A;
+                if code + op.B > reach  reach = code + op.B;
+            case .Jump;
+                if code + op.A > reach  reach = code + op.A;
+            case .Look;
+                // What is in it is not a part of the match.
+                code += cast(s64) op.A;
+                continue;
+            case;
+        }
+        code += 1;
+    }
+    return p.TextCount > 0;
+}
+
+isRare :: (byte: u8) -> bool {
+    return !Str.isAlnum(byte) && !Str.isSpace(byte) && byte != 44 && byte != 46;
+}
 
 // The index of the lowest bit of mask, which has one of the bits 0 to 15.
 lowestLane :: (mask: u64) -> s64 {
@@ -98,33 +348,64 @@ lowestLane :: (mask: u64) -> s64 {
 }
 
 findByte :: (p: *Prefilter, text: string, from: s64) -> s64 #no_bounds_check {
-    a := Simd.splat(Block, p.Bytes[0]);
-    b := Simd.splat(Block, p.Bytes[1]);
-    c := Simd.splat(Block, p.Bytes[2]);
+    x := p.Needles[0][0];
+    y := ifx p.Counts[0] > 1 then p.Needles[0][1] else x;
+    z := ifx p.Counts[0] > 2 then p.Needles[0][2] else x;
+    a := Simd.splat(Block, x);
+    b := Simd.splat(Block, y);
+    c := Simd.splat(Block, z);
     pos := from;
     for pos + 16 <= text.Count {
         v := Simd.loadUnaligned(Block, text.Data + pos);
-        mask := Simd.extractMask(v == a) | Simd.extractMask(v == b) | Simd.extractMask(v == c);
+        mask := Simd.extractMask((v == a) | (v == b) | (v == c));
         if mask != 0  return pos + lowestLane(mask);
         pos += 16;
     }
     for pos < text.Count {
-        x := text[pos];
-        if x == p.Bytes[0] || x == p.Bytes[1] || x == p.Bytes[2]  return pos;
+        byte := text[pos];
+        if byte == x || byte == y || byte == z  return pos;
         pos += 1;
     }
     return -1;
 }
 
 // Compares the first and the last byte of the text, then the bytes between them.
-findLiteral :: (p: *Prefilter, text: string, from: s64) -> s64 #no_bounds_check {
-    last := p.Count - 1;
-    a := Simd.splat(Block, p.Bytes[0]);
-    b := Simd.splat(Block, p.Bytes[last]);
+findText :: (p: *Prefilter, text: string, from: s64) -> s64 #no_bounds_check {
+    last := p.TextCount - 1;
+    a := Simd.splat(Block, p.Text[0]);
+    b := Simd.splat(Block, p.Text[last]);
     pos := from;
     for pos + last + 16 <= text.Count {
-        mask := Simd.extractMask(Simd.loadUnaligned(Block, text.Data + pos) == a) &
-                Simd.extractMask(Simd.loadUnaligned(Block, text.Data + pos + last) == b);
+        mask := Simd.extractMask((Simd.loadUnaligned(Block, text.Data + pos) == a) &
+                                 (Simd.loadUnaligned(Block, text.Data + pos + last) == b));
+        for mask != 0 {
+            at := pos + lowestLane(mask);
+            if hasText(p, text, at)  return at;
+            mask &= mask - 1;
+        }
+        pos += 16;
+    }
+    for pos + last < text.Count {
+        if hasText(p, text, pos)  return pos;
+        pos += 1;
+    }
+    return -1;
+}
+
+hasText :: (p: *Prefilter, text: string, at: s64) -> bool #no_bounds_check {
+    for i: 0..<p.TextCount  if text[at + i] != p.Text[i]  return false;
+    return true;
+}
+
+// Compares the first 2 or 3 bytes with the needles of their positions, then with the texts.
+findList :: (p: *Prefilter, text: string, from: s64) -> s64 #no_bounds_check {
+    needles: [3] [NEEDLES_MAX] Block;
+    for i: 0..<3  for k: 0..<p.Counts[i]  needles[i][k] = Simd.splat(Block, p.Needles[i][k]);
+    pos := from;
+    for pos + 18 <= text.Count {
+        hits := matchNeedles(*needles[0], p.Counts[0], text.Data + pos) & matchNeedles(*needles[1], p.Counts[1], text.Data + pos + 1);
+        if p.Counts[2] > 0  hits &= matchNeedles(*needles[2], p.Counts[2], text.Data + pos + 2);
+        mask := Simd.extractMask(hits);
         for mask != 0 {
             at := pos + lowestLane(mask);
             if hasLiteral(p, text, at)  return at;
@@ -132,14 +413,24 @@ findLiteral :: (p: *Prefilter, text: string, from: s64) -> s64 #no_bounds_check 
         }
         pos += 16;
     }
-    for pos + last < text.Count {
+    for pos < text.Count {
         if hasLiteral(p, text, pos)  return pos;
         pos += 1;
     }
     return -1;
 }
 
+matchNeedles :: (needles: *[NEEDLES_MAX] Block, count: s64, bytes: *u8) -> Block #force_inline #no_bounds_check {
+    v := Simd.loadUnaligned(Block, bytes);
+    hits := v == needles.*[0];
+    for i: 1..<count  hits |= v == needles.*[i];
+    return hits;
+}
+
 hasLiteral :: (p: *Prefilter, text: string, at: s64) -> bool #no_bounds_check {
-    for i: 0..<p.Count  if text[at + i] != p.Bytes[i]  return false;
-    return true;
+    value: u32 = 0;
+    left := text.Count - at;
+    for i: 0..<(ifx left < 4 then left else 4)  value |= cast(u32) text[at + i] << cast(u32) (i * 8);
+    for i: 0..<p.ListCount  if (value & p.List[i].Mask) == p.List[i].Value && p.List[i].Size <= left  return true;
+    return false;
 }

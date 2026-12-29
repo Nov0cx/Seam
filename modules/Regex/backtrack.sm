@@ -1,0 +1,235 @@
+// Regex: backtrack.sm (zlib license, see LICENSE-ZLIB).
+//
+// Follows one thread at a time, and goes back to the last choice when it cannot go on. There are two forms:
+// - Bounded: a bit for each operation and position says that a thread was there. No thread goes there again, so
+//   the time is at most the operations times the length. For a short text it is faster than threads.sm.
+// - Full: for lookahead, lookbehind, back references and atomic groups. The result of an operation can depend on
+//   more than the position, so there are no bits. The time can be exponential, and a limit of steps ends it.
+
+STEPS_PER_BYTE :: 32;
+
+// True when the bounded form has memory for a text of this length.
+boundedFits :: (r: *Regex, length: s64) -> bool {
+    return (r.Disabled & .Backtracking) == 0 && r.Code.Count * (length + 1) <= VISITED_MAX;
+}
+
+// As threadSearch.
+boundedSearch :: (r: *Regex, text: string, start: s64, groups: [] Match, kind: SearchKind, anchored := false, stop: s64 = -1) -> bool {
+    limit := ifx stop < 0 then text.Count else stop;
+    visited := *r.Cache.Visited;
+    words := (r.Code.Count * (limit - start + 1) + 63) / 64;
+    for visited.*.Count < words  arrayAdd(visited, 0);
+    for i: 0..<words  visited.*[i] = 0;
+    t := Thread.{ R = r, Text = text, Kind = kind, First = start, Stop = limit, Width = limit - start + 1, Visited = visited.*.Data };
+    return searchFrom(*t, start, groups, anchored || kind == .Whole || r.Anchored, false);
+}
+
+fullSearch :: (r: *Regex, text: string, from: s64, groups: [] Match, kind: SearchKind) -> bool {
+    r.StepLimitReached = false;
+    t := Thread.{ R = r, Text = text, Kind = kind, Stop = text.Count, Steps = r.Options.StepLimit };
+    skip: Skip;
+    start := ifx kind == .Whole then from else skipTo(r, text, from, *skip);
+    if start < 0  return false;
+    found := searchFrom(*t, start, groups, kind == .Whole || r.Anchored, true);
+    if t.Steps < 0  r.StepLimitReached = true;
+    if r.Cache.Jobs.Allocated > JOBS_KEPT  arrayFree(*r.Cache.Jobs);
+    return found;
+}
+
+#scope_file
+
+VISITED_MAX :: 256 * 1024;  // bits
+JOBS_KEPT   :: 64 * 1024;
+
+Thread :: struct {
+    R:       *Regex;
+    Text:    string;
+    Kind:    SearchKind;
+    Stop:    s64;   // no operation takes text after it
+    Slots:   *s64;
+    // Bounded.
+    First:   s64;
+    Width:   s64;
+    Visited: *u64;  // bit code * Width + position - First
+    // Full. Negative after the limit.
+    Steps:   s64;
+}
+
+searchFrom :: (t: *Thread, start: s64, groups: [] Match, once: bool, $Full: bool) -> bool {
+    r := t.R;
+    slots := *r.Cache.Slots;
+    for slots.*.Count < r.SlotCount  arrayAdd(slots, 0);
+    for i: 0..<r.SlotCount  slots.*[i] = -1;
+    t.Slots = slots.*.Data;
+    r.Cache.Jobs.Count = 0;
+    skip: Skip;
+    pos := start;
+    for true {
+        if (once || isCharacterStart(t.Text, pos)) && follow(t, 0, pos, Full) >= 0  break;
+        #if Full { if t.Steps < 0  return false; }
+        if once || pos >= t.Stop  return false;
+        _, size, _ := Str.decode(t.Text[pos..<t.Text.Count]);
+        #if Full { t.Steps += size * STEPS_PER_BYTE; }
+        next := skipTo(r, t.Text, pos + size, *skip);
+        if next < 0 || next > t.Stop  return false;
+        #if Full { t.Steps += (next - pos - size) * STEPS_PER_BYTE; }
+        pos = next;
+    }
+    for * groups  if itIndex < r.GroupCount  it.* = .{ slots.*[itIndex * 2], slots.*[itIndex * 2 + 1] };
+    return true;
+}
+
+// Runs from code at from until Match or End. Returns the position there, or -1. After a match, the jobs of the
+// threads that did not run stay in Cache.Jobs.
+follow :: (t: *Thread, first: s32, from: s64, $Full: bool) -> s64 #no_bounds_check {
+    r := t.R;
+    jobs := *r.Cache.Jobs;
+    base := jobs.*.Count;
+    text := t.Text;
+    code := first;
+    pos := from;
+    for true {
+        for true {
+            #if Full {
+                t.Steps -= 1;
+                if t.Steps < 0  return -1;
+            } else {
+                bit := cast(s64) code * t.Width + pos - t.First;
+                mask := cast(u64) 1 << cast(u64) (bit & 63);
+                if (t.Visited[bit >> 6] & mask) != 0  break;
+                t.Visited[bit >> 6] |= mask;
+            }
+            op := r.Code[code];
+            if op.Kind == {
+                case .Char, .Class;
+                    cp: u32;
+                    size: s64;
+                    ok: bool;
+                    if op.Back {
+                        cp, size, ok = decodeBefore(text, pos);
+                        size = -size;
+                    } else if pos >= t.Stop {
+                        break;
+                    } else if text[pos] < 128 {
+                        cp = cast(u32) text[pos];
+                        size = 1;
+                        ok = true;
+                    } else {
+                        cp, size, ok = Str.decode(text[pos..<text.Count]);
+                    }
+                    if !ok  break;
+                    if op.Kind == .Char { if cast(u32) op.A != cp  break; }
+                    else if !classHas(r, op.A, cp)                 break;
+                    pos += size;
+                    code += 1;
+                case .Split;
+                    arrayAdd(jobs, Job.{ Code = code + op.B, Pos = pos });
+                    code += op.A;
+                case .Jump;
+                    code += op.A;
+                case .Save, .LoopStart;
+                    setSlot(t, op.A, pos);
+                    code += 1;
+                case .Match;
+                    if t.Kind == .Whole && pos != text.Count  break;
+                    return pos;
+                case .End;
+                    return pos;
+                case .Look, .Atomic, .BackReference, .LoopEnd;
+                    #if Full {
+                        if op.Kind == .LoopEnd {
+                            if t.Slots[op.A] == pos  break;
+                            code += 1;
+                            continue;
+                        }
+                        if op.Kind == .BackReference {
+                            pos = matchReference(t, op, pos);
+                            if pos < 0  break;
+                            code += 1;
+                            continue;
+                        }
+                        mark := jobs.*.Count;
+                        end := follow(t, code + 1, pos, true);
+                        if t.Steps < 0  return -1;
+                        if end >= 0  dropJobs(t, mark, op.Negated);
+                        if (end >= 0) == op.Negated  break;
+                        if op.Kind == .Atomic  pos = end;
+                        code += op.A;
+                    } else {
+                        break;
+                    }
+                case;
+                    if !holds(op.Kind, contextBefore(r, text, pos), contextAfter(r, text, pos))  break;
+                    code += 1;
+            }
+        }
+        // Back to the last choice.
+        for true {
+            if jobs.*.Count == base  return -1;
+            job := jobs.*[jobs.*.Count - 1];
+            jobs.*.Count -= 1;
+            if job.Code >= 0 {
+                code = job.Code;
+                pos = job.Pos;
+                break;
+            }
+            t.Slots[job.Slot] = job.Pos;
+        }
+    }
+    return -1;
+}
+
+setSlot :: (t: *Thread, slot: s32, pos: s64) #force_inline #no_bounds_check {
+    arrayAdd(*t.R.Cache.Jobs, Job.{ Code = -1, Slot = slot, Pos = t.Slots[slot] });
+    t.Slots[slot] = pos;
+}
+
+// Removes the choices from mark. With undo, the slots get their old values back; else the jobs for them stay.
+dropJobs :: (t: *Thread, mark: s64, undo: bool) {
+    jobs := *t.R.Cache.Jobs;
+    if undo {
+        for < i: mark..<jobs.*.Count  if jobs.*[i].Code < 0  t.Slots[jobs.*[i].Slot] = jobs.*[i].Pos;
+        jobs.*.Count = mark;
+        return;
+    }
+    n := mark;
+    for i: mark..<jobs.*.Count {
+        if jobs.*[i].Code >= 0  continue;
+        jobs.*[n] = jobs.*[i];
+        n += 1;
+    }
+    jobs.*.Count = n;
+}
+
+// The position after the text of the group, or -1. A group without a match is the empty text, as in ECMA-262.
+matchReference :: (t: *Thread, op: Op, pos: s64) -> s64 {
+    start := t.Slots[op.A * 2];
+    end := t.Slots[op.A * 2 + 1];
+    if start < 0 || end <= start  return pos;
+    text := t.Text;
+    size := end - start;
+    t.Steps -= size / 16;
+    if !t.R.Options.IgnoreCase {
+        at := ifx op.Back then pos - size else pos;
+        if at < 0 || at + size > text.Count || text[at..<at + size] != text[start..<end]  return -1;
+        return ifx op.Back then at else at + size;
+    }
+    // Two cases of a letter can have a different number of bytes.
+    here := pos;
+    for start < end {
+        if op.Back {
+            a, sizeA, _ := decodeBefore(text, end);
+            b, sizeB, ok := decodeBefore(text, here);
+            if !ok || foldCase(a) != foldCase(b)  return -1;
+            end -= sizeA;
+            here -= sizeB;
+        } else {
+            a, sizeA, _ := Str.decode(text[start..<end]);
+            b, sizeB, ok := Str.decode(text[here..<text.Count]);
+            if !ok || foldCase(a) != foldCase(b)  return -1;
+            start += sizeA;
+            here += sizeB;
+        }
+    }
+    return here;
+}
