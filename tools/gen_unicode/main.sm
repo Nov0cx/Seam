@@ -1,20 +1,25 @@
-// Generates modules/Regex/unicode_table.sm from the Unicode Character Database
-// (Apache 2.0 license, see LICENSE). The generated file uses the zlib license.
+// Generates modules/Regex/unicode_table.sm and modules/JSON/hostname_table.sm from the Unicode Character Database
+// (Apache 2.0 license, see LICENSE). The generated files use the zlib license.
 //
 // The input directory has these files, without their folders:
 // - from https://www.unicode.org/Public/16.0.0/ucd/: CaseFolding.txt, DerivedCoreProperties.txt,
 //   DerivedNormalizationProps.txt, PropList.txt, PropertyAliases.txt, PropertyValueAliases.txt,
-//   ScriptExtensions.txt, Scripts.txt, emoji/emoji-data.txt, extracted/DerivedBinaryProperties.txt and
-//   extracted/DerivedGeneralCategory.txt
+//   ScriptExtensions.txt, Scripts.txt, UnicodeData.txt, emoji/emoji-data.txt, and from extracted/:
+//   DerivedBidiClass.txt, DerivedBinaryProperties.txt, DerivedCombiningClass.txt, DerivedGeneralCategory.txt and
+//   DerivedJoiningType.txt
+// - from https://www.unicode.org/Public/idna/16.0.0/: IdnaMappingTable.txt
 // - from https://www.unicode.org/Public/emoji/16.0/: emoji-sequences.txt and emoji-zwj-sequences.txt
 //
 // Run from the repository root:
 //   seam run tools/gen_unicode/main.sm -- --ucd <directory> [--out modules/Regex/unicode_table.sm]
+//     [--hostname-out modules/JSON/hostname_table.sm]
 
 #import "Core";
 Str    :: #import "Strings";
 OSFS   :: #import "FileSystem"(impl = "OS");
 OSProc :: #import "Process"(impl = "OS");
+
+#load "idna.sm";
 
 VERSION    :: "16.0.0";
 CODE_COUNT :: 0x110000;
@@ -42,15 +47,17 @@ main :: () {
 
     ucd := "";
     out := "modules/Regex/unicode_table.sm";
+    hostnameOut := "modules/JSON/hostname_table.sm";
     args := OSProc.arguments(a);
     i: s64 = 1;
     for i + 1 < args.Count {
-        if args[i] == "--ucd"       ucd = args[i + 1];
-        else if args[i] == "--out"  out = args[i + 1];
+        if args[i] == "--ucd"                ucd = args[i + 1];
+        else if args[i] == "--out"           out = args[i + 1];
+        else if args[i] == "--hostname-out"  hostnameOut = args[i + 1];
         i += 2;
     }
     if ucd.Count == 0 {
-        print("usage: seam run tools/gen_unicode/main.sm -- --ucd <directory> [--out <file>]\n");
+        print("usage: seam run tools/gen_unicode/main.sm -- --ucd <directory> [--out <file>] [--hostname-out <file>]\n");
         exitProcess(1);
     }
 
@@ -63,11 +70,22 @@ main :: () {
         writeFolds(*b, ucd);
         writeProperties(*b, ucd, categories);
         writeEmoji(*b, ucd);
-        if OSFS.writeEntireFile(out, cast([] u8) builderStringView(*b)) != .None {
-            print("error: cannot write '%'\n", out);
-            exitProcess(1);
-        }
+        writeFile(out, builderStringView(*b));
+
+        labels: StringBuilder;
+        print(*labels, IDNA_HEADER, VERSION);
+        bits := readLabelBits(ucd, categories);
+        writeLabelClasses(*labels, bits);
+        writeLabelMaps(*labels, ucd);
+        writeComposites(*labels, ucd, bits);
+        writeFile(hostnameOut, builderStringView(*labels));
     }
+}
+
+writeFile :: (path: string, text: string) {
+    if OSFS.writeEntireFile(path, cast([] u8) text) == .None  return;
+    print("error: cannot write '%'\n", path);
+    exitProcess(1);
 }
 
 readFile :: (directory: string, name: string) -> string {

@@ -1,0 +1,183 @@
+// The table for host names: modules/JSON/hostname_table.sm.
+
+IDNA_HEADER :: #string END
+// JSON: hostname_table.sm (zlib license, see LICENSE-ZLIB).
+//
+// Tables from Unicode % for internationalized host names. Made by tools/gen_unicode/main.sm; do not edit.
+
+// The properties of the code points that a label can have. An entry is the first code point of a range (upper 24
+// bits) and an index in LABEL_CLASSES (lower 8 bits). A range ends at the next entry. Class 0 is not allowed.
+// The bits of a class: 0 to 7 the canonical combining class, 8 to 10 the joining type (0 none, 1 left, 2 right,
+// 3 dual, 4 transparent), 11 to 13 the direction (0 other, 1 L, 2 R or AL, 3 AN, 4 EN, 5 NSM), 14 a mark,
+// 15 Greek, 16 Hebrew, 17 Hiragana, Katakana or Han, 18 allowed.
+
+END;
+
+// The bits of each code point, 0 for one that IDNA2008 does not allow.
+readLabelBits :: (ucd: string, categories: [] u8) -> [] u32 {
+    bits := newArray(CODE_COUNT, u32);
+    for text: Str.splitLines(readFile(ucd, "IdnaMappingTable.txt")) {
+        line, ok := parseLine(text);
+        if !ok || (line.Value != "valid" && line.Value != "deviation")  continue;
+        // The last field of a code point that UTS 46 allows and IDNA2008 does not is NV8 or XV8.
+        if Str.contains(line.Third, "V8")  continue;
+        for cp: line.Low..=line.High  bits[cp] = 1 << 18;
+    }
+    addBits(bits, ucd, "DerivedCombiningClass.txt", .[], 0);
+    addBits(bits, ucd, "DerivedJoiningType.txt", .["U", "L", "R", "D", "T"], 8);
+    addBits(bits, ucd, "DerivedBidiClass.txt", .["", "L", "R", "AN", "EN", "NSM", "AL"], 11);
+    for text: Str.splitLines(readFile(ucd, "Scripts.txt")) {
+        line, ok := parseLine(text);
+        if !ok  continue;
+        flag: u32 = 0;
+        if line.Value == "Greek"   flag = 1 << 15;
+        if line.Value == "Hebrew"  flag = 1 << 16;
+        if line.Value == "Hiragana" || line.Value == "Katakana" || line.Value == "Han"  flag = 1 << 17;
+        for cp: line.Low..=line.High  if bits[cp] != 0  bits[cp] |= flag;
+    }
+    for * bits  if it.* != 0 && CATEGORIES[categories[itIndex]][0] == #char "M"  it.* |= 1 << 14;
+    return bits;
+}
+
+// Adds the value of a property: its index in names, or the number when there are no names.
+addBits :: (bits: [] u32, ucd: string, file: string, names: [] string, shift: u32) {
+    for text: Str.splitLines(readFile(ucd, file)) {
+        line, ok := parseLine(text);
+        if !ok  continue;
+        value: s64 = 0;
+        if names.Count == 0  value, _ = Str.parseS64(line.Value);
+        else                 value = indexIn(names, line.Value);
+        if value == 6 && names.Count > 0  value = 2;  // AL as R
+        if value <= 0  continue;
+        for cp: line.Low..=line.High  if bits[cp] != 0  bits[cp] |= cast(u32) value << shift;
+    }
+}
+
+writeLabelClasses :: (b: *StringBuilder, bits: [] u32) {
+    classes: [..] u32;
+    arrayAdd(*classes, 0);
+    of := newArray(CODE_COUNT, u8);
+    last: s64 = 0;
+    for bits {
+        if classes[last] != it {
+            last = 0;
+            for last < classes.Count && classes[last] != it  last += 1;
+            if last == classes.Count  arrayAdd(*classes, it);
+        }
+        of[itIndex] = cast(u8) last;
+    }
+    assert(classes.Count <= 256, "the classes of labels do not fit in 8 bits");
+    writeTable(b, "LABEL_CLASSES", classes[0..<classes.Count]);
+    builderAppendByte(b, 10);
+    writeTable(b, "LABEL_RANGES", packRanges(of, 8));
+}
+
+// The mapping of UTS 46, without the code points that do not change.
+writeLabelMaps :: (b: *StringBuilder, ucd: string) {
+    maps: [..] Fold;
+    texts: [..] u32;
+    for text: Str.splitLines(readFile(ucd, "IdnaMappingTable.txt")) {
+        line, ok := parseLine(text);
+        if !ok || (line.Value != "mapped" && line.Value != "ignored")  continue;
+        to: [..] u32;
+        if line.Value == "mapped" {
+            for Str.split(line.Third, " ") {
+                cp, okTarget := Str.parseU64(it, 16);
+                assert(okTarget, text);
+                arrayAdd(*to, cast(u32) cp);
+            }
+        }
+        if to.Count != 1 {
+            start: s64 = 0;
+            for start + to.Count <= texts.Count && !sameTexts(texts[start..<start + to.Count], to[0..<to.Count])  start += 1;
+            if start + to.Count > texts.Count {
+                start = texts.Count;
+                for to  arrayAdd(*texts, it);
+            }
+            assert(to.Count < 32, text);
+            arrayAdd(*maps, Fold.{ line.Low, line.High, 1, 0x8000_0000 | cast(u32) (start * 32 + to.Count) });
+            continue;
+        }
+        for cp: line.Low..=line.High {
+            if maps.Count > 0 {
+                last := *maps[maps.Count - 1];
+                step := cp - last.High;
+                if (last.Target >> 31) == 0 && step <= 2 && (last.Step == 0 || last.Step == step) && to[0] - last.Target == cp - last.Low {
+                    last.High = cp;
+                    last.Step = step;
+                    continue;
+                }
+            }
+            arrayAdd(*maps, Fold.{ cp, cp, 0, to[0] });
+        }
+    }
+    values: [..] u32;
+    for maps {
+        arrayAdd(*values, (it.Low << 1) | (ifx it.Step == 2 then cast(u32) 1 else 0));
+        arrayAdd(*values, it.High);
+        arrayAdd(*values, it.Target);
+    }
+    builderAppend(b, "\n// The mapping of UTS 46, three entries for each range: the first code point times 2, plus 1 when only each second\n");
+    builderAppend(b, "// code point of the range has a mapping; the last code point; the code point for the first one. With bit 31, the\n");
+    builderAppend(b, "// last entry is a part of LABEL_TEXTS for all of the range: its length (lower 5 bits) and its start.\n");
+    writeTable(b, "LABEL_MAPS", values[0..<values.Count]);
+    builderAppendByte(b, 10);
+    writeTable(b, "LABEL_TEXTS", texts[0..<texts.Count]);
+}
+
+sameTexts :: (a: [] u32, b: [] u32) -> bool {
+    for a  if it != b[itIndex]  return false;
+    return true;
+}
+
+Composite :: struct {
+    Code:   u32;
+    First:  u32;
+    Second: u32;
+}
+
+writeComposites :: (b: *StringBuilder, ucd: string, bits: [] u32) {
+    excluded := newArray(CODE_COUNT, bool);
+    for text: Str.splitLines(readFile(ucd, "DerivedNormalizationProps.txt")) {
+        line, ok := parseLine(text);
+        if ok && line.Value == "Full_Composition_Exclusion"  for cp: line.Low..=line.High  excluded[cp] = true;
+    }
+    list: [..] Composite;
+    for text: Str.splitLines(readFile(ucd, "UnicodeData.txt")) {
+        fields := Str.splitAll(text, ";");
+        if fields.Count < 6 || fields[5].Count == 0 || fields[5][0] == #char "<"  continue;
+        code, _ := Str.parseU64(fields[0], 16);
+        if excluded[code]  continue;
+        left, right, _ := Str.cut(fields[5], " ");
+        first, okFirst := Str.parseU64(left, 16);
+        second, okSecond := Str.parseU64(right, 16);
+        assert(okFirst && okSecond, text);
+        allowed := bits[first] != 0 && bits[second] != 0;
+        assert(allowed || bits[code] == 0, text);
+        if allowed  arrayAdd(*list, Composite.{ cast(u32) code, cast(u32) first, cast(u32) second });
+    }
+    // UnicodeData.txt is in the order of the code points.
+    builderAppend(b, "\n// The canonical compositions of allowed code points, without Hangul, three entries for each: the result and its\n");
+    builderAppend(b, "// two parts. LABEL_COMPOSITE_ORDER has their indices in the order of the parts.\n");
+    values: [..] u32;
+    order: [..] u32;
+    for list {
+        arrayAdd(*values, it.Code);
+        arrayAdd(*values, it.First);
+        arrayAdd(*values, it.Second);
+        at := order.Count;
+        arrayAdd(*order, 0);
+        for at > 0 && isAfter(list[order[at - 1]], it) {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        order[at] = cast(u32) itIndex;
+    }
+    writeTable(b, "LABEL_COMPOSITES", values[0..<values.Count]);
+    builderAppendByte(b, 10);
+    writeTable(b, "LABEL_COMPOSITE_ORDER", order[0..<order.Count]);
+}
+
+isAfter :: (a: Composite, b: Composite) -> bool {
+    return a.First > b.First || (a.First == b.First && a.Second > b.Second);
+}
