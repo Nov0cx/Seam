@@ -1,0 +1,319 @@
+// Generates modules/UI/bidi_table.sm from the Unicode Character Database
+// (Apache 2.0 license, see LICENSE). The generated file uses the zlib license.
+//
+// The input directory has these files from https://www.unicode.org/Public/16.0.0/ucd/:
+// - extracted/DerivedBidiClass.txt (as DerivedBidiClass.txt)
+// - BidiBrackets.txt
+// - BidiMirroring.txt
+//
+// Run from the repository root:
+//   seam run tools/gen_bidi/main.sm -- --ucd <directory> [--out modules/UI/bidi_table.sm]
+
+#import "Core";
+Str    :: #import "Strings";
+OSFS   :: #import "FileSystem"(impl = "OS");
+OSProc :: #import "Process"(impl = "OS");
+
+VERSION    :: "16.0.0";
+CODE_COUNT :: 0x110000;
+
+HEADER :: #string END
+// UI: bidi_table.sm (zlib license, see LICENSE-ZLIB).
+//
+// Tables from Unicode %. Made by tools/gen_bidi/main.sm; do not edit.
+
+BidiClass :: enum u8 {
+    L;
+    R;
+    AL;
+    EN;
+    ES;
+    ET;
+    AN;
+    CS;
+    NSM;
+    BN;
+    B;
+    S;
+    WS;
+    ON;
+    LRE;
+    LRO;
+    RLE;
+    RLO;
+    PDF;
+    LRI;
+    RLI;
+    FSI;
+    PDI;
+}
+
+END;
+
+main :: () {
+    arena: Arena;
+    arenaInit(*arena, 8 * MiB);
+    defer arenaFree(*arena);
+    a := arenaAllocator(*arena);
+
+    ucd := "";
+    out := "modules/UI/bidi_table.sm";
+    args := OSProc.arguments(a);
+    i: s64 = 1;
+    for i + 1 < args.Count {
+        if args[i] == "--ucd"       ucd = args[i + 1];
+        else if args[i] == "--out"  out = args[i + 1];
+        i += 2;
+    }
+    if ucd.Count == 0 {
+        print("usage: seam run tools/gen_bidi/main.sm -- --ucd <directory> [--out <file>]\n");
+        exitProcess(1);
+    }
+
+    push_context .{ Allocator = a } {
+        b: StringBuilder;
+        print(*b, HEADER, VERSION);
+        writeBidiClasses(*b, ucd);
+        writeBrackets(*b, ucd);
+        writeMirroring(*b, ucd);
+        if OSFS.writeEntireFile(out, cast([] u8) builderStringView(*b)) != .None {
+            print("error: cannot write '%'\n", out);
+            exitProcess(1);
+        }
+    }
+}
+
+readFile :: (directory: string, name: string) -> string {
+    path := tprint("%/%", directory, name);
+    bytes, err := OSFS.readEntireFile(path, context.Allocator);
+    if err != .None {
+        print("error: cannot read '%' (%)\n", path, err);
+        exitProcess(1);
+    }
+    return cast(string) bytes;
+}
+
+bidiClassIndex :: (name: string) -> u8 {
+    s := Str.trimSpace(name);
+    if s == "L"   || s == "Left_To_Right"        return 0;
+    if s == "R"   || s == "Right_To_Left"        return 1;
+    if s == "AL"  || s == "Arabic_Letter"        return 2;
+    if s == "EN"  || s == "European_Number"      return 3;
+    if s == "ES"  || s == "European_Separator"   return 4;
+    if s == "ET"  || s == "European_Terminator"  return 5;
+    if s == "AN"  || s == "Arabic_Number"        return 6;
+    if s == "CS"  || s == "Common_Separator"     return 7;
+    if s == "NSM" || s == "Nonspacing_Mark"      return 8;
+    if s == "BN"  || s == "Boundary_Neutral"     return 9;
+    if s == "B"   || s == "Paragraph_Separator"  return 10;
+    if s == "S"   || s == "Segment_Separator"    return 11;
+    if s == "WS"  || s == "White_Space"          return 12;
+    if s == "ON"  || s == "Other_Neutral"        return 13;
+    if s == "LRE"                                return 14;
+    if s == "LRO"                                return 15;
+    if s == "RLE"                                return 16;
+    if s == "RLO"                                return 17;
+    if s == "PDF"                                return 18;
+    if s == "LRI"                                return 19;
+    if s == "RLI"                                return 20;
+    if s == "FSI"                                return 21;
+    if s == "PDI"                                return 22;
+    print("error: unknown Bidi_Class '%'\n", s);
+    exitProcess(1);
+    return 0;
+}
+
+parseRange :: (text: string) -> u32, u32, bool {
+    s := Str.trimSpace(text);
+    first, last, isRange := Str.cut(s, "..");
+    low, okLow := Str.parseU64(first, 16);
+    if !okLow  return 0, 0, false;
+    high := low;
+    if isRange {
+        okHigh: bool;
+        high, okHigh = Str.parseU64(last, 16);
+        if !okHigh  return 0, 0, false;
+    }
+    return cast(u32) low, cast(u32) high, true;
+}
+
+writeHex32 :: (b: *StringBuilder, value: u32) {
+    builderAppend(b, "0x");
+    shift: s32 = 28;
+    for shift > 0 && (value >> cast(u32) shift) == 0  shift -= 4;
+    for shift >= 0 {
+        builderAppendByte(b, "0123456789ABCDEF"[cast(s64) ((value >> cast(u32) shift) & 15)]);
+        shift -= 4;
+    }
+}
+
+writeHex64 :: (b: *StringBuilder, value: u64) {
+    builderAppend(b, "0x");
+    shift: s32 = 60;
+    for shift > 0 && (value >> cast(u64) shift) == 0  shift -= 4;
+    for shift >= 0 {
+        builderAppendByte(b, "0123456789ABCDEF"[cast(s64) ((value >> cast(u64) shift) & 15)]);
+        shift -= 4;
+    }
+}
+
+writeBidiClasses :: (b: *StringBuilder, ucd: string) {
+    text := readFile(ucd, "DerivedBidiClass.txt");
+    classes := newArray(CODE_COUNT, u8);
+
+    // First pass: apply @missing default ranges.
+    rest := text;
+    for rest.Count > 0 {
+        line, next, _ := Str.cut(rest, "\n");
+        rest = next;
+        trimmed := Str.trimSpace(line);
+        if !Str.startsWith(trimmed, "# @missing:")  continue;
+        body := Str.trimSpace(trimmed[11..<trimmed.Count]);
+        rangeStr, valStr, found := Str.cut(body, ";");
+        if !found  continue;
+        low, high, ok := parseRange(rangeStr);
+        if !ok  continue;
+        cls := bidiClassIndex(valStr);
+        for cp: cast(s64) low..=cast(s64) high  classes[cp] = cls;
+    }
+
+    // Second pass: apply explicit ranges.
+    rest = text;
+    for rest.Count > 0 {
+        line, next, _ := Str.cut(rest, "\n");
+        rest = next;
+        content, _, _ := Str.cut(line, "#");
+        rangeStr, valStr, found := Str.cut(content, ";");
+        if !found  continue;
+        low, high, ok := parseRange(rangeStr);
+        if !ok  continue;
+        cls := bidiClassIndex(valStr);
+        for cp: cast(s64) low..=cast(s64) high  classes[cp] = cls;
+    }
+
+    // Compress into (startCodepoint << 5) | class entries.
+    ranges: [..] u32;
+    prev: u8 = 255;
+    for cp: 0..<CODE_COUNT {
+        c := classes[cp];
+        if c != prev {
+            arrayAdd(*ranges, (cast(u32) cp << 5) | cast(u32) c);
+            prev = c;
+        }
+    }
+
+    builderAppend(b, "// Bidi_Class ranges: upper 27 bits = start code point, lower 5 bits = BidiClass.\n");
+    builderAppend(b, "BIDI_CLASS_RANGES :: u32.[\n");
+    for v, i: ranges {
+        if i % 10 == 0  builderAppend(b, "    ");
+        writeHex32(b, v);
+        if i + 1 < ranges.Count {
+            if i % 10 == 9  builderAppend(b, ",\n");
+            else            builderAppend(b, ", ");
+        } else {
+            builderAppend(b, ",\n");
+        }
+    }
+    builderAppend(b, "];\n\n");
+}
+
+BracketPair :: struct {
+    Code: u32;
+    Pair: u32;
+    Open: bool;
+}
+
+writeBrackets :: (b: *StringBuilder, ucd: string) {
+    text := readFile(ucd, "BidiBrackets.txt");
+    entries: [..] BracketPair;
+    rest := text;
+    for rest.Count > 0 {
+        line, next, _ := Str.cut(rest, "\n");
+        rest = next;
+        content, _, _ := Str.cut(line, "#");
+        codeStr, r1, f1 := Str.cut(content, ";");
+        if !f1  continue;
+        pairStr, typeStr, f2 := Str.cut(r1, ";");
+        if !f2  continue;
+        code, ok1 := Str.parseU64(Str.trimSpace(codeStr), 16);
+        pair, ok2 := Str.parseU64(Str.trimSpace(pairStr), 16);
+        if !ok1 || !ok2  continue;
+        t := Str.trimSpace(typeStr);
+        if t != "o" && t != "c"  continue;
+        arrayAdd(*entries, .{ cast(u32) code, cast(u32) pair, t == "o" });
+    }
+
+    // Sort by Code ascending.
+    for i: 1..<entries.Count {
+        x := entries[i];
+        j := i;
+        for j > 0 && entries[j - 1].Code > x.Code {
+            entries[j] = entries[j - 1];
+            j -= 1;
+        }
+        entries[j] = x;
+    }
+
+    builderAppend(b, "// Bidi paired brackets: (Code << 32) | (Pair << 1) | (1 if Open else 0).\n");
+    builderAppend(b, "BIDI_BRACKETS :: u64.[\n");
+    for e, i: entries {
+        packed := (cast(u64) e.Code << 32) | (cast(u64) e.Pair << 1) | (ifx e.Open then cast(u64) 1 else cast(u64) 0);
+        if i % 6 == 0  builderAppend(b, "    ");
+        writeHex64(b, packed);
+        if i + 1 < entries.Count {
+            if i % 6 == 5  builderAppend(b, ",\n");
+            else           builderAppend(b, ", ");
+        } else {
+            builderAppend(b, ",\n");
+        }
+    }
+    builderAppend(b, "];\n\n");
+}
+
+MirrorPair :: struct {
+    From: u32;
+    To:   u32;
+}
+
+writeMirroring :: (b: *StringBuilder, ucd: string) {
+    text := readFile(ucd, "BidiMirroring.txt");
+    entries: [..] MirrorPair;
+    rest := text;
+    for rest.Count > 0 {
+        line, next, _ := Str.cut(rest, "\n");
+        rest = next;
+        content, _, _ := Str.cut(line, "#");
+        fromStr, toStr, found := Str.cut(content, ";");
+        if !found  continue;
+        from, ok1 := Str.parseU64(Str.trimSpace(fromStr), 16);
+        to, ok2   := Str.parseU64(Str.trimSpace(toStr), 16);
+        if !ok1 || !ok2  continue;
+        arrayAdd(*entries, .{ cast(u32) from, cast(u32) to });
+    }
+
+    // Sort by From ascending.
+    for i: 1..<entries.Count {
+        x := entries[i];
+        j := i;
+        for j > 0 && entries[j - 1].From > x.From {
+            entries[j] = entries[j - 1];
+            j -= 1;
+        }
+        entries[j] = x;
+    }
+
+    builderAppend(b, "// Bidi mirroring pairs: (From << 32) | To.\n");
+    builderAppend(b, "BIDI_MIRRORING :: u64.[\n");
+    for e, i: entries {
+        packed := (cast(u64) e.From << 32) | cast(u64) e.To;
+        if i % 6 == 0  builderAppend(b, "    ");
+        writeHex64(b, packed);
+        if i + 1 < entries.Count {
+            if i % 6 == 5  builderAppend(b, ",\n");
+            else           builderAppend(b, ", ");
+        } else {
+            builderAppend(b, ",\n");
+        }
+    }
+    builderAppend(b, "];\n");
+}
