@@ -162,7 +162,7 @@ loadPreludeModules :: (c: *Checker, rootFile: *Source.SourceFile) {
     names: [..] string;
     names.Allocator = c.ScratchAlloc;
     if c.Fs.ListDirectory != null {
-        entries, ok := c.Fs.ListDirectory(preludeDir, c.ScratchAlloc);
+        entries, ok := fsListDirectory(c.Fs, preludeDir, c.ScratchAlloc);
         if ok {
             for fi: entries {
                 if fi.IsDirectory {
@@ -445,6 +445,15 @@ drainLoadedFiles :: (c: *Checker, mod: *Module, queue: *[..] PendingFile) {
         if mod.IsRoot && item.IsEntry && c.RootFileScope == null {
             c.RootFileScope = fscope;
         }
+        if c.Base.Lsp != null {
+            arrayAdd(*c.Base.Lsp.Files, LspFile.{
+                File   = item.File,
+                Root   = root,
+                Scope  = fscope,
+                Module = mod,
+            });
+            HM.set(c.Base.Lsp.NodeScopes, *root.Base, fscope);
+        }
 
         c.File       = item.File;
         c.FileScope  = fscope;
@@ -685,12 +694,21 @@ handleLoad :: (c: *Checker, d: *Ast.Directive, mod: *Module, inStaticIf: bool, q
     }
 
     canon := canonicalPath(targetPath, c.OutAlloc);
-    if HM.contains(mod.LoadedFiles, canon)  return;
+    if HM.contains(mod.LoadedFiles, canon) {
+        if c.Base.Lsp != null {
+            existing, hasExisting := HM.get(c.SourceFiles, canon);
+            if hasExisting  HM.set(c.Base.Lsp.ImportTargets, d, LspImportTarget.{ TargetFile = existing, Module = mod });
+        }
+        return;
+    }
 
     loaded, _, loadOk := loadSourceCached(c, targetPath);
     if !loadOk {
         checkError(c, d.Span, "cannot load '%'", relPath);
         return;
+    }
+    if c.Base.Lsp != null {
+        HM.set(c.Base.Lsp.ImportTargets, d, LspImportTarget.{ TargetFile = loaded, Module = mod });
     }
     HM.set(mod.LoadedFiles, canon, true);
     arrayAdd(queue, PendingFile.{ File = loaded, IsEntry = false, InStaticIf = inStaticIf });
@@ -910,7 +928,13 @@ resolveImport :: (c: *Checker, d: *Ast.Directive) -> *Module {
     entryPath, isIface, found := findImportEntry(c, modName);
     if !found {
         m := preludeModule(c, modName);
-        if m != null  return m;
+        if m != null {
+            if c.Base.Lsp != null {
+                entryFile, _ := HM.get(c.SourceFiles, m.EntryPath);
+                HM.set(c.Base.Lsp.ImportTargets, d, LspImportTarget.{ TargetFile = entryFile, Module = m });
+            }
+            return m;
+        }
         checkError(c, d.Span, "cannot find module '%'", modName);
         return null;
     }
@@ -940,15 +964,28 @@ resolveImport :: (c: *Checker, d: *Ast.Directive) -> *Module {
     key := importKey(c, instanceKey(canon, schema.Params, paramValues, c.ScratchAlloc));
     if d.Flag {
         cached, exists := HM.get(c.DistinctImports, d);
-        if exists  return cached;
+        if exists {
+            if c.Base.Lsp != null {
+                HM.set(c.Base.Lsp.ImportTargets, d, LspImportTarget.{ TargetFile = entryFile, Module = cached });
+            }
+            return cached;
+        }
     } else {
         cached, exists := HM.get(c.ModuleCache, key);
-        if exists  return cached;
+        if exists {
+            if c.Base.Lsp != null {
+                HM.set(c.Base.Lsp.ImportTargets, d, LspImportTarget.{ TargetFile = entryFile, Module = cached });
+            }
+            return cached;
+        }
     }
 
     if !checkImportNesting(c, d, modName, canon)  return null;
 
     mod := newModule(c, modName, canon, isRoot = false);
+    if c.Base.Lsp != null {
+        HM.set(c.Base.Lsp.ImportTargets, d, LspImportTarget.{ TargetFile = entryFile, Module = mod });
+    }
     if modName == "Compiler"  c.CompilerMod = mod;
     mod.Implicit    = importerImplicit(c);
     mod.SchemaEnums = schema.SchemaEnums;

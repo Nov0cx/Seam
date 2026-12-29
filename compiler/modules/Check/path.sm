@@ -5,26 +5,30 @@ FsDirEntry :: struct {
     IsDirectory: bool;
 }
 
-// Type-erased FileSystem operations created from any `$FS: #interface "FileSystem"`.
+// Type-erased FileSystem operations created from any `$FS: #interface "FileSystem"` or an overlay.
 FsHooks :: struct {
-    Exists:         (path: string) -> bool, bool;
-    ReadEntireFile: (path: string, allocator: Allocator) -> [] u8, bool;
-    ListDirectory:  (path: string, allocator: Allocator) -> [] FsDirEntry, bool;
+    Data:           *void;
+    Exists:         (data: *void, path: string) -> bool, bool;
+    ReadEntireFile: (data: *void, path: string, allocator: Allocator) -> [] u8, bool;
+    ListDirectory:  (data: *void, path: string, allocator: Allocator) -> [] FsDirEntry, bool;
 }
 
 // Builds FsHooks from a static FileSystem interface instance (OS, Memory, etc.).
 makeFsHooks :: ($FS: #interface "FileSystem") -> FsHooks {
-    existsFn :: (path: string) -> bool, bool {
+    existsFn :: (data: *void, path: string) -> bool, bool {
+        _ := data;
         ok, isDir := FS.exists(path);
         return ok, isDir;
     }
 
-    readFn :: (path: string, allocator: Allocator) -> [] u8, bool {
-        data, err := FS.readEntireFile(path, allocator);
-        return data, err == .None;
+    readFn :: (data: *void, path: string, allocator: Allocator) -> [] u8, bool {
+        _ := data;
+        dataOut, err := FS.readEntireFile(path, allocator);
+        return dataOut, err == .None;
     }
 
-    listFn :: (path: string, allocator: Allocator) -> [] FsDirEntry, bool {
+    listFn :: (data: *void, path: string, allocator: Allocator) -> [] FsDirEntry, bool {
+        _ := data;
         entries, err := FS.listDirectory(path, allocator);
         if err != .None {
             empty: [] FsDirEntry;
@@ -47,21 +51,39 @@ makeFsHooks :: ($FS: #interface "FileSystem") -> FsHooks {
     };
 }
 
+fsExists :: (fs: FsHooks, path: string) -> bool, bool {
+    if fs.Exists == null || path.Count == 0  return false, false;
+    return fs.Exists(fs.Data, path);
+}
+
+fsReadEntireFile :: (fs: FsHooks, path: string, allocator: Allocator) -> [] u8, bool {
+    if fs.ReadEntireFile == null || path.Count == 0 {
+        empty: [] u8;
+        return empty, false;
+    }
+    return fs.ReadEntireFile(fs.Data, path, allocator);
+}
+
+fsListDirectory :: (fs: FsHooks, path: string, allocator: Allocator) -> [] FsDirEntry, bool {
+    if fs.ListDirectory == null || path.Count == 0 {
+        empty: [] FsDirEntry;
+        return empty, false;
+    }
+    return fs.ListDirectory(fs.Data, path, allocator);
+}
+
 fsIsDirectory :: (fs: FsHooks, path: string) -> bool {
-    if fs.Exists == null || path.Count == 0  return false;
-    ok, isDir := fs.Exists(path);
+    ok, isDir := fsExists(fs, path);
     return ok && isDir;
 }
 
 fsIsRegularFile :: (fs: FsHooks, path: string) -> bool {
-    if fs.Exists == null || path.Count == 0  return false;
-    ok, isDir := fs.Exists(path);
+    ok, isDir := fsExists(fs, path);
     return ok && !isDir;
 }
 
 fsLoadSource :: (fs: FsHooks, path: string, allocator: Allocator) -> *Source.SourceFile, bool {
-    if fs.ReadEntireFile == null  return null, false;
-    data, ok := fs.ReadEntireFile(path, allocator);
+    data, ok := fsReadEntireFile(fs, path, allocator);
     if !ok  return null, false;
     file := Source.makeFile(Strings.clone(path, allocator), cast(string) data, allocator);
     file.OwnsText = true;

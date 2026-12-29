@@ -80,6 +80,7 @@ Options :: struct {
     RunEvalData:             *void;
     CheckAllImplementations: bool;
     ExpandSmi:               bool;
+    ForLSP:                  bool;       // keep parsed files, scopes, schemas, and import targets in CheckedFile.Lsp
     ExplainCall:             string;
     Timer:                   *Timing.Timer; // null: no times
     SourceAllocator:         Allocator; // where loaded and added source files live; empty: the CheckedFile
@@ -387,6 +388,37 @@ ForwardExpansion :: struct {
     Nodes:     [] *Ast.Node;
 }
 
+LspFile :: struct {
+    File:   *Source.SourceFile;
+    Root:   *Ast.File;
+    Scope:  *Scope;
+    Module: *Module;
+}
+
+LspImportTarget :: struct {
+    TargetFile: *Source.SourceFile;
+    ImplFile:   *Source.SourceFile;
+    ImplNode:   *Ast.Node;
+    Module:     *Module;
+}
+
+// Persistent metadata kept when Options.ForLSP is set. Lives in CheckedFile.Arena.
+LspInfo :: struct {
+    Files:            [..] LspFile;
+    Modules:          [..] *Module;
+    InterfaceSchemas: [..] *InterfaceSchema;
+    ImplSchemas:      [..] *ImplSchema;
+    AllTopDecls:      [..] *Entity;
+    SignatureLits:    *HM.Map(*Ast.Directive, *Ast.ProcLit);
+    SignatureDecls:   *HM.Map(*Ast.Directive, *Entity);
+    ImportTargets:    *HM.Map(*Ast.Directive, LspImportTarget);
+    NodeScopes:       *HM.Map(*Ast.Node, *Scope);
+    TypeModules:      *HM.Map(*Types.Type, *Module);
+    Universe:         *Scope;
+    RootMod:          *Module;
+    SearchPaths:      [] string;
+}
+
 // Output of the semantic checker. Call destroy(out) when done.
 CheckedFile :: struct #no_copy {
     Serial:          u64; // differs for each check, also when memory is used again
@@ -447,6 +479,7 @@ CheckedFile :: struct #no_copy {
     ForwardExpansions: [..] ForwardExpansion;
     ExportedInstances: [..] ExportedInstance;
     PluginInstances:   [..] *PluginInstance;
+    Lsp:               *LspInfo; // non-null when Options.ForLSP is set
 }
 
 // One check from begin to finish.
@@ -776,6 +809,21 @@ beginWithHooks :: (fs: FsHooks, file: *Source.SourceFile, root: *Ast.File, diags
     out.ExportedInstances.Allocator = outAlloc;
     out.PluginInstances.Allocator   = outAlloc;
 
+    if opts.ForLSP {
+        lsp := new(LspInfo, outAlloc);
+        lsp.Files.Allocator            = outAlloc;
+        lsp.Modules.Allocator          = outAlloc;
+        lsp.InterfaceSchemas.Allocator = outAlloc;
+        lsp.ImplSchemas.Allocator      = outAlloc;
+        lsp.AllTopDecls.Allocator      = outAlloc;
+        lsp.SignatureLits  = HM.create(*Ast.Directive, *Ast.ProcLit, 16, outAlloc);
+        lsp.SignatureDecls = HM.create(*Ast.Directive, *Entity, 16, outAlloc);
+        lsp.ImportTargets  = HM.create(*Ast.Directive, LspImportTarget, 32, outAlloc);
+        lsp.NodeScopes     = HM.create(*Ast.Node, *Scope, 64, outAlloc);
+        lsp.TypeModules    = HM.create(*Types.Type, *Module, 64, outAlloc);
+        out.Lsp = lsp;
+    }
+
     c := cast(*Checker) alloc(sizeOf(Checker), alignOf(Checker), allocator);
     zeroBytes(cast(*u8) c, sizeOf(Checker));
     arenaInit(*c.ScratchArena, 32 * KiB, allocator);
@@ -898,6 +946,10 @@ finish :: (s: *Session) -> *CheckedFile {
         if e.Kind == .Var {
             arrayAdd(*out.Globals, e);
         }
+    }
+
+    if out.Lsp != null {
+        populateLspInfo(c, out.Lsp);
     }
 
     for a: c.DraftTemps  arenaFree(a);
@@ -1214,4 +1266,112 @@ bitfieldStep :: (out: *CheckedFile, n: *Ast.Node, base: *CheckedFile = null) -> 
     }
     if steps.Count == 0 || steps[steps.Count - 1].BitSize == 0  return .{}, false;
     return steps[steps.Count - 1], true;
+}
+
+// Copies checker state that lives in ScratchArena or on Checker into CheckedFile.Lsp (OutAlloc).
+populateLspInfo :: (c: *Checker, lsp: *LspInfo) {
+    a := c.OutAlloc;
+    lsp.Universe = c.Universe;
+    lsp.RootMod  = c.RootMod;
+
+    for e: c.AllTopDecls {
+        arrayAdd(*lsp.AllTopDecls, e);
+    }
+
+    // Collect all unique modules.
+    seenMod := HM.create(*Module, bool, 32, TEMP);
+    addMod :: (lsp: *LspInfo, seen: *HM.Map(*Module, bool), m: *Module) {
+        if m == null || HM.contains(seen, m)  return;
+        HM.set(seen, m, true);
+        arrayAdd(*lsp.Modules, m);
+        if m.ImplMod != null   addMod(lsp, seen, m.ImplMod);
+        if m.Instance != null  addMod(lsp, seen, m.Instance);
+    }
+    addMod(lsp, seenMod, c.RootMod);
+    for m: c.PreludeMods  addMod(lsp, seenMod, m);
+    {
+        slot: s64 = 0;
+        for true {
+            _, mPtr, ok := HM.nextEntry(c.ModuleCache, *slot);
+            if !ok  break;
+            addMod(lsp, seenMod, mPtr.*);
+        }
+    }
+    {
+        slot: s64 = 0;
+        for true {
+            _, mPtr, ok := HM.nextEntry(c.DistinctImports, *slot);
+            if !ok  break;
+            addMod(lsp, seenMod, mPtr.*);
+        }
+    }
+    {
+        slot: s64 = 0;
+        for true {
+            _, mPtr, ok := HM.nextEntry(c.CheckOnlyCache, *slot);
+            if !ok  break;
+            addMod(lsp, seenMod, mPtr.*);
+        }
+    }
+
+    // Copy interface schemas and clone their Params and RequiredConsts out of ScratchAlloc.
+    {
+        slot: s64 = 0;
+        for true {
+            _, sPtr, ok := HM.nextEntry(c.InterfaceSchemas, *slot);
+            if !ok  break;
+            s := sPtr.*;
+            if s == null  continue;
+            if s.Params.Count > 0 {
+                copied := newArray(s.Params.Count, ModuleParam, a);
+                for p, i: s.Params  copied[i] = p;
+                s.Params = copied;
+            }
+            if s.RequiredConsts != null {
+                rc := HM.create(string, bool, HM.count(s.RequiredConsts) + 4, a);
+                rslot: s64 = 0;
+                for true {
+                    k, vPtr, rok := HM.nextEntry(s.RequiredConsts, *rslot);
+                    if !rok  break;
+                    HM.set(rc, Strings.clone(k, a), vPtr.*);
+                }
+                s.RequiredConsts = rc;
+            }
+            arrayAdd(*lsp.InterfaceSchemas, s);
+        }
+    }
+
+    // Copy impl schemas and clone their Params out of ScratchAlloc.
+    {
+        slot: s64 = 0;
+        for true {
+            _, sPtr, ok := HM.nextEntry(c.ImplSchemas, *slot);
+            if !ok  break;
+            s := sPtr.*;
+            if s == null  continue;
+            if s.Params.Count > 0 {
+                copied := newArray(s.Params.Count, ModuleParam, a);
+                for p, i: s.Params  copied[i] = p;
+                s.Params = copied;
+            }
+            arrayAdd(*lsp.ImplSchemas, s);
+        }
+    }
+
+    // Copy TypeModules into OutAlloc.
+    {
+        slot: s64 = 0;
+        for true {
+            t, mPtr, ok := HM.nextEntry(c.TypeModules, *slot);
+            if !ok  break;
+            HM.set(lsp.TypeModules, t, mPtr.*);
+        }
+    }
+
+    // Clone SearchPaths into OutAlloc.
+    if c.SearchPaths.Count > 0 {
+        paths := newArray(c.SearchPaths.Count, string, a);
+        for p, i: c.SearchPaths  paths[i] = Strings.clone(p, a);
+        lsp.SearchPaths = paths;
+    }
 }
