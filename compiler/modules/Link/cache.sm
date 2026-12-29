@@ -27,7 +27,52 @@ trimCache :: (cacheDir: string, now: s64) -> s64 {
     return trimDirectory(cacheDir, now - CACHE_MAX_AGE, marker);
 }
 
+// The hash of the contents of the compiler executable at path, or 0 when it cannot be read. A file in
+// cacheDir keeps it for the path, the size and the modification time, so a build does not read the
+// whole executable.
+compilerHash :: (path: string, cacheDir: string) -> u64 {
+    result: u64 = 0;
+    withTempMark {
+        result = compilerHashTemp(path, cacheDir);
+    }
+    return result;
+}
+
 #scope_file
+
+compilerHashTemp :: (path: string, cacheDir: string) -> u64 {
+    kept := "";
+    sep := lastSeparator(path);
+    entries, err := OSFS.listDirectory(ifx sep >= 0 then path[0..<sep + 1] else ".", TEMP);
+    if err == .None {
+        name := path[sep + 1..<path.Count];
+        for entries {
+            if it.Name != name  continue;
+            key := tprint("%|%|%", path, it.Size, it.ModificationTime);
+            kept = tprint("%/seam_compiler_%.txt", cacheDir, hexFixed(hashBytes(FNV_OFFSET, cast([] u8) key)));
+            break;
+        }
+    }
+    if kept.Count > 0 {
+        text, readErr := OSFS.readEntireFile(kept, TEMP);
+        if readErr == .None && text.Count == 8 && useCacheEntry(kept)  return readHash(text);
+    }
+    hash, ok := hashFile(path);
+    if !ok  return 0;
+    if kept.Count == 0 || !makeDirectories(cacheDir)  return hash;
+    bytes: [8] u8;
+    for i: 0..<8  bytes[i] = cast(u8) ((hash >> cast(u64) (i * 8)) & 0xFF);
+    // Another build can write the same file first.
+    tmp := uniqueName("seam_compiler", ".txt", TEMP);
+    if OSFS.writeEntireFile(tmp, bytes) == .None && !moveFile(tmp, kept)  OSFS.remove(tmp);
+    return hash;
+}
+
+readHash :: (bytes: [] u8) -> u64 {
+    h: u64 = 0;
+    for i: 0..<8  h |= cast(u64) bytes[i] << cast(u64) (i * 8);
+    return h;
+}
 
 trimDirectory :: (dir: string, cutoff: s64, marker: string) -> s64 {
     entries, err := OSFS.listDirectory(dir, TEMP);
