@@ -7,6 +7,7 @@
 #import "Core";
 Source :: #import "Source";
 Strings :: #import "Strings";
+Sort    :: #import "Sort";
 Types  :: #import "Types";
 HM     :: #import "HashMap"(impl = "SwissSWAR");
 OSClock :: #import "Clock"(impl = "OS");
@@ -18,6 +19,7 @@ Link    :: #import "Link";
 #load "simd.sm";
 #load "debug.sm";
 #load "split.sm";
+#load "parts.sm";
 #load "cache.sm";
 
 writeObject :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator := context.Allocator) -> string {
@@ -40,11 +42,13 @@ writeObjects :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: st
     scratch: Arena;
     arenaInit(*scratch, 64 * KiB);
     defer arenaFree(*scratch);
-    // A release build keeps one module, so LLVM can inline across all procedures. With a cache, a debug
-    // build of a large module has one batch for each source file, so a change builds again only the
-    // batches it changes. Each batch has a cost of its own, so a small module does not split by file.
-    least := ifx o.PartProcs > 0 then o.PartProcs else cast(s64) 256;
-    if !o.Release && o.CacheDir.Count > 0 && m.Procs.Count >= 4 * least {
+    // A release build keeps one module, so LLVM can inline across all procedures; only the code
+    // generation after the passes has batches (writeParts). With a cache, a debug build of a large module
+    // has one batch for each source file, so a change builds again only the batches it changes. Each batch
+    // has a cost of its own, so a small module does not split by file.
+    least     := ifx o.PartProcs > 0 then o.PartProcs else (ifx o.StaticLibrary then LIBRARY_PART_PROCS else PART_PROCS);
+    leastFile := ifx o.PartProcs > 0 then 4 * o.PartProcs else FILE_PART_PROCS;
+    if !o.Release && o.CacheDir.Count > 0 && m.Procs.Count >= leastFile {
         plans = planFiles(m, arenaAllocator(*scratch));
     } else if !o.Release && o.Pool != null && o.Pool.Threads.Count > 0 {
         count := Jobs.slots(o.Pool);
@@ -52,14 +56,15 @@ writeObjects :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: st
         plans = planParts(m, count, o.CacheDir.Count > 0, arenaAllocator(*scratch));
     }
     if plans.Count == 0 {
-        single := newArray(1, string, allocator);
+        parts := releaseParts(m, o);
+        paths := newArray(parts, string, allocator);
         err: string;
         withTempMark {
-            path, e := writeOneTemp(m, o, objectPath, textPath, arenaAllocator(*scratch));
-            single[0] = Strings.clone(path, allocator);
+            path, e := writeOneTemp(m, o, objectPath, textPath, arenaAllocator(*scratch), parts);
+            for * p, k: paths  p.* = ifx k == 0 then Strings.clone(path, allocator) else partPath(path, k, allocator);
             err = Strings.clone(e, allocator);
         }
-        return single, err;
+        return paths, err;
     }
 
     deferCleanup := o.Cleanup != null && o.Pool != null && o.Pool.Threads.Count > 0;
@@ -128,7 +133,56 @@ moduleText :: (m: *LIR.Module, opts: Options, allocator := context.Allocator) ->
     return Strings.clone(text, allocator), ok;
 }
 
+// The path of the object file of batch k: a ".pK" before the extension.
+partPath :: (path: string, k: s64, allocator: Allocator) -> string {
+    dot := Strings.lastIndexOf(path, cast(u8) 46);
+    sep := lastSeparator(path);
+    if dot <= sep  return aprint(allocator, "%.p%", path, k);
+    return aprint(allocator, "%.p%%", path[0..<dot], k, path[dot..<path.Count]);
+}
+
+// The string of a C string.
+cstr :: (p: *u8) -> string {
+    if p == null  return "";
+    n: s64 = 0;
+    for p[n] != 0  n += 1;
+    return cast(string) p[0..<n];
+}
+
+// A copy of a message of LLVM; the message is disposed.
+takeMessage :: (msg: *u8, allocator: Allocator) -> string {
+    text := Strings.clone(cstr(msg), allocator);
+    if msg != null  disposeMessage(msg);
+    return text;
+}
+
+// A target machine for the target of opts. The caller disposes the machine. Returns a null machine
+// and a message when LLVM has no such target.
+createMachine :: (opts: Options, pic: bool, allocator: Allocator) -> TargetMachineRef, string {
+    initTargets();
+    sdk    := opts.Target.SDK;
+    triple := tempCString(sdk.Triple);
+    target: TargetRef = null;
+    msg: *u8 = null;
+    if getTargetFromTriple(triple, *target, *msg) != 0 {
+        return null, aprint(allocator, "no LLVM target for '%': %", sdk.Triple, takeMessage(msg, TEMP));
+    }
+    level := ifx opts.Release then OPT_DEFAULT else OPT_NONE;
+    reloc := ifx pic then RELOC_PIC else RELOC_DEFAULT;
+    cpu   := Target.targetCPU(opts.Target);
+    feats := Target.llvmFeatureString(opts.Target.Features, opts.Target.DisabledFeatures, TEMP);
+    tm := createTargetMachine(target, triple, tempCString(cpu), tempCString(feats), level, reloc, CODE_MODEL_DEFAULT);
+    if tm == null  return null, Strings.clone("cannot create the LLVM target machine", allocator);
+    return tm, "";
+}
+
 #scope_file
+
+// The least number of procedures of a batch, and of a module that has one batch for each source file.
+// The batches of a static library give it more external symbols, so a small one has one batch.
+PART_PROCS         :: cast(s64) 64;
+LIBRARY_PART_PROCS :: cast(s64) 256;
+FILE_PART_PROCS    :: cast(s64) 1024;
 
 PartResult :: struct {
     Path:      string;
@@ -197,14 +251,6 @@ partRun :: (k: s64, data: *void) {
     }
 }
 
-// The path of the object file of batch k: a ".pK" before the extension.
-partPath :: (path: string, k: s64, allocator: Allocator) -> string {
-    dot := Strings.lastIndexOf(path, cast(u8) 46);
-    sep := lastSeparator(path);
-    if dot <= sep  return aprint(allocator, "%.p%", path, k);
-    return aprint(allocator, "%.p%%", path[0..<dot], k, path[dot..<path.Count]);
-}
-
 targetsReady := false;
 
 initTargets :: () {
@@ -221,41 +267,6 @@ resolveTarget :: (opts: Options) -> Options {
     o := opts;
     if o.Target.SDK == null  o.Target = Target.hostTarget();
     return o;
-}
-
-// The string of a C string.
-cstr :: (p: *u8) -> string {
-    if p == null  return "";
-    n: s64 = 0;
-    for p[n] != 0  n += 1;
-    return cast(string) p[0..<n];
-}
-
-// A copy of a message of LLVM; the message is disposed.
-takeMessage :: (msg: *u8, allocator: Allocator) -> string {
-    text := Strings.clone(cstr(msg), allocator);
-    if msg != null  disposeMessage(msg);
-    return text;
-}
-
-// A target machine for the target of opts. The caller disposes the machine. Returns a null machine
-// and a message when LLVM has no such target.
-createMachine :: (opts: Options, pic: bool, allocator: Allocator) -> TargetMachineRef, string {
-    initTargets();
-    sdk    := opts.Target.SDK;
-    triple := tempCString(sdk.Triple);
-    target: TargetRef = null;
-    msg: *u8 = null;
-    if getTargetFromTriple(triple, *target, *msg) != 0 {
-        return null, aprint(allocator, "no LLVM target for '%': %", sdk.Triple, takeMessage(msg, TEMP));
-    }
-    level := ifx opts.Release then OPT_DEFAULT else OPT_NONE;
-    reloc := ifx pic then RELOC_PIC else RELOC_DEFAULT;
-    cpu   := Target.targetCPU(opts.Target);
-    feats := Target.llvmFeatureString(opts.Target.Features, opts.Target.DisabledFeatures, TEMP);
-    tm := createTargetMachine(target, triple, tempCString(cpu), tempCString(feats), level, reloc, CODE_MODEL_DEFAULT);
-    if tm == null  return null, Strings.clone("cannot create the LLVM target machine", allocator);
-    return tm, "";
 }
 
 // Position independent code: "PIC Level" 2, and "PIE Level" 2 for an executable, as clang writes them.
@@ -300,16 +311,18 @@ runPipeline :: (em: Emitted, tm: TargetMachineRef, opts: Options, allocator: All
     return "";
 }
 
-// The whole module of m as one object file. Returns the path of the object file and the error.
-writeOneTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator: Allocator) -> string, string {
+// The whole module of m as one object file, or as parts object files. Returns the path of the first
+// object file, which partPath makes the others from, and the error.
+writeOneTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, allocator: Allocator, parts: s64 = 1) -> string, string {
     tables: KeyTables;
     if opts.CacheDir.Count > 0  tables = makeKeyTables(m, opts, TEMP);
-    return writeObjectTemp(m, opts, objectPath, textPath, null, *tables, allocator);
+    return writeObjectTemp(m, opts, objectPath, textPath, null, *tables, allocator, parts = parts);
 }
 
 // Writes the object file of m or of its batch plan to objectPath. With a cache, the object file stays
-// in the cache. Returns the path of the object file and the error.
-writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, plan: *PartPlan, tables: *KeyTables, allocator: Allocator, deferOut: *PartResult = null) -> string, string {
+// in the cache. Returns the path of the object file and the error. With parts > 1 it writes the object
+// files partPath(path, k) too.
+writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath: string, plan: *PartPlan, tables: *KeyTables, allocator: Allocator, deferOut: *PartResult = null, parts: s64 = 1) -> string, string {
     pic := opts.Target.SDK.ABI.PICByDefault;
     times := opts.Times;
     mark: s64 = ifx times != null then OSClock.now() else 0;
@@ -319,11 +332,12 @@ writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath:
     cached := "";
     if opts.CacheDir.Count > 0 {
         stem = cacheStem(m, plan, opts, pic, tables, allocator);
+        if parts > 1  stem = aprint(allocator, "%_%", stem, parts);
         cached = aprint(allocator, "%%", stem, opts.Target.SDK.Linker.ObjectExtension);
-        if times != null  times.Parts += 1;
-        if !opts.Verify && textPath.Count == 0 && Link.useCacheEntry(cached) {
+        if times != null  times.Parts += parts;
+        if !opts.Verify && textPath.Count == 0 && useCachedParts(cached, parts) {
             if times != null {
-                times.CachedParts += 1;
+                times.CachedParts += parts;
                 times.ObjNs += OSClock.now() - mark;
             }
             return cached, "";
@@ -369,20 +383,20 @@ writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath:
         bitcode = Link.hex(bitcodeHash(em), allocator);
         bitcodePath := tprint("%.bc", stem);
         known, err := OSFS.readEntireFile(bitcodePath, TEMP);
-        if err == .None && Link.useCacheEntry(cached) {
+        if err == .None && useCachedParts(cached, parts) {
             Link.useCacheEntry(bitcodePath);
             if cast(string) known != bitcode {
                 return "", aprint(allocator, "the key of the object cache misses an input: '%' has the key of another LLVM module (bitcode hash % instead of %)", cached, cast(string) known, bitcode);
             }
             if times != null {
-                times.CachedParts += 1;
+                times.CachedParts += parts;
                 times.ObjNs += OSClock.now() - mark;
             }
             return cached, "";
         }
-    } else if cached.Count > 0 && Link.useCacheEntry(cached) {
+    } else if cached.Count > 0 && useCachedParts(cached, parts) {
         if times != null {
-            times.CachedParts += 1;
+            times.CachedParts += parts;
             times.ObjNs += OSClock.now() - mark;
         }
         return cached, "";
@@ -400,11 +414,16 @@ writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath:
     // With a cache, the object file is written next to its place in the cache and moved there.
     out := objectPath;
     if cached.Count > 0  out = aprint(allocator, "%.%", cached, Link.hex(cast(u64) OSClock.wallClock() ^ cast(u64) arenaPtr, TEMP));
-    msg: *u8 = null;
-    if targetMachineEmitToFile(tm, em.Mod, tempCString(out), FILE_OBJECT, *msg) != 0 {
-        return "", aprint(allocator, "cannot write '%': %", out, takeMessage(msg, TEMP));
+    if parts > 1 {
+        partErr := writeParts(em, tm, opts, pic, out, parts, allocator);
+        if partErr.Count > 0  return "", partErr;
+    } else {
+        msg: *u8 = null;
+        if targetMachineEmitToFile(tm, em.Mod, tempCString(out), FILE_OBJECT, *msg) != 0 {
+            return "", aprint(allocator, "cannot write '%': %", out, takeMessage(msg, TEMP));
+        }
+        if times != null  times.ObjNs += OSClock.now() - mark;
     }
-    if times != null  times.ObjNs += OSClock.now() - mark;
     if deferOut != null {
         deferOut.Em = em;
         deferOut.Tm = tm;
@@ -413,11 +432,27 @@ writeObjectTemp :: (m: *LIR.Module, opts: Options, objectPath: string, textPath:
     if cached.Count == 0  return objectPath, "";
     // The bitcode hash first: a build that finds the object finds its bitcode hash too.
     if bitcode.Count > 0  storeCachedText(bitcode, tprint("%.bc", stem));
+    for k: 1..<parts {
+        from := partPath(out, k, TEMP);
+        to   := partPath(cached, k, TEMP);
+        if Link.moveFile(from, to)  continue;
+        OSFS.remove(from);
+        if !fileExists(to)  return "", aprint(allocator, "cannot write '%'", to);
+    }
     if Link.moveFile(out, cached)  return cached, "";
     // Another build put it there first.
-    if !fileExists(cached)  return out, "";
+    if !fileExists(cached) {
+        if parts > 1  return "", aprint(allocator, "cannot write '%'", cached);
+        return out, "";
+    }
     OSFS.remove(out);
     return cached, "";
+}
+
+// True when the cache has the object file cached and its other parts; they stay in the cache then.
+useCachedParts :: (cached: string, parts: s64) -> bool {
+    for k: 1..<parts  if !Link.useCacheEntry(partPath(cached, k, TEMP))  return false;
+    return Link.useCacheEntry(cached);
 }
 
 // The text of the whole module as writeObjectTemp writes it before the passes.

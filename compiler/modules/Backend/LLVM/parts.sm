@@ -1,0 +1,231 @@
+// Object files of an optimized module on several threads (Apache 2.0 license, see LICENSE).
+//
+// The passes run on the whole module, so the batches do not change the inlining. Then each batch
+// generates the code of its procedures from a copy of the module, which it reads from bitcode into a
+// context of its own. Batch 0 uses the module itself and defines the globals. The batches depend only
+// on the module and the batch count.
+
+// The least number of Lowered IR instructions for each batch, and for each procedure of
+// Options.PartProcs.
+PART_INSTRUCTIONS      :: cast(s64) 4000;
+PART_PROC_INSTRUCTIONS :: cast(s64) 60;
+
+// The number of object files of the release build of m.
+releaseParts :: (m: *LIR.Module, opts: Options) -> s64 {
+    slots := Jobs.slots(opts.Pool);
+    // The object files of a static library must not have more external symbols.
+    if slots < 2 || !opts.Release || opts.SanitizeThread || opts.StaticLibrary  return 1;
+    total: s64 = 0;
+    for p: m.Procs {
+        for b: p.Blocks  total += b.Instrs.Count;
+    }
+    parts := total / (ifx opts.PartProcs > 0 then opts.PartProcs * PART_PROC_INSTRUCTIONS else PART_INSTRUCTIONS);
+    if parts < 1  return 1;
+    return ifx parts > slots then slots else parts;
+}
+
+// Writes the object files of em after the passes: batch 0 to path, batch k to partPath(path, k).
+// Returns an empty string or the error message.
+writeParts :: (em: Emitted, tm: TargetMachineRef, opts: Options, pic: bool, path: string, parts: s64, allocator: Allocator) -> string {
+    exposeSymbols(em.Mod);
+    work := ObjectWork.{ Em = em, Tm = tm, Opts = opts, Pic = pic, Path = path };
+    work.Owners  = planOwners(em.Mod, parts);
+    work.Results = newArray(parts, ObjectResult, TEMP);
+    bitcode := writeBitcodeToMemoryBuffer(em.Mod);
+    defer disposeMemoryBuffer(bitcode);
+    work.Bitcode = getBufferStart(bitcode)[0..<cast(s64) getBufferSize(bitcode)];
+    Jobs.forEach(opts.Pool, parts, objectPart, *work);
+
+    err := "";
+    for * r: work.Results {
+        if r.Err.Count > 0 && err.Count == 0  err = Strings.clone(r.Err, allocator);
+        if opts.Times != null  opts.Times.ObjNs += r.Ns;
+        arenaFree(*r.Arena);
+    }
+    return err;
+}
+
+#scope_file
+
+ObjectResult :: struct {
+    Arena: Arena;
+    Err:   string; // in Arena
+    Ns:    s64;
+}
+
+ObjectWork :: struct {
+    Em:      Emitted;
+    Tm:      TargetMachineRef;
+    Opts:    Options;
+    Pic:     bool;
+    Path:    string;
+    Bitcode: [] u8;
+    Owners:  [] s64; // by function of the module, in module order: its batch
+    Results: [] ObjectResult;
+}
+
+// Gives each symbol of the module that only the module can use a name that the other batches can use.
+exposeSymbols :: (mod: ModuleRef) {
+    count: s64 = 0;
+    f := getFirstFunction(mod);
+    for f != null {
+        exposeSymbol(f, *count);
+        f = getNextFunction(f);
+    }
+    g := getFirstGlobal(mod);
+    for g != null {
+        exposeSymbol(g, *count);
+        g = getNextGlobal(g);
+    }
+}
+
+exposeSymbol :: (v: ValueRef, count: *s64) {
+    linkage := getLinkage(v);
+    if linkage != LINKAGE_INTERNAL && linkage != LINKAGE_PRIVATE  return;
+    len: u64;
+    getValueName2(v, *len);
+    if len == 0 {
+        withTempMark {
+            name := tprint("seam.part.%", count.*);
+            setValueName2(v, name.Data, cast(u64) name.Count);
+        }
+        count.* += 1;
+    }
+    setLinkage(v, LINKAGE_EXTERNAL);
+    setVisibility(v, VISIBILITY_HIDDEN);
+}
+
+LargeFunction :: struct {
+    Index: s64;
+    Cost:  s64;
+}
+
+// The batch of each function. The large functions go first, each to the batch with the least work;
+// the others fill the batches in module order, so neighbours stay together.
+planOwners :: (mod: ModuleRef, parts: s64) -> [] s64 {
+    costs: [..] s64;
+    costs.Allocator = TEMP;
+    total: s64 = 0;
+    f := getFirstFunction(mod);
+    for f != null {
+        cost: s64 = 0;
+        b := getFirstBasicBlock(f);
+        if b != null  cost = 20;
+        for b != null {
+            i := getFirstInstruction(b);
+            for i != null {
+                cost += 1;
+                i = getNextInstruction(i);
+            }
+            b = getNextBasicBlock(b);
+        }
+        arrayAdd(*costs, cost);
+        total += cost;
+        f = getNextFunction(f);
+    }
+
+    owners := newArray(costs.Count, s64, TEMP);
+    loads  := newArray(parts, s64, TEMP);
+    large: [..] LargeFunction;
+    large.Allocator = TEMP;
+    for cost, i: costs {
+        owners[i] = -1;
+        if cost * parts * 16 > total  arrayAdd(*large, LargeFunction.{ i, cost });
+    }
+    Sort.sort(large, (a: LargeFunction, b: LargeFunction) -> bool {
+        if a.Cost != b.Cost  return a.Cost > b.Cost;
+        return a.Index < b.Index;
+    });
+    for f: large {
+        least: s64 = 0;
+        for load, k: loads  if load < loads[least]  least = k;
+        owners[f.Index] = least;
+        loads[least] += f.Cost;
+    }
+    k: s64 = 0;
+    for cost, i: costs {
+        if owners[i] >= 0  continue;
+        for k < parts - 1 && loads[k] >= total / parts  k += 1;
+        owners[i] = k;
+        loads[k] += cost;
+    }
+    return owners;
+}
+
+objectPart :: (k: s64, data: *void) {
+    w := cast(*ObjectWork) data;
+    r := *w.Results[k];
+    arenaInit(*r.Arena, 4 * KiB, HEAP);
+    start := OSClock.now();
+    withTempMark {
+        r.Err = writePart(w, k, arenaAllocator(*r.Arena));
+    }
+    r.Ns = OSClock.now() - start;
+}
+
+writePart :: (w: *ObjectWork, k: s64, allocator: Allocator) -> string {
+    if k == 0  return writeOwned(w, w.Em.Mod, w.Tm, 0, w.Path, allocator);
+
+    tm, tmErr := createMachine(w.Opts, w.Pic, allocator);
+    if tm == null  return tmErr;
+    defer disposeTargetMachine(tm);
+    em: Emitted;
+    em.Ctx = contextCreate();
+    defer disposeEmitted(em);
+    contextSetDiscardValueNames(em.Ctx, 1);
+    buf := createMemoryBufferWithMemoryRange(w.Bitcode.Data, cast(u64) w.Bitcode.Count, noName(), 0);
+    defer disposeMemoryBuffer(buf);
+    if parseBitcodeInContext2(em.Ctx, buf, *em.Mod) != 0  return Strings.clone("cannot read the bitcode of the module", allocator);
+    return writeOwned(w, em.Mod, tm, k, partPath(w.Path, k, TEMP), allocator);
+}
+
+// Writes the object file of batch k to path. mod is a copy of the whole module; the definitions of the
+// other batches become declarations.
+writeOwned :: (w: *ObjectWork, mod: ModuleRef, tm: TargetMachineRef, k: s64, path: string, allocator: Allocator) -> string {
+    i: s64 = 0;
+    f := getFirstFunction(mod);
+    for f != null {
+        if w.Owners[i] != k && isDeclaration(f) == 0  makeAvailable(f);
+        i += 1;
+        f = getNextFunction(f);
+    }
+    if k != 0 {
+        g := getFirstGlobal(mod);
+        for g != null {
+            next := getNextGlobal(g);
+            if getLinkage(g) == LINKAGE_APPENDING  deleteGlobal(g);
+            else if isDeclaration(g) == 0 {
+                makeAvailable(g);
+                if isThreadLocal(g) != 0 && getVisibility(g) == VISIBILITY_HIDDEN  showThreadLocal(g, w.Opts.Executable);
+            }
+            g = next;
+        }
+    }
+    pbo := createPassBuilderOptions();
+    defer disposePassBuilderOptions(pbo);
+    err := runPasses(mod, tempCString("elim-avail-extern"), tm, pbo);
+    if err != null {
+        msg := getErrorMessage(err);
+        defer disposeErrorMessage(msg);
+        return aprint(allocator, "LLVM passes failed: %", cstr(msg));
+    }
+    msg: *u8 = null;
+    if targetMachineEmitToFile(tm, mod, tempCString(path), FILE_OBJECT, *msg) != 0 {
+        return aprint(allocator, "cannot write '%': %", path, takeMessage(msg, TEMP));
+    }
+    return "";
+}
+
+// Removes the hidden visibility of the thread-local global g that another batch defines. ELF gives a
+// hidden declaration an untyped symbol when the code does not use it, and the linker refuses that
+// symbol for a thread-local definition. The mode keeps the code of a hidden global.
+showThreadLocal :: (g: ValueRef, executable: bool) {
+    setVisibility(g, VISIBILITY_DEFAULT);
+    setThreadLocalMode(g, ifx executable then TLS_LOCAL_EXEC else TLS_LOCAL_DYNAMIC);
+}
+
+// Another batch defines v.
+makeAvailable :: (v: ValueRef) {
+    setDLLStorageClass(v, DLL_DEFAULT);
+    setLinkage(v, LINKAGE_AVAILABLE_EXTERNALLY);
+}
