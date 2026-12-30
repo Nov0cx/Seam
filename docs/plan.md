@@ -352,9 +352,6 @@ Run these after the 3-stage bootstrap is green so semantic bugs and concurrency 
 
 Next steps for the compile time (measured 2026-12-29 on Windows, `docs/benchmarks.md`, "Object batches of release builds and `#run` spaces"):
 
-- [ ] Debug builds of the compiler link LLVM as a DLL; release builds keep the static `LLVM.lib`
-  - The link takes 1.1 s of the 2.1 s debug self-build with `-jobs 12`, and 1.0 s of 1.5 s with all objects from the cache. The number of Seam objects does not change it (1 object: 1.09 s)
-  - Make a prototype and measure the link first; the gain is not known. It needs an LLVM DLL that exports the C API, next to the debug compiler
 - [ ] Release builds run the late LLVM function passes in batches on the threads
   - The passes take 16 s of the 20 s release self-build with `-jobs 12`, on one thread. The late function passes are about 30 percent of the pass time, so the limit of the gain is about 4 s
   - Costs to check: the batches lose alias information of the globals, so the code can be slower, and the code depends on `-jobs`
@@ -766,7 +763,7 @@ Long term (after stage E, toward replacing LLVM as the only backend):
     - [ ] `#signature`: expand `#signature` to the full checked signature from `.smi`, collapse a matching signature to `#signature`, file-level expand/collapse all
     - [ ] Interfaces: create new interface impl (`.sm` or folder with `#impl`, opaque types, required constants and procs), create `#forward` wrapper impl, implement missing required interface members, override `#default` or implement `#optional` proc
     - [ ] Language quick-fixes: fill missing `if #complete` / switch enum cases, wrap `#no_copy` errors with `move(...)`, populate struct literal fields, fix unused variables, preview `#insert`/`#expand`/`#forward` expansion
-  - [ ] Phase 5 (recovery, speed and editors): parser error recovery (`;`, `}`, top-level `::`); re-check latency tuning on `compiler/main.sm`; VS Code extension (TextMate grammar + `seam lsp` client) and Neovim/Helix/Zed setup docs
+  - [ ] Phase 5 (recovery, speed and editors): parser error recovery (`;`, `}`, top-level `::`); re-check latency tuning on `compiler/main.sm`; VS Code extension (TextMate grammar + `seam lsp` client) and Neovim/Helix/Zed setup docs, Thor
 - [ ] Debugger support (RAD plugin as well)
 - [ ] Documentation generator tool written in Seam: builds `html` and `pdf` from Markdown sources, with Seam syntax highlighting and checked code examples. `tools/spec` is a first form: the specification as Seam code, written as Markdown and HTML with Seam syntax highlighting; the PDF comes from `tools/build_spec.mjs`
 - [ ] User documentation (`md`, `html`, `pdf`): language guide, interfaces, metaprogramming, standard modules, CLI and build reference
