@@ -222,8 +222,7 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module on types of another module.
 - Operators with a module name: the subscript operators do not accept one, and the operators of the own module have no name for it.
 - LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
-- `modules/Heap` uses a loop in place of `Bits.leadingZeros`: the compiler loads `Heap`, and the latest release does not have the intrinsic. Change it after the next release. Then also remove the `#compiles(SANITIZE_ADDRESS)` tests in `modules/Prelude/Memory`.
 - `-sanitize address`: in a release build, LLVM can remove a wrong access to a local variable before the check sees it. The debug build finds it. `Heap` blocks from `#import "Heap"` and arena blocks have no checks.
 - LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
-- `#insert #run f(#code a)` with a local `a` compiles. As a call argument it can read a copy of `a` without a value, also in v0.4.5 (`print("%", #insert #run same(#code a))`). A `#code` cannot use locals (design document, "Locals"), so it must be an error.
+- `#code` in the body of a macro or in a `for` body can use a local variable of that macro or the implicit `it`: the lookup finds it at the insertion site, with the correct value. By the design ("Locals") it must be an error.
