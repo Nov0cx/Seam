@@ -84,7 +84,123 @@ lexicalTypeOf :: (f: *SiteFinder, lf: *Check.LspFile, n: *Ast.Node, depth := 0) 
     }
 }
 
+// The types that the calls of the template around offset give to its type parameters, one list for each
+// call. Empty for a template with an instance: the checker finds its names.
+assumedTypes :: (f: *SiteFinder, lf: *Check.LspFile, offset: u32) -> [] *TypeBinding {
+    none: [] *TypeBinding;
+    chain := findNodeChain(lf.Root, offset, TEMP);
+    at := chain.Count - 1;
+    for at >= 0 && !(chain[at].Kind == .ProcLit && isTemplate(cast(*Ast.ProcLit) chain[at]))  at -= 1;
+    if at < 1 || chain[at - 1].Kind != .Decl  return none;
+    lit := cast(*Ast.ProcLit) chain[at];
+    known, isKnown := HM.get(f.Calls, lit);
+    if isKnown  return known;
+    // Also the answer for a template that calls itself.
+    HM.set(f.Calls, lit, none);
+    for info: f.Checked.Procs  if info.Template != null && info.Template.Lit == lit  return none;
+
+    d := cast(*Ast.Decl) chain[at - 1];
+    if d.Names.Count != 1 || d.Names[0].Kind != .Ident  return none;
+    name := cast(*Ast.Ident) d.Names[0];
+    e, _ := HM.get(f.Checked.Defs, name);
+    found: [..] *TypeBinding;
+    found.Allocator = TEMP;
+    calls: [..] *Ast.Call;
+    calls.Allocator = TEMP;
+    saved := f.Assumed;
+    for * from: f.Checked.Lsp.Files {
+        if from.File == null || from.Root == null || !Strings.contains(from.File.Text, name.Name)  continue;
+        calls.Count = 0;
+        callsByName(*from.Root.Base, name.Name, *calls);
+        for call: calls {
+            if !callsTemplate(from, call, name, e)  continue;
+            callers := assumedTypes(f, from, call.Span.Lo);
+            for i: 0..<ifx callers.Count > 0 then callers.Count else 1 {
+                if found.Count >= MAX_ASSUMED  break;
+                outer := ifx callers.Count > 0 then callers[i] else null;
+                env   := outer;
+                f.Assumed = outer;
+                bindArguments(f, from, call, lit.Type, *env, 0);
+                if env != outer  arrayAdd(*found, env);
+            }
+        }
+    }
+    f.Assumed = saved;
+    HM.set(f.Calls, lit, found);
+    return found;
+}
+
 #scope_file
+
+MAX_ASSUMED :: 64;
+
+isTemplate :: (lit: *Ast.ProcLit) -> bool {
+    if lit.Type == null  return false;
+    for p: lit.Type.Params  if p.IsPoly || hasPoly(p.Type)  return true;
+    return false;
+}
+
+callsByName :: (n: *Ast.Node, name: string, out: *[..] *Ast.Call) {
+    if n.Kind == .Call {
+        call := cast(*Ast.Call) n;
+        id   := calleeName(call);
+        if id != null && id.Name == name  arrayAdd(out, call);
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  callsByName(c, name, out);
+}
+
+calleeName :: (call: *Ast.Call) -> *Ast.Ident {
+    n := call.Expr;
+    if n != null && n.Kind == .Selector  n = (cast(*Ast.Selector) n).Field;
+    return ifx n != null && n.Kind == .Ident then cast(*Ast.Ident) n else null;
+}
+
+// True when call can only call the template that name declares. e is its top-level entity.
+callsTemplate :: (lf: *Check.LspFile, call: *Ast.Call, name: *Ast.Ident, e: *Check.Entity) -> bool {
+    if call.Expr.Kind == .Ident {
+        local := lexicalLocal(lf, call.Expr.Span.Lo, name.Name);
+        if local != null  return local == name;
+    }
+    if e == null  return false;
+    found := lexicalEntity(lf, call.Expr);
+    if found == e  return true;
+    if found == null || found.Kind != .OverloadSet  return false;
+    isMember := false;
+    for o: found.Overloads {
+        if o == e {
+            isMember = true;
+            continue;
+        }
+        v := declaredValue(o);
+        if v == null || v.Kind != .ProcLit  return false;
+        if takesArguments((cast(*Ast.ProcLit) v).Type.Params, call)  return false;
+    }
+    return isMember;
+}
+
+// True when the number and the names of the arguments fit the parameters.
+takesArguments :: (params: [] *Ast.Field, call: *Ast.Call) -> bool {
+    for a, i: call.Args {
+        if a.Kind == .Spread  return true;
+        if calledParam(params, a, i) == null  return false;
+    }
+    required := 0;
+    for p: params  if p.DefaultValue == null && (p.Type == null || p.Type.Kind != .VariadicType)  required += 1;
+    return call.Trailing != null || call.Args.Count >= required;
+}
+
+// The type that the type parameter name stands for, or null.
+bindingOf :: (f: *SiteFinder, env: *TypeBinding, name: *Ast.Ident) -> *TypeBinding {
+    b := env;
+    for b != null && b.Name != name  b = b.Next;
+    if b != null  return b;
+    b = f.Assumed;
+    for b != null && b.Name != name  b = b.Next;
+    return b;
+}
 
 isPointerNode :: (n: *Ast.Node) -> bool {
     return n != null && n.Kind == .Unary && (cast(*Ast.Unary) n).Op == .Star;
@@ -193,13 +309,19 @@ namedType :: (f: *SiteFinder, type: LexicalType) -> LexicalType {
             t.Node = (cast(*Ast.Directive) t.Node).Operand;
             continue;
         }
+        if t.Node.Kind == .Poly {
+            name := (cast(*Ast.Poly) t.Node).Name;
+            b    := ifx name != null then bindingOf(f, t.Env, name) else null;
+            if b == null  return t;
+            t = b.Type;
+            continue;
+        }
         if t.Node.Kind != .Ident && t.Node.Kind != .Selector  return t;
         if t.Node.Kind == .Ident {
             id    := cast(*Ast.Ident) t.Node;
             local := lexicalLocal(t.Lf, id.Span.Lo, id.Name);
             if local != null {
-                b := t.Env;
-                for b != null && b.Name != local  b = b.Next;
+                b := bindingOf(f, t.Env, local);
                 if b != null {
                     t = b.Type;
                     continue;
@@ -305,13 +427,19 @@ resultType :: (f: *SiteFinder, lf: *Check.LspFile, call: *Ast.Call, type: Lexica
     pt := cast(*Ast.ProcType) t.Node;
     if index >= pt.Results.Count  return .{};
     env := t.Env;
+    bindArguments(f, lf, call, pt, *env, depth);
+    return .{ t.Lf, pt.Results[index].Type, env };
+}
+
+// Binds the type parameters of the procedure type pt to the types of the arguments of call.
+bindArguments :: (f: *SiteFinder, lf: *Check.LspFile, call: *Ast.Call, pt: *Ast.ProcType, env: **TypeBinding, depth: s64) {
     for a, i: call.Args {
         p := calledParam(pt.Params, a, i);
         if p == null  continue;
         arg := callArgument(a);
         // '$T: Type' gets the type itself.
         if p.IsPoly && p.Name != null {
-            bindType(*env, p.Name, .{ lf, arg, null });
+            bindType(env, p.Name, .{ lf, arg, null });
             continue;
         }
         if !hasPoly(p.Type)  continue;
@@ -321,9 +449,8 @@ resultType :: (f: *SiteFinder, lf: *Check.LspFile, call: *Ast.Call, type: Lexica
             param = (cast(*Ast.Unary) param).Expr;
             arg   = (cast(*Ast.Unary) arg).Expr;
         }
-        bindParam(f, *env, param, lexicalTypeOf(f, lf, arg, depth + 1), depth);
+        bindParam(f, env, param, lexicalTypeOf(f, lf, arg, depth + 1), depth);
     }
-    return .{ t.Lf, pt.Results[index].Type, env };
 }
 
 hasPoly :: (n: *Ast.Node) -> bool {

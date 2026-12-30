@@ -30,6 +30,8 @@ SiteFinder :: struct {
     Stack:   [..] *Ast.Node;
     Depth:   s64; // procedures, structs and enums around the node
     Clone:   bool; // the walk is in a cloned body; its nodes without a use are not open sites
+    Assumed: *TypeBinding; // the type parameters of the template around an open site, from one of its calls
+    Calls:   *HM.Map(*Ast.ProcLit, [] *TypeBinding); // the values of Assumed for each template
 }
 
 OpenSite :: struct {
@@ -58,6 +60,7 @@ initSites :: (f: *SiteFinder, checked: *Check.CheckedFile, name: string) {
     f.Paths  = HM.create(*Source.SourceFile, string, 32, TEMP);
     f.Seen   = HM.create(string, bool, 32, TEMP);
     f.Solved = HM.create(string, bool, 32, TEMP);
+    f.Calls  = HM.create(*Ast.ProcLit, [] *TypeBinding, 8, TEMP);
     f.Top    = HM.create(*Check.Entity, bool, checked.Lsp.AllTopDecls.Count, TEMP);
     for e: checked.Lsp.AllTopDecls  HM.set(f.Top, e, true);
 }
@@ -102,10 +105,17 @@ collectSites :: (checked: *Check.CheckedFile, name: string) -> SiteFinder {
         if HM.contains(f.Solved, positionKey(*f, site.File, site.Ident.Span.Lo))  continue;
         lf := lspFileOf(checked, site.File);
         if lf == null  continue;
-        if site.Literal != null {
-            addSite(*f, site.File, site.Ident.Span, lexicalFieldKey(*f, .{ lf, site.Literal.Type }), true, false, false);
-        } else if site.Selector != null {
-            addSite(*f, site.File, site.Ident.Span, lexicalSelectorKey(*f, lf, site.Selector), site.Write, false, false);
+        if site.Literal != null || site.Selector != null {
+            key := openFieldKey(*f, lf, site);
+            if hasKey(key) {
+                addSite(*f, site.File, site.Ident.Span, key, site.Write, false, false);
+                continue;
+            }
+            for env: assumedTypes(*f, lf, site.Ident.Span.Lo) {
+                f.Assumed = env;
+                addSite(*f, site.File, site.Ident.Span, openFieldKey(*f, lf, site), site.Write, false, false);
+            }
+            f.Assumed = null;
         } else {
             key := lexicalKey(*f, lf, site.Ident.Span.Lo, name);
             addSite(*f, site.File, site.Ident.Span, key, site.Write, site.Decl, true);
@@ -429,6 +439,11 @@ declaredPoly :: (n: *Ast.Node, name: string) -> *Ast.Ident {
     return null;
 }
 
+openFieldKey :: (f: *SiteFinder, lf: *Check.LspFile, site: OpenSite) -> SymbolKey {
+    if site.Literal != null  return lexicalFieldKey(f, .{ lf, site.Literal.Type });
+    return lexicalSelectorKey(f, lf, site.Selector);
+}
+
 lexicalSelectorKey :: (f: *SiteFinder, lf: *Check.LspFile, sel: *Ast.Selector) -> SymbolKey {
     if sel.Expr == null  return .{};
     if sel.Expr.Kind != .Ident  return lexicalFieldKey(f, lexicalTypeOf(f, lf, sel.Expr));
@@ -590,7 +605,7 @@ walkSites :: (f: *SiteFinder, inFile: *Source.SourceFile, n: *Ast.Node, write: b
                 if id != null {
                     steps, ok := HM.get(f.Checked.CompoundPaths, cast(*Ast.FieldValue) el);
                     if ok                    addSite(f, file, id.Span, stepsKey(f, cl.ExprType, steps), true, false, false);
-                    else if cl.Type != null  addOpenSite(f, .{ File = file, Ident = id, Literal = cl });
+                    else if cl.Type != null  addOpenSite(f, .{ File = file, Ident = id, Literal = cl, Write = true });
                 }
                 walkSites(f, file, argumentValue(el), false);
             }
