@@ -472,8 +472,8 @@ reportAmbiguous :: (c: *Checker, span: Source.Span, name: string, tied: [] *Enti
     if c.Yielded  return;
     checkError(c, span, "the call of '%' is ambiguous", displayName(name));
     addCandidateNotes(c, tied);
-    if isOperatorName(name) && name[name.Count - 1] != #char "]" && !Strings.endsWith(name, "[]=") {
-        Diag.note(c.Diags, c.File, span, "a module name before the operator selects one module, such as 'Module.%'", name[8..<name.Count]);
+    if isOperatorName(name) {
+        Diag.note(c.Diags, c.File, span, "a call with a module name selects one module, such as 'Module.%(...)'", displayName(name));
     }
 }
 
@@ -879,7 +879,7 @@ addOperators :: (c: *Checker, list: *[..] *Entity, e: *Entity, name: string, ops
     for op: ops  if isUserType(op.Type)  addTypeOverloads(c, list, op.Type, name);
 }
 
-// Adds the operators that an operator without a prefix can call. False when the check waits for a name.
+// Adds the operators that an expression can call. False when the check waits for a name.
 visibleOperators :: (c: *Checker, list: *[..] *Entity, name: string, ops: [] Operand) -> bool {
     res := lookup(c, c.Scope, name);
     if c.OpenProducers > 0 && !c.FinalPass && !c.ProducersBlocked && (res.Entity == null || res.Entity.Owner == null) {
@@ -890,46 +890,11 @@ visibleOperators :: (c: *Checker, list: *[..] *Entity, name: string, ops: [] Ope
     return true;
 }
 
-// The module that the prefix of an operator names, or null after an error or a wait.
-operatorModule :: (c: *Checker, prefix: *Ast.Node) -> *Module {
-    x := checkExpr(c, prefix, null);
-    if c.Yielded || x.Mode == .Invalid  return null;
-    if x.Mode == .Module  return x.Mod;
-    checkError(c, prefix.Span, "the name before an operator must be a module");
-    return null;
-}
-
-// The result when no operator matches. A prefixed operator has no built-in meaning.
-noOperator :: (c: *Checker, prefix: *Ast.Node, name: string, span: Source.Span, ops: [] Operand) -> Operand, bool {
-    if prefix == null  return .{}, false;
-    mod := operatorModule(c, prefix);
-    if mod == null  return invalidOp(), true;
-    b: StringBuilder;
-    builderInit(*b, 64, TEMP);
-    for op, i: ops {
-        if i > 0  builderAppend(*b, ", ");
-        builderAppend(*b, ifx op.Mode == .Invalid then "?" else typeName(op.Type));
-    }
-    checkError(c, span, "module '%' has no '%' for the operand types (%)", mod.Name, displayName(name), builderToString(*b));
-    return invalidOp(), true;
-}
-
-// Resolves 'name' (an operator declaration) for the argument nodes. With a prefix only the operators of that
-// module count.
-tryOperator :: (c: *Checker, name: string, span: Source.Span, args: [] *Ast.Node, ops: [] Operand, trySwapped := false, prefix: *Ast.Node = null) -> *Ast.Call, Operand, bool, bool {
+// Resolves 'name' (an operator declaration) for the argument nodes.
+tryOperator :: (c: *Checker, name: string, span: Source.Span, args: [] *Ast.Node, ops: [] Operand, trySwapped := false) -> *Ast.Call, Operand, bool, bool {
     found: [..] *Entity;
     found.Allocator = TEMP;
-    if prefix != null {
-        mod := operatorModule(c, prefix);
-        if mod == null  return null, invalidOp(), false, !c.Yielded;
-        addModuleOverloads(*found, mod, name);
-        if found.Count == 0 && canWaitForModuleMember(c, mod) {
-            yieldModuleMember(c, mod, name);
-            return null, .{}, false, false;
-        }
-    } else if !visibleOperators(c, *found, name, ops) {
-        return null, .{}, false, false;
-    }
+    if !visibleOperators(c, *found, name, ops)  return null, .{}, false, false;
     if found.Count == 0  return null, .{}, false, false;
 
     members, rok := resolveOverloads(c, found);
@@ -977,8 +942,7 @@ tryOperator :: (c: *Checker, name: string, span: Source.Span, args: [] *Ast.Node
 checkBinaryOperator :: (c: *Checker, v: *Ast.Binary, x: Operand, y: Operand) -> Operand, bool {
     name := operatorName(v.Op);
     if name.Count == 0 || !isOperatorOperand(x) || !isOperatorOperand(y) || !(isUserType(x.Type) || isUserType(y.Type)) {
-        op, handled := noOperator(c, v.Prefix, name, v.Span, .[ x, y ]);
-        return op, handled;
+        return .{}, false;
     }
     xOp := x;
     yOp := y;
@@ -987,12 +951,9 @@ checkBinaryOperator :: (c: *Checker, v: *Ast.Binary, x: Operand, y: Operand) -> 
         if xOp.Mode == .Var && Types.isNoCopy(xOp.Type)  xOp.Mode = .Value;
         if yOp.Mode == .Var && Types.isNoCopy(yOp.Type)  yOp.Mode = .Value;
     }
-    call, res, swapped, ok := tryOperator(c, name, v.Span, .[ v.Left, v.Right ], .[ xOp, yOp ], trySwapped = true, prefix = v.Prefix);
+    call, res, swapped, ok := tryOperator(c, name, v.Span, .[ v.Left, v.Right ], .[ xOp, yOp ], trySwapped = true);
     if c.Yielded  return invalidOp(), true;
-    if !ok {
-        op, handled := noOperator(c, v.Prefix, name, v.Span, .[ x, y ]);
-        return op, handled;
-    }
+    if !ok  return .{}, false;
     if res.Mode == .Invalid  return invalidOp(), true;
     negate := v.Op == .NotEq;
     HM.set(c.Out.OperatorCalls, *v.Base, OperatorCall.{ Call = call, Swapped = swapped, Negate = negate });
@@ -1003,16 +964,10 @@ checkBinaryOperator :: (c: *Checker, v: *Ast.Binary, x: Operand, y: Operand) -> 
 // Unary '-' or '~' with a user-defined operand.
 checkUnaryOperator :: (c: *Checker, v: *Ast.Unary, x: Operand) -> Operand, bool {
     name := operatorName(v.Op);
-    if name.Count == 0 || !isOperatorOperand(x) || !isUserType(x.Type) {
-        op, handled := noOperator(c, v.Prefix, name, v.Span, .[ x ]);
-        return op, handled;
-    }
-    call, res, _, ok := tryOperator(c, name, v.Span, .[ v.Expr ], .[ x ], prefix = v.Prefix);
+    if name.Count == 0 || !isOperatorOperand(x) || !isUserType(x.Type)  return .{}, false;
+    call, res, _, ok := tryOperator(c, name, v.Span, .[ v.Expr ], .[ x ]);
     if c.Yielded  return invalidOp(), true;
-    if !ok {
-        op, handled := noOperator(c, v.Prefix, name, v.Span, .[ x ]);
-        return op, handled;
-    }
+    if !ok  return .{}, false;
     if res.Mode == .Invalid  return invalidOp(), true;
     HM.set(c.Out.OperatorCalls, *v.Base, OperatorCall.{ Call = call });
     return res, true;
@@ -1105,14 +1060,14 @@ checkOpAssignOperator :: (c: *Checker, a: *Ast.Assign, l: *Ast.Node, r: *Ast.Nod
     if added  HM.set(c.ArgCache, l, x);
     defer if added  HM.remove(c.ArgCache, l);
 
-    cCall, cRes, _, cOk := tryOperator(c, operatorName(a.Op), a.Span, .[ syntheticAddr(c, l), r ], .[ addrOperand(x.Type), y ], prefix = a.Prefix);
+    cCall, cRes, _, cOk := tryOperator(c, operatorName(a.Op), a.Span, .[ syntheticAddr(c, l), r ], .[ addrOperand(x.Type), y ]);
     if cOk || c.Yielded {
         if cRes.Mode != .Invalid && !c.Yielded {
             HM.set(c.Out.AssignOps, a, AssignOp.{ Kind = .Compound, Call = cCall });
         }
         return true;
     }
-    call, res, _, ok := tryOperator(c, operatorName(bin), a.Span, .[ l, r ], .[ x, y ], trySwapped = true, prefix = a.Prefix);
+    call, res, _, ok := tryOperator(c, operatorName(bin), a.Span, .[ l, r ], .[ x, y ], trySwapped = true);
     if c.Yielded  return true;
     if !ok  return false;
     if res.Mode == .Invalid  return true;
@@ -1137,7 +1092,6 @@ checkIndexUpdate :: (c: *Checker, a: *Ast.Assign, idx: *Ast.Index, r: *Ast.Node,
     }
     valNode := Ast.newNode(Ast.Binary, .Binary, a.Span, c.OutAlloc);
     valNode.Op    = bin;
-    valNode.Prefix = a.Prefix;
     valNode.Left  = l;
     valNode.Right = r;
 

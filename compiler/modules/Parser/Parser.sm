@@ -380,13 +380,13 @@ parseStmt :: (p: *ParserState) -> *Ast.Node {
             parseError(p, p.Tok, "'case' outside of a switch");
             return bad(p, lo);
         case .Operator;
-            return parseOperatorDecl(p);
+            if !isOperatorCall(p)  return parseOperatorDecl(p);
     }
     return parseSimpleStmt(p);
 }
 
-// operator <op> :: (params) -> R { ... }. The name is an Ident "operator<op>", for example "operator+" or "operator[]=".
-parseOperatorDecl :: (p: *ParserState) -> *Ast.Node {
+// operator <op> as a name: an Ident "operator<op>", for example "operator+" or "operator[]=".
+operatorIdent :: (p: *ParserState) -> *Ast.Ident {
     lo := p.Tok.Lo;
     next(p);
     opTok := p.Tok;
@@ -449,13 +449,27 @@ parseOperatorDecl :: (p: *ParserState) -> *Ast.Node {
             parseError(p, opTok, "expected an operator after 'operator', found %", describe(p, opTok));
     }
 
-    name := newNode(p, Ast.Ident, .Ident, opTok.Lo);
-    if text.Count == 0 {
-        name.Name = "_";
-    } else {
-        name.Name = aprint(p.Allocator, "operator%", text);
-    }
+    name := newNode(p, Ast.Ident, .Ident, lo);
+    name.Name = ifx text.Count == 0 then "_" else aprint(p.Allocator, "operator%", text);
+    return name;
+}
+
+// True when the current 'operator' starts a call, not a declaration.
+isOperatorCall :: (p: *ParserState) -> bool {
+    i := 2;
+    if peek(p, 1) == .Star && peek(p, 2) == .OpenBracket  i = 4;
+    if peek(p, 1) == .OpenBracket  i = ifx peek(p, 3) == .Eq then 4 else 3;
+    if peek(p, i) != .OpenParen  return false;
+    // 'operator + (a: T' is a declaration without its '::'.
+    return peek(p, i + 1) != .Ident || peek(p, i + 2) != .Colon;
+}
+
+// operator <op> :: (params) -> R { ... }.
+parseOperatorDecl :: (p: *ParserState) -> *Ast.Node {
+    lo := p.Tok.Lo;
+    name := operatorIdent(p);
     if #unlikely !at(p, .ColonColon) {
+        text := ifx name.Name == "_" then "" else name.Name[8..<name.Name.Count];
         parseError(p, p.Tok, "expected '::' after 'operator %', found %", text, describe(p, p.Tok));
         return bad(p, lo);
     }
@@ -477,17 +491,12 @@ parseSimpleStmt :: (p: *ParserState) -> *Ast.Node {
         return *decl.Base;
     }
 
-    prefix: *Ast.Node;
-    opAt := prefixedOperator(p);
-    if opAt > 0 && Lexer.isAssignOp(peek(p, opAt))  prefix = parseOperatorPrefix(p);
-
     if Lexer.isAssignOp(p.Tok.Kind) {
         op := p.Tok.Kind;
         next(p);
         rhs := parseExprList(p);
         n := newNode(p, Ast.Assign, .Assign, lo);
         n.Op = op;
-        n.Prefix = prefix;
         n.Lhs = lhs;
         n.Rhs = rhs;
         endStmt(p);
@@ -790,10 +799,8 @@ parseBinary :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
 
     left := parseUnary(p);
     for true {
-        opAt := prefixedOperator(p);
-        prec := binaryPrecedence(ifx opAt == 0 then p.Tok.Kind else peek(p, opAt));
+        prec := binaryPrecedence(p.Tok.Kind);
         if prec == 0 || prec < minPrec  return left;
-        prefix := ifx opAt == 0 then null else parseOperatorPrefix(p);
         op := p.Tok;
         if #unlikely op.Kind == .DotDot {
             parseError(p, op, "a range needs '..<' (end excluded) or '..=' (end included)");
@@ -815,50 +822,12 @@ parseBinary :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
         right := parseRightOperand(p, prec + 1);
         n := newNode(p, Ast.Binary, .Binary, left.Span.Lo);
         n.Op = op.Kind;
-        n.Prefix = prefix;
         n.Left = left;
         n.Right = right;
         left = *n.Base;
         if #unlikely !pushDown(p)  return left;
     }
     return left;
-}
-
-// In 'a M.+ b' and 'a M.+= b' with M as the current token: the distance to the operator, else 0.
-prefixedOperator :: (p: *ParserState) -> s64 {
-    if #likely p.Tok.Kind != .Ident  return 0;
-    i := 1;
-    for peek(p, i) == .Dot && peek(p, i + 1) == .Ident  i += 2;
-    if peek(p, i) != .Dot  return 0;
-    i += 1;
-    if peek(p, i) == {
-        case .Star, .StarEq;
-            // 'if c  p.* = 1;' and a statement after a '}': '.*' reads through a pointer.
-            if p.Ctx.NoTrailing || startsLineAfterBlock(p)  return 0;
-            return i;
-        case .Plus, .Minus, .Slash, .Percent, .Amp, .Pipe, .Caret, .Shl, .Shr, .EqEq, .NotEq, .Lt, .LtEq, .Gt, .GtEq;
-            return i;
-        case .PlusEq, .MinusEq, .SlashEq, .PercentEq, .AmpEq, .PipeEq, .CaretEq, .ShlEq, .ShrEq;
-            return i;
-    }
-    return 0;
-}
-
-// The module name before an operator and the '.' after it.
-parseOperatorPrefix :: (p: *ParserState) -> *Ast.Node {
-    lo := p.Tok.Lo;
-    first := ident(p);
-    x := *first.Base;
-    for peek(p, 1) == .Ident {
-        next(p);
-        field := ident(p);
-        n := newNode(p, Ast.Selector, .Selector, lo);
-        n.Expr = x;
-        n.Field = *field.Base;
-        x = *n.Base;
-    }
-    next(p);
-    return x;
 }
 
 parseUnary :: (p: *ParserState) -> *Ast.Node {
@@ -1005,6 +974,9 @@ parseOperand :: (p: *ParserState) -> *Ast.Node {
         case .Ident;
             id := ident(p);
             return *id.Base;
+        case .Operator;
+            id := operatorIdent(p);
+            return *id.Base;
         case .Int;
             tok := p.Tok; next(p);
             n := newNode(p, Ast.BasicLit, .BasicLit, lo);
@@ -1129,9 +1101,9 @@ parsePostfix :: (p: *ParserState, operand: *Ast.Node) -> *Ast.Node {
                 x = *n.Base;
             case .Dot;
                 pk := peek(p, 1);
-                if pk == .Ident {
+                if pk == .Ident || pk == .Operator {
                     next(p);
-                    field := ident(p);
+                    field := ifx pk == .Ident then ident(p) else operatorIdent(p);
                     n := newNode(p, Ast.Selector, .Selector, lo);
                     n.Expr = x;
                     n.Field = *field.Base;
@@ -1149,17 +1121,6 @@ parsePostfix :: (p: *ParserState, operand: *Ast.Node) -> *Ast.Node {
                     n := newNode(p, Ast.Deref, .Deref, lo);
                     n.Expr = x;
                     x = *n.Base;
-                } else if (pk == .Minus || pk == .Tilde) && (x.Kind == .Ident || x.Kind == .Selector) {
-                    // M.-a
-                    next(p);
-                    op := p.Tok.Kind;
-                    next(p);
-                    expr := parseUnary(p);
-                    n := newNode(p, Ast.Unary, .Unary, lo);
-                    n.Op = op;
-                    n.Prefix = x;
-                    n.Expr = expr;
-                    return *n.Base;
                 } else if pk == .OpenBrace || pk == .OpenBracket {
                     if p.Ctx.NoCompound  return x;
                     dotLo := p.Tok.Lo;

@@ -398,20 +398,23 @@ operator == :: (a: Vec2, b: Vec2) -> bool { return a.X == b.X && a.Y == b.Y; }
 - `=`, `&&` and `||` cannot be overloaded.
 - The visible overloads are those in the scope of the expression and the exported ones of the modules that declare the operand types. So `a + b` works with a named import of the module of `a`. The overloads from both places form one set; an operator found in both places counts once. A type of an interface instance gives only the operators that the interface declares.
 
-**Operators with a module name.** When two modules declare an operator with the same parameter types, `a + b` is ambiguous and an error. A module name before the operator selects the operators of that module:
+**Operators by name.** `operator +` is also a name in an expression. When two modules declare an operator with the same parameter types, `a + b` is ambiguous and an error. A call by name selects the operators of one module:
 
 ```
 N :: #import "Num";
 E :: #import "NumExtra";
 
-c := a N.+ b;
-a E.+= b;
-d := N.-a;
+c := N.operator +(a, b);
+E.operator +=(*a, b);
+d := N.operator -(a);
+e := operator +(a, b);          // an operator of this module
+v := N.operator [](grid, i);
 ```
 
-- Each overloadable binary, compound assignment and comparison operator, `!=`, and the unary `-` and `~` accept a module name. It does not change the precedence. The subscript operators do not accept one.
-- Only the exported operators of the module count. There is no built-in operator behind it: without a match it is an error. `a N.+= b` uses `operator +=` of `N`, else `operator +` of `N`.
-- `p.*` is also the dereference of `p`. In the condition of an `if` or `for`, and at the start of a line after a `}`, `N.*` is a dereference; put the operator in parentheses there: `if (a N.* b) == c`.
+- Each operator that can be declared has a name, also `[]`, `[]=` and `*[]`. The call is a normal procedure call: the arguments have the declared types and order. `#symmetric`, the `!=` from `operator ==` and the `+=` from `operator +` are only for the operator syntax.
+- `N.operator +` finds only the exported operators of `N`. `operator +` without a module name finds only the operators of the module it is in, not those of its imports.
+- There is no built-in operator behind a name: without a declaration it is an error.
+- An operator name is a value, as each procedure name: `less := N.operator <;`.
 
 **Branch and cold hints.** `#likely`, `#unlikely` and `#cold` are optimization hints. They never change program behavior, and the interpreter ignores them.
 
@@ -1869,7 +1872,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Overload sets across modules | All visible procedures with a name (file, module, imports) form one set; equal signatures from two modules are ambiguous at the call |
 | Operator overloading | As in Jai: `operator <op> :: (...)` for user-defined types, `#symmetric`, `==` provides `!=`, compound assignment with `*T` or fallback, `[]` / `[]=` / `*[]`; no `=`, `&&`, `||` |
 | Operator lookup | An operator is found in the scope and in the exported declarations of the modules of the operand types; both form one overload set, so operators work with a named import (decided 2026-12-30) |
-| Operators with a module name | `a N.+ b`, `a N.+= b` and `N.-a` select the operators of the module `N`; an ambiguous operator without a module name stays an error (decided 2026-12-30) |
+| Operators by name | `N.operator +(a, b)` calls an operator of the module `N`, `operator +(a, b)` one of the own module; this replaces `a N.+ b`. An ambiguous operator expression stays an error (decided 2026-12-30) |
 | Subscript operator parameters | `operator []` takes `T`; `operator []=` and `operator *[]` take `*T`. User operators are tried before the built-in operators |
 | Error handling | No exceptions; `or_return`, `or_else`, `or_break` (Odin-style) and `errdefer` (Zig-style) |
 | `#no_copy` (review A) | Opt-in `#no_copy` on any struct; moving requires `move(x)` which zeroes the source; passing by pointer is unrestricted |
