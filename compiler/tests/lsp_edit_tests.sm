@@ -1,0 +1,738 @@
+// Unit tests for the LSP requests that write code: rename, completion, hints, tokens and code actions
+// (Apache 2.0 license, see LICENSE).
+
+#scope_file
+
+// A server on files in memory. The cursor of a request is the text '|' in a line that the test gives.
+LspFixture :: struct #no_copy {
+    Server: LSP.Server;
+    Out:    LSP.MemoryTransport;
+    NextId: s64;
+    Docs:   LspParsedList;
+}
+
+fixtureInit :: (f: *LspFixture) {
+    lspInitServer(*f.Server, *f.Out);
+    f.NextId = 100;
+}
+
+fixtureDestroy :: (f: *LspFixture) {
+    lspFreeResponses(*f.Docs);
+    LSP.destroy(*f.Server);
+    LSP.memoryTransportDestroy(*f.Out);
+}
+
+fixtureFile :: (path: string, text: string) {
+    for i: 1..<path.Count {
+        if path[i] == #char "/"  LspFS.makeDirectory(path[0..<i]);
+    }
+    expectEq(LspFS.writeEntireFile(path, cast([] u8) text), .None);
+}
+
+fixtureOpen :: (f: *LspFixture, path: string, text: string) {
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, text.Count + 256, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "method"); JSON.writeString(*w, "textDocument/didOpen");
+        JSON.writeKey(*w, "params");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "textDocument");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "uri");     JSON.writeString(*w, tprint("file://%", path));
+        JSON.writeKey(*w, "version"); JSON.writeS64(*w, 1);
+        JSON.writeKey(*w, "text");    JSON.writeString(*w, text);
+        JSON.writeObjectEnd(*w);
+        JSON.writeObjectEnd(*w);
+        JSON.writeObjectEnd(*w);
+        lspSend(*f.Server, builderStringView(*b));
+    }
+}
+
+// The line and column of the first at in text, plus skip bytes.
+fixturePos :: (text: string, at: string, skip: s64 = 0) -> line: s64, character: s64 {
+    i := Strings.indexOf(text, at);
+    expect(i >= 0);
+    before := text[0..<(i + skip)];
+    nl := Strings.lastIndexOf(before, #char "\n");
+    return Strings.countOf(before, "\n"), before.Count - nl - 1;
+}
+
+// Sends a request at a position. extra is JSON of more members of params. The result lives until the next request.
+fixtureAsk :: (f: *LspFixture, method: string, path: string, line: s64, character: s64, extra := "") -> *JSON.Value {
+    f.NextId += 1;
+    builderReset(*f.Out.Output);
+    withTempMark {
+        lspSend(*f.Server, tprint("{\"id\":%,\"method\":\"textDocument/%\",\"params\":{\"textDocument\":{\"uri\":\"file://%\"},\"position\":{\"line\":%,\"character\":%}%}}", f.NextId, method, path, line, character, extra));
+    }
+    if f.Docs.Docs.Data != null  lspFreeResponses(*f.Docs);
+    f.Docs = lspParseResponses(builderStringView(*f.Out.Output));
+    r := lspFindById(f.Docs, f.NextId);
+    expect(r != null);
+    return r;
+}
+
+// Opens the text without its '|' and sends a request at that place.
+fixtureAskAt :: (f: *LspFixture, method: string, path: string, marked: string, extra := "") -> *JSON.Value {
+    at := Strings.indexOf(marked, #char "|");
+    expect(at >= 0);
+    text := aprint(TEMP, "%%", marked[0..<at], marked[(at + 1)..<marked.Count]);
+    fixtureOpen(f, path, text);
+    line, character := fixturePos(marked, "|");
+    return JSON.get(fixtureAsk(f, method, path, line, character, extra), "result");
+}
+
+fixtureItem :: (list: *JSON.Value, label: string) -> *JSON.Value {
+    items := JSON.get(list, "items");
+    if items == null  return null;
+    for * item: items.Items  if JSON.getString(item, "label") == label  return item;
+    return null;
+}
+
+fixtureHas :: (list: *JSON.Value, label: string) -> bool {
+    return fixtureItem(list, label) != null;
+}
+
+fixtureError :: (r: *JSON.Value) -> string {
+    err := JSON.get(r, "error");
+    return ifx err == null then "" else JSON.getString(err, "message", "");
+}
+
+// The text of a file after the edits of a 'changes' object. The edits do not overlap.
+fixtureApply :: (we: *JSON.Value, path: string, text: string) -> string {
+    changes := JSON.get(we, "changes");
+    if changes == null  return "";
+    edits := JSON.get(changes, tprint("file://%", path));
+    if edits == null  return text;
+    return applyEdits(edits, text);
+}
+
+applyEdits :: (edits: *JSON.Value, text: string) -> string {
+    list: [..] LSP.TextChange;
+    list.Allocator = TEMP;
+    for * e: edits.Items {
+        range := JSON.get(e, "range");
+        start := JSON.get(range, "start");
+        end   := JSON.get(range, "end");
+        change := LSP.TextChange.{
+            HasRange = true,
+            Range    = .{ .{ JSON.getS64(start, "line"), JSON.getS64(start, "character") }, .{ JSON.getS64(end, "line"), JSON.getS64(end, "character") } },
+            Text     = JSON.getString(e, "newText"),
+        };
+        // From the end to the start, so the positions stay correct.
+        at := list.Count;
+        for i: 0..<list.Count {
+            p := list[i].Range.Start;
+            if change.Range.Start.Line > p.Line || (change.Range.Start.Line == p.Line && change.Range.Start.Character > p.Character) {
+                at = i;
+                break;
+            }
+        }
+        arrayAdd(*list, change);
+        for < i: at..<(list.Count - 1)  list[i + 1] = list[i];
+        list[at] = change;
+    }
+    return LSP.applyContentChanges(text, list, .UTF16, TEMP);
+}
+
+// The code action with the title for the first at in the open text, or null. The range has the text of at when select is set.
+fixtureAction :: (f: *LspFixture, path: string, text: string, at: string, title: string, select := false, skip: s64 = 0) -> *JSON.Value {
+    line, col := fixturePos(text, at, skip);
+    endLine := line;
+    endCol  := col;
+    if select  endLine, endCol = fixturePos(text, at, at.Count);
+    extra := aprint(TEMP, ",\"range\":{\"start\":{\"line\":%,\"character\":%},\"end\":{\"line\":%,\"character\":%}},\"context\":{\"diagnostics\":[]}", line, col, endLine, endCol);
+    list := JSON.get(fixtureAsk(f, "codeAction", path, line, col, extra), "result");
+    if list == null  return null;
+    for * a: list.Items  if JSON.getString(a, "title") == title  return a;
+    return null;
+}
+
+// Opens the text, applies the action and expects the new text. The new text must have no errors.
+expectAction :: (f: *LspFixture, path: string, text: string, at: string, title: string, want: string, select := false, loc := #caller_location) {
+    fixtureOpen(f, path, text);
+    a := fixtureAction(f, path, text, at, title, select);
+    if a == null {
+        print("%:%: no action '%'\n", loc.FullyPathedFilename, loc.LineNumber, title);
+        expect(false);
+        return;
+    }
+    got := fixtureApply(JSON.get(a, "edit"), path, text);
+    if got != want  print("%:%: '%' gives:\n%\n", loc.FullyPathedFilename, loc.LineNumber, title, got);
+    expect(got == want);
+    fixtureOpen(f, path, got);
+    expectNoErrors(f, path, loc);
+}
+
+expectNoErrors :: (f: *LspFixture, path: string, loc := #caller_location) {
+    _ = fixtureAsk(f, "documentSymbol", path, 0, 0);
+    snap := f.Server.Snapshot;
+    expect(snap != null);
+    if snap == null  return;
+    for d: snap.Diags.List  if d.Severity == .Error  print("%:%: %\n", loc.FullyPathedFilename, loc.LineNumber, d.Message);
+    expectEq(snap.Diags.ErrorCount, cast(s64) 0);
+}
+
+expectNoAction :: (f: *LspFixture, path: string, text: string, at: string, title: string, select := false, loc := #caller_location) {
+    fixtureOpen(f, path, text);
+    found := fixtureAction(f, path, text, at, title, select) != null;
+    if found  print("%:%: the action '%' must not be there\n", loc.FullyPathedFilename, loc.LineNumber, title);
+    expect(!found);
+}
+
+// The text of the new file of an action, or "".
+fixtureNewFile :: (a: *JSON.Value, path: string) -> string {
+    changes := ifx a == null then null else JSON.get(JSON.get(a, "edit"), "documentChanges");
+    if changes == null  return "";
+    uri := tprint("file://%", path);
+    created := false;
+    for * c: changes.Items {
+        if JSON.getString(c, "kind", "") == "create" && JSON.getString(c, "uri", "") == uri  created = true;
+        td := JSON.get(c, "textDocument");
+        if td == null || JSON.getString(td, "uri", "") != uri  continue;
+        expect(created);
+        return aprint(TEMP, "%", JSON.getString(JSON.get(c, "edits").Items.Data, "newText"));
+    }
+    return "";
+}
+
+#scope_export
+
+lspRename :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+
+        main := #string END
+#load "part.sm";
+Shape :: #import "Shape"(impl = "Fast");
+Point :: struct { X: s64; Y: s64; }
+Other :: struct { X: s64; Y: s64; }
+Color :: enum { Red; Green; }
+twice :: (value: $T) -> T { return value + value; }
+addX :: (p: *$P) { p.X += 1; }
+main :: () {
+    p := Point.{ X = 1 };
+    o := Other.{ X = 2 };
+    c := Color.Red;
+    if c == { case .Red; p.X = helper(count = 3); case .Green; }
+    o.X = twice(p.X) + twice(value = 4) + Shape.area(side = 2);
+    addX(*p);
+    for i: 0..<2 { local := i; p.Y += local; }
+}
+END;
+        part := "helper :: (count: s64) -> s64 { return count; }\n";
+        smi  := "#interface Shape;\narea :: (side: s64) -> s64;\n";
+        fast := "#implements Shape, \"Fast\";\narea :: #signature { return side * side; }\n";
+        slow := "#implements Shape, \"Slow\";\narea :: #signature { return side + side; }\n";
+        fixtureFile("/ws/part.sm", part);
+        fixtureFile("/ws/modules/Shape/Shape.smi", smi);
+        fixtureFile("/ws/modules/Shape/Fast.sm", fast);
+        fixtureFile("/ws/modules/Shape/Slow.sm", slow);
+        fixtureFile("/ws/main.sm", main);
+        fixtureOpen(*f, "/ws/main.sm", main);
+
+        // A field, also through a polymorphic instance. The field of the other struct stays.
+        line, col := fixturePos(main, "p.X = helper", 2);
+        r := JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"Left\""), "result");
+        t := fixtureApply(r, "/ws/main.sm", main);
+        expect(Strings.contains(t, "Point :: struct { Left: s64;"));
+        expect(Strings.contains(t, "Other :: struct { X: s64;"));
+        expect(Strings.contains(t, "p.Left += 1"));
+        expect(Strings.contains(t, "Point.{ Left = 1 }"));
+        expect(Strings.contains(t, "Other.{ X = 2 }"));
+        expect(Strings.contains(t, "o.X = twice(p.Left)"));
+
+        // An enum member.
+        line, col = fixturePos(main, "case .Red", 6);
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"Crimson\""), "result");
+        t = fixtureApply(r, "/ws/main.sm", main);
+        expect(Strings.contains(t, "enum { Crimson; Green; }"));
+        expect(Strings.contains(t, "Color.Crimson"));
+        expect(Strings.contains(t, "case .Crimson"));
+
+        // A parameter in another file and the named argument.
+        line, col = fixturePos(main, "count = 3");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"n\""), "result");
+        expect(Strings.contains(fixtureApply(r, "/ws/main.sm", main), "helper(n = 3)"));
+        expect(Strings.contains(fixtureApply(r, "/ws/part.sm", part), "helper :: (n: s64) -> s64 { return n; }"));
+
+        // The parameter and the type parameter of a polymorphic procedure.
+        line, col = fixturePos(main, "value + value");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"v\""), "result");
+        t = fixtureApply(r, "/ws/main.sm", main);
+        expect(Strings.contains(t, "twice :: (v: $T) -> T { return v + v; }"));
+        expect(Strings.contains(t, "twice(v = 4)"));
+        line, col = fixturePos(main, "-> T {", 3);
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"U\""), "result");
+        expect(Strings.contains(fixtureApply(r, "/ws/main.sm", main), "(value: $U) -> U {"));
+
+        // An interface procedure and its parameter: the .smi, each impl, also one that the program does not use.
+        line, col = fixturePos(main, "area(");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"surface\""), "result");
+        expect(Strings.contains(fixtureApply(r, "/ws/main.sm", main), "Shape.surface(side = 2)"));
+        expect(Strings.contains(fixtureApply(r, "/ws/modules/Shape/Shape.smi", smi), "surface :: (side"));
+        expect(Strings.contains(fixtureApply(r, "/ws/modules/Shape/Fast.sm", fast), "surface :: #signature"));
+        expect(Strings.contains(fixtureApply(r, "/ws/modules/Shape/Slow.sm", slow), "surface :: #signature"));
+        line, col = fixturePos(main, "side = 2");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"edge\""), "result");
+        expect(Strings.contains(fixtureApply(r, "/ws/main.sm", main), "area(edge = 2)"));
+        expect(Strings.contains(fixtureApply(r, "/ws/modules/Shape/Shape.smi", smi), "(edge: s64)"));
+        expect(Strings.contains(fixtureApply(r, "/ws/modules/Shape/Slow.sm", slow), "return edge + edge"));
+
+        // An import alias.
+        line, col = fixturePos(main, "Shape.area");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"Geo\""), "result");
+        t = fixtureApply(r, "/ws/main.sm", main);
+        expect(Strings.contains(t, "Geo :: #import \"Shape\""));
+        expect(Strings.contains(t, "Geo.area("));
+
+        // Refused: a collision, a keyword, a built-in name.
+        line, col = fixturePos(main, "o.X");
+        expect(fixtureError(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"p\"")).Count > 0);
+        expect(fixtureError(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"for\"")).Count > 0);
+        line, col = fixturePos(main, "X: s64", 3);
+        expect(fixtureError(fixtureAsk(*f, "prepareRename", "/ws/main.sm", line, col)).Count > 0);
+        line, col = fixturePos(main, "local := i");
+        expectEq(JSON.getString(JSON.get(fixtureAsk(*f, "prepareRename", "/ws/main.sm", line, col), "result"), "placeholder"), "local");
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspCompletion :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        fixtureFile("/ws/modules/Shape/Shape.smi", "#interface Shape;\narea :: (side: s64) -> s64;\n");
+        fixtureFile("/ws/modules/Shape/Fast.sm", "#implements Shape, \"Fast\";\narea :: #signature { return side; }\n");
+        fixtureFile("/ws/modules/Tools.sm", "// Counts.\ncountAll :: (n: s64) -> s64 { return n; }\n#scope_file\nhiddenTool :: 1;\n");
+        fixtureFile("/ws/part.sm", "PART :: 1;\n");
+
+        head :: "Point :: struct { X: s64; Y: s64; }\nBox :: struct { using Pos: Point; Size: s64; }\nColor :: enum { Red; Green; }\npaint :: (c: Color, width: s64) { _ = c; _ = width; }\n";
+        // Fields, also through 'using', with nothing after the dot on the line.
+        r := fixtureAskAt(*f, "completion", "/ws/a.sm", tprint("%main :: () {\n    b: Box;\n    b.|\n    later := 1;\n    _ = later;\n}\n", head));
+        expect(fixtureHas(r, "Size") && fixtureHas(r, "Pos") && fixtureHas(r, "X"));
+        expect(!fixtureHas(r, "later") && !fixtureHas(r, "main"));
+
+        // Enum members after the type and from the expected type: a case, an argument, an assignment, a comparison.
+        cases :: string.[
+            "c := Color.|",
+            "c := Color.Red; if c == { case .|\n }",
+            "paint(.|",
+            "paint(width = 1, c = .|)",
+            "c := Color.Red; c = .G|",
+            "c: Color = .|;",
+            "c := Color.Red; if c == .| { }",
+        ];
+        for code: cases {
+            r = fixtureAskAt(*f, "completion", "/ws/a.sm", tprint("%main :: () {\n    %\n}\n", head, code));
+            if !fixtureHas(r, "Green")  print("no enum members at: %\n", code);
+            expect(fixtureHas(r, "Red") && fixtureHas(r, "Green") && !fixtureHas(r, "paint"));
+        }
+
+        // Names: locals before the cursor, case scopes, module names, built-in names, keywords.
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", tprint("%main :: () {\n    first := 1;\n    if first == { case 1; inner := 2; _ = |\n case; other := 3; _ = other; }\n    last := 2;\n}\n", head));
+        expect(fixtureHas(r, "first") && fixtureHas(r, "inner") && fixtureHas(r, "paint") && fixtureHas(r, "sizeOf") && fixtureHas(r, "return"));
+        expect(!fixtureHas(r, "last") && !fixtureHas(r, "other"));
+        // Elements of a literal and of a call.
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", tprint("%main :: () {\n    p := Point.{ X = 1, | };\n}\n", head));
+        expect(fixtureHas(r, "Y") && !fixtureHas(r, "X"));
+        expectEq(JSON.getString(JSON.get(fixtureItem(r, "Y"), "textEdit"), "newText"), "Y = ");
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", tprint("%main :: () {\n    paint(|\n}\n", head));
+        expect(fixtureHas(r, "width =") && fixtureHas(r, "Color"));
+        // Templates with and without an instance.
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", tprint("%move2 :: (p: *$T) { local := 1; p.| }\nmain :: () { b: Box; move2(*b); }\n", head));
+        expect(fixtureHas(r, "Size") && fixtureHas(r, "X"));
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", tprint("%move2 :: (p: *$T) { local := 1; _ = | }\nmain :: () { }\n", head));
+        expect(fixtureHas(r, "local") && fixtureHas(r, "p") && fixtureHas(r, "T"));
+
+        // Modules, strings, directives and notes.
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "Shape :: #import \"Shape\"(impl = \"Fast\");\nmain :: () { Shape.| }\n");
+        expect(fixtureHas(r, "area") && !fixtureHas(r, "main"));
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "#import \"|\";\nmain :: () { }\n");
+        expect(fixtureHas(r, "Shape") && fixtureHas(r, "Tools"));
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "S :: #import \"Shape\"(impl = \"|\");\nmain :: () { }\n");
+        expect(fixtureHas(r, "Fast"));
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "#load \"|\nmain :: () { }\n");
+        expect(fixtureHas(r, "part.sm") && !fixtureHas(r, "a.sm"));
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "#im|\nmain :: () { }\n");
+        expect(fixtureHas(r, "#import"));
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "check :: () @|\nmain :: () { }\n");
+        expect(fixtureHas(r, "test"));
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "main :: () { } // a co|\n");
+        expectEq(JSON.get(r, "items").Items.Count, cast(s64) 0);
+
+        // A name of a module without an import adds the import.
+        text :: "#load \"part.sm\";\nmain :: () { _ = cou| }\n";
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", text);
+        item := fixtureItem(r, "countAll");
+        expect(item != null && !fixtureHas(r, "hiddenTool"));
+        if item != null  expectEq(applyEdits(JSON.get(item, "additionalTextEdits"), "#load \"part.sm\";\nmain"), "#load \"part.sm\";\n#import \"Tools\";\nmain");
+        item = fixtureItem(r, "Shape");
+        expect(item != null);
+        if item != null  expect(Strings.contains(JSON.getString(JSON.get(item, "additionalTextEdits").Items.Data, "newText"), "Shape :: #import \"Shape\"(impl = \"Fast\");"));
+
+        // The documentation of an item.
+        r = fixtureAskAt(*f, "completion", "/ws/a.sm", "#import \"Tools\";\nmain :: () { _ = coun| }\n");
+        item = fixtureItem(r, "countAll");
+        expect(item != null);
+        if item != null {
+            json := JSON.toString(item, .{}, TEMP);
+            builderReset(*f.Out.Output);
+            lspSend(*f.Server, tprint("{\"id\":7,\"method\":\"completionItem/resolve\",\"params\":%}", json));
+            expect(Strings.contains(builderStringView(*f.Out.Output), "Counts."));
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// The label of the active signature with the active parameter in brackets.
+#scope_file
+activeSignature :: (r: *JSON.Value) -> string {
+    if r == null || r.Kind != .Object  return "";
+    st := *JSON.get(r, "signatures").Items[JSON.getS64(r, "activeSignature")];
+    label := JSON.getString(st, "label");
+    index := JSON.getS64(r, "activeParameter");
+    params := JSON.get(st, "parameters");
+    if index >= params.Items.Count  return label;
+    range := JSON.get(*params.Items[index], "label");
+    lo := range.Items[0].Number.Integer;
+    hi := range.Items[1].Number.Integer;
+    return tprint("%[%]%", label[0..<lo], label[lo..<hi], label[hi..<label.Count]);
+}
+
+#scope_export
+
+lspSignatureHelp :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        head :: "// Adds.\nadd :: (a: s64, b := 2) -> s64 { return a + b; }\npick :: (a: s64) { _ = a; }\npick :: (a: string, n: s64) { _ = a; _ = n; }\nall :: (first: s64, rest: ..s64) { _ = first; _ = rest; }\nsame :: (x: $T, y: T) -> T { return x; }\n";
+        Case :: struct { Code: string; Expected: string; }
+        cases := Case.[
+            .{ "x := add(|", "add([a: s64], b := 2) -> s64" },
+            .{ "x := add(1, |);", "add(a: s64, [b := 2]) -> s64" },
+            .{ "x := add(b = |);", "add(a: s64, [b := 2]) -> s64" },
+            .{ "x := add(add(1, 2), |", "add(a: s64, [b := 2]) -> s64" },
+            .{ "x := add(add(1, |", "add(a: s64, [b := 2]) -> s64" },
+            .{ "pick(\"a, b|\", 1);", "pick([a: string], n: s64)" },
+            .{ "all(1, 2, 3|);", "all(first: s64, [rest: ..s64])" },
+            .{ "same(1, |);", "same(x: $T, [y: T]) -> T" },
+            .{ "call := add; call(1, |);", "(s64, [s64]) -> s64" },
+        ];
+        for c: cases {
+            r := fixtureAskAt(*f, "signatureHelp", "/ws/a.sm", tprint("%main :: () {\n    %\n}\n", head, c.Code));
+            expectEq(activeSignature(r), c.Expected);
+        }
+        r := fixtureAskAt(*f, "signatureHelp", "/ws/a.sm", tprint("%main :: () {\n    pick(|\n}\n", head));
+        expectEq(JSON.get(r, "signatures").Items.Count, cast(s64) 2);
+        r = fixtureAskAt(*f, "signatureHelp", "/ws/a.sm", tprint("%main :: () {\n    x := 1|;\n}\n", head));
+        expectEq(r.Kind, .Null);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspHintsAndTokens :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        fixtureFile("/ws/modules/Shape/Shape.smi", "#interface Shape;\narea :: (side: s64, scale := 1) -> s64;\n");
+        fast :: "#implements Shape, \"Fast\";\narea :: #signature { return side * scale; }\n";
+        fixtureFile("/ws/modules/Shape/Fast.sm", fast);
+        main := #string END
+Shape :: #import "Shape"(impl = "Fast");
+Color :: enum { Red; }
+scale :: (value: s64, factor: s64) -> s64 { return value * factor; }
+twice :: (v: $T) -> T { half := v; return half + v; } // é
+/* two
+lines */ main :: () {
+    n := scale(4, factor = 2);
+    value := 1;
+    m := scale(value, n);
+    c := cast(u8) 1;
+    for x, i: s64.[ 1 ] { _ = x + twice(i) + m; }
+    _ = Color.Red; _ = c; _ = Shape.area(3, 4);
+}
+END;
+        fixtureOpen(*f, "/ws/a.sm", main);
+        r := JSON.get(fixtureAsk(*f, "inlayHint", "/ws/a.sm", 0, 0), "result");
+        shown := main;
+        // Insert the hints as edits.
+        list: [..] LSP.TextChange;
+        list.Allocator = TEMP;
+        for * h: r.Items {
+            p := JSON.get(h, "position");
+            at := LSP.LspPos.{ JSON.getS64(p, "line"), JSON.getS64(p, "character") };
+            arrayAdd(*list, LSP.TextChange.{ HasRange = true, Range = .{ at, at }, Text = tprint("<%>", JSON.getString(h, "label")) });
+        }
+        for < i: 0..<list.Count  shown = LSP.applyContentChanges(shown, list[i..<(i + 1)], .UTF16, TEMP);
+        expect(Strings.contains(shown, "n<: s64> := scale(<value =>4, factor = 2)"));
+        expect(Strings.contains(shown, "m<: s64> := scale(value, <factor =>n)"));
+        expect(Strings.contains(shown, "c := cast(u8) 1"));
+        expect(Strings.contains(shown, "for x<: s64>, i<: s64>:"));
+        expect(Strings.contains(shown, "Shape.area(<side =>3, <scale =>4)"));
+        r = JSON.get(fixtureAsk(*f, "inlayHint", "/ws/modules/Shape/Fast.sm", 0, 0), "result");
+        expectEq(r.Items.Count, cast(s64) 1);
+        if r.Items.Count == 1  expectEq(JSON.getString(*r.Items[0], "label"), "(side: s64, scale := 1) -> s64");
+
+        fixtureOpen(*f, "/ws/a.sm", main);
+        r = JSON.get(fixtureAsk(*f, "semanticTokens/full", "/ws/a.sm", 0, 0), "result");
+        data := JSON.get(r, "data");
+        sf := Source.makeFile("a.sm", main, TEMP);
+        found: StringBuilder;
+        builderInit(*found, 512, TEMP);
+        line := 0;
+        character := 0;
+        i := 0;
+        for i + 4 < data.Items.Count {
+            dl := data.Items[i].Number.Integer;
+            dc := data.Items[i + 1].Number.Integer;
+            character = ifx dl > 0 then dc else character + dc;
+            line += dl;
+            lo := LSP.positionToOffset(sf, .{ line, character }, .UTF16);
+            hi := LSP.positionToOffset(sf, .{ line, character + data.Items[i + 2].Number.Integer }, .UTF16);
+            formatToBuilder(*found, "%:% ", main[lo..<hi], LSP.TOKEN_TYPES[data.Items[i + 3].Number.Integer]);
+            i += 5;
+        }
+        text := builderStringView(*found);
+        for want: string.[
+            "Shape:namespace ", "Color:enum enum:keyword Red:enumMember", "scale:function value:parameter s64:type factor:parameter", "v:parameter T:typeParameter T:typeParameter",
+            "half:variable v:parameter return:keyword half:variable v:parameter", "// é:comment", "/* two:comment lines */:comment main:function",
+            "factor:parameter 2:number", "Color:enum Red:enumMember", "Shape:namespace area:function 3:number", "\"Fast\":string",
+        ] {
+            if !Strings.contains(text, want)  print("missing '%' in: %\n", want, text);
+            expect(Strings.contains(text, want));
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspImportActions :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        f.Server.CanCreateFiles = true;
+        MAIN :: "/ws/a.sm";
+        fixtureFile("/ws/modules/Tools.sm", "countAll :: (n: s64) -> s64 { return n; }\nLIMIT :: 4;\nTool :: struct { Size: s64; }\n");
+        fixtureFile("/ws/modules/Extra.sm", "extraOne :: () { }\n");
+        fixtureFile("/ws/modules/Shape/Shape.smi", "#interface Shape;\narea :: (side: s64) -> s64;\n");
+        fixtureFile("/ws/modules/Shape/Fast.sm", "#implements Shape, \"Fast\";\narea :: #signature { return side; }\n");
+        fixtureFile("/ws/part.sm", "partProc :: () { }\n");
+
+        // A missing name: a bare import, a named one, a module name, a file.
+        text := "main :: () { _ = countAll(1); }\n";
+        expectAction(*f, MAIN, text, "countAll", "Add '#import \"Tools\"'", "#import \"Tools\";\nmain :: () { _ = countAll(1); }\n");
+        expectAction(*f, MAIN, text, "countAll", "Add 'Tools :: #import \"Tools\"' and use 'Tools.countAll'", "Tools :: #import \"Tools\";\nmain :: () { _ = Tools.countAll(1); }\n");
+        expectAction(*f, MAIN, "T :: #import \"Tools\";\nmain :: () { _ = countAll(1); }\n", "countAll", "Use 'T.countAll'", "T :: #import \"Tools\";\nmain :: () { _ = T.countAll(1); }\n");
+        expectAction(*f, MAIN, "main :: () { _ = Tools.LIMIT; }\n", "Tools", "Add 'Tools :: #import \"Tools\"'", "Tools :: #import \"Tools\";\nmain :: () { _ = Tools.LIMIT; }\n");
+        expectAction(*f, MAIN, "main :: () { _ = Shape.area(1); }\n", "Shape", "Add 'Shape :: #import \"Shape\"(impl = \"Fast\")'", "Shape :: #import \"Shape\"(impl = \"Fast\");\nmain :: () { _ = Shape.area(1); }\n");
+        expectAction(*f, MAIN, "main :: () { partProc(); }\n", "partProc", "Add '#load \"part.sm\"'", "#load \"part.sm\";\nmain :: () { partProc(); }\n");
+
+        // Bare to named and back, with a template, a type, a named argument and a local of the same name.
+        bare := "#import \"Tools\";\ntwice :: (v: $T) -> T { return v * cast(T) LIMIT; }\nmain :: () {\n    t: Tool;\n    t.Size = countAll(n = LIMIT) + twice(1);\n    { LIMIT := 2; _ = LIMIT; }\n}\n";
+        named := "Tools :: #import \"Tools\";\ntwice :: (v: $T) -> T { return v * cast(T) Tools.LIMIT; }\nmain :: () {\n    t: Tools.Tool;\n    t.Size = Tools.countAll(n = Tools.LIMIT) + twice(1);\n    { LIMIT := 2; _ = LIMIT; }\n}\n";
+        expectAction(*f, MAIN, bare, "#import", "Convert to 'Tools :: #import'", named);
+        expectAction(*f, MAIN, named, "Tools ::", "Convert to '#import' without the name 'Tools'", bare);
+        // A name that the file already has cannot come from a bare import.
+        expectNoAction(*f, MAIN, "Tools :: #import \"Tools\";\nLIMIT :: 1;\nmain :: () { _ = Tools.LIMIT + LIMIT; }\n", "Tools ::", "Convert to '#import' without the name 'Tools'");
+
+        fixtureFile("/ws/modules/Vec.sm", "V :: struct { X: s64; }\noperator + :: (a: V, b: V) -> V { return .{ a.X + b.X }; }\n");
+        // An operator needs the bare import.
+        expectNoAction(*f, MAIN, "#import \"Vec\";\nmain :: () { v := V.{ 1 }; v = v + v; }\n", "#import", "Convert to 'Vec :: #import'");
+        expectNoAction(*f, MAIN, "#import \"Vec\";\nmain :: () { v := V.{ 1 }; v += v; }\n", "#import", "Convert to 'Vec :: #import'");
+
+        // Unused imports and order.
+        expectAction(*f, MAIN, "#import \"Tools\";\nmain :: () { }\n", "#import", "Remove the unused #import", "main :: () { }\n");
+        expectAction(*f, MAIN, "#import \"Tools\";\nE :: #import \"Extra\";\nmain :: () { }\n", "main", "Remove all unused #import", "main :: () { }\n");
+        expectAction(*f, MAIN,
+            "// The file.\n#load \"part.sm\";\nTls :: #import \"Tools\"; // tools\nE :: #import \"Extra\";\n#import \"Tools\";\n#import \"Extra\";\n\nmain :: () { E.extraOne(); _ = Tls.LIMIT; _ = countAll(1); partProc(); }\n",
+            "main", "Organize #import and #load",
+            "// The file.\n#import \"Tools\";\nE   :: #import \"Extra\";\nTls :: #import \"Tools\"; // tools\n\n#load \"part.sm\";\n\nmain :: () { E.extraOne(); _ = Tls.LIMIT; _ = countAll(1); partProc(); }\n");
+
+        // A new file for a #load, and declarations in a new file.
+        text = "#load \"new.sm\";\nmain :: () { }\n";
+        fixtureOpen(*f, MAIN, text);
+        a := fixtureAction(*f, MAIN, text, "#load", "Create 'new.sm'");
+        expect(a != null);
+        if a != null  expect(Strings.contains(JSON.toString(a, .{}, TEMP), "file:///ws/new.sm"));
+        f.Server.CanCreateFiles = false;
+        expectNoAction(*f, MAIN, text, "#load", "Create 'new.sm'");
+        f.Server.CanCreateFiles = true;
+
+        text = "#import \"Tools\";\n// Adds.\naddAll :: (a: s64) -> s64 { return countAll(a); }\nMORE :: 2;\nmain :: () { _ = addAll(MORE); }\n";
+        fixtureOpen(*f, MAIN, text);
+        a = fixtureAction(*f, MAIN, text, "addAll :: (a: s64) -> s64 { return countAll(a); }\nMORE", "Move to a new file 'add_all.sm'", true);
+        expect(a != null);
+        expectEq(fixtureNewFile(a, "/ws/add_all.sm"), "// Adds.\naddAll :: (a: s64) -> s64 { return countAll(a); }\nMORE :: 2;\n");
+        // The new file cannot see a name that only this file has.
+        expectNoAction(*f, MAIN, "addAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll(); }\n#scope_file\nHIDDEN :: 1;\n", "addAll ::", "Move to a new file 'add_all.sm'", true);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspInterfaceActions :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        f.Server.CanCreateFiles = true;
+        FAST :: "/ws/modules/Shape/Fast.sm";
+        IFACE  :: "/ws/modules/Shape/Shape.smi";
+        smi := #string END
+#interface Shape;
+NAME :: string;
+Mode :: enum { Small; Large; }
+MODE :: Mode;
+Body :: struct #opaque;
+make :: (mode: Mode = .Small, sides: s64) -> *Body, bool;
+area :: (b: *Body, scale: s64 = 1) -> s64 #cold;
+half :: (b: *Body) -> s64 #default { return area(b) / 2; }
+draw :: (b: *Body) #optional;
+END;
+        fixtureFile(IFACE, smi);
+        fixtureFile("/ws/main.sm", "Shape :: #import \"Shape\"(impl = \"Fast\");\nmain :: () { b, ok := Shape.make(.Small, 2); _ = ok; _ = Shape.area(b); _ = Shape.half(b); }\n");
+        full := #string END
+#implements Shape, "Fast";
+NAME :: "fast";
+MODE : Mode : .Small;
+Body :: struct { N: s64; }
+make :: #signature { return null, mode == .Small && sides > 0; }
+area :: #signature { return b.N * scale; }
+END;
+        fixtureFile(FAST, full);
+
+        // The signature and back.
+        written := Strings.replaceAll(full, "area :: #signature", "area :: (b: *Body, scale: s64 = 1) -> s64 #cold", TEMP);
+        expectAction(*f, FAST, full, "area ::", "Write the full signature", written);
+        expectAction(*f, FAST, written, "area ::", "Use '#signature'", full);
+        all := Strings.replaceAll(written, "make :: #signature", "make :: (mode: Mode = .Small, sides: s64) -> *Body, bool", TEMP);
+        expectAction(*f, FAST, full, "NAME", "Write all signatures of the file", all);
+        expectAction(*f, FAST, all, "NAME", "Use '#signature' in all of the file", full);
+        // Other parameter names are not the signature.
+        expectNoAction(*f, FAST, Strings.replaceAll(full, "area :: #signature { return b.N", "area :: (body: *Body, scale: s64 = 1) -> s64 #cold { return body.N", TEMP), "area ::", "Use '#signature'");
+
+        // Members of the impl.
+        fixtureOpen(*f, FAST, "#implements Shape, \"Fast\";\nNAME :: \"fast\";\n");
+        expectAction(*f, FAST, "#implements Shape, \"Fast\";\nNAME :: \"fast\";\n#scope_file\nLOCAL :: 1;\n", "#implements", "Add the 4 missing members of the interface", #string END
+#implements Shape, "Fast";
+NAME :: "fast";
+
+MODE : Mode : .Small;
+
+Body :: struct {
+}
+
+make :: #signature {
+    // @Incomplete
+    result0: *Body;
+    result1: bool;
+    return result0, result1;
+}
+
+area :: #signature {
+    // @Incomplete
+    result0: s64;
+    return result0;
+}
+
+#scope_file
+LOCAL :: 1;
+
+END);
+        expectAction(*f, FAST, full, "#implements", "Override the default procedure 'half'", tprint("%\n\nhalf :: #signature { return area(b) / 2; }\n", full));
+        expectAction(*f, FAST, full, "#implements", "Implement the optional procedure 'draw'", tprint("%\n\ndraw :: #signature {\n    // @Incomplete\n}\n", full));
+
+        // New impls. The files that the action writes must have no errors.
+        fixtureOpen(*f, FAST, full);
+        fixtureOpen(*f, IFACE, smi);
+        a := fixtureAction(*f, IFACE, smi, "#interface", "Create the impl 'New' of 'Shape'");
+        text := fixtureNewFile(a, "/ws/modules/Shape/New.sm");
+        expect(Strings.startsWith(text, "#implements Shape, \"New\";\n") && Strings.contains(text, "NAME : string : \"\";"));
+        a = fixtureAction(*f, IFACE, smi, "#interface", "Create the impl 'New' of 'Shape' in a folder");
+        expectEq(fixtureNewFile(a, "/ws/modules/Shape/New/New.sm"), text);
+        a = fixtureAction(*f, IFACE, smi, "#interface", "Create the impl 'Wrapper' that forwards to another impl of 'Shape'");
+        wrapper := fixtureNewFile(a, "/ws/modules/Shape/Wrapper.sm");
+        fixtureFile("/ws/modules/Shape/New.sm", text);
+        fixtureFile("/ws/modules/Shape/Wrapper.sm", wrapper);
+        use := "New :: #import \"Shape\"(impl = \"New\");\nWrap :: #import \"Shape\"(impl = \"Wrapper\", inner = New);\nmain :: () { b, ok := Wrap.make(sides = 2); _ = ok; _ = Wrap.area(b); _ = New.NAME; }\n";
+        fixtureOpen(*f, "/ws/use.sm", use);
+        expectNoErrors(*f, "/ws/use.sm");
+
+        // An import of an impl that does not exist.
+        use = "S :: #import \"Shape\"(impl = \"Oval\");\nmain :: () { _ = S.NAME; }\n";
+        fixtureOpen(*f, "/ws/use.sm", use);
+        a = fixtureAction(*f, "/ws/use.sm", use, "\"Oval\"", "Create the impl 'Oval' of 'Shape'");
+        expect(Strings.startsWith(fixtureNewFile(a, "/ws/modules/Shape/Oval.sm"), "#implements Shape, \"Oval\";\n"));
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+lspFixActions :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        MAIN :: "/ws/a.sm";
+        head :: "Color :: enum { Red; Green; Blue; }\nPos :: struct { X: s64; Y: s64 = 7; }\nBox :: struct { using P: Pos; Name: string; Next: *Box; Tint: Color; List: [] s64; }\nFile :: struct #no_copy { H: s64; }\nget :: () -> s64 { return 1; }\ntake :: (f: File) { _ = f.H; }\n";
+
+        // The cases of a switch on more lines and on one line.
+        expectAction(*f, MAIN, tprint("%main :: () {\n    c := Color.Red;\n    if #complete c == {\n        case .Green;\n    }\n}\n", head), "#complete c", "Add the 2 missing cases",
+            tprint("%main :: () {\n    c := Color.Red;\n    if #complete c == {\n        case .Green;\n        case .Red;\n        case .Blue;\n    }\n}\n", head));
+        expectAction(*f, MAIN, tprint("%main :: () {\n    c := Color.Red;\n    if c == { case .Green; case .Red; }\n}\n", head), "c == {", "Add the missing case",
+            tprint("%main :: () {\n    c := Color.Red;\n    if c == { case .Green; case .Red; case .Blue; }\n}\n", head));
+        expectNoAction(*f, MAIN, tprint("%main :: () {\n    c := Color.Red;\n    if c == { case .Green; case; }\n}\n", head), "c == {", "Add the 2 missing cases");
+
+        expectAction(*f, MAIN, tprint("%main :: () { f: File; take(f); }\n", head), "f);", "Move the value with 'move'", tprint("%main :: () { f: File; take(move(f)); }\n", head));
+
+        // Fields: with a default, with one of the embedded struct, empty.
+        expectAction(*f, MAIN, tprint("%main :: () { p := Pos.{ X = 1 }; _ = p; }\n", head), "X = 1", "Add the missing field", tprint("%main :: () { p := Pos.{ X = 1, Y = 7 }; _ = p; }\n", head));
+        expectAction(*f, MAIN, tprint("%main :: () { b := Box.{ X = 1 }; _ = b; }\n", head), "X = 1", "Add the 4 missing fields",
+            tprint("%main :: () { b := Box.{ X = 1, Name = \"\", Next = null, Tint = .Red, List = .[] }; _ = b; }\n", head));
+        expectAction(*f, MAIN, tprint("%main :: () {\n    b: Box = .{\n    };\n    _ = b;\n}\n", head), ".{\n", "Add the 5 missing fields",
+            tprint("%main :: () {\n    b: Box = .{\n        P = .{},\n        Name = \"\",\n        Next = null,\n        Tint = .Red,\n        List = .[],\n    };\n    _ = b;\n}\n", head));
+
+        // Unused variables.
+        expectAction(*f, MAIN, "main :: () {\n    x := 1;\n}\n", "x :=", "Remove 'x'", "main :: () {\n}\n");
+        expectAction(*f, MAIN, "main :: () {\n    x := 1;\n}\n", "x :=", "Mark 'x' as used", "main :: () {\n    x := 1;\n    _ = x;\n}\n");
+        expectAction(*f, MAIN, tprint("%main :: () {\n    x := get();\n}\n", head), "x :=", "Remove 'x' and keep its value", tprint("%main :: () {\n    _ = get();\n}\n", head));
+        expectAction(*f, MAIN, "two :: () -> s64, s64 { return 1, 2; }\nmain :: () { a, b := two(); _ = a; }\n", "b :=", "Replace 'b' with '_'", "two :: () -> s64, s64 { return 1, 2; }\nmain :: () { a, _ := two(); _ = a; }\n");
+        expectAction(*f, MAIN, "one :: (n: s64) {\n}\nmain :: () { one(1); }\n", "n: s64", "Mark 'n' as used", "one :: (n: s64) {\n    _ = n;\n}\nmain :: () { one(1); }\n");
+
+        // The expansion of a macro and of an #insert.
+        text := "double :: (x: s64) -> s64 #expand { return x + x; }\nbump :: (p: *s64) #expand { p.* += 41; }\nmain :: () {\n    n := double(3);\n    bump(*n);\n    #insert \"n = 99;\";\n}\n";
+        fixtureOpen(*f, MAIN, text);
+        a := fixtureAction(*f, MAIN, text, "bump(*n)", "Show the expansion");
+        expect(a != null);
+        if a != null {
+            command := JSON.toString(JSON.get(a, "command"), .{}, TEMP);
+            builderReset(*f.Out.Output);
+            lspSend(*f.Server, tprint("{\"id\":7,\"method\":\"workspace/executeCommand\",\"params\":%}", command));
+            out := builderStringView(*f.Out.Output);
+            expect(Strings.contains(out, "41") && Strings.contains(out, "window/showMessage") && Strings.contains(out, "\"id\":7"));
+        }
+        expect(fixtureAction(*f, MAIN, text, "#insert", "Show the expansion") != null);
+        expect(fixtureAction(*f, MAIN, text, "main", "Show the expansion") == null);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
