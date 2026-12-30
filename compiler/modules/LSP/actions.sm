@@ -78,31 +78,23 @@ handleExecuteCommand :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
     snap, lf := ensureFile(s, uri);
     withTempMark {
         text := "";
+        from := "";
         if snap != null && lf != null {
             chain := checkedChain(snap.Checked, lf, positionToOffset(lf.File, pos, s.Encoding));
             n := expansionAt(snap.Checked, chain);
-            if n != null  text = Check.expandNodeToString(n, snap.Checked, TEMP);
+            if n != null {
+                text = Check.expandNodeToString(n, snap.Checked, TEMP);
+                from = tprint("%:%", lf.File.Path, Source.lineCol(lf.File, n.Span.Lo).Line);
+            }
         }
         if text.Count == 0 {
             sendError(s, idVal, ERR_REQUEST_FAILED, "there is no expansion here");
         } else {
-            // A client that ignores the result shows the message.
+            // A client that ignores the result shows the document or the message.
+            if !showPreview(s, from, text)  showMessage(s, text);
             b: StringBuilder;
             builderInit(*b, text.Count + 128, TEMP);
             w: JSON.Writer;
-            JSON.writerInit(*w, *b);
-            JSON.writeObjectStart(*w);
-            JSON.writeKey(*w, "jsonrpc"); JSON.writeString(*w, "2.0");
-            JSON.writeKey(*w, "method");  JSON.writeString(*w, "window/showMessage");
-            JSON.writeKey(*w, "params");
-            JSON.writeObjectStart(*w);
-            JSON.writeKey(*w, "type");    JSON.writeS64(*w, 3); // Info
-            JSON.writeKey(*w, "message"); JSON.writeString(*w, text);
-            JSON.writeObjectEnd(*w);
-            JSON.writeObjectEnd(*w);
-            writeMessage(s.IO, builderStringView(*b));
-
-            builderReset(*b);
             JSON.writerInit(*w, *b);
             JSON.writeString(*w, text);
             sendRawResult(s, idVal, builderStringView(*b));
@@ -195,6 +187,48 @@ isBefore :: (a: string, b: string) -> bool {
 }
 
 #scope_file
+
+showMessage :: (s: *Server, text: string) {
+    b: StringBuilder;
+    builderInit(*b, text.Count + 128, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "jsonrpc"); JSON.writeString(*w, "2.0");
+    JSON.writeKey(*w, "method");  JSON.writeString(*w, "window/showMessage");
+    JSON.writeKey(*w, "params");
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "type");    JSON.writeS64(*w, 3); // Info
+    JSON.writeKey(*w, "message"); JSON.writeString(*w, text);
+    JSON.writeObjectEnd(*w);
+    JSON.writeObjectEnd(*w);
+    writeMessage(s.IO, builderStringView(*b));
+}
+
+// Writes the expansion to a file and asks the client to open it. False when the client cannot do that.
+showPreview :: (s: *Server, from: string, text: string) -> bool {
+    if !s.CanShowDocument || s.WriteFile == null || s.Config.PreviewDir.Count == 0  return false;
+    base := Check.baseOf(from);
+    name := Strings.replaceAll(Strings.replaceAll(base, ".", "_", TEMP), ":", "_", TEMP);
+    path := Check.normalizePath(Check.joinPath(s.Config.PreviewDir, tprint("%.sm", name), TEMP), TEMP);
+    if !s.WriteFile(path, tprint("// The expansion at %\n\n%\n", from, text))  return false;
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "jsonrpc"); JSON.writeString(*w, "2.0");
+    JSON.writeKey(*w, "id");      JSON.writeString(*w, "seam.showDocument");
+    JSON.writeKey(*w, "method");  JSON.writeString(*w, "window/showDocument");
+    JSON.writeKey(*w, "params");
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "uri");       JSON.writeString(*w, pathToUri(path, TEMP));
+    JSON.writeKey(*w, "takeFocus"); JSON.writeBool(*w, true);
+    JSON.writeObjectEnd(*w);
+    JSON.writeObjectEnd(*w);
+    writeMessage(s.IO, builderStringView(*b));
+    return true;
+}
 
 sendActions :: (s: *Server, idVal: *JSON.Value, ac: *ActionContext, uri: string, ctx: *JSON.Value) {
     only := ifx ctx != null && ctx.Kind == .Object then JSON.get(ctx, "only") else null;

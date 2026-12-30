@@ -64,6 +64,7 @@ Config :: struct {
     MaxRunSteps:     s64 = DEFAULT_LSP_MAX_STEPS;
     RunCacheDir:     string;
     CompilerPath:    string;
+    PreviewDir:      string; // the directory of the files with expansions; empty: no files
     Jobs:            s64;    // threads of the check; 0 or 1: one thread
 }
 
@@ -75,9 +76,11 @@ Server :: struct #no_copy {
     Snapshot:        *AnalysisSnapshot;
     ChangedPath:     string; // the document with changes that the snapshot does not have, or ""
     Pool:            *Jobs.Pool;
+    WriteFile:       (path: string, text: string) -> bool; // also makes the directories
     Encoding:        PositionEncoding = .UTF16;
     RootPath:        string;
     CanCreateFiles:  bool; // the client accepts new files in a workspace edit
+    CanShowDocument: bool; // the client has window/showDocument
     Initialized:     bool;
     ShutdownCalled:  bool;
     Exited:          bool;
@@ -90,6 +93,11 @@ Server :: struct #no_copy {
 
 init :: ($FS: #interface "FileSystem", s: *Server, io: Transport, cfg := Config.{}, allocator := context.Allocator) {
     initWithHooks(Check.makeFsHooks(FS), s, io, cfg, allocator);
+    writeFn :: (path: string, text: string) -> bool {
+        for i: 1..<path.Count  if path[i] == #char "/"  _ = FS.makeDirectory(path[0..<i]);
+        return FS.writeEntireFile(path, cast([] u8) text) == .None;
+    }
+    s.WriteFile = writeFn;
 }
 
 initWithHooks :: (baseFS: Check.FsHooks, s: *Server, io: Transport, cfg := Config.{}, allocator := context.Allocator) {
@@ -187,6 +195,9 @@ handleMessage :: (s: *Server, payload: string) {
     idVal     := JSON.get(*doc.Root, "id");
     methodVal := JSON.get(*doc.Root, "method");
     paramsVal := JSON.get(*doc.Root, "params");
+
+    // The answer to a request of the server.
+    if methodVal == null && (JSON.get(*doc.Root, "result") != null || JSON.get(*doc.Root, "error") != null)  return;
 
     if methodVal == null || methodVal.Kind != .String {
         if idVal != null  sendError(s, idVal, ERR_INVALID_REQUEST, "missing method");
@@ -498,6 +509,12 @@ handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
             if ops != null && ops.Kind == .Array {
                 for * op: ops.Items  if op.Kind == .String && op.String == "create"  s.CanCreateFiles = true;
             }
+        }
+
+        if caps != null && caps.Kind == .Object {
+            window := JSON.get(caps, "window");
+            show   := ifx window != null && window.Kind == .Object then JSON.get(window, "showDocument") else null;
+            s.CanShowDocument = show != null && show.Kind == .Object && JSON.getBool(show, "support");
         }
 
         // Opt-in initializationOptions for safe #run policy.
