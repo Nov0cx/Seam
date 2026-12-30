@@ -19,6 +19,7 @@ Comptime :: #import "Comptime";
 JSON     :: #import "JSON";
 Strings  :: #import "Strings";
 HM       :: #import "HashMap"(impl = "SwissSWAR");
+Jobs     :: #import "Jobs";
 
 #load "transport.sm";
 #load "position.sm";
@@ -63,6 +64,7 @@ Config :: struct {
     MaxRunSteps:     s64 = DEFAULT_LSP_MAX_STEPS;
     RunCacheDir:     string;
     CompilerPath:    string;
+    Jobs:            s64;    // threads of the check; 0 or 1: one thread
 }
 
 Server :: struct #no_copy {
@@ -71,6 +73,8 @@ Server :: struct #no_copy {
     Config:          Config;
     Comptime:        Comptime.State;
     Snapshot:        *AnalysisSnapshot;
+    ChangedPath:     string; // the document with changes that the snapshot does not have, or ""
+    Pool:            *Jobs.Pool;
     Encoding:        PositionEncoding = .UTF16;
     RootPath:        string;
     CanCreateFiles:  bool; // the client accepts new files in a workspace edit
@@ -104,6 +108,7 @@ destroy :: (s: *Server) {
         destroySnapshot(s.Snapshot);
         s.Snapshot = null;
     }
+    clearChanged(s);
     destroyModuleIndex(s);
     Comptime.destroy(*s.Comptime);
     storeDestroy(*s.Store);
@@ -141,15 +146,22 @@ runStdio :: ($FS: #interface "FileSystem", cfg := Config.{}, allocator := contex
 
 // Runs the LSP server loop over an arbitrary Transport until exit or EOF.
 runWithTransport :: ($FS: #interface "FileSystem", io: Transport, cfg := Config.{}, allocator := context.Allocator) -> s32 {
+    pool: Jobs.Pool;
+    if cfg.Jobs > 1  _ = Jobs.init(*pool, cfg.Jobs);
+    defer Jobs.destroy(*pool);
+
     s: Server;
     init(FS, *s, io, cfg, allocator);
     defer destroy(*s);
+    if cfg.Jobs > 1  s.Pool = *pool;
 
     reader: FrameReader;
     frameReaderInit(*reader, io, allocator);
     defer frameReaderDestroy(*reader);
 
     for !s.Exited {
+        // Changes that wait in the input get one check together.
+        if !hasInput(*reader)  flushChanges(*s);
         payload, ok := readMessage(*reader, allocator);
         if !ok  break;
         handleMessage(*s, payload);
@@ -341,6 +353,17 @@ handleMessage :: (s: *Server, payload: string) {
     }
 }
 
+// Checks the changed document and sends its diagnostics. A request that needs the snapshot calls it first.
+flushChanges :: (s: *Server) {
+    if s.ChangedPath.Count == 0  return;
+    withTempMark {
+        path := Strings.clone(s.ChangedPath, TEMP);
+        clearChanged(s);
+        analyzeDocument(s, path);
+        publishDiagnostics(s);
+    }
+}
+
 // JSON helpers shared by LSP sub-files.
 writeRangeJson :: (w: *JSON.Writer, rng: LspRange) {
     JSON.writeObjectStart(w);
@@ -421,6 +444,17 @@ extractTextDocPos :: (params: *JSON.Value) -> uri: string, pos: LspPos, ok: bool
 }
 
 #scope_file
+
+clearChanged :: (s: *Server) {
+    if s.ChangedPath.Data != null  free(cast(*void) s.ChangedPath.Data, s.ChangedPath.Count, s.Allocator);
+    s.ChangedPath = "";
+}
+
+markChanged :: (s: *Server, path: string) {
+    if s.ChangedPath == path  return;
+    flushChanges(s);
+    s.ChangedPath = Strings.clone(path, s.Allocator);
+}
 
 handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
     s.Initialized = true;
@@ -577,6 +611,7 @@ handleDidOpen :: (s: *Server, params: *JSON.Value) {
     ver  := JSON.getS64(td, "version", 0);
     if uri.Count == 0  return;
 
+    flushChanges(s);
     doc := storeOpen(*s.Store, uri, text, ver);
     analyzeDocument(s, doc.Path);
     publishDiagnostics(s);
@@ -614,10 +649,7 @@ handleDidChange :: (s: *Server, params: *JSON.Value) {
         }
 
         doc := storeChange(*s.Store, uri, ver, changes, s.Encoding);
-        if doc != null {
-            analyzeDocument(s, doc.Path);
-            publishDiagnostics(s);
-        }
+        if doc != null  markChanged(s, doc.Path);
     }
 }
 
@@ -632,10 +664,7 @@ handleDidSave :: (s: *Server, params: *JSON.Value) {
     hasText := textVal != null && textVal.Kind == .String;
     text := ifx hasText then textVal.String else "";
     doc := storeSave(*s.Store, uri, hasText, text);
-    if doc != null {
-        analyzeDocument(s, doc.Path);
-        publishDiagnostics(s);
-    }
+    if doc != null  markChanged(s, doc.Path);
 }
 
 handleDidClose :: (s: *Server, params: *JSON.Value) {
@@ -645,6 +674,7 @@ handleDidClose :: (s: *Server, params: *JSON.Value) {
     uri := JSON.getString(td, "uri", "");
     if uri.Count == 0  return;
 
+    flushChanges(s);
     withTempMark {
         path := uriToPath(uri, TEMP);
         canon := Check.canonicalPath(path, TEMP);

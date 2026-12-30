@@ -4,6 +4,7 @@ Transport :: struct {
     Data:  *void;
     Read:  (data: *void, buf: [] u8) -> s64;
     Write: (data: *void, bytes: string);
+    Ready: (data: *void) -> bool; // true when Read has bytes now; null: never
 }
 
 stdioTransport :: () -> Transport {
@@ -15,7 +16,11 @@ stdioTransport :: () -> Transport {
         _ := data;
         writeStdout(bytes);
     }
-    return .{ Read = readFn, Write = writeFn };
+    readyFn :: (data: *void) -> bool {
+        _ := data;
+        return stdinHasBytes();
+    }
+    return .{ Read = readFn, Write = writeFn, Ready = readyFn };
 }
 
 // In-memory transport for unit tests.
@@ -51,7 +56,11 @@ memoryTransportHooks :: (mt: *MemoryTransport) -> Transport {
         m := cast(*MemoryTransport) data;
         builderAppend(*m.Output, bytes);
     }
-    return .{ Data = cast(*void) mt, Read = readFn, Write = writeFn };
+    readyFn :: (data: *void) -> bool {
+        m := cast(*MemoryTransport) data;
+        return m.ReadPos < m.Input.Count;
+    }
+    return .{ Data = cast(*void) mt, Read = readFn, Write = writeFn, Ready = readyFn };
 }
 
 // Buffered reader for Content-Length framed JSON-RPC messages.
@@ -73,6 +82,11 @@ frameReaderInit :: (r: *FrameReader, io: Transport, allocator := context.Allocat
 
 frameReaderDestroy :: (r: *FrameReader) {
     arrayFree(*r.Buf);
+}
+
+// True when the client has sent more than the messages that were read.
+hasInput :: (r: *FrameReader) -> bool {
+    return r.Pos < r.Buf.Count || (r.IO.Ready != null && r.IO.Ready(r.IO.Data));
 }
 
 // Reads one JSON-RPC message payload. Caller frees the returned string with allocator.
@@ -135,6 +149,36 @@ appendFramed :: (b: *StringBuilder, payload: string) {
 }
 
 #scope_file
+
+// False when standard input is empty, closed or not a pipe.
+#if OS == .Windows {
+    KERNEL32 :: #system_library "kernel32";
+    STD_INPUT :: cast(u32) 0xFFFF_FFF6;
+
+    winGetStdHandle  :: (id: u32) -> *void #foreign KERNEL32 "GetStdHandle";
+    winPeekNamedPipe :: (pipe: *void, buffer: *void, size: u32, read: *u32, available: *u32, left: *u32) -> s32 #foreign KERNEL32 "PeekNamedPipe";
+
+    stdinHasBytes :: () -> bool {
+        available: u32 = 0;
+        return winPeekNamedPipe(winGetStdHandle(STD_INPUT), null, 0, null, *available, null) != 0 && available > 0;
+    }
+} else {
+    LIBC :: #system_library "libc";
+    POLLIN :: cast(s16) 1;
+
+    PollFd :: struct #c_layout {
+        Fd:      s32;
+        Events:  s16;
+        Revents: s16;
+    }
+
+    cPoll :: (fds: *PollFd, count: u64, timeout: s32) -> s32 #foreign LIBC "poll";
+
+    stdinHasBytes :: () -> bool {
+        fd := PollFd.{ Fd = 0, Events = POLLIN };
+        return cPoll(*fd, 1, 0) > 0 && (fd.Revents & POLLIN) != 0;
+    }
+}
 
 readHeaderLine :: (r: *FrameReader) -> string, bool {
     for true {
