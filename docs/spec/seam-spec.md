@@ -462,7 +462,7 @@ withAllocator :: (a: Allocator, body: Code) #expand {
 }
 ```
 
-- **Hygiene:** names declared inside the macro do not collide with caller names.
+- **Hygiene:** names declared inside the macro do not collide with caller names. The names, operators and `forExpansion` of the body come from the scope of the macro declaration, and a bare `#import` in the body is visible only there.
 - **Backtick escape:** `` `name `` resolves or declares `name` in the caller's scope. `` `defer `` registers a defer in the caller's scope. `` `return `` returns from the caller's procedure. `` `defer `` runs only when the macro reached it. A backtick statement outside a macro body is an error, also in a `Code` block that is written in a procedure.
 - **`#caller_scope`:** a parameter `c: #caller_scope` binds implicitly to the caller's lexical scope, exposes caller bindings via `c.name`, and can be forwarded explicitly to nested `#expand` macros.
 - **Trailing blocks:** when the last parameter of an `#expand` macro is `body: Code` or `body: TypedCode`, callers may pass a block directly after the call (`withAllocator(TEMP) { ... }` or `withTempMark { ... }`). A `(` or `[` on a line after the `}` starts the next statement.
