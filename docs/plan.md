@@ -88,6 +88,7 @@ Phase 6 and the standard modules run on the LLVM backend first. Stage E adds the
 ### Standard modules
 
 - [x] `Strings` (`modules/Strings`): string helpers, UTF-8, `SmallString`, `FixedString`; `Core.StringBuilder` small-buffer optimization
+- [x] `Bits` (`modules/Bits`): `leadingZeros`, `trailingZeros`, `popCount`
 - [x] `Image` (`modules/Image`): PNG, JPEG, BMP, TGA, GIF, PNM, QOI, HDR, PSD, PIC, KTX2 (with zstd), WebP, AVIF (AV1 still images); encoders (`PNG`, `BMP`, `TGA`, `QOI`)
 - [ ] `Model` (`modules/Model`): OBJ/MTL (with free-form curves/surfaces), glTF 2.0/GLB (with Draco and `KHR_animation_pointer`), FBX 6.0 to 7.7, OBJ/glTF/GLB writers, MikkTSpace tangents
   - [x] glTF: AVIF image decoding (`modules/Image/avif.sm`, `av1*.sm`)
@@ -216,15 +217,12 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 
 ## Gaps
 
-- LSP `rename` and `references`: a field that only a template without an instance uses is not found, because its type is not known.
+- LSP `rename` and `references`: a field in a template without an instance is found from the declared types. A field of a value with a type parameter or the result of a call is not found.
 - LSP: one edit checks the full program again. A file of the compiler takes about 1.8 s in a debug build (Phase 5, latency).
 - LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module. A named import does not give operators.
-- LSP: "Move to a new file" is not offered for code that uses names of `#scope_file` or imports that only the file has.
 - LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
-- Tests: `tests/run/fs_os.sm` fails in WSL when the repository is on a Windows drive (`/mnt/d`): appends of two threads are lost there. It passes on ext4. On Windows it fails when the path of the repository is longer than about 90 characters.
-- `new(T)` makes the value on the stack and copies it. A large struct overflows the stack; `newArray(1, T)` does not.
-- No count-leading-zeros intrinsic. `modules/Heap` and `modules/Image` use the exponent of a float or a loop.
+- `modules/Heap` uses a loop in place of `Bits.leadingZeros`: the compiler loads `Heap`, and the latest release does not have the intrinsic. Change it after the next release. Then also remove the `#compiles(SANITIZE_ADDRESS)` tests in `modules/Prelude/Memory`.
 - Array constants: `*CONST[i]` and `CONST.Data` are errors. A pointer to the data needs a slice variable.
-- `#if` in a generic: `#if T == u8  return a;` with statements after it gives the warning `unreachable` for each instance (`modules/Image/Image.sm`, `computeLumaT`).
-- `-sanitize` has only `thread`. An address sanitizer is necessary to fuzz code that uses pointers.
-- `Image` AVIF: images with layers that use inter prediction, files with only an image sequence, YCgCo-R and BT.2020 constant luminance give `UnsupportedFeature`. The decoder uses one thread.
+- `-sanitize address`: in a release build, LLVM can remove a wrong access to a local variable before the check sees it. The debug build finds it. `Heap` blocks from `#import "Heap"` and arena blocks have no checks.
+- LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.
+- `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.

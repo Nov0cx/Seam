@@ -399,7 +399,7 @@ Standard allocators in `modules/Prelude/Memory`:
 
 ## 11. Threads and Atomics
 
-- Built-in target constants: `OS` (`OperatingSystem`), `ARCH` (`Architecture`), and `CPU_FEATURES` (`CpuFeature`).
+- Built-in target constants: `OS` (`OperatingSystem`), `ARCH` (`Architecture`), `CPU_FEATURES` (`CpuFeature`), and `SANITIZE_ADDRESS` (`bool`).
 - `#thread_local` declares thread-local global variables.
 - `Thread` module provides OS threads (`threadStart`, `threadJoin`, `sleepMilliseconds`, `currentThreadId`), `Mutex`, `Condition`, `Semaphore`, and `Once`. A new thread inherits a copy of its parent's `Context` with a fresh `ThreadIndex`, its own `TemporaryStorage`, and a jumped `RandomState`.
 - Starting threads inside `#run` is a compile-time error.
@@ -408,6 +408,10 @@ Standard allocators in `modules/Prelude/Memory`:
 ### System Calls (`Syscall`)
 
 The `Syscall` module declares `syscall :: (number: s64, args: ..s64) -> s64 #intrinsic;` for direct Linux x86-64 kernel system calls (0 to 6 integer, enum, or pointer arguments). Calling `syscall` on other targets is a compile error, and calling it in `#run` is an error.
+
+### Bit Counts (`Bits`)
+
+The `Bits` module declares `leadingZeros`, `trailingZeros` and `popCount`, `#intrinsic` procedures of an integer that return `s64`. The zero counts of 0 are the width of the type in bits.
 
 ### SIMD
 
@@ -551,6 +555,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 | `HashMap` | Interface | Generic hash map (`SwissSIMD`, `SwissSWAR`, `BackwardShift`, `Dense`) |
 | `SOA` | Module | Struct-of-arrays container built with `#insert` and reflection |
 | `Heap` | Module | Native thread-local heap allocator (`HEAP_NATIVE`) backed by `OSMemory` |
+| `Bits` | Module | Bit counts of integers: `leadingZeros`, `trailingZeros`, `popCount` |
 | `Syscall` | Module | Direct Linux x86-64 kernel `syscall` intrinsic |
 | `Simd` | Module | Portable `#simd [N] T` operations and runtime `cpuHasFeature` |
 | `SimdX86` | Module | x86-64 SSE2, SSE4.1, AVX, AVX2 and FMA intrinsics |
@@ -585,7 +590,7 @@ All non-`#c_call` procedures follow the Seam ABI so objects produced by the LLVM
 - `seam expand <file>`: print source after `#insert`, macros, and generated interfaces.
 - `seam explain-call <file> <name>`: explain overload resolution for calls to `<name>`.
 - `seam run <file>`: compile with LLVM and execute.
-- `seam build <file> [-o <path>] [-release] [-O2] [-O0] [-cpu <name>] [-features <list>] [-build-mode exe|dll|lib] [-module-path <dir>] [-library-path <dir>] [-clang <path>] [-keep-ll] [-sanitize thread] [-jobs <N>] [-part-procs <N>] [-no-cache] [-trace-run] [-profile-run] [-timings] [-Werror] [-no-warnings] [- arg...]`: build a program or run a build metaprogram. `-sanitize thread` is available only on Linux.
+- `seam build <file> [-o <path>] [-release] [-O2] [-O0] [-cpu <name>] [-features <list>] [-build-mode exe|dll|lib] [-module-path <dir>] [-library-path <dir>] [-clang <path>] [-keep-ll] [-sanitize address|thread] [-jobs <N>] [-part-procs <N>] [-no-cache] [-trace-run] [-profile-run] [-timings] [-Werror] [-no-warnings] [- arg...]`: build a program or run a build metaprogram. `-sanitize address` finds memory errors on Windows and Linux. `-sanitize thread` is available only on Linux.
 - `seam test-suite`: run `tests/run`, `tests/build`, and `tests/error`.
 - `seam clean-cache`: remove the cache of object files, linker commands and `#run` results.
 - `seam fuzz`: differential fuzzer comparing the interpreter with debug and release builds of the LLVM backend.
