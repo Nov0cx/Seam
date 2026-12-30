@@ -63,8 +63,8 @@ Hygiene :: struct {
     Insert: *Ast.Directive; // the '#insert' of the code, or null
 }
 
-// The hygiene of the code that a call or a 'for' statement is written in. The backticked names of its
-// expansion get it.
+// The hygiene of the code that a call, a 'for' statement or an '#insert' is written in. The backticked
+// names of its expansion or of the inserted code get it.
 CallSite :: struct {
     Mark:    s64;
     Home:    *Scope;
@@ -75,6 +75,7 @@ CallSite :: struct {
 }
 
 isCallSiteNode :: (n: *Ast.Node) -> bool {
+    if n.Kind == .Directive  return (cast(*Ast.Directive) n).Name == "insert";
     return n.Kind == .Call || n.Kind == .For;
 }
 
@@ -170,6 +171,7 @@ copyHygiene :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
     c := cast(*Checker) data;
     h, ok := HM.get(c.Hygiene, original);
     if ok && !leaveDraft(c)  HM.set(c.Hygiene, clone, h);
+    if !ok && HM.contains(c.CallIdents, original) && !leaveDraft(c)  HM.set(c.CallIdents, clone, true);
 }
 
 copyCallSite :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
@@ -250,7 +252,7 @@ recordNodeType :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     if ok && t != null  HM.set(c.NodeTypes, original, t);
 }
 
-// Gives a node of inserted code the type and the file of its original and, for a call or a 'for', its call site.
+// Gives a node of inserted code the type and the file of its original and, for a call site node, its call site.
 markNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     m := cast(*Materializer) data;
     c := m.C;
@@ -267,9 +269,14 @@ markNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     if !isCallSiteNode(original)  return;
     site, hasSite := HM.get(c.CallSites, original);
     if m.Template.IsTree {
-        if !hasSite  return;
-        site.Mark   = m.Mark;
-        site.Insert = m.Insert;
+        if hasSite {
+            site.Mark   = m.Mark;
+            site.Insert = m.Insert;
+        } else if m.HasSite {
+            site = m.Site;
+        } else {
+            return;
+        }
     } else if !hasSite {
         site = .{ Mark = m.Mark, Home = m.Template.Home, Code = m.TemplateHandle, Insert = m.Insert };
     } else if site.InMacro && site.OuterMark == 0 && !m.Template.IsMacroArg {
@@ -435,6 +442,30 @@ Materializer :: struct {
     Splices:        [] Splice;
     Mark:           s64;
     Insert:         *Ast.Directive; // or null
+    Site:           CallSite; // of Insert, when HasSite
+    HasSite:        bool;     // Insert is in an expansion or in inserted code
+}
+
+// The call site of the '#insert' d, or false when the names at d have no hygiene.
+insertSiteOf :: (c: *Checker, d: *Ast.Directive) -> CallSite, bool {
+    if d == null || c.ProcInfo == null  return .{}, false;
+    site, ok := callSiteOf(c, *d.Base);
+    return site, ok;
+}
+
+// Resolves clone at the '#insert', as a name that is written there.
+setSiteHygiene :: (m: *Materializer, clone: *Ast.Ident, macroMark: s64 = 0) {
+    if !m.HasSite  return;
+    c    := m.C;
+    site := *m.Site;
+    HM.set(c.Hygiene, clone, Hygiene.{
+        Key       = aprint(c.OutAlloc, "%`%", clone.Name, site.Mark),
+        Home      = site.Home,
+        Code      = site.Code,
+        MacroMark = macroMark,
+        OuterMark = site.OuterMark,
+        Insert    = site.Insert,
+    });
 }
 
 // The syntax tree of Code h: the statements of a block, or one expression.
@@ -465,6 +496,7 @@ materialize :: (c: *Checker, h: CodeHandle, mark: s64 = 0, insert: *Ast.Directiv
         Mark           = mMark,
         Insert         = insert,
     };
+    m.Site, m.HasSite = insertSiteOf(c, insert);
     hook := Ast.CloneHook.{
         Replace = spliceNode,
         Ident   = markIdent,
@@ -497,6 +529,7 @@ markIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
     m := cast(*Materializer) data;
     if original.Backtick {
         clone.Backtick = false;
+        setSiteHygiene(m, clone);
         return;
     }
     // Code written in inserted code or in a macro keeps the hygiene of that code. A name of a macro body in
@@ -506,7 +539,10 @@ markIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
         HM.set(m.C.Hygiene, clone, h);
         return;
     }
-    if !ok && HM.contains(m.C.CallIdents, original)  return;
+    if !ok && HM.contains(m.C.CallIdents, original) {
+        HM.set(m.C.CallIdents, clone, true);
+        return;
+    }
     key := aprint(m.C.OutAlloc, "%`%", original.Name, m.Mark);
     if ok {
         HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = h.Home, OuterMark = h.MacroMark, Insert = m.Insert });
@@ -521,7 +557,25 @@ remarkIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
     if ok {
         key := aprint(m.C.OutAlloc, "%`%", original.Name, m.Mark);
         HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = h.Home, Code = h.Code, OuterMark = h.OuterMark, Insert = m.Insert });
+    } else if HM.contains(m.C.CallIdents, original) {
+        HM.set(m.C.CallIdents, clone, true);
+    } else {
+        setSiteHygiene(m, clone);
     }
+}
+
+// A name of an inserted string. A backticked name resolves at the call of the macro.
+markStringIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
+    if original.Backtick  return;
+    m := cast(*Materializer) data;
+    direct := m.Site.InMacro && m.Site.OuterMark == 0;
+    setSiteHygiene(m, clone, ifx direct then m.Site.Mark else 0);
+}
+
+markStringNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
+    if !isCallSiteNode(original)  return;
+    m := cast(*Materializer) data;
+    HM.set(m.C.CallSites, clone, m.Site);
 }
 
 // The syntax tree of Code h, made new: *Ast.Block for a block, else one expression. null for empty code.
@@ -635,6 +689,7 @@ spliceNode :: (data: *void, n: *Ast.Node, inList: bool) -> [] *Ast.Node, bool {
                 id := cast(*Ast.Ident) nodes[0];
                 name := Ast.newNode(Ast.Ident, .Ident, v.Span, c.OutAlloc);
                 name.Name = id.Name;
+                setSiteHygiene(m, name);
                 return oneNode(m, cast(*Ast.Node) name), true;
             }
         }
@@ -1091,6 +1146,12 @@ parseInserted :: (c: *Checker, d: *Ast.Directive, text: string, expr: bool) -> [
         out := newArray(1, *Ast.Node, c.OutAlloc);
         out[0] = st.Expr;
         nodes = out;
+    }
+    m := Materializer.{ C = c };
+    m.Site, m.HasSite = insertSiteOf(c, d);
+    if m.HasSite {
+        hook := Ast.CloneHook.{ Ident = markStringIdent, Cloned = markStringNode, Data = cast(*void) *m };
+        nodes = Ast.cloneNodes(nodes, c.OutAlloc, *hook);
     }
     for n: nodes {
         if n != null  HM.set(c.Out.NodeFiles, n, file);
