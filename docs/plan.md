@@ -220,7 +220,6 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - LSP `rename` and `references`: a field in a template without an instance is found from the declared types. A field of a value with a type parameter or the result of a call is not found.
 - LSP: one edit checks the full program again. A file of the compiler takes about 1.8 s in a debug build (Phase 5, latency).
 - LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module on types of another module.
-- Operators with a module name: the subscript operators do not accept one, and the operators of the own module have no name for it.
 - LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
 - `-sanitize address`: in a release build, LLVM can remove a wrong access to a local variable before the check sees it. The debug build finds it. `Heap` blocks from `#import "Heap"` and arena blocks have no checks.
 - LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.

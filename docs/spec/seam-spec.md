@@ -352,7 +352,7 @@ User-defined types (`struct`, `union`, `enum`, `#type,distinct`) can overload op
 - `#symmetric` matches both `(A, B)` and `(B, A)`.
 - `=`, `&&`, and `||` cannot be overloaded.
 - Lookup: the operators in scope and the exported operators of the modules that declare the operand types form one overload set. Operators work with a named import.
-- Module name: `a N.+ b`, `a N.+= b` and `N.-a` use only the exported operators of the module `N`. They select one of two operators with the same parameter types, which are ambiguous without a module name. In the condition of an `if` or `for`, `a N.* b` needs parentheses.
+- By name: `N.operator +(a, b)` calls an exported operator of the module `N`, and `operator +(a, b)` an operator of the own module, without those of its imports. It selects one of two operators with the same parameter types, which are ambiguous in `a + b`. Each operator that can be declared has a name, also `[]`, `[]=` and `*[]`. It is a normal procedure call, without `#symmetric` and the derived `!=` and `+=`.
 
 ### Generics and `#modify`
 
@@ -700,12 +700,12 @@ DeclTail      ::= "::" ExprList { Note }
                 | ":" Type [ "=" ExprList | ":" ExprList ]
                   { BitsDirective | FlagDirective | Note } ;
 
-AssignTail    ::= [ OpPrefix ] AssignOp ExprList ;
-OpPrefix      ::= Ident { "." Ident } "." ;
+AssignTail    ::= AssignOp ExprList ;
 AssignOp      ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
                 | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 
-OperatorDecl  ::= "operator" OverloadOp "::" ProcLit ;
+OperatorDecl  ::= OperatorName "::" ProcLit ;
+OperatorName  ::= "operator" OverloadOp ;
 OverloadOp    ::= "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
                 | "~" | "==" | "<" | "<=" | ">" | ">="
                 | "+=" | "-=" | "*=" | "/=" | "%="
@@ -777,12 +777,11 @@ RangeExpr     ::= OrElseExpr [ ( "..<" | "..=" ) OrElseExpr ] ;
 OrElseExpr    ::= LogicalOrExpr { "or_else" LogicalOrExpr } ;
 LogicalOrExpr ::= LogicalAndExpr { "||" LogicalAndExpr } ;
 LogicalAndExpr ::= CompareExpr { "&&" CompareExpr } ;
-CompareExpr   ::= AddExpr { [ OpPrefix ] ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) AddExpr } ;
-AddExpr       ::= MulExpr { [ OpPrefix ] ( "+" | "-" | "|" | "^" ) MulExpr } ;
-MulExpr       ::= UnaryExpr { [ OpPrefix ] ( "*" | "/" | "%" | "&" | "<<" | ">>" ) UnaryExpr } ;
+CompareExpr   ::= AddExpr { ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) AddExpr } ;
+AddExpr       ::= MulExpr { ( "+" | "-" | "|" | "^" ) MulExpr } ;
+MulExpr       ::= UnaryExpr { ( "*" | "/" | "%" | "&" | "<<" | ">>" ) UnaryExpr } ;
 
 UnaryExpr     ::= ( "-" | "!" | "~" | "*" | "xx" | "`" ) UnaryExpr
-                | OpPrefix ( "-" | "~" ) UnaryExpr
                 | "cast" "(" Type ")" UnaryExpr
                 | "#force_inline" UnaryExpr
                 | "#tail" UnaryExpr
@@ -792,14 +791,14 @@ UnaryExpr     ::= ( "-" | "!" | "~" | "*" | "xx" | "`" ) UnaryExpr
 PostfixExpr   ::= PrimaryExpr { PostfixOp } ;
 PostfixOp     ::= "(" [ ArgList ] ")" [ Block ]
                 | "[" Expr [ ( "..<" | "..=" ) Expr ] "]"
-                | "." Ident
+                | "." ( Ident | OperatorName )
                 | "." "*"
                 | "." "{" [ ArgList ] "}"
                 | "." "[" [ ArgList ] "]"
                 | "or_return"
                 | "or_break" ;
 
-PrimaryExpr   ::= Ident
+PrimaryExpr   ::= Ident | OperatorName
                 | "$" Ident
                 | IntLit | FloatLit | StringLit | RawStringLit
                 | "true" | "false" | "null"
