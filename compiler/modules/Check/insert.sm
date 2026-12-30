@@ -58,6 +58,9 @@ Hygiene :: struct {
     Key:  string;     // the name with the mark of its insertion
     Home: *Scope;
     Code: CodeHandle; // when non-zero, Home follows c.Out.Codes[Code - 1].Home across re-checks
+    MacroMark: s64;   // of the expansion, for a name of a macro body that is not in inserted code
+    OuterMark: s64;   // the MacroMark of the body around the '#code', when it is not a macro argument
+    Insert: *Ast.Directive; // the '#insert' of the code, or null
 }
 
 // The hygiene of the code that a call or a 'for' statement is written in. The backticked names of its
@@ -67,6 +70,8 @@ CallSite :: struct {
     Home:    *Scope;
     Code:    CodeHandle; // as in Hygiene
     InMacro: bool;       // written in the body of a macro
+    OuterMark: s64;      // as in Hygiene
+    Insert:  *Ast.Directive; // as in Hygiene
 }
 
 isCallSiteNode :: (n: *Ast.Node) -> bool {
@@ -84,8 +89,28 @@ callSiteOf :: (c: *Checker, n: *Ast.Node) -> CallSite, bool {
 
 // True for a name of a '#code' that is not an argument of a macro.
 isPlainQuote :: (c: *Checker, h: Hygiene) -> bool {
+    if h.OuterMark != 0  return true;
     idx := cast(s64) h.Code;
     return idx > 0 && idx <= c.Out.Codes.Count && !c.Out.Codes[idx - 1].IsMacroArg;
+}
+
+// The key of name in the macro body around the '#code' of h, in temp storage.
+outerKey :: (name: string, h: Hygiene) -> string {
+    return tprint("%`%", name, h.OuterMark);
+}
+
+// True when a scope between from and the '#insert' of h declares name: the declaration is in the inserted
+// code. Also true when the '#insert' is not in a procedure body.
+isInsideInsert :: (c: *Checker, from: *Scope, name: string, h: Hygiene) -> bool {
+    o := c.Origin;
+    for o != null && (o.Insert == null || o.Insert != h.Insert)  o = o.Parent;
+    if o == null  return true;
+    sc := from;
+    for sc != null && sc != o.Scope {
+        if HM.contains(sc.Entities, name)  return true;
+        sc = sc.Parent;
+    }
+    return false;
 }
 
 hygieneHome :: (c: *Checker, h: Hygiene) -> *Scope {
@@ -243,9 +268,14 @@ markNode :: (data: *void, original: *Ast.Node, clone: *Ast.Node) {
     site, hasSite := HM.get(c.CallSites, original);
     if m.Template.IsTree {
         if !hasSite  return;
-        site.Mark = m.Mark;
+        site.Mark   = m.Mark;
+        site.Insert = m.Insert;
     } else if !hasSite {
-        site = .{ Mark = m.Mark, Home = m.Template.Home, Code = m.TemplateHandle };
+        site = .{ Mark = m.Mark, Home = m.Template.Home, Code = m.TemplateHandle, Insert = m.Insert };
+    } else if site.InMacro && site.OuterMark == 0 && !m.Template.IsMacroArg {
+        site.OuterMark = site.Mark;
+        site.Mark      = m.Mark;
+        site.Insert    = m.Insert;
     }
     HM.set(c.CallSites, clone, site);
 }
@@ -404,11 +434,12 @@ Materializer :: struct {
     TemplateHandle: CodeHandle;
     Splices:        [] Splice;
     Mark:           s64;
+    Insert:         *Ast.Directive; // or null
 }
 
 // The syntax tree of Code h: the statements of a block, or one expression.
 // Each call makes new nodes. Names without backtick get the mark of the insertion; 0 makes a new mark.
-materialize :: (c: *Checker, h: CodeHandle, mark: s64 = 0) -> [] *Ast.Node, bool {
+materialize :: (c: *Checker, h: CodeHandle, mark: s64 = 0, insert: *Ast.Directive = null) -> [] *Ast.Node, bool {
     empty: [] *Ast.Node;
     idx := cast(s64) h;
     if idx <= 0 || idx > c.Out.Codes.Count  return empty, true;
@@ -432,6 +463,7 @@ materialize :: (c: *Checker, h: CodeHandle, mark: s64 = 0) -> [] *Ast.Node, bool
         TemplateHandle = th,
         Splices        = q.Splices,
         Mark           = mMark,
+        Insert         = insert,
     };
     hook := Ast.CloneHook.{
         Replace = spliceNode,
@@ -467,14 +499,20 @@ markIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
         clone.Backtick = false;
         return;
     }
-    // Code written in inserted code or in a macro keeps the hygiene of that code.
+    // Code written in inserted code or in a macro keeps the hygiene of that code. A name of a macro body in
+    // a '#code' that is not a macro argument is a name of the insertion.
     h, ok := HM.get(m.C.Hygiene, original);
-    if ok {
+    if ok && (h.MacroMark == 0 || m.Template.IsMacroArg) {
         HM.set(m.C.Hygiene, clone, h);
         return;
     }
+    if !ok && HM.contains(m.C.CallIdents, original)  return;
     key := aprint(m.C.OutAlloc, "%`%", original.Name, m.Mark);
-    HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = m.Template.Home, Code = m.TemplateHandle });
+    if ok {
+        HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = h.Home, OuterMark = h.MacroMark, Insert = m.Insert });
+        return;
+    }
+    HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = m.Template.Home, Code = m.TemplateHandle, Insert = m.Insert });
 }
 
 remarkIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
@@ -482,7 +520,7 @@ remarkIdent :: (data: *void, original: *Ast.Ident, clone: *Ast.Ident) {
     h, ok := HM.get(m.C.Hygiene, original);
     if ok {
         key := aprint(m.C.OutAlloc, "%`%", original.Name, m.Mark);
-        HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = h.Home, Code = h.Code });
+        HM.set(m.C.Hygiene, clone, Hygiene.{ Key = key, Home = h.Home, Code = h.Code, OuterMark = h.OuterMark, Insert = m.Insert });
     }
 }
 
@@ -592,7 +630,7 @@ spliceNode :: (data: *void, n: *Ast.Node, inList: bool) -> [] *Ast.Node, bool {
         if v.Op != .Backtick || d == null  return empty, false;
         sp := spliceOf(m, d);
         if sp.Kind == .Code {
-            nodes, _ := materialize(c, sp.CodeVal, m.Mark);
+            nodes, _ := materialize(c, sp.CodeVal, m.Mark, m.Insert);
             if nodes.Count == 1 && nodes[0].Kind == .Ident {
                 id := cast(*Ast.Ident) nodes[0];
                 name := Ast.newNode(Ast.Ident, .Ident, v.Span, c.OutAlloc);
@@ -645,7 +683,7 @@ spliceNode :: (data: *void, n: *Ast.Node, inList: bool) -> [] *Ast.Node, bool {
 // The nodes of a spliced Code: statements when asStmts, else expressions.
 codeNodes :: (m: *Materializer, h: CodeHandle, d: *Ast.Directive, asStmts: bool) -> [] *Ast.Node {
     c := m.C;
-    nodes, isBlock := materialize(c, h, m.Mark);
+    nodes, isBlock := materialize(c, h, m.Mark, m.Insert);
     if isBlock && !asStmts {
         checkError(c, d.Span, "'#unquote' cannot splice a block of Code into an expression");
         return badNode(m, d.Span);
@@ -778,7 +816,7 @@ insertCode :: (c: *Checker, d: *Ast.Directive, expr: bool) -> [] *Ast.Node, bool
     if x.Mode == .Const && Types.isCode(x.Type) {
         h := cast(CodeHandle) Types.s128ToS64(x.Value.IntVal);
         isBlock: bool;
-        nodes, isBlock = materialize(c, h);
+        nodes, isBlock = materialize(c, h, insert = d);
         idx := cast(s64) h;
         if idx > 0 && idx <= c.Out.Codes.Count {
             q := c.Out.Codes[idx - 1];

@@ -195,11 +195,13 @@ inCompileTimeCode :: (c: *Checker) -> bool {
 
 // Looks up a name of inserted code or of a macro body from scope from: declarations with its key,
 // backtick declarations in enclosing macro scopes between from and home, an implicit loop variable, then
-// home. exp is the expansion of from. Also gives the scope that can still get the name, and true when
+// home. An implicit loop variable around the '#insert' is not visible to a '#code' that is not a macro
+// argument. exp is the expansion of from. Also gives the scope that can still get the name, and true when
 // the result comes from home.
-lookupHygienic :: (c: *Checker, from: *Scope, exp: *Expansion, name: string, key: string, home: *Scope) -> LookupResult, *Scope, bool {
-    own := isOperatorName(name);
-    res := lookup(c, from, key);
+lookupHygienic :: (c: *Checker, from: *Scope, exp: *Expansion, name: string, h: Hygiene) -> LookupResult, *Scope, bool {
+    own  := isOperatorName(name);
+    home := hygieneHome(c, h);
+    res  := lookup(c, from, h.Key);
     if res.Entity != null || res.Ambiguous  return res, from, false;
     if isExpansionCallerScope(exp, home) {
         sc := from;
@@ -210,7 +212,14 @@ lookupHygienic :: (c: *Checker, from: *Scope, exp: *Expansion, name: string, key
         }
     }
     res = lookup(c, from, name, own);
-    if res.Entity != null && res.Entity.Implicit  return res, from, false;
+    if res.Entity != null && res.Entity.Implicit {
+        if !isPlainQuote(c, h) || isInsideInsert(c, from, name, h)  return res, from, false;
+        if h.OuterMark != 0  return res, from, true;
+    }
+    if h.OuterMark != 0 {
+        res = lookup(c, from, outerKey(name, h));
+        if res.Entity != null  return res, from, true;
+    }
     return lookup(c, home, name, own), home, true;
 }
 
@@ -222,12 +231,14 @@ checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
     scope := c.Scope;
     fromHome := false;
     plainQuote := false;
+    inMacro := false;
     res: LookupResult;
     if HM.count(c.Hygiene) > 0 {
         h, marked := HM.get(c.Hygiene, id);
         if marked {
-            res, scope, fromHome = lookupHygienic(c, c.Scope, c.Expansion, id.Name, h.Key, hygieneHome(c, h));
+            res, scope, fromHome = lookupHygienic(c, c.Scope, c.Expansion, id.Name, h);
             plainQuote = fromHome && isPlainQuote(c, h);
+            inMacro    = h.OuterMark != 0;
         } else {
             res = lookup(c, scope, id.Name, isOperatorName(id.Name)); // an operator name is one of this module
         }
@@ -253,6 +264,10 @@ checkIdent :: (c: *Checker, id: *Ast.Ident) -> Operand {
     }
     // The scope of a '#code' in #run code can be of an earlier check of this procedure.
     if plainQuote && e.Owner != null && (e.Kind == .Var || e.Kind == .FieldAlias) {
+        if inMacro {
+            checkError(c, id.Span, "'%' is a local variable of the macro around the '#code'; only the code of a macro argument can use it", id.Name);
+            return invalidOp();
+        }
         checkError(c, id.Span, "'%' is a local variable of the procedure around the '#code'; write '`%' to use the variable at the '#insert'", id.Name, id.Name);
         return invalidOp();
     }
@@ -2523,7 +2538,7 @@ checkDirectiveExpr :: (c: *Checker, d: *Ast.Directive, expected: *Types.Type) ->
         if leaveDraft(c)  return invalidOp();
         nodes, ok := insertCode(c, d, expr = true);
         if !ok || nodes.Count != 1  return invalidOp();
-        savedOrigin := pushOrigin(c, .Insert, c.File, d.Span);
+        savedOrigin := pushInsertOrigin(c, d);
         savedExits  := enterExits(c, *d.Base);
         res := checkExpr(c, nodes[0], expected);
         restoreExits(c, savedExits);
