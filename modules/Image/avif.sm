@@ -1,0 +1,769 @@
+// AVIF: the container of AV1 still images. Reads the primary image of the file, also when it is a grid, with its alpha image.
+
+#scope_file
+
+MAX_CELLS :: 1024;
+
+// The types of the boxes, items, references and brands.
+BOX_META :: 0x6D657461;
+BOX_PITM :: 0x7069746D;
+BOX_IDAT :: 0x69646174;
+BOX_ILOC :: 0x696C6F63;
+BOX_IINF :: 0x69696E66;
+BOX_IREF :: 0x69726566;
+BOX_IPRP :: 0x69707270;
+BOX_IPCO :: 0x6970636F;
+BOX_INFE :: 0x696E6665;
+BOX_ISPE :: 0x69737065;
+BOX_AV1C :: 0x61763143;
+BOX_COLR :: 0x636F6C72;
+BOX_NCLX :: 0x6E636C78;
+BOX_IROT :: 0x69726F74;
+BOX_IMIR :: 0x696D6972;
+BOX_CLAP :: 0x636C6170;
+BOX_AUXC :: 0x61757843;
+BOX_A1OP :: 0x61316F70;
+BOX_LSEL :: 0x6C73656C;
+BOX_PIXI :: 0x70697869;
+BOX_PASP :: 0x70617370;
+BOX_IPMA :: 0x69706D61;
+BOX_AUXL :: 0x6175786C;
+BOX_PREM :: 0x7072656D;
+BOX_AV01 :: 0x61763031;
+BOX_GRID :: 0x67726964;
+BOX_DIMG :: 0x64696D67;
+BOX_FTYP :: 0x66747970;
+BOX_AVIF :: 0x61766966;
+BOX_AVIS :: 0x61766973;
+
+// Reads big endian values. After the end of the data the values are 0 and Failed is true.
+Reader :: struct {
+    Data:   [] u8;
+    At:     s64;
+    Failed: bool;
+}
+
+read :: (r: *Reader, bytes: s64) -> u64 {
+    if bytes > r.Data.Count - r.At {
+        r.Failed = true;
+        r.At = r.Data.Count;
+        return 0;
+    }
+    value: u64;
+    for 0..<bytes {
+        value = (value << 8) | cast(u64) r.Data[r.At];
+        r.At += 1;
+    }
+    return value;
+}
+
+readS32 :: (r: *Reader) -> s64 {
+    return cast(s64) cast(s32) cast(u32) read(r, 4);
+}
+
+// The type and the content of the next box. false at the end, or when the box is not correct.
+nextBox :: (r: *Reader) -> u32, [] u8, bool {
+    start := r.At;
+    if r.Data.Count - start < 8  return 0, .[], false;
+    size := cast(s64) read(r, 4);
+    type := cast(u32) read(r, 4);
+    if size == 1  size = cast(s64) read(r, 8);
+    if size == 0  size = r.Data.Count - start;
+    if size < r.At - start || size > r.Data.Count - start {
+        r.Failed = true;
+        return 0, .[], false;
+    }
+    body := r.Data[r.At..<start + size];
+    r.At = start + size;
+    return type, body, true;
+}
+
+findBox :: (data: [] u8, type: u32) -> [] u8, bool {
+    r := Reader.{ Data = data };
+    for true {
+        found, body, ok := nextBox(*r);
+        if !ok            return .[], false;
+        if found == type  return body, true;
+    }
+}
+
+Container :: struct {
+    File:    [] u8;
+    IDat:    [] u8;
+    ILoc:    [] u8;
+    IInf:    [] u8;
+    IRef:    [] u8;
+    IPrp:    [] u8;
+    IPCo:    [] u8;
+    Primary: u32;
+}
+
+Item :: struct {
+    ID:             u32;
+    Type:           u32;
+    Width:          s32;
+    Height:         s32;
+    Config:         [] u8; // av1C
+    HasColor:       bool;
+    Matrix:         s32;
+    Primaries:      s32;
+    FullRange:      bool;
+    Rotation:       s32; // quarter turns to the left
+    Mirror:         s32; // -1: no, 0: top and bottom, 1: left and right
+    Clean:          [] u8; // clap
+    IsAlpha:        bool;
+    OperatingPoint: s32;
+    Layer:          s32; // -1: the last
+    Unsupported:    bool;
+}
+
+// The images of an item: one, or the cells of a grid.
+Cells :: struct {
+    Count:  s64;
+    Rows:   s64;
+    Cols:   s64;
+    Width:  s32;
+    Height: s32;
+    IDs:    [MAX_CELLS] u32;
+}
+
+openContainer :: (data: [] u8) -> Container, Error {
+    c := Container.{ File = data };
+    meta, found := findBox(data, BOX_META);
+    if !found || meta.Count < 4  return c, .InvalidHeader;
+    meta = meta[4..<meta.Count];
+    primary, hasPrimary := findBox(meta, BOX_PITM);
+    if !hasPrimary  return c, .InvalidHeader;
+    r := Reader.{ Data = primary };
+    version := read(*r, 4) >> 24;
+    c.Primary = cast(u32) read(*r, ifx version == 0 then 2 else 4);
+    if r.Failed  return c, .InvalidHeader;
+    c.IDat, _ = findBox(meta, BOX_IDAT);
+    c.ILoc, _ = findBox(meta, BOX_ILOC);
+    c.IInf, _ = findBox(meta, BOX_IINF);
+    c.IRef, _ = findBox(meta, BOX_IREF);
+    c.IPrp, _ = findBox(meta, BOX_IPRP);
+    c.IPCo, _ = findBox(c.IPrp, BOX_IPCO);
+    return c, .None;
+}
+
+itemType :: (c: *Container, id: u32) -> u32 {
+    r := Reader.{ Data = c.IInf };
+    read(*r, ifx (read(*r, 4) >> 24) == 0 then 2 else 4);
+    for true {
+        type, body, ok := nextBox(*r);
+        if !ok  return 0;
+        if type != BOX_INFE  continue;
+        entry := Reader.{ Data = body };
+        version := read(*entry, 4) >> 24;
+        if version < 2 || read(*entry, ifx version == 2 then 2 else 4) != id  continue;
+        read(*entry, 2);
+        return cast(u32) read(*entry, 4);
+    }
+}
+
+readProperty :: (item: *Item, type: u32, body: [] u8, essential: bool) {
+    r := Reader.{ Data = body };
+    if type == {
+        case BOX_ISPE;
+            read(*r, 4);
+            item.Width = cast(s32) cast(u32) read(*r, 4);
+            item.Height = cast(s32) cast(u32) read(*r, 4);
+        case BOX_AV1C;
+            item.Config = body;
+        case BOX_COLR;
+            if read(*r, 4) != BOX_NCLX  return;
+            item.HasColor = true;
+            item.Primaries = cast(s32) read(*r, 2);
+            read(*r, 2);
+            item.Matrix = cast(s32) read(*r, 2);
+            item.FullRange = (read(*r, 1) & 0x80) != 0;
+        case BOX_IROT;
+            item.Rotation = cast(s32) (read(*r, 1) & 3);
+        case BOX_IMIR;
+            item.Mirror = cast(s32) (read(*r, 1) & 1);
+        case BOX_CLAP;
+            item.Clean = body;
+        case BOX_AUXC;
+            name := cast(string) body[Math.min(4, body.Count)..<body.Count];
+            for i: 0..<name.Count {
+                if name[i] != 0  continue;
+                name = name[0..<i];
+                break;
+            }
+            item.IsAlpha = name == "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha" || name == "urn:mpeg:hevc:2015:auxid:1";
+        case BOX_A1OP;
+            item.OperatingPoint = cast(s32) read(*r, 1);
+        case BOX_LSEL;
+            layer := cast(s32) read(*r, 2);
+            if layer != 0xFFFF  item.Layer = layer;
+        case BOX_PIXI;
+        case BOX_PASP;
+        case;
+            if essential  item.Unsupported = true;
+    }
+}
+
+// The item with its properties.
+readItem :: (c: *Container, id: u32) -> Item {
+    item := Item.{ ID = id, Type = itemType(c, id), Mirror = -1, Layer = -1 };
+    boxes := Reader.{ Data = c.IPrp };
+    for true {
+        type, body, ok := nextBox(*boxes);
+        if !ok  return item;
+        if type != BOX_IPMA  continue;
+        r := Reader.{ Data = body };
+        head := read(*r, 4);
+        entries := read(*r, 4);
+        for 0..<cast(s64) entries {
+            entry := read(*r, ifx (head >> 24) == 0 then 2 else 4);
+            count := read(*r, 1);
+            if r.Failed  break;
+            for 0..<cast(s64) count {
+                wide := (head & 1) != 0;
+                value := read(*r, ifx wide then 2 else 1);
+                if entry != id  continue;
+                essential := (value >> (ifx wide then 15 else 7)) != 0;
+                index := value & (ifx wide then 0x7FFF else 0x7F);
+                properties := Reader.{ Data = c.IPCo };
+                for number: 1..=cast(s64) index {
+                    propertyType, property, found := nextBox(*properties);
+                    if !found  break;
+                    if number == cast(s64) index  readProperty(*item, propertyType, property, essential);
+                }
+            }
+        }
+    }
+}
+
+// A reference from an item to other items.
+Reference :: struct {
+    From:  u32;
+    Count: s64;
+    To:    Reader;
+    Bytes: s64; // of an item number
+}
+
+nextReference :: (c: *Container, boxes: *Reader, type: u32) -> Reference, bool {
+    if boxes.Data.Count == 0 {
+        if c.IRef.Count < 4  return .{}, false;
+        boxes.Data = c.IRef;
+        boxes.At = 4;
+    }
+    for true {
+        found, body, ok := nextBox(boxes);
+        if !ok  return .{}, false;
+        if found != type  continue;
+        reference := Reference.{ To = .{ Data = body }, Bytes = ifx c.IRef[0] == 0 then 2 else 4 };
+        reference.From = cast(u32) read(*reference.To, reference.Bytes);
+        reference.Count = cast(s64) read(*reference.To, 2);
+        return reference, true;
+    }
+}
+
+// The alpha image of an item. 0: none.
+findAlpha :: (c: *Container, id: u32) -> u32 {
+    boxes: Reader;
+    for true {
+        reference, ok := nextReference(c, *boxes, BOX_AUXL);
+        if !ok  return 0;
+        for 0..<reference.Count {
+            if cast(u32) read(*reference.To, reference.Bytes) != id || reference.To.Failed  continue;
+            if readItem(c, reference.From).IsAlpha  return reference.From;
+        }
+    }
+}
+
+isPremultiplied :: (c: *Container, color: u32, alpha: u32) -> bool {
+    boxes: Reader;
+    for true {
+        reference, ok := nextReference(c, *boxes, BOX_PREM);
+        if !ok  return false;
+        if reference.From == color && cast(u32) read(*reference.To, reference.Bytes) == alpha  return true;
+    }
+}
+
+// The data of an item. More than one part is joined in memory of the allocator.
+itemData :: (c: *Container, id: u32, allocator: Allocator) -> [] u8, Error {
+    r := Reader.{ Data = c.ILoc };
+    version := cast(s64) (read(*r, 4) >> 24);
+    sizes := read(*r, 2);
+    offsetBytes := cast(s64) (sizes >> 12);
+    lengthBytes := cast(s64) ((sizes >> 8) & 15);
+    baseBytes := cast(s64) ((sizes >> 4) & 15);
+    indexBytes := ifx version == 0 then 0 else cast(s64) (sizes & 15);
+    count := cast(s64) read(*r, ifx version < 2 then 2 else 4);
+    for 0..<count {
+        item := cast(u32) read(*r, ifx version < 2 then 2 else 4);
+        method := ifx version == 0 then 0 else read(*r, 2) & 15;
+        read(*r, 2);
+        base := read(*r, baseBytes);
+        extents := cast(s64) read(*r, 2);
+        if r.Failed  return .[], .CorruptData;
+        if item != id {
+            r.At = Math.min(r.At + extents * (indexBytes + offsetBytes + lengthBytes), r.Data.Count);
+            continue;
+        }
+        if method > 1  return .[], .UnsupportedFeature;
+        source := ifx method == 1 then c.IDat else c.File;
+        start := r.At;
+        joined: [] u8;
+        // The first pass finds the size of the data.
+        for pass: 0..<2 {
+            r.At = start;
+            total := 0;
+            for 0..<extents {
+                read(*r, indexBytes);
+                offset := base + read(*r, offsetBytes);
+                length := read(*r, lengthBytes);
+                if r.Failed || offset > cast(u64) source.Count  return .[], .CorruptData;
+                rest := cast(u64) source.Count - offset;
+                if length == 0    length = rest;
+                if length > rest  return .[], .CorruptData;
+                part := source[cast(s64) offset..<cast(s64) (offset + length)];
+                if extents == 1  return part, .None;
+                if pass == 1     copyBytes(joined.Data + total, part.Data, part.Count);
+                total += part.Count;
+                if total > 2 * c.File.Count  return .[], .CorruptData;
+            }
+            if pass == 0 {
+                joined = newArray(total, u8, allocator);
+                if joined.Data == null  return .[], .OutOfMemory;
+            }
+        }
+        return joined, .None;
+    }
+    return .[], .CorruptData;
+}
+
+// Reads the images that an item consists of.
+readCells :: (c: *Container, item: *Item, cells: *Cells, allocator: Allocator) -> Error {
+    if item.Unsupported  return .UnsupportedFeature;
+    cells.Width = item.Width;
+    cells.Height = item.Height;
+    if item.Type == BOX_AV01 {
+        cells.Count = 1;
+        cells.Rows = 1;
+        cells.Cols = 1;
+        cells.IDs[0] = item.ID;
+        return .None;
+    }
+    if item.Type != BOX_GRID  return .UnsupportedFeature;
+    data, err := itemData(c, item.ID, allocator);
+    if err != .None  return err;
+    r := Reader.{ Data = data };
+    read(*r, 1);
+    bytes := ifx (read(*r, 1) & 1) != 0 then 4 else 2;
+    cells.Rows = cast(s64) read(*r, 1) + 1;
+    cells.Cols = cast(s64) read(*r, 1) + 1;
+    cells.Width = cast(s32) cast(u32) read(*r, bytes);
+    cells.Height = cast(s32) cast(u32) read(*r, bytes);
+    cells.Count = cells.Rows * cells.Cols;
+    if r.Failed || cells.Width != item.Width || cells.Height != item.Height  return .CorruptData;
+    if cells.Count > MAX_CELLS  return .UnsupportedFeature;
+    boxes: Reader;
+    for true {
+        reference, ok := nextReference(c, *boxes, BOX_DIMG);
+        if !ok  return .CorruptData;
+        if reference.From != item.ID  continue;
+        if reference.Count != cells.Count  return .CorruptData;
+        for i: 0..<cells.Count  cells.IDs[i] = cast(u32) read(*reference.To, reference.Bytes);
+        return ifx reference.To.Failed then Error.CorruptData else Error.None;
+    }
+}
+
+Header :: struct {
+    Container:     Container;
+    Item:          Item;
+    Alpha:         Item;
+    HasAlpha:      bool;
+    CellAlpha:     bool; // each cell has its own alpha image
+    Premultiplied: bool;
+    Mono:          bool;
+    Deep:          bool; // more than 8 bits
+    Crop:          [4] s32; // x, y, width, height
+    Cells:         Cells;
+}
+
+// The two numbers of a fraction. false when the fraction is not correct.
+readRatio :: (r: *Reader) -> s64, s64, bool {
+    a := readS32(r);
+    b := readS32(r);
+    return a, b, !r.Failed && b > 0;
+}
+
+readCrop :: (h: *Header) -> Error {
+    item := *h.Item;
+    h.Crop = .[0, 0, item.Width, item.Height];
+    if item.Clean.Count == 0  return .None;
+    r := Reader.{ Data = item.Clean };
+    for i: 0..<2 {
+        size, sizeUnit, ok := readRatio(*r);
+        if !ok || size % sizeUnit != 0  return .CorruptData;
+        h.Crop[i + 2] = cast(s32) (size / sizeUnit);
+        if size <= 0 || size / sizeUnit > cast(s64) (ifx i == 0 then item.Width else item.Height)  return .CorruptData;
+    }
+    for i: 0..<2 {
+        offset, unit, ok := readRatio(*r);
+        if !ok  return .CorruptData;
+        full := cast(s64) (ifx i == 0 then item.Width else item.Height);
+        // The offset is between the centers of the image and the cropped image.
+        start := (full - h.Crop[i + 2]) * unit + offset * 2;
+        if start % (unit * 2) != 0  return .CorruptData;
+        start /= unit * 2;
+        if start < 0 || start + h.Crop[i + 2] > full  return .CorruptData;
+        h.Crop[i] = cast(s32) start;
+    }
+    return .None;
+}
+
+readHeader :: (h: *Header, data: [] u8, allocator: Allocator) -> Error {
+    container, err := openContainer(data);
+    if err != .None  return err;
+    c := *h.Container;
+    c.* = container;
+    h.Item = readItem(c, c.Primary);
+    if h.Item.Width <= 0 || h.Item.Height <= 0  return .InvalidHeader;
+    err = readCells(c, *h.Item, *h.Cells, allocator);
+    if err != .None  return err;
+    err = readCrop(h);
+    if err != .None  return err;
+
+    first := readItem(c, h.Cells.IDs[0]);
+    if first.Config.Count < 4  return .CorruptData;
+    h.Deep = (first.Config[2] & 0x40) != 0;
+    h.Mono = (first.Config[2] & 0x10) != 0;
+    if !h.Item.HasColor && first.HasColor {
+        h.Item.HasColor = true;
+        h.Item.Matrix = first.Matrix;
+        h.Item.Primaries = first.Primaries;
+        h.Item.FullRange = first.FullRange;
+    }
+
+    alpha := findAlpha(c, c.Primary);
+    if alpha != 0 {
+        h.Alpha = readItem(c, alpha);
+        h.HasAlpha = true;
+        h.Premultiplied = isPremultiplied(c, c.Primary, alpha);
+    } else if h.Item.Type == BOX_GRID {
+        h.CellAlpha = true;
+        for i: 0..<h.Cells.Count  h.CellAlpha = h.CellAlpha && findAlpha(c, h.Cells.IDs[i]) != 0;
+        h.HasAlpha = h.CellAlpha;
+    }
+    return .None;
+}
+
+decodeItem :: (c: *Container, id: u32, options: LoadOptions, allocator: Allocator) -> AV1Picture, Error {
+    item := readItem(c, id);
+    if item.Type != BOX_AV01 || item.Unsupported  return .{}, .UnsupportedFeature;
+    data, dataError := itemData(c, id, allocator);
+    if dataError != .None  return .{}, dataError;
+    picture, err := av1Decode(data, item.OperatingPoint, item.Layer, options, allocator);
+    if err != .None  return .{}, err;
+    if item.Width != 0 && (picture.Width != item.Width || picture.Height != item.Height)  return .{}, .CorruptData;
+    return picture, .None;
+}
+
+// Decodes the cells into one picture.
+decodeCells :: (c: *Container, cells: *Cells, options: LoadOptions, allocator: Allocator) -> AV1Picture, Error {
+    if cells.Count == 1 {
+        single, err := decodeItem(c, cells.IDs[0], options, allocator);
+        return single, err;
+    }
+    canvas, first: AV1Picture;
+    arena: Arena;
+    arenaInit(*arena, 1 * MiB, HEAP);
+    defer arenaFree(*arena);
+    for i: 0..<cells.Count {
+        arenaReset(*arena);
+        cell, err := decodeItem(c, cells.IDs[i], options, arenaAllocator(*arena));
+        if err != .None  return .{}, err;
+        planes := ifx cell.Mono then 1 else 3;
+        if i == 0 {
+            first = cell;
+            canvas = cell;
+            canvas.Width = cells.Width;
+            canvas.Height = cells.Height;
+            width := cast(s64) cell.Width * cells.Cols;
+            height := cast(s64) cell.Height * cells.Rows;
+            // Only the last column and the last row can be cut.
+            if width < cells.Width || height < cells.Height || width - cell.Width >= cells.Width || height - cell.Height >= cells.Height {
+                return .{}, .CorruptData;
+            }
+            if (cells.Cols > 1 && (cell.Width & cell.SubX) != 0) || (cells.Rows > 1 && (cell.Height & cell.SubY) != 0) {
+                return .{}, .CorruptData;
+            }
+            for plane: 0..<planes {
+                canvas.Planes[plane] = av1NewPlane(cells.Width, cells.Height, allocator);
+                if canvas.Planes[plane].Data == null  return .{}, .OutOfMemory;
+            }
+        } else if cell.Width != first.Width || cell.Height != first.Height || cell.BitDepth != first.BitDepth || cell.Mono != first.Mono ||
+                  cell.SubX != first.SubX || cell.SubY != first.SubY {
+            return .{}, .CorruptData;
+        }
+        left := (i % cells.Cols) * cell.Width;
+        top := (i / cells.Cols) * cell.Height;
+        width := Math.min(cast(s64) cell.Width, cells.Width - left);
+        height := Math.min(cast(s64) cell.Height, cells.Height - top);
+        for plane: 0..<planes {
+            subX := ifx plane > 0 then cell.SubX else 0;
+            subY := ifx plane > 0 then cell.SubY else 0;
+            from := *cell.Planes[plane];
+            to := *canvas.Planes[plane];
+            for y: 0..<(height + subY) >> subY {
+                copyBytes(to.Data + ((top >> subY) + y) * to.Stride + (left >> subX), from.Data + y * from.Stride, ((width + subX) >> subX) * 2);
+            }
+        }
+    }
+    return canvas, .None;
+}
+
+// Scales samples to 0..1, or to -0.5..0.5 for chroma.
+Scale :: struct {
+    Factor: f32;
+    Offset: f32;
+}
+
+rangeScale :: (depth: s32, full: bool, chroma: bool) -> Scale {
+    unit := cast(f32) (1 << (depth - 8));
+    size := ifx full then cast(f32) (1 << depth) - 1 else (ifx chroma then 224 * unit else 219 * unit);
+    zero := ifx chroma then 128 * unit else ifx full then 0 else 16 * unit;
+    return .{ 1 / size, -zero / size };
+}
+
+// The weights of red and blue in luma.
+lumaWeights :: (matrix: s32, primaries: s32) -> f32, f32, bool {
+    m := matrix;
+    if m == 12  m = ifx primaries == 9 then 9 else ifx primaries == 1 || primaries == 2 then 1 else ifx primaries >= 4 && primaries <= 7 then primaries else 0;
+    if m == {
+        case 1;          return 0.2126, 0.0722, true;
+        case 2, 5, 6;    return 0.299, 0.114, true;
+        case 4;          return 0.30, 0.11, true;
+        case 7;          return 0.212, 0.087, true;
+        case 9;          return 0.2627, 0.0593, true;
+        case;            return 0, 0, false;
+    }
+}
+
+// Scales a row of chroma to the width of the image. Samples between two chroma samples are 3/4 of the near and 1/4 of the far.
+chromaRow :: (picture: *AV1Picture, plane: s64, y: s64, scale: Scale, line: [] f32, out: [] f32) #no_bounds_check {
+    p := *picture.Planes[plane];
+    subX := cast(s64) picture.SubX;
+    width := (cast(s64) picture.Width + subX) >> subX;
+    near := p.Data + (y >> picture.SubY) * p.Stride;
+    target := ifx subX != 0 then line else out;
+    if picture.SubY == 0 {
+        for x: 0..<width  target[x] = cast(f32) near[x] * scale.Factor + scale.Offset;
+    } else {
+        rows := (cast(s64) picture.Height + 1) >> 1;
+        other := Math.clamp((y >> 1) + (ifx (y & 1) != 0 then 1 else -1), 0, rows - 1);
+        far := p.Data + other * p.Stride;
+        for x: 0..<width {
+            target[x] = (cast(f32) near[x] * 0.75 + cast(f32) far[x] * 0.25) * scale.Factor + scale.Offset;
+        }
+    }
+    if subX == 0  return;
+    full := cast(s64) picture.Width;
+    out[0] = line[0];
+    for x: 1..<width {
+        out[2 * x - 1] = line[x - 1] * 0.75 + line[x] * 0.25;
+        out[2 * x] = line[x] * 0.75 + line[x - 1] * 0.25;
+    }
+    if (full & 1) == 0  out[full - 1] = line[width - 1];
+}
+
+toSample :: ($T: Type, value: f32) -> T #force_inline {
+    MOST :: cast(f32) (cast(T) ~0);
+    return cast(T) (Math.clamp(value, 0, 1) * MOST + 0.5);
+}
+
+// Writes the picture with the crop, the rotation and the mirror of the header.
+convert :: (h: *Header, color: *AV1Picture, alpha: *AV1Picture, out: [] $T, channels: s64, allocator: Allocator) -> Error {
+    full := ifx h.Item.HasColor then h.Item.FullRange else color.FullRange;
+    matrix := ifx h.Item.HasColor then h.Item.Matrix else color.Matrix;
+    primaries := ifx h.Item.HasColor then h.Item.Primaries else color.Primaries;
+    kr, kb, known := lumaWeights(matrix, primaries);
+    identity := matrix == 0;
+    YCGCO :: 8;
+    if !color.Mono && !known && !identity && matrix != YCGCO  return .UnsupportedFeature;
+    kg := 1 - kr - kb;
+    redV := 2 * (1 - kr);
+    blueU := 2 * (1 - kb);
+    greenU := -blueU * kb / kg;
+    greenV := -redV * kr / kg;
+
+    size := cast(s64) color.Width + 8;
+    work := newArray(size * 5, f32, allocator);
+    if work.Data == null  return .OutOfMemory;
+    line := work[0..<size];
+    lumas := work[size..<2 * size];
+    us := work[2 * size..<3 * size];
+    vs := work[3 * size..<4 * size];
+    alphas := work[4 * size..<5 * size];
+    lumaScale := rangeScale(color.BitDepth, full, false);
+    chromaScale := ifx identity then lumaScale else rangeScale(color.BitDepth, full, true);
+    alphaScale := rangeScale(alpha.BitDepth, alpha.FullRange, false);
+
+    // The place of a pixel in the output is origin + x * stepX + y * stepY.
+    width := cast(s64) h.Crop[2];
+    height := cast(s64) h.Crop[3];
+    turned := (h.Item.Rotation & 1) != 0;
+    outWidth := ifx turned then height else width;
+    outHeight := ifx turned then width else height;
+    place :: (rotation: s32, mirror: s32, x: s64, y: s64, w: s64, h: s64, outWidth: s64, outHeight: s64) -> s64 {
+        toX, toY := x, y;
+        if rotation == {
+            case 1;  toX = y;          toY = w - 1 - x;
+            case 2;  toX = w - 1 - x;  toY = h - 1 - y;
+            case 3;  toX = h - 1 - y;  toY = x;
+            case;
+        }
+        if mirror == 0  toY = outHeight - 1 - toY;
+        if mirror == 1  toX = outWidth - 1 - toX;
+        return toY * outWidth + toX;
+    }
+    origin := place(h.Item.Rotation, h.Item.Mirror, 0, 0, width, height, outWidth, outHeight);
+    stepX := place(h.Item.Rotation, h.Item.Mirror, 1, 0, width, height, outWidth, outHeight) - origin;
+    stepY := place(h.Item.Rotation, h.Item.Mirror, 0, 1, width, height, outWidth, outHeight) - origin;
+
+    left := cast(s64) h.Crop[0];
+    for row: 0..<height {
+        y := row + h.Crop[1];
+        source := color.Planes[0].Data + y * color.Planes[0].Stride;
+        for x: 0..<cast(s64) color.Width  lumas[x] = cast(f32) source[x] * lumaScale.Factor + lumaScale.Offset;
+        if !color.Mono {
+            chromaRow(color, 1, y, chromaScale, line, us);
+            chromaRow(color, 2, y, chromaScale, line, vs);
+        }
+        if h.HasAlpha {
+            source = alpha.Planes[0].Data + y * alpha.Planes[0].Stride;
+            for x: 0..<cast(s64) color.Width  alphas[x] = Math.clamp(cast(f32) source[x] * alphaScale.Factor + alphaScale.Offset, 0, 1);
+        }
+        at := origin + row * stepY;
+        for x: left..<left + width {
+            pixel := out.Data + at * channels;
+            at += stepX;
+            r := lumas[x];
+            g := r;
+            b := r;
+            if !color.Mono {
+                u := us[x];
+                v := vs[x];
+                if identity {
+                    b = u;
+                    r = v;
+                } else if matrix == YCGCO {
+                    g = g + u;
+                    r = r - u + v;
+                    b = b - u - v;
+                } else {
+                    r += redV * v;
+                    g += greenU * u + greenV * v;
+                    b += blueU * u;
+                }
+            }
+            if h.HasAlpha {
+                a := alphas[x];
+                if h.Premultiplied && a > 0 {
+                    r = Math.clamp(r, 0, 1) / a;
+                    g = Math.clamp(g, 0, 1) / a;
+                    b = Math.clamp(b, 0, 1) / a;
+                }
+                pixel[channels - 1] = toSample(T, a);
+            }
+            pixel[0] = toSample(T, r);
+            if color.Mono  continue;
+            pixel[1] = toSample(T, g);
+            pixel[2] = toSample(T, b);
+        }
+    }
+    return .None;
+}
+
+headerInfo :: (h: *Header) -> ImageInfo {
+    turned := (h.Item.Rotation & 1) != 0;
+    return .{
+        Width = ifx turned then h.Crop[3] else h.Crop[2], Height = ifx turned then h.Crop[2] else h.Crop[3],
+        Channels = (ifx h.Mono then cast(s32) 1 else 3) + (ifx h.HasAlpha then cast(s32) 1 else 0),
+        BitDepth = ifx h.Deep then 16 else 8, Format = .AVIF,
+    };
+}
+
+decode :: ($T: Type, data: [] u8, options: LoadOptions, allocator: Allocator) -> ImageInfo, [] T, Error {
+    arena: Arena;
+    arenaInit(*arena, 1 * MiB, HEAP);
+    defer arenaFree(*arena);
+    work := arenaAllocator(*arena);
+    h := new(Header, work);
+    if h == null  return .{}, .[], .OutOfMemory;
+    err := readHeader(h, data, work);
+    if err != .None  return .{}, .[], err;
+    err = checkDimensions(h.Item.Width, h.Item.Height, options);
+    if err != .None  return .{}, .[], err;
+
+    color, colorError := decodeCells(*h.Container, *h.Cells, options, work);
+    if colorError != .None  return .{}, .[], colorError;
+    if color.Mono != h.Mono  return .{}, .[], .CorruptData;
+    alpha := color;
+    if h.HasAlpha {
+        // An alpha image without a size has the size of its frame.
+        if h.Alpha.Width != 0 && (h.Alpha.Width != h.Item.Width || h.Alpha.Height != h.Item.Height)  return .{}, .[], .CorruptData;
+        if h.CellAlpha {
+            for i: 0..<h.Cells.Count  h.Cells.IDs[i] = findAlpha(*h.Container, h.Cells.IDs[i]);
+        } else {
+            err = readCells(*h.Container, *h.Alpha, *h.Cells, work);
+            if err != .None  return .{}, .[], err;
+        }
+        alphaPicture, alphaError := decodeCells(*h.Container, *h.Cells, options, work);
+        if alphaError != .None  return .{}, .[], alphaError;
+        alpha = alphaPicture;
+        if alpha.Width != color.Width || alpha.Height != color.Height || color.Width != h.Item.Width || color.Height != h.Item.Height  return .{}, .[], .CorruptData;
+    }
+
+    result := headerInfo(h);
+    out := newArray(cast(s64) result.Width * cast(s64) result.Height * cast(s64) result.Channels, T, allocator);
+    if out.Data == null  return .{}, .[], .OutOfMemory;
+    err = convert(h, *color, *alpha, out, result.Channels, work);
+    if err != .None {
+        free(out.Data, out.Count * sizeOf(T), allocator);
+        return .{}, .[], err;
+    }
+    return result, out, .None;
+}
+
+#scope_export
+
+avifTest :: (data: [] u8) -> bool {
+    r := Reader.{ Data = data };
+    type, body, ok := nextBox(*r);
+    if !ok || type != BOX_FTYP  return false;
+    brands := Reader.{ Data = body };
+    for i: 0..<body.Count / 4 {
+        brand := cast(u32) read(*brands, 4);
+        // The second value is the version of the first brand.
+        if i != 1 && (brand == BOX_AVIF || brand == BOX_AVIS)  return true;
+    }
+    return false;
+}
+
+avifInfo :: (data: [] u8) -> ImageInfo, Error {
+    arena: Arena;
+    arenaInit(*arena, 64 * KiB, HEAP);
+    defer arenaFree(*arena);
+    work := arenaAllocator(*arena);
+    h := new(Header, work);
+    if h == null  return .{}, .OutOfMemory;
+    err := readHeader(h, data, work);
+    if err != .None  return .{}, err;
+    return headerInfo(h), .None;
+}
+
+avifDecode8 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image, Error {
+    result, out, err := decode(u8, data, options, allocator);
+    return .{ Width = result.Width, Height = result.Height, Channels = result.Channels, Data = out }, err;
+}
+
+avifDecode16 :: (data: [] u8, options: LoadOptions, allocator: Allocator) -> Image16, Error {
+    result, out, err := decode(u16, data, options, allocator);
+    return .{ Width = result.Width, Height = result.Height, Channels = result.Channels, Data = out }, err;
+}

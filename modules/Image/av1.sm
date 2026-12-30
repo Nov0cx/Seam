@@ -1,0 +1,840 @@
+// AV1 still image decoder: OBUs, headers and tiles. It decodes the intra frames of a stream. The blocks are in
+// av1_block.sm, the predictions in av1_predict.sm, the transforms in av1_transform.sm, the filters of the decoded frame in
+// av1_filter.sm and the film grain in av1_grain.sm.
+
+#scope_file
+
+OBU_SEQUENCE        :: 1;
+OBU_FRAME_HEADER    :: 3;
+OBU_TILE_GROUP      :: 4;
+OBU_FRAME           :: 6;
+
+FRAME_KEY           :: 0;
+FRAME_INTRA_ONLY    :: 2;
+
+MAX_TILE_WIDTH      :: 4096;
+MAX_TILE_AREA       :: 4096 * 2304;
+MAX_TILES           :: 64; // in each direction
+
+SEGMENT_BITS        :: [8] u8.[8, 6, 6, 6, 6, 3, 0, 0];
+SEGMENT_MAX         :: [8] s32.[255, 63, 63, 63, 63, 7, 0, 0];
+
+// Bits of a header, the first bit is the top bit of a byte. A read after the end gives 0 and sets Overrun.
+BitReader :: struct {
+    Data:     [] u8;
+    Position: s64;
+    Overrun:  bool;
+}
+
+readBits :: (b: *BitReader, count: s64) -> s32 {
+    value: u32;
+    for 0..<count {
+        at := b.Position >> 3;
+        bit: u32;
+        if at < b.Data.Count  bit = (cast(u32) b.Data[at] >> (7 - (b.Position & 7))) & 1;
+        else                  b.Overrun = true;
+        value = (value << 1) | bit;
+        b.Position += 1;
+    }
+    return cast(s32) value;
+}
+
+readFlag :: (b: *BitReader) -> bool {
+    return readBits(b, 1) != 0;
+}
+
+// A signed value of count bits.
+readSigned :: (b: *BitReader, count: s64) -> s32 {
+    value := readBits(b, count);
+    return ifx (value >> (count - 1)) != 0 then value - (1 << count) else value;
+}
+
+// A value less than n.
+readNonSymmetric :: (b: *BitReader, n: s32) -> s32 {
+    w := av1Log2(cast(u32) n) + 1;
+    m: s32 = (1 << w) - n;
+    v := readBits(b, w - 1);
+    if v < m  return v;
+    return v * 2 - m + readBits(b, 1);
+}
+
+skipVariableLength :: (b: *BitReader) {
+    zeros: s64;
+    for !readFlag(b) && !b.Overrun  zeros += 1;
+    if zeros < 32  readBits(b, zeros);
+}
+
+readLEB128 :: (data: [] u8, at: *s64) -> s64, bool {
+    value: s64;
+    for i: 0..<8 {
+        if at.* >= data.Count  return 0, false;
+        byte := data[at.*];
+        at.* += 1;
+        value |= cast(s64) (byte & 0x7F) << (i * 7);
+        if (byte & 0x80) == 0  return value, true;
+    }
+    return 0, false;
+}
+
+// The least k with (size << k) >= target.
+tileLog2 :: (size: s32, target: s32) -> s32 {
+    k: s32;
+    for (size << k) < target  k += 1;
+    return k;
+}
+
+readColorConfig :: (b: *BitReader, s: *AV1Sequence) {
+    high := readFlag(b);
+    s.BitDepth = ifx high then 10 else 8;
+    if s.Profile == 2 && high && readFlag(b)  s.BitDepth = 12;
+    s.Mono = s.Profile != 1 && readFlag(b);
+    s.Primaries = 2;
+    s.Transfer = 2;
+    s.Matrix = 2;
+    if readFlag(b) {
+        s.Primaries = readBits(b, 8);
+        s.Transfer = readBits(b, 8);
+        s.Matrix = readBits(b, 8);
+    }
+    s.SubX = 1;
+    s.SubY = 1;
+    if s.Mono {
+        s.FullRange = readFlag(b);
+        return;
+    }
+    if s.Primaries == 1 && s.Transfer == 13 && s.Matrix == 0 {
+        s.FullRange = true;
+        s.SubX = 0;
+        s.SubY = 0;
+    } else {
+        s.FullRange = readFlag(b);
+        if s.Profile == 1 {
+            s.SubX = 0;
+            s.SubY = 0;
+        } else if s.Profile == 2 {
+            if s.BitDepth == 12 {
+                s.SubX = readBits(b, 1);
+                s.SubY = ifx s.SubX != 0 then readBits(b, 1) else 0;
+            } else {
+                s.SubY = 0;
+            }
+        }
+        if s.SubX != 0 && s.SubY != 0  readBits(b, 2);
+    }
+    s.SeparateUVDeltaQ = readFlag(b);
+}
+
+readSequence :: (data: [] u8, operatingPoint: s32) -> AV1Sequence, Error {
+    reader := BitReader.{ Data = data };
+    b := *reader;
+    s: AV1Sequence;
+    s.Profile = readBits(b, 3);
+    if s.Profile > 2  return s, .UnsupportedFeature;
+    readFlag(b);
+    s.Reduced = readFlag(b);
+    if s.Reduced {
+        readBits(b, 5);
+    } else {
+        delayLength: s64;
+        if readFlag(b) {
+            readBits(b, 32);
+            readBits(b, 32);
+            s.EqualPictureInterval = readFlag(b);
+            if s.EqualPictureInterval  skipVariableLength(b);
+            s.DecoderModel = readFlag(b);
+            if s.DecoderModel {
+                delayLength = readBits(b, 5) + 1;
+                readBits(b, 32);
+                s.RemovalTimeBits = readBits(b, 5) + 1;
+                s.PresentationTimeBits = readBits(b, 5) + 1;
+            }
+        }
+        displayDelay := readFlag(b);
+        s.OperatingPoints = readBits(b, 5) + 1;
+        for i: 0..<s.OperatingPoints {
+            s.OperatingPointMasks[i] = readBits(b, 12);
+            if readBits(b, 5) > 7  readBits(b, 1);
+            if s.DecoderModel {
+                s.OperatingPointModels[i] = readFlag(b);
+                if s.OperatingPointModels[i] {
+                    readBits(b, delayLength);
+                    readBits(b, delayLength);
+                    readBits(b, 1);
+                }
+            }
+            if displayDelay && readFlag(b)  readBits(b, 4);
+        }
+        s.LayerMask = s.OperatingPointMasks[ifx operatingPoint < s.OperatingPoints then operatingPoint else 0];
+    }
+    s.WidthBits = readBits(b, 4) + 1;
+    s.HeightBits = readBits(b, 4) + 1;
+    s.MaxWidth = readBits(b, s.WidthBits) + 1;
+    s.MaxHeight = readBits(b, s.HeightBits) + 1;
+    if !s.Reduced && readFlag(b) {
+        s.FrameIdBits = readBits(b, 4) + 2;
+        s.FrameIdBits += readBits(b, 3) + 1;
+    }
+    s.Superblock128 = readFlag(b);
+    s.FilterIntra = readFlag(b);
+    s.IntraEdgeFilter = readFlag(b);
+    s.ScreenContent = 2;
+    s.IntegerMv = 2;
+    if !s.Reduced {
+        readBits(b, 4);
+        orderHint := readFlag(b);
+        if orderHint  readBits(b, 2);
+        if !readFlag(b)  s.ScreenContent = readBits(b, 1);
+        if s.ScreenContent > 0 && !readFlag(b)  s.IntegerMv = readBits(b, 1);
+        if orderHint  s.OrderHintBits = readBits(b, 3) + 1;
+    }
+    s.Superres = readFlag(b);
+    s.Cdef = readFlag(b);
+    s.Restoration = readFlag(b);
+    readColorConfig(b, *s);
+    s.FilmGrain = readFlag(b);
+    return s, ifx b.Overrun then Error.CorruptData else Error.None;
+}
+
+readDeltaQ :: (b: *BitReader) -> s32 {
+    return ifx readFlag(b) then readSigned(b, 7) else 0;
+}
+
+readQuantization :: (b: *BitReader, s: *AV1Sequence, f: *AV1Frame) {
+    f.BaseQ = readBits(b, 8);
+    f.DeltaDC[0] = readDeltaQ(b);
+    if !s.Mono {
+        separate := s.SeparateUVDeltaQ && readFlag(b);
+        f.DeltaDC[1] = readDeltaQ(b);
+        f.DeltaAC[1] = readDeltaQ(b);
+        f.DeltaDC[2] = f.DeltaDC[1];
+        f.DeltaAC[2] = f.DeltaAC[1];
+        if separate {
+            f.DeltaDC[2] = readDeltaQ(b);
+            f.DeltaAC[2] = readDeltaQ(b);
+        }
+    }
+    f.UseMatrices = readFlag(b);
+    if f.UseMatrices {
+        f.MatrixLevel[0] = readBits(b, 4);
+        f.MatrixLevel[1] = readBits(b, 4);
+        f.MatrixLevel[2] = ifx s.SeparateUVDeltaQ then readBits(b, 4) else f.MatrixLevel[1];
+    }
+}
+
+readSegmentation :: (b: *BitReader, f: *AV1Frame) {
+    f.Segmentation = readFlag(b);
+    if !f.Segmentation  return;
+    for i: 0..<8 {
+        for j: 0..<8 {
+            if !readFlag(b)  continue;
+            limit := SEGMENT_MAX[j];
+            value := ifx j < 5 then readSigned(b, cast(s64) SEGMENT_BITS[j] + 1) else readBits(b, cast(s64) SEGMENT_BITS[j]);
+            f.FeatureEnabled[i][j] = true;
+            f.FeatureData[i][j] = Math.clamp(value, -limit, limit);
+            f.LastSegment = cast(s32) i;
+            if j >= 5  f.SegmentIdFirst = true;
+        }
+    }
+}
+
+readTileInfo :: (b: *BitReader, s: *AV1Sequence, f: *AV1Frame) -> bool {
+    shift: s32 = ifx s.Superblock128 then 5 else 4;
+    columns := (f.MiCols + (1 << shift) - 1) >> shift;
+    rows := (f.MiRows + (1 << shift) - 1) >> shift;
+    maxWidth: s32 = MAX_TILE_WIDTH >> (shift + 2);
+    maxArea: s32 = MAX_TILE_AREA >> (2 * (shift + 2));
+    minColumnsLog2 := tileLog2(maxWidth, columns);
+    minLog2 := Math.max(minColumnsLog2, tileLog2(maxArea, rows * columns));
+
+    if readFlag(b) {
+        f.TileColsLog2 = minColumnsLog2;
+        most := tileLog2(1, Math.min(columns, MAX_TILES));
+        for f.TileColsLog2 < most && readFlag(b)  f.TileColsLog2 += 1;
+        size := (columns + (1 << f.TileColsLog2) - 1) >> f.TileColsLog2;
+        start: s32 = 0;
+        for start < columns {
+            if f.TileCols >= MAX_TILES  return false;
+            f.TileColStarts[f.TileCols] = start << shift;
+            f.TileCols += 1;
+            start += size;
+        }
+        f.TileRowsLog2 = Math.max(minLog2 - f.TileColsLog2, 0);
+        most = tileLog2(1, Math.min(rows, MAX_TILES));
+        for f.TileRowsLog2 < most && readFlag(b)  f.TileRowsLog2 += 1;
+        size = (rows + (1 << f.TileRowsLog2) - 1) >> f.TileRowsLog2;
+        start = 0;
+        for start < rows {
+            if f.TileRows >= MAX_TILES  return false;
+            f.TileRowStarts[f.TileRows] = start << shift;
+            f.TileRows += 1;
+            start += size;
+        }
+    } else {
+        widest: s32 = 0;
+        start: s32 = 0;
+        for start < columns {
+            if f.TileCols >= MAX_TILES  return false;
+            f.TileColStarts[f.TileCols] = start << shift;
+            f.TileCols += 1;
+            size := readNonSymmetric(b, Math.min(columns - start, maxWidth)) + 1;
+            widest = Math.max(widest, size);
+            start += size;
+        }
+        f.TileColsLog2 = tileLog2(1, f.TileCols);
+        area := rows * columns;
+        if minLog2 > 0  area >>= minLog2 + 1;
+        maxHeight := Math.max(area / widest, 1);
+        start = 0;
+        for start < rows {
+            if f.TileRows >= MAX_TILES  return false;
+            f.TileRowStarts[f.TileRows] = start << shift;
+            f.TileRows += 1;
+            start += readNonSymmetric(b, Math.min(rows - start, maxHeight)) + 1;
+        }
+        f.TileRowsLog2 = tileLog2(1, f.TileRows);
+    }
+    f.TileColStarts[f.TileCols] = f.MiCols;
+    f.TileRowStarts[f.TileRows] = f.MiRows;
+    f.TileSizeBytes = 4;
+    if f.TileColsLog2 > 0 || f.TileRowsLog2 > 0 {
+        readBits(b, f.TileRowsLog2 + f.TileColsLog2);
+        f.TileSizeBytes = readBits(b, 2) + 1;
+    }
+    return true;
+}
+
+readLoopFilter :: (b: *BitReader, s: *AV1Sequence, f: *AV1Frame) {
+    f.FilterRefDelta = 1;
+    if f.CodedLossless || f.IntraBlockCopy  return;
+    f.FilterLevel[0] = readBits(b, 6);
+    f.FilterLevel[1] = readBits(b, 6);
+    if !s.Mono && (f.FilterLevel[0] != 0 || f.FilterLevel[1] != 0) {
+        f.FilterLevel[2] = readBits(b, 6);
+        f.FilterLevel[3] = readBits(b, 6);
+    }
+    f.FilterSharpness = readBits(b, 3);
+    f.FilterDelta = readFlag(b);
+    if f.FilterDelta && readFlag(b) {
+        // 8 reference frames, the first is the intra frame, and 2 modes.
+        for i: 0..<10 {
+            if !readFlag(b)  continue;
+            value := readSigned(b, 7);
+            if i == 0  f.FilterRefDelta = value;
+        }
+    }
+}
+
+readCdef :: (b: *BitReader, s: *AV1Sequence, f: *AV1Frame) {
+    f.UseCdef = s.Cdef && !f.CodedLossless && !f.IntraBlockCopy;
+    if !f.UseCdef  return;
+    f.CdefDamping = readBits(b, 2) + 3;
+    f.CdefBits = readBits(b, 2);
+    for i: 0..<(1 << f.CdefBits) {
+        for plane: 0..<(ifx s.Mono then 1 else 2) {
+            f.CdefPrimary[plane][i] = readBits(b, 4);
+            secondary := readBits(b, 2);
+            f.CdefSecondary[plane][i] = ifx secondary == 3 then cast(s32) 4 else secondary;
+        }
+    }
+}
+
+readRestoration :: (b: *BitReader, s: *AV1Sequence, f: *AV1Frame) {
+    if !s.Restoration || f.IntraBlockCopy || (f.CodedLossless && f.Width == f.UpscaledWidth)  return;
+    chroma := false;
+    for plane: 0..<(ifx s.Mono then 1 else 3) {
+        type := readBits(b, 2);
+        f.RestorationType[plane] = ifx type == 0 then AV1Restoration.None else ifx type == 1 then AV1Restoration.Switchable else
+                                   ifx type == 2 then AV1Restoration.Wiener else AV1Restoration.SelfGuided;
+        if type != 0 {
+            f.UseRestoration = true;
+            if plane > 0  chroma = true;
+        }
+    }
+    if !f.UseRestoration  return;
+    shift := readBits(b, 1);
+    if s.Superblock128  shift += 1;
+    else if shift != 0  shift += readBits(b, 1);
+    f.RestorationSize[0] = 64 << shift;
+    f.RestorationSize[1] = f.RestorationSize[0];
+    if s.SubX != 0 && s.SubY != 0 && chroma  f.RestorationSize[1] >>= readBits(b, 1);
+    f.RestorationSize[2] = f.RestorationSize[1];
+}
+
+readGrainPoints :: (b: *BitReader, points: *AV1GrainPoints, most: s32) -> bool {
+    points.Count = readBits(b, 4);
+    if points.Count > most  return false;
+    for i: 0..<points.Count {
+        points.X[i] = readBits(b, 8);
+        points.Y[i] = readBits(b, 8);
+        if i > 0 && points.X[i] <= points.X[i - 1]  return false;
+    }
+    return true;
+}
+
+readFilmGrain :: (b: *BitReader, s: *AV1Sequence, f: *AV1Frame) -> bool {
+    g := *f.Grain;
+    if !s.FilmGrain || !(f.Show || f.Showable) || !readFlag(b)  return true;
+    g.Apply = true;
+    g.Seed = cast(u32) readBits(b, 16);
+    if !readGrainPoints(b, *g.Points[0], 14)  return false;
+    g.ChromaFromLuma = !s.Mono && readFlag(b);
+    if !s.Mono && !g.ChromaFromLuma && !(s.SubX == 1 && s.SubY == 1 && g.Points[0].Count == 0) {
+        if !readGrainPoints(b, *g.Points[1], 10)  return false;
+        if !readGrainPoints(b, *g.Points[2], 10)  return false;
+    }
+    g.ScalingShift = readBits(b, 2) + 8;
+    g.Lag = readBits(b, 2);
+    count := 2 * g.Lag * (g.Lag + 1);
+    for plane: 0..<3 {
+        if g.Points[plane].Count == 0 && !(plane > 0 && g.ChromaFromLuma)  continue;
+        n := ifx plane > 0 && g.Points[0].Count > 0 then count + 1 else count;
+        for i: 0..<n  g.Coefficients[plane][i] = readBits(b, 8) - 128;
+    }
+    g.CoefficientShift = readBits(b, 2) + 6;
+    g.GrainShift = readBits(b, 2);
+    for plane: 1..<3 {
+        if g.Points[plane].Count == 0  continue;
+        g.Multiplier[plane] = readBits(b, 8) - 128;
+        g.LumaMultiplier[plane] = readBits(b, 8) - 128;
+        g.Offset[plane] = readBits(b, 9) - 256;
+    }
+    g.Overlap = readFlag(b);
+    g.Restricted = readFlag(b);
+    return true;
+}
+
+readFrameSize :: (b: *BitReader, s: *AV1Sequence, f: *AV1Frame, override: bool) {
+    f.UpscaledWidth = s.MaxWidth;
+    f.Height = s.MaxHeight;
+    if override {
+        f.UpscaledWidth = readBits(b, s.WidthBits) + 1;
+        f.Height = readBits(b, s.HeightBits) + 1;
+    }
+    f.SuperresDenominator = 8;
+    if s.Superres && readFlag(b)  f.SuperresDenominator = readBits(b, 3) + 9;
+    f.Width = (f.UpscaledWidth * 8 + f.SuperresDenominator / 2) / f.SuperresDenominator;
+    f.MiCols = 2 * ((f.Width + 7) >> 3);
+    f.MiRows = 2 * ((f.Height + 7) >> 3);
+    if readFlag(b) {
+        readBits(b, 16);
+        readBits(b, 16);
+    }
+}
+
+// Reads the header of an intra frame. b is then at the bit after the header.
+readFrameHeader :: (b: *BitReader, s: *AV1Sequence, layers: AV1Layers, options: LoadOptions) -> AV1Frame, Error {
+    f: AV1Frame;
+    f.Show = true;
+    type: s32 = FRAME_KEY;
+    resilient := true;
+    if !s.Reduced {
+        if readFlag(b) {
+            f.ShowExisting = true;
+            return f, .None;
+        }
+        type = readBits(b, 2);
+        f.Show = readFlag(b);
+        if f.Show && s.DecoderModel && !s.EqualPictureInterval  readBits(b, s.PresentationTimeBits);
+        f.Showable = ifx f.Show then type != FRAME_KEY else readFlag(b);
+        if type != FRAME_KEY && type != FRAME_INTRA_ONLY  return f, .UnsupportedFeature;
+        resilient = (type == FRAME_KEY && f.Show) || readFlag(b);
+    }
+    f.UpdateCdfs = !readFlag(b);
+    f.ScreenContent = ifx s.ScreenContent == 2 then readFlag(b) else s.ScreenContent != 0;
+    if f.ScreenContent && s.IntegerMv == 2  readBits(b, 1);
+    if s.FrameIdBits > 0  readBits(b, s.FrameIdBits);
+    override := !s.Reduced && readFlag(b);
+    readBits(b, s.OrderHintBits);
+    if s.DecoderModel && readFlag(b) {
+        for i: 0..<s.OperatingPoints {
+            if !s.OperatingPointModels[i]  continue;
+            mask := s.OperatingPointMasks[i];
+            inside := ((mask >> layers.Temporal) & 1) != 0 && ((mask >> (layers.Spatial + 8)) & 1) != 0;
+            if mask == 0 || inside  readBits(b, s.RemovalTimeBits);
+        }
+    }
+    if !(type == FRAME_KEY && f.Show) {
+        refresh := readBits(b, 8);
+        if refresh != 0xFF && resilient && s.OrderHintBits > 0 {
+            for 0..<8  readBits(b, s.OrderHintBits);
+        }
+    }
+
+    readFrameSize(b, s, *f, override);
+    if b.Overrun  return f, .CorruptData;
+    sizeError := checkDimensions(f.UpscaledWidth, f.Height, options);
+    if sizeError != .None  return f, sizeError;
+    f.IntraBlockCopy = f.ScreenContent && f.UpscaledWidth == f.Width && readFlag(b);
+    if !s.Reduced && f.UpdateCdfs  readBits(b, 1);
+
+    if !readTileInfo(b, s, *f)  return f, .CorruptData;
+    readQuantization(b, s, *f);
+    readSegmentation(b, *f);
+    if f.BaseQ > 0  f.DeltaQ = readFlag(b);
+    if f.DeltaQ {
+        f.DeltaQShift = readBits(b, 2);
+        f.DeltaLF = !f.IntraBlockCopy && readFlag(b);
+        if f.DeltaLF {
+            f.DeltaLFShift = readBits(b, 2);
+            f.DeltaLFMulti = readFlag(b);
+        }
+    }
+    f.CodedLossless = true;
+    noDelta := f.DeltaDC[0] == 0 && f.DeltaDC[1] == 0 && f.DeltaAC[1] == 0 && f.DeltaDC[2] == 0 && f.DeltaAC[2] == 0;
+    for i: 0..<8 {
+        f.SegmentQ[i] = f.BaseQ;
+        if f.FeatureEnabled[i][0]  f.SegmentQ[i] = Math.clamp(f.BaseQ + f.FeatureData[i][0], 0, 255);
+        f.Lossless[i] = f.SegmentQ[i] == 0 && noDelta;
+        if !f.Lossless[i]  f.CodedLossless = false;
+    }
+    readLoopFilter(b, s, *f);
+    readCdef(b, s, *f);
+    readRestoration(b, s, *f);
+    f.SelectTxSize = !f.CodedLossless && readFlag(b);
+    f.ReducedTxSet = readFlag(b);
+    if !readFilmGrain(b, s, *f) || b.Overrun  return f, .CorruptData;
+    return f, .None;
+}
+
+// Decodes the tiles of a tile group. more is false after the last tile of the frame.
+decodeTileGroup :: (d: *AV1Decoder, data: [] u8) -> more: bool, Error {
+    f := *d.Frame;
+    count := f.TileCols * f.TileRows;
+    b := BitReader.{ Data = data };
+    first: s32 = 0;
+    last := count - 1;
+    if count > 1 && readFlag(*b) {
+        first = readBits(*b, f.TileColsLog2 + f.TileRowsLog2);
+        last = readBits(*b, f.TileColsLog2 + f.TileRowsLog2);
+    }
+    if first != d.NextTile || last < first || last >= count  return false, .CorruptData;
+
+    at := (b.Position + 7) >> 3;
+    for tile: first..=last {
+        size := data.Count - at;
+        if tile != last {
+            if size < f.TileSizeBytes  return false, .CorruptData;
+            size = 1;
+            for i: 0..<f.TileSizeBytes  size += cast(s64) data[at + i] << (i * 8);
+            at += f.TileSizeBytes;
+        }
+        if size <= 0 || size > data.Count - at  return false, .CorruptData;
+        if !av1DecodeTile(d, data[at..<at + size], tile / f.TileCols, tile % f.TileCols)  return false, .CorruptData;
+        at += size;
+    }
+    d.NextTile = last + 1;
+    return d.NextTile < count, .None;
+}
+
+// Filters the decoded frame and gives its picture.
+finishFrame :: (d: *AV1Decoder) -> AV1Picture, Error {
+    s := *d.Sequence;
+    planes := av1FilterFrame(d);
+    if planes[0].Data == null  return .{}, .OutOfMemory;
+    picture := AV1Picture.{
+        Planes = planes, Width = d.Frame.UpscaledWidth, Height = d.Frame.Height, SubX = s.SubX, SubY = s.SubY,
+        BitDepth = s.BitDepth, Mono = s.Mono, FullRange = s.FullRange, Primaries = s.Primaries, Transfer = s.Transfer,
+        Matrix = s.Matrix,
+    };
+    if d.Frame.Grain.Apply  return picture, av1AddGrain(*d.Frame.Grain, *picture, d.Allocator);
+    return picture, .None;
+}
+
+#scope_export
+
+AV1Restoration :: enum u8 {
+    None;
+    Wiener;
+    SelfGuided;
+    Switchable;
+}
+
+AV1Sequence :: struct {
+    Profile:              s32;
+    Reduced:              bool;
+    EqualPictureInterval: bool;
+    DecoderModel:         bool;
+    RemovalTimeBits:      s32;
+    PresentationTimeBits: s32;
+    OperatingPoints:      s32;
+    OperatingPointMasks:  [32] s32;
+    OperatingPointModels: [32] bool;
+    LayerMask:            s32; // temporal layers in bits 0 to 7, spatial layers in bits 8 to 11; 0: all
+    WidthBits:            s32;
+    HeightBits:           s32;
+    MaxWidth:             s32;
+    MaxHeight:            s32;
+    FrameIdBits:          s32;
+    Superblock128:        bool;
+    FilterIntra:          bool;
+    IntraEdgeFilter:      bool;
+    ScreenContent:        s32; // 2: each frame has a flag
+    IntegerMv:            s32;
+    OrderHintBits:        s32;
+    Superres:             bool;
+    Cdef:                 bool;
+    Restoration:          bool;
+    BitDepth:             s32;
+    Mono:                 bool;
+    Primaries:            s32;
+    Transfer:             s32;
+    Matrix:               s32;
+    FullRange:            bool;
+    SubX:                 s32;
+    SubY:                 s32;
+    SeparateUVDeltaQ:     bool;
+    FilmGrain:            bool;
+}
+
+AV1GrainPoints :: struct {
+    Count: s32;
+    X:     [14] s32;
+    Y:     [14] s32;
+}
+
+AV1Grain :: struct {
+    Apply:            bool;
+    ChromaFromLuma:   bool;
+    Overlap:          bool;
+    Restricted:       bool;
+    Seed:             u32;
+    Points:           [3] AV1GrainPoints;
+    ScalingShift:     s32;
+    Lag:              s32;
+    Coefficients:     [3] [25] s32;
+    CoefficientShift: s32;
+    GrainShift:       s32;
+    Multiplier:       [3] s32;
+    LumaMultiplier:   [3] s32;
+    Offset:           [3] s32;
+}
+
+AV1Frame :: struct {
+    ShowExisting:        bool;
+    Show:                bool;
+    Showable:            bool;
+    UpdateCdfs:          bool;
+    ScreenContent:       bool;
+    IntraBlockCopy:      bool;
+    Width:               s32; // before the upscale
+    UpscaledWidth:       s32;
+    Height:              s32;
+    MiCols:              s32; // in units of 4 samples
+    MiRows:              s32;
+    SuperresDenominator: s32; // 8: no upscale
+    TileCols:            s32;
+    TileRows:            s32;
+    TileColsLog2:        s32;
+    TileRowsLog2:        s32;
+    TileColStarts:       [65] s32;
+    TileRowStarts:       [65] s32;
+    TileSizeBytes:       s32;
+    BaseQ:               s32;
+    DeltaDC:             [3] s32;
+    DeltaAC:             [3] s32;
+    UseMatrices:         bool;
+    MatrixLevel:         [3] s32; // 15: no matrix
+    Segmentation:        bool;
+    SegmentIdFirst:      bool; // the segment comes before the skip flag
+    LastSegment:         s32;
+    FeatureEnabled:      [8] [8] bool;
+    FeatureData:         [8] [8] s32;
+    SegmentQ:            [8] s32;
+    Lossless:            [8] bool;
+    CodedLossless:       bool;
+    DeltaQ:              bool;
+    DeltaQShift:         s32;
+    DeltaLF:             bool;
+    DeltaLFShift:        s32;
+    DeltaLFMulti:        bool;
+    FilterLevel:         [4] s32; // luma columns, luma rows, U, V
+    FilterSharpness:     s32;
+    FilterDelta:         bool;
+    FilterRefDelta:      s32;
+    UseCdef:             bool;
+    CdefDamping:         s32;
+    CdefBits:            s32;
+    CdefPrimary:         [2] [8] s32;
+    CdefSecondary:       [2] [8] s32;
+    UseRestoration:      bool;
+    RestorationType:     [3] AV1Restoration;
+    RestorationSize:     [3] s32;
+    SelectTxSize:        bool;
+    ReducedTxSet:        bool;
+    Grain:               AV1Grain;
+}
+
+AV1Layers :: struct {
+    Temporal: s32;
+    Spatial:  s32;
+}
+
+// The samples of a plane. Data points at the first sample; there are AV1_MARGIN samples before each row and rows before the
+// first, and AV1_PADDING after the last.
+AV1Plane :: struct {
+    Data:   *u16;
+    Stride: s64;
+}
+
+AV1Picture :: struct {
+    Planes:    [3] AV1Plane;
+    Width:     s32;
+    Height:    s32;
+    SubX:      s32;
+    SubY:      s32;
+    BitDepth:  s32;
+    Mono:      bool;
+    FullRange: bool;
+    Primaries: s32;
+    Transfer:  s32;
+    Matrix:    s32;
+}
+
+// The data of a 4x4 luma block.
+AV1Mode :: struct {
+    Decoded:   bool;
+    Skip:      bool;
+    BlockCopy: bool;
+    Size:      u8;
+    TxSize:    u8;
+    YMode:     u8;
+    UVMode:    u8;
+    Segment:   u8;
+    Palette:   [2] u8;
+    DeltaLF:   [4] s8;
+}
+
+AV1Mv :: struct {
+    Row: s32;
+    Col: s32;
+}
+
+AV1RestorationUnit :: struct {
+    Type:   AV1Restoration;
+    Set:    s32;
+    Wiener: [2] [3] s32; // vertical, horizontal
+    Guided: [2] s32;
+}
+
+AV1Decoder :: struct {
+    Allocator:        Allocator;
+    Sequence:         AV1Sequence;
+    Frame:            AV1Frame;
+    NextTile:         s32;
+    PlaneCount:       s32;
+    Planes:           [3] AV1Plane;
+    Modes:            [] AV1Mode;
+    ModeStride:       s64;
+    Mvs:              [] AV1Mv; // only with block copy
+    TxSizes:          [3] [] u8; // the transform size of each 4x4 block of a plane, for the deblocking filter
+    CdefIndex:        [] s8;    // for each 64x64 block, -1: no filter
+    CdefStride:       s64;
+    Units:            [3] [] AV1RestorationUnit;
+    UnitCols:         [3] s32;
+    UnitRows:         [3] s32;
+    AboveLevel:       [3] [] u8;
+    AboveDC:          [3] [] u8;
+    AbovePalette:     [2] [] [8] u16;
+    Matrices:         [3] [19] [] u8;
+    Scans:            [3] [19] [] u16;
+    Tile:             AV1Tile;
+}
+
+AV1_MARGIN  :: 16;
+AV1_PADDING :: 160;
+
+// The base 2 logarithm of x, rounded down. x is not 0.
+av1Log2 :: (x: u32) -> s32 #force_inline {
+    high := x >= 1 << 24;
+    f := cast(f32) (ifx high then x >> 8 else x);
+    return cast(s32) ((cast(*u32) *f).* >> 23) - (ifx high then 119 else 127);
+}
+
+av1NewPlane :: (width: s64, height: s64, allocator: Allocator) -> AV1Plane {
+    stride := (width + AV1_MARGIN + AV1_PADDING + 15) & ~15;
+    data := newArray(stride * (height + AV1_MARGIN + AV1_PADDING), u16, allocator);
+    if data.Data == null  return .{};
+    return .{ data.Data + stride * AV1_MARGIN + AV1_MARGIN, stride };
+}
+
+// Decodes the last shown frame of a stream, or the first of the spatial layer when layer is not negative. The planes are in
+// memory of the allocator, which is an arena.
+av1Decode :: (data: [] u8, operatingPoint: s32, layer: s32, options: LoadOptions, allocator: Allocator) -> AV1Picture, Error {
+    d := new(AV1Decoder, allocator);
+    if d == null  return .{}, .OutOfMemory;
+    d.Allocator = allocator;
+    picture, hidden: AV1Picture;
+    haveSequence, inFrame := false, false;
+    layers: AV1Layers;
+    at: s64;
+    for at < data.Count {
+        header := data[at];
+        extended := (header & 4) != 0;
+        if (header & 0x80) != 0 || at + (ifx extended then 2 else 1) > data.Count  return .{}, .CorruptData;
+        layers = .{};
+        if extended {
+            layers.Temporal = cast(s32) (data[at + 1] >> 5);
+            layers.Spatial = cast(s32) ((data[at + 1] >> 3) & 3);
+        }
+        at += ifx extended then 2 else 1;
+        size := data.Count - at;
+        if (header & 2) != 0 {
+            read, ok := readLEB128(data, *at);
+            if !ok  return .{}, .CorruptData;
+            size = read;
+        }
+        if size > data.Count - at  return .{}, .CorruptData;
+        body := data[at..<at + size];
+        at += size;
+
+        type := (header >> 3) & 15;
+        if type == OBU_SEQUENCE {
+            if inFrame  return .{}, .CorruptData;
+            sequence, err := readSequence(body, operatingPoint);
+            if err != .None  return .{}, err;
+            d.Sequence = sequence;
+            haveSequence = true;
+            continue;
+        }
+        if type != OBU_FRAME_HEADER && type != OBU_FRAME && type != OBU_TILE_GROUP  continue;
+        if !haveSequence  return .{}, .CorruptData;
+        mask := d.Sequence.LayerMask;
+        if extended && mask != 0 {
+            if ((mask >> layers.Temporal) & 1) == 0 || ((mask >> (layers.Spatial + 8)) & 1) == 0  continue;
+        }
+        if type != OBU_TILE_GROUP {
+            if inFrame {
+                // A copy of the frame header.
+                if type == OBU_FRAME_HEADER  continue;
+                return .{}, .CorruptData;
+            }
+            b := BitReader.{ Data = body };
+            frame, err := readFrameHeader(*b, *d.Sequence, layers, options);
+            if err != .None  return .{}, err;
+            if frame.ShowExisting {
+                if hidden.Width == 0  return .{}, .UnsupportedFeature;
+                picture = hidden;
+                if layer >= 0 && layers.Spatial == layer  return picture, .None;
+                continue;
+            }
+            d.Frame = frame;
+            err = av1BeginFrame(d);
+            if err != .None  return .{}, err;
+            inFrame = true;
+            if type == OBU_FRAME_HEADER  continue;
+            body = body[(b.Position + 7) >> 3..<body.Count];
+        }
+        if !inFrame  return .{}, .CorruptData;
+        more, err := decodeTileGroup(d, body);
+        if err != .None  return .{}, err;
+        if more  continue;
+        inFrame = false;
+        finished, finishError := finishFrame(d);
+        if finishError != .None  return .{}, finishError;
+        if d.Frame.Show  picture = finished;
+        else             hidden = finished;
+        if d.Frame.Show && layer >= 0 && layers.Spatial == layer  return picture, .None;
+    }
+    if picture.Width == 0 || inFrame  return .{}, .CorruptData;
+    return picture, .None;
+}

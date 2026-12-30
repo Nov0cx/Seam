@@ -1,0 +1,607 @@
+// The filters of a decoded AV1 frame: deblocking, CDEF, the upscale of super resolution and loop restoration.
+
+#scope_file
+
+TX_WIDTHS  :: [19] u8.[1, 2, 4, 8, 16, 1, 2, 2, 4, 4, 8, 8, 16, 1, 4, 2, 8, 4, 16]; // in units of 4 samples
+TX_HEIGHTS :: [19] u8.[1, 2, 4, 8, 16, 2, 1, 4, 2, 8, 4, 16, 8, 4, 1, 8, 2, 16, 4];
+
+FilterLimits :: struct {
+    Edge:   s32;
+    Inside: s32;
+    High:   s32;
+    Flat:   s32;
+    Half:   s32; // half of the sample range
+}
+
+// The strength of the deblocking filter of a block.
+filterLevel :: (f: *AV1Frame, mode: *AV1Mode, index: s64) -> s32 {
+    delta := ifx f.DeltaLFMulti then mode.DeltaLF[index] else mode.DeltaLF[0];
+    level := Math.clamp(f.FilterLevel[index] + delta, 0, 63);
+    if f.FeatureEnabled[mode.Segment][index + 1]  level = Math.clamp(level + f.FeatureData[mode.Segment][index + 1], 0, 63);
+    if f.FilterDelta  level = Math.clamp(level + (f.FilterRefDelta << (level >> 5)), 0, 63);
+    return level;
+}
+
+far :: (a: s32, b: s32, limit: s32) -> bool #force_inline {
+    return Math.abs(a - b) > limit;
+}
+
+// Filters the 4 samples along an edge. step goes over the edge, along to the next sample of the edge.
+filterEdge :: (at: *u16, step: s64, along: s64, size: s32, luma: bool, limits: *FilterLimits) #no_bounds_check {
+    for i: 0..<4 {
+        s := at + i * along;
+        p0 := cast(s32) s[-step];
+        p1 := cast(s32) s[-2 * step];
+        q0 := cast(s32) s[0];
+        q1 := cast(s32) s[step];
+        if Math.abs(p0 - q0) * 2 + (Math.abs(p1 - q1) >> 1) > limits.Edge              continue;
+        if far(p1, p0, limits.Inside) || far(q1, q0, limits.Inside)                  continue;
+        p2, q2, p3, q3: s32;
+        flat := false;
+        if size > 1 {
+            p2 = cast(s32) s[-3 * step];
+            q2 = cast(s32) s[2 * step];
+            if far(p2, p1, limits.Inside) || far(q2, q1, limits.Inside)              continue;
+            flat = !far(p1, p0, limits.Flat) && !far(q1, q0, limits.Flat) && !far(p2, p0, limits.Flat) && !far(q2, q0, limits.Flat);
+            if luma {
+                p3 = cast(s32) s[-4 * step];
+                q3 = cast(s32) s[3 * step];
+                if far(p3, p2, limits.Inside) || far(q3, q2, limits.Inside)          continue;
+                flat = flat && !far(p3, p0, limits.Flat) && !far(q3, q0, limits.Flat);
+            }
+        }
+        if !flat {
+            half := limits.Half;
+            high := far(p1, p0, limits.High) || far(q1, q0, limits.High);
+            filter := ifx high then Math.clamp(p1 - q1, -half, half - 1) else 0;
+            filter = Math.clamp(filter + 3 * (q0 - p0), -half, half - 1);
+            filter1 := Math.min(filter + 4, half - 1) >> 3;
+            filter2 := Math.min(filter + 3, half - 1) >> 3;
+            most := 2 * half - 1;
+            s[0] = cast(u16) Math.clamp(q0 - filter1, 0, most);
+            s[-step] = cast(u16) Math.clamp(p0 + filter2, 0, most);
+            if !high {
+                filter = (filter1 + 1) >> 1;
+                s[step] = cast(u16) Math.clamp(q1 - filter, 0, most);
+                s[-2 * step] = cast(u16) Math.clamp(p1 + filter, 0, most);
+            }
+            continue;
+        }
+        if !luma {
+            s[-2 * step] = cast(u16) ((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3);
+            s[-step]     = cast(u16) ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+            s[0]         = cast(u16) ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+            s[step]      = cast(u16) ((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3);
+            continue;
+        }
+        if size >= 4 {
+            p4 := cast(s32) s[-5 * step];
+            p5 := cast(s32) s[-6 * step];
+            p6 := cast(s32) s[-7 * step];
+            q4 := cast(s32) s[4 * step];
+            q5 := cast(s32) s[5 * step];
+            q6 := cast(s32) s[6 * step];
+            if !far(p4, p0, limits.Flat) && !far(p5, p0, limits.Flat) && !far(p6, p0, limits.Flat) &&
+               !far(q4, q0, limits.Flat) && !far(q5, q0, limits.Flat) && !far(q6, q0, limits.Flat) {
+                // 13 taps, the 3 in the middle have the weight 2. Samples after p6 and q6 repeat.
+                v: [26] s32;
+                for k: 0..<6  v[k] = p6;
+                v[6] = p6; v[7] = p5; v[8] = p4; v[9] = p3; v[10] = p2; v[11] = p1; v[12] = p0;
+                v[13] = q0; v[14] = q1; v[15] = q2; v[16] = q3; v[17] = q4; v[18] = q5; v[19] = q6;
+                for k: 20..<26  v[k] = q6;
+                sum: s32 = 8;
+                for k: 1..<14  sum += v[k];
+                for k: 7..<19 {
+                    s[(k - 13) * step] = cast(u16) ((sum + v[k - 1] + v[k] + v[k + 1]) >> 4);
+                    sum += v[k + 7] - v[k - 6];
+                }
+                continue;
+            }
+        }
+        s[-3 * step] = cast(u16) ((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+        s[-2 * step] = cast(u16) ((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+        s[-step]     = cast(u16) ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+        s[0]         = cast(u16) ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+        s[step]      = cast(u16) ((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3);
+        s[2 * step]  = cast(u16) ((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3);
+    }
+}
+
+// Filters the edges of the transform blocks of a plane: vertical edges in pass 0, horizontal edges in pass 1.
+deblockPlane :: (d: *AV1Decoder, plane: s64, pass: s64) #no_bounds_check {
+    f := *d.Frame;
+    subX := ifx plane > 0 then d.Sequence.SubX else 0;
+    subY := ifx plane > 0 then d.Sequence.SubY else 0;
+    p := *d.Planes[plane];
+    rows := (((f.Height + 3) >> 2) + subY) >> subY;
+    cols := (((f.Width + 3) >> 2) + subX) >> subX;
+    index := ifx plane == 0 then pass else plane + 1;
+    step := ifx pass == 0 then 1 else p.Stride;
+    along := ifx pass == 0 then p.Stride else 1;
+    back := ifx pass == 0 then 1 else d.ModeStride;
+    modeBack := ifx pass == 0 then 1 << subX else d.ModeStride << subY;
+    widths: [] u8 = TX_WIDTHS;
+    heights: [] u8 = TX_HEIGHTS;
+    sizes := ifx pass == 0 then widths.Data else heights.Data;
+    shift := d.Sequence.BitDepth - 8;
+    limits := FilterLimits.{ Flat = 1 << shift, Half = 128 << shift };
+    known: s32 = 0;
+    for row: 0..<cast(s64) rows {
+        if row == 0 && pass == 1  continue;
+        txSizes := d.TxSizes[plane].Data + row * d.ModeStride;
+        modes := d.Modes.Data + ((row << subY) | subY) * d.ModeStride;
+        for col: 0..<cast(s64) cols {
+            if col == 0 && pass == 0  continue;
+            size := cast(s64) sizes[txSizes[col]];
+            if ((ifx pass == 0 then col else row) & (size - 1)) != 0  continue;
+            mode := modes + ((col << subX) | subX);
+            level := filterLevel(f, mode, index);
+            if level == 0  level = filterLevel(f, mode - modeBack, index);
+            if level == 0  continue;
+            if level != known {
+                known = level;
+                sharpness := f.FilterSharpness;
+                inside := level >> (ifx sharpness > 4 then 2 else ifx sharpness > 0 then 1 else 0);
+                if sharpness > 0  inside = Math.min(inside, 9 - sharpness);
+                inside = Math.max(inside, 1);
+                limits.Inside = inside << shift;
+                limits.Edge = (2 * (level + 2) + inside) << shift;
+                limits.High = (level >> 4) << shift;
+            }
+            least := Math.min(cast(s32) size, cast(s32) sizes[txSizes[col - back]]);
+            filterEdge(p.Data + (row * p.Stride + col) * 4, step, along, least, plane == 0, *limits);
+        }
+    }
+}
+
+OUTSIDE :: 30000; // a sample out of the frame
+
+L8 :: #simd [8] s16;
+
+CDEF_UV_DIRECTIONS :: [2] [8] u8.[u8.[1, 2, 2, 2, 3, 4, 6, 0], u8.[7, 0, 2, 4, 5, 6, 6, 6]]; // 4:4:0, 4:2:2
+CDEF_ROWS :: [8] [2] s8.[s8.[-1, -2], s8.[0, -1], s8.[0, 0], s8.[0, 1], s8.[1, 2], s8.[1, 2], s8.[1, 2], s8.[1, 2]];
+CDEF_COLS :: [8] [2] s8.[s8.[1, 2], s8.[1, 2], s8.[1, 2], s8.[1, 2], s8.[1, 2], s8.[0, 1], s8.[0, 0], s8.[0, -1]];
+
+// The direction of the edges in a block of 8x8 samples, and how strong it is.
+findDirection :: (at: *u16, stride: s64, shift: s32) -> s64, s32 #no_bounds_check {
+    lines: [8] [15] s32;
+    for i: 0..<8 {
+        for j: 0..<8 {
+            v := cast(s32) (at[i * stride + j] >> shift) - 128;
+            lines[0][i + j] += v;
+            lines[1][i + (j >> 1)] += v;
+            lines[2][i] += v;
+            lines[3][3 + i - (j >> 1)] += v;
+            lines[4][7 + i - j] += v;
+            lines[5][3 - (i >> 1) + j] += v;
+            lines[6][j] += v;
+            lines[7][(i >> 1) + j] += v;
+        }
+    }
+    cost: [8] s32;
+    for i: 0..<8 {
+        cost[2] += lines[2][i] * lines[2][i];
+        cost[6] += lines[6][i] * lines[6][i];
+    }
+    cost[2] *= 105;
+    cost[6] *= 105;
+    for i: 0..<7 {
+        factor := 840 / cast(s32) (i + 1);
+        cost[0] += (lines[0][i] * lines[0][i] + lines[0][14 - i] * lines[0][14 - i]) * factor;
+        cost[4] += (lines[4][i] * lines[4][i] + lines[4][14 - i] * lines[4][14 - i]) * factor;
+    }
+    cost[0] += lines[0][7] * lines[0][7] * 105;
+    cost[4] += lines[4][7] * lines[4][7] * 105;
+    for k: 0..<4 {
+        i := k * 2 + 1;
+        for j: 0..<5  cost[i] += lines[i][3 + j] * lines[i][3 + j];
+        cost[i] *= 105;
+        for j: 0..<3 {
+            cost[i] += (lines[i][j] * lines[i][j] + lines[i][10 - j] * lines[i][10 - j]) * (420 / cast(s32) (j + 1));
+        }
+    }
+    best := 0;
+    for i: 1..<8 {
+        if cost[i] > cost[best]  best = i;
+    }
+    return best, (cost[best] - cost[(best + 4) & 7]) >> 10;
+}
+
+constrain :: (difference: L8, strength: s32, shift: s32) -> L8 #force_inline {
+    size := Simd.abs(difference);
+    zero: L8;
+    value := Simd.min(size, Simd.max(Simd.splat(L8, cast(s16) strength) - (size >> shift), zero));
+    return Simd.select(difference < 0, -value, value);
+}
+
+cdefBlock :: (target: *u16, targetStride: s64, source: *u16, stride: s64, w: s64, h: s64, primary: s32, secondary: s32,
+              damping: s32, direction: s64, depth: s32) #no_bounds_check {
+    odd := ((primary >> (depth - 8)) & 1) != 0;
+    primaryShift := ifx primary > 0 then Math.max(damping - av1Log2(cast(u32) primary), 0) else 0;
+    secondaryShift := ifx secondary > 0 then Math.max(damping - av1Log2(cast(u32) secondary), 0) else 0;
+    outside := Simd.splat(L8, OUTSIDE);
+    for y: 0..<h {
+        line := cast(*s16) (source + y * stride);
+        x := Simd.loadUnaligned(L8, line);
+        sum: L8;
+        low := x;
+        high := x;
+        for k: 0..<2 {
+            for part: 0..<3 {
+                if (ifx part == 0 then primary else secondary) == 0  continue;
+                way := ifx part == 0 then direction else (direction + (ifx part == 1 then 2 else 6)) & 7;
+                offset := CDEF_ROWS[way][k] * stride + CDEF_COLS[way][k];
+                a := Simd.loadUnaligned(L8, line + offset);
+                b := Simd.loadUnaligned(L8, line - offset);
+                low = Simd.min(low, Simd.min(a, b));
+                high = Simd.max(high, Simd.max(Simd.select(a == outside, x, a), Simd.select(b == outside, x, b)));
+                if part == 0 {
+                    weight: s16 = ifx odd then 3 else ifx k == 0 then 4 else 2;
+                    sum += (constrain(a - x, primary, primaryShift) + constrain(b - x, primary, primaryShift)) * Simd.splat(L8, weight);
+                } else {
+                    weight: s16 = ifx k == 0 then 2 else 1;
+                    sum += (constrain(a - x, secondary, secondaryShift) + constrain(b - x, secondary, secondaryShift)) * Simd.splat(L8, weight);
+                }
+            }
+        }
+        // A negative mask lane is -1.
+        value := x + ((sum + 8 + Simd.bitcast(L8, sum < 0)) >> 4);
+        value = Simd.min(Simd.max(value, low), high);
+        out := target + y * targetStride;
+        if w == 8 {
+            Simd.storeUnaligned(cast(*s16) out, value);
+        } else {
+            for j: 0..<w  out[j] = cast(u16) value[j];
+        }
+    }
+}
+
+fillOutside :: (p: *AV1Plane, w: s64, h: s64) #no_bounds_check {
+    for y: -2..<h + 2 {
+        line := p.Data + y * p.Stride;
+        if y < 0 || y >= h {
+            for x: -2..<w + 2  line[x] = OUTSIDE;
+        } else {
+            line[-2] = OUTSIDE;
+            line[-1] = OUTSIDE;
+            line[w] = OUTSIDE;
+            line[w + 1] = OUTSIDE;
+        }
+    }
+}
+
+applyCdef :: (d: *AV1Decoder, target: *[3] AV1Plane) #no_bounds_check {
+    f := *d.Frame;
+    depth := d.Sequence.BitDepth;
+    shift := depth - 8;
+    for plane: 0..<cast(s64) d.PlaneCount {
+        subX := ifx plane > 0 then d.Sequence.SubX else 0;
+        subY := ifx plane > 0 then d.Sequence.SubY else 0;
+        fillOutside(*d.Planes[plane], (f.MiCols * 4) >> subX, (f.MiRows * 4) >> subY);
+    }
+    for row: 0..<cast(s64) (f.MiRows >> 1) {
+        for col: 0..<cast(s64) (f.MiCols >> 1) {
+            index := d.CdefIndex[(row >> 3) * d.CdefStride + (col >> 3)];
+            if index < 0  continue;
+            modes := d.Modes.Data + row * 2 * d.ModeStride + col * 2;
+            if modes[0].Skip && modes[1].Skip && modes[d.ModeStride].Skip && modes[d.ModeStride + 1].Skip  continue;
+            source := *d.Planes[0];
+            at := (row * source.Stride + col) * 8;
+            direction, variance := findDirection(source.Data + at, source.Stride, shift);
+            for plane: 0..<cast(s64) d.PlaneCount {
+                kind := ifx plane > 0 then 1 else 0;
+                primary := f.CdefPrimary[kind][index] << shift;
+                secondary := f.CdefSecondary[kind][index] << shift;
+                if primary == 0 && secondary == 0  continue;
+                way := ifx primary == 0 then 0 else direction;
+                damping := f.CdefDamping + shift - cast(s32) kind;
+                subX, subY: s32 = 0, 0;
+                if plane == 0 {
+                    strength := ifx (variance >> 6) != 0 then Math.min(av1Log2(cast(u32) (variance >> 6)), 12) else 0;
+                    primary = ifx variance != 0 then (primary * (4 + strength) + 8) >> 4 else 0;
+                } else {
+                    subX = d.Sequence.SubX;
+                    subY = d.Sequence.SubY;
+                    if primary != 0 && subX != subY  way = cast(s64) CDEF_UV_DIRECTIONS[subX][direction];
+                }
+                source = *d.Planes[plane];
+                out := *target.*[plane];
+                w := 8 >> subX;
+                h := 8 >> subY;
+                cdefBlock(out.Data + row * h * out.Stride + col * w, out.Stride, source.Data + row * h * source.Stride + col * w,
+                          source.Stride, w, h, primary, secondary, damping, way, depth);
+            }
+        }
+    }
+}
+
+// Scales the width of a plane up.
+upscale :: (d: *AV1Decoder, plane: s64, source: *AV1Plane, target: *AV1Plane) #no_bounds_check {
+    f := *d.Frame;
+    subX := ifx plane > 0 then d.Sequence.SubX else 0;
+    subY := ifx plane > 0 then d.Sequence.SubY else 0;
+    from := (f.Width + subX) >> subX;
+    to := (f.UpscaledWidth + subX) >> subX;
+    step := ((from << 14) + to / 2) / to;
+    error := to * step - (from << 14);
+    start := ((-((to - from) << 13) + to / 2) / to + 128 - error / 2) & 0x3FFF;
+    last := cast(s64) ((f.MiCols * 4) >> subX) - 1; // the decoded samples, also those after the end of the frame
+    limit: s32 = (1 << d.Sequence.BitDepth) - 1;
+    filter: [] s16 = AV1_UPSCALE_FILTER;
+    for y: 0..<(f.Height + subY) >> subY {
+        input := source.Data + y * source.Stride;
+        output := target.Data + y * target.Stride;
+        for x: 0..<to {
+            position := start + x * step;
+            base := cast(s64) (position >> 14) - 4;
+            taps := filter.Data + ((position & 0x3FFF) >> 8) * 8;
+            sum: s32 = 64;
+            for k: 0..<8  sum += cast(s32) input[Math.clamp(base + k, 0, last)] * taps[k];
+            output[x] = cast(u16) Math.clamp(sum >> 7, 0, limit);
+        }
+    }
+}
+
+STRIDE :: 400; // 3 samples on each side of the largest restoration unit, 384 samples
+STRIPE_ROWS   :: 70;
+
+GUIDED_SETS :: [16] [4] s32.[ // radius and strength of 2 filters
+    s32.[2, 12, 1, 4], s32.[2, 15, 1, 6], s32.[2, 18, 1, 8], s32.[2, 21, 1, 9], s32.[2, 24, 1, 10], s32.[2, 29, 1, 11],
+    s32.[2, 36, 1, 12], s32.[2, 45, 1, 13], s32.[2, 56, 1, 14], s32.[2, 68, 1, 15], s32.[0, 0, 1, 5], s32.[0, 0, 1, 8],
+    s32.[0, 0, 1, 11], s32.[0, 0, 1, 14], s32.[2, 30, 0, 0], s32.[2, 75, 0, 0],
+];
+
+RestorationWork :: struct {
+    Source: [STRIPE_ROWS * STRIDE] u16; // 3 rows above and below
+    Middle: [STRIPE_ROWS * STRIDE] s32;
+    Square: [STRIDE] u32;
+    Sum:    [STRIDE] u32;
+    A:      [STRIPE_ROWS * STRIDE] s32;
+    B:      [STRIPE_ROWS * STRIDE] s32;
+    Output: [2] [STRIPE_ROWS * STRIDE] s32;
+}
+
+applyWiener :: (work: *RestorationWork, unit: *AV1RestorationUnit, target: *u16, stride: s64, w: s64, h: s64, depth: s32) #no_bounds_check {
+    filters: [2] [4] s32;
+    for pass: 0..<2 {
+        for i: 0..<3  filters[pass][i] = unit.Wiener[pass][i];
+        filters[pass][3] = 128 - 2 * (filters[pass][0] + filters[pass][1] + filters[pass][2]);
+    }
+    round0: s32 = ifx depth == 12 then 5 else 3;
+    round1: s32 = ifx depth == 12 then 9 else 11;
+    offset: s32 = 1 << (depth + 6 - round0);
+    high: s32 = (1 << (depth + 8 - round0)) - 1 - offset;
+    v := *filters[0];
+    c := *filters[1];
+    c0 := c.*[0]; c1 := c.*[1]; c2 := c.*[2]; c3 := c.*[3];
+    for y: 0..<h + 6 {
+        s := *work.Source[y * STRIDE];
+        out := *work.Middle[y * STRIDE];
+        for x: 0..<w {
+            sum := c0 * (cast(s32) s[x] + cast(s32) s[x + 6]) + c1 * (cast(s32) s[x + 1] + cast(s32) s[x + 5]) +
+                   c2 * (cast(s32) s[x + 2] + cast(s32) s[x + 4]) + c3 * cast(s32) s[x + 3];
+            out[x] = Math.clamp((sum + (1 << (round0 - 1))) >> round0, -offset, high);
+        }
+    }
+    v0 := v.*[0]; v1 := v.*[1]; v2 := v.*[2]; v3 := v.*[3];
+    limit: s32 = (1 << depth) - 1;
+    for y: 0..<h {
+        m := *work.Middle[y * STRIDE];
+        out := target + y * stride;
+        for x: 0..<w {
+            sum := v0 * (m[x] + m[x + 6 * STRIDE]) + v1 * (m[x + STRIDE] + m[x + 5 * STRIDE]) + v2 * (m[x + 2 * STRIDE] + m[x + 4 * STRIDE]) + v3 * m[x + 3 * STRIDE];
+            out[x] = cast(u16) Math.clamp((sum + (1 << (round1 - 1))) >> round1, 0, limit);
+        }
+    }
+}
+
+// A guided filter with a box of radius r. Pass 0 uses only each second row of the boxes.
+boxFilter :: (work: *RestorationWork, pass: s64, r: s64, strength: s32, w: s64, h: s64, depth: s32) #no_bounds_check {
+    n := cast(u32) ((2 * r + 1) * (2 * r + 1));
+    scale := ((1 << 20) + n * n * cast(u32) strength / 2) / (n * n * cast(u32) strength);
+    reciprocal := (4096 + n / 2) / n;
+    shift := cast(u32) (depth - 8);
+    roundA := cast(u32) (1 << (2 * shift)) >> 1;
+    roundB := cast(u32) (1 << shift) >> 1;
+    // Rows and columns of A and B start at -1.
+    for y: -1..<h + 1 {
+        if pass == 0 && (y & 1) == 0  continue;
+        first := *work.Source[(y + 3 - r) * STRIDE];
+        for x: 0..<w + 6 {
+            square, sum: u32;
+            for k: 0..<2 * r + 1 {
+                v := cast(u32) first[k * STRIDE + x];
+                square += v * v;
+                sum += v;
+            }
+            work.Square[x] = square;
+            work.Sum[x] = sum;
+        }
+        outA := *work.A[(y + 1) * STRIDE];
+        outB := *work.B[(y + 1) * STRIDE];
+        for x: 0..<w + 2 {
+            square, sum: u32;
+            for k: 2 - r..=2 + r {
+                square += work.Square[x + k];
+                sum += work.Sum[x + k];
+            }
+            a := ((square + roundA) >> (2 * shift)) * n;
+            b := (sum + roundB) >> shift;
+            p := ifx a > b * b then a - b * b else 0;
+            z := (p * scale + (1 << 19)) >> 20;
+            // z more than 254 gives 256.
+            part := ifx z >= 255 then cast(u32) 256 else ifx z == 0 then cast(u32) 1 else (z * 256 + z / 2) / (z + 1);
+            outA[x] = cast(s32) part;
+            outB[x] = cast(s32) (((256 - part) * sum * reciprocal + 2048) >> 12);
+        }
+    }
+    for y: 0..<h {
+        a := *work.A[(y + 1) * STRIDE + 1];
+        b := *work.B[(y + 1) * STRIDE + 1];
+        s := *work.Source[(y + 3) * STRIDE + 3];
+        out := *work.Output[pass][y * STRIDE];
+        if pass == 1 {
+            for x: 0..<w {
+                sumA := (a[x] + a[x - 1] + a[x + 1] + a[x - STRIDE] + a[x + STRIDE]) * 4 + (a[x - STRIDE - 1] + a[x - STRIDE + 1] + a[x + STRIDE - 1] + a[x + STRIDE + 1]) * 3;
+                sumB := (b[x] + b[x - 1] + b[x + 1] + b[x - STRIDE] + b[x + STRIDE]) * 4 + (b[x - STRIDE - 1] + b[x - STRIDE + 1] + b[x + STRIDE - 1] + b[x + STRIDE + 1]) * 3;
+                out[x] = (sumA * cast(s32) s[x] + sumB + 256) >> 9;
+            }
+        } else if (y & 1) != 0 {
+            for x: 0..<w {
+                sumA := a[x] * 6 + (a[x - 1] + a[x + 1]) * 5;
+                sumB := b[x] * 6 + (b[x - 1] + b[x + 1]) * 5;
+                out[x] = (sumA * cast(s32) s[x] + sumB + 128) >> 8;
+            }
+        } else {
+            for x: 0..<w {
+                sumA := (a[x - STRIDE] + a[x + STRIDE]) * 6 + (a[x - STRIDE - 1] + a[x - STRIDE + 1] + a[x + STRIDE - 1] + a[x + STRIDE + 1]) * 5;
+                sumB := (b[x - STRIDE] + b[x + STRIDE]) * 6 + (b[x - STRIDE - 1] + b[x - STRIDE + 1] + b[x + STRIDE - 1] + b[x + STRIDE + 1]) * 5;
+                out[x] = (sumA * cast(s32) s[x] + sumB + 256) >> 9;
+            }
+        }
+    }
+}
+
+applyGuided :: (work: *RestorationWork, unit: *AV1RestorationUnit, target: *u16, stride: s64, w: s64, h: s64, depth: s32) #no_bounds_check {
+    set := GUIDED_SETS[unit.Set];
+    for pass: 0..<2 {
+        if set[pass * 2] != 0  boxFilter(work, pass, set[pass * 2], set[pass * 2 + 1], w, h, depth);
+    }
+    w0 := unit.Guided[0];
+    w2 := 128 - w0 - unit.Guided[1];
+    first := set[0] != 0;
+    second := set[2] != 0;
+    limit: s32 = (1 << depth) - 1;
+    for y: 0..<h {
+        s := *work.Source[(y + 3) * STRIDE + 3];
+        a := *work.Output[0][y * STRIDE];
+        b := *work.Output[1][y * STRIDE];
+        out := target + y * stride;
+        for x: 0..<w {
+            u := cast(s32) s[x] << 4;
+            v := u << 7;
+            if first   v += w0 * (a[x] - u);
+            if second  v += w2 * (b[x] - u);
+            out[x] = cast(u16) Math.clamp((v + 1024) >> 11, 0, limit);
+        }
+    }
+}
+
+// Restores a plane in stripes of 64 luma rows. The samples out of the stripe come from the frame before CDEF.
+restorePlane :: (d: *AV1Decoder, plane: s64, work: *RestorationWork, before: *AV1Plane, source: *AV1Plane, target: *AV1Plane) #no_bounds_check {
+    f := *d.Frame;
+    subX := ifx plane > 0 then d.Sequence.SubX else 0;
+    subY := ifx plane > 0 then d.Sequence.SubY else 0;
+    width := cast(s64) ((f.UpscaledWidth + subX) >> subX);
+    height := cast(s64) ((f.Height + subY) >> subY);
+    unitSize := cast(s64) f.RestorationSize[plane];
+    unitCols := cast(s64) d.UnitCols[plane];
+    unitRows := cast(s64) d.UnitRows[plane];
+    offset := 8 >> subY;
+    start := -offset;
+    for start < height {
+        end := start + (64 >> subY);
+        top := Math.max(start, 0);
+        rows := Math.min(end, height) - top;
+        unitRow := Math.min(unitRows - 1, (top + offset) / unitSize);
+        for unitCol: 0..<unitCols {
+            unit := *d.Units[plane][unitRow * unitCols + unitCol];
+            if unit.Type == .None  continue;
+            left := unitCol * unitSize;
+            cols := (ifx unitCol == unitCols - 1 then width else left + unitSize) - left;
+            for y: -3..<rows + 3 {
+                line := Math.clamp(top + y, 0, height - 1);
+                from := source;
+                if line < start {
+                    from = before;
+                    line = Math.max(line, start - 2);
+                } else if line >= end {
+                    from = before;
+                    line = Math.min(line, end + 1);
+                }
+                row := from.Data + line * from.Stride;
+                out := *work.Source[(y + 3) * STRIDE];
+                copyBytes(out, row + left - 3, (cols + 6) * 2);
+                if left == 0 {
+                    for x: 0..<3  out[x] = row[0];
+                }
+                if left + cols + 3 > width {
+                    for x: width - left..<cols + 3  out[x + 3] = row[width - 1];
+                }
+            }
+            out := target.Data + top * target.Stride + left;
+            if unit.Type == .Wiener  applyWiener(work, unit, out, target.Stride, cols, rows, d.Sequence.BitDepth);
+            else                     applyGuided(work, unit, out, target.Stride, cols, rows, d.Sequence.BitDepth);
+        }
+        start = end;
+    }
+}
+
+copyPlane :: (p: *AV1Plane, width: s64, height: s64, allocator: Allocator) -> AV1Plane {
+    copy := av1NewPlane(width, height, allocator);
+    if copy.Data == null  return copy;
+    for y: 0..<height  copyBytes(copy.Data + y * copy.Stride, p.Data + y * p.Stride, width * 2);
+    return copy;
+}
+
+#scope_export
+
+// Filters the decoded frame. A plane without data is an allocation that failed.
+av1FilterFrame :: (d: *AV1Decoder) -> [3] AV1Plane {
+    f := *d.Frame;
+    if f.FilterLevel[0] != 0 || f.FilterLevel[1] != 0 {
+        for plane: 0..<cast(s64) d.PlaneCount {
+            if plane > 0 && f.FilterLevel[plane + 1] == 0  continue;
+            deblockPlane(d, plane, 0);
+            deblockPlane(d, plane, 1);
+        }
+    }
+
+    planes := d.Planes; // after deblocking
+    result := planes;
+    cdef := false;
+    for i: 0..<(1 << f.CdefBits) {
+        for plane: 0..<2  cdef = cdef || f.CdefPrimary[plane][i] != 0 || f.CdefSecondary[plane][i] != 0;
+    }
+    if f.UseCdef && cdef {
+        for plane: 0..<cast(s64) d.PlaneCount {
+            subX := ifx plane > 0 then d.Sequence.SubX else 0;
+            subY := ifx plane > 0 then d.Sequence.SubY else 0;
+            result[plane] = copyPlane(*planes[plane], (f.MiCols * 4) >> subX, (f.MiRows * 4) >> subY, d.Allocator);
+            if result[plane].Data == null  return .[];
+        }
+        applyCdef(d, *result);
+    }
+    if f.SuperresDenominator != 8 {
+        for plane: 0..<cast(s64) d.PlaneCount {
+            subX := ifx plane > 0 then d.Sequence.SubX else 0;
+            subY := ifx plane > 0 then d.Sequence.SubY else 0;
+            same := result[plane].Data == planes[plane].Data;
+            wide := av1NewPlane((f.UpscaledWidth + subX) >> subX, (f.Height + subY) >> subY, d.Allocator);
+            if wide.Data == null  return .[];
+            upscale(d, plane, *result[plane], *wide);
+            result[plane] = wide;
+            if same || !f.UseRestoration {
+                planes[plane] = wide;
+                continue;
+            }
+            before := av1NewPlane((f.UpscaledWidth + subX) >> subX, (f.Height + subY) >> subY, d.Allocator);
+            if before.Data == null  return .[];
+            upscale(d, plane, *planes[plane], *before);
+            planes[plane] = before;
+        }
+    }
+    if !f.UseRestoration  return result;
+    works := newArray(1, RestorationWork, d.Allocator); // new() would make the value on the stack
+    if works.Data == null  return .[];
+    for plane: 0..<cast(s64) d.PlaneCount {
+        if f.RestorationType[plane] == .None  continue;
+        subX := ifx plane > 0 then d.Sequence.SubX else 0;
+        subY := ifx plane > 0 then d.Sequence.SubY else 0;
+        restored := copyPlane(*result[plane], (f.UpscaledWidth + subX) >> subX, (f.Height + subY) >> subY, d.Allocator);
+        if restored.Data == null  return .[];
+        restorePlane(d, plane, works.Data, *planes[plane], *result[plane], *restored);
+        result[plane] = restored;
+    }
+    return result;
+}

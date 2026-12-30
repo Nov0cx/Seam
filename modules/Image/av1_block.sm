@@ -1,0 +1,1722 @@
+// The tiles of an AV1 frame: the symbol decoder, the modes and the coefficients of the blocks.
+
+#scope_file
+
+V_PRED      :: 1;
+D67_PRED    :: 8;
+CFL_PRED    :: 13;
+
+TX_WIDTHS   :: [19] s32.[2, 3, 4, 5, 6, 2, 3, 3, 4, 4, 5, 5, 6, 2, 4, 3, 5, 4, 6]; // base 2 logarithms
+TX_HEIGHTS  :: [19] s32.[2, 3, 4, 5, 6, 3, 2, 4, 3, 5, 4, 6, 5, 4, 2, 5, 3, 6, 4];
+TX_SPLIT    :: [19] s32.[0, 0, 1, 2, 3, 0, 0, 1, 1, 2, 2, 3, 3, 5, 6, 7, 8, 9, 10];
+
+// Sizes of blocks: 4x4, 4x8, 8x4, 8x8, ... 128x128, 4x16, 16x4, 8x32, 32x8, 16x64, 64x16.
+BLOCK_4X4       :: 0;
+BLOCK_8X8       :: 3;
+BLOCK_64X64     :: 12;
+BLOCK_128X128   :: 15;
+BLOCK_INVALID   :: 22;
+BLOCK_WIDTHS    :: [22] s32.[0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 0, 2, 1, 3, 2, 4]; // base 2 logarithms, in units of 4 samples
+BLOCK_HEIGHTS   :: [22] s32.[0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 5, 4, 5, 2, 0, 3, 1, 4, 2];
+BLOCK_TX        :: [22] s32.[0, 5, 6, 1, 7, 8, 2, 9, 10, 3, 11, 12, 4, 4, 4, 4, 13, 14, 15, 16, 17, 18]; // the largest transform
+BLOCK_TX_DEPTH  :: [22] s32.[0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 2, 2, 3, 3, 4, 4];
+// By the logarithms of the height and the width.
+BLOCK_BY_SIZE   :: [6] [6] s32.[
+    s32.[0, 2, 17, 22, 22, 22], s32.[1, 3, 5, 19, 22, 22], s32.[16, 4, 6, 8, 21, 22],
+    s32.[22, 18, 7, 9, 11, 22], s32.[22, 22, 20, 10, 12, 14], s32.[22, 22, 22, 22, 13, 15],
+];
+
+Partition :: enum u8 {
+    None;
+    Horizontal;
+    Vertical;
+    Split;
+    HorizontalA;
+    HorizontalB;
+    VerticalA;
+    VerticalB;
+    Horizontal4;
+    Vertical4;
+}
+
+INTRA_MODE_CONTEXTS :: [13] s32.[0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
+
+// Transform types: DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST, FLIPADST_DCT, DCT_FLIPADST, FLIPADST_FLIPADST, ADST_FLIPADST,
+// FLIPADST_ADST, IDTX, V_DCT, H_DCT, V_ADST, H_ADST, V_FLIPADST, H_FLIPADST.
+IDTX             :: 9;
+MODE_TX_TYPES    :: [14] s32.[0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0];
+INTRA_TX_1       :: [7] s32.[9, 0, 10, 11, 3, 1, 2];
+INTRA_TX_2       :: [5] s32.[9, 0, 3, 1, 2];
+INTER_TX_1       :: [16] s32.[9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+INTER_TX_2       :: [12] s32.[9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+// The transform types of each set as bits.
+INTRA_TX_MASKS   :: [3] u32.[0x0001, 0x0E0F, 0x020F];
+INTER_TX_MASKS   :: [4] u32.[0x0001, 0xFFFF, 0x0FFF, 0x0201];
+FILTER_INTRA_DIRECTIONS :: [5] s32.[0, 1, 2, 6, 0];
+
+PALETTE_CONTEXTS :: [9] s32.[0, 0, 0, 0, 0, 4, 3, 2, 1];
+
+WIENER_MIN  :: [3] s32.[-5, -23, -17];
+WIENER_MAX  :: [3] s32.[10, 8, 46];
+WIENER_MID  :: [3] s32.[3, -7, 15];
+GUIDED_MIN  :: [2] s32.[-96, -32];
+GUIDED_MAX  :: [2] s32.[31, 95];
+GUIDED_MID  :: [2] s32.[-32, 31];
+
+// The arithmetic decoder. Window has the bits of the value from bit 62 down, inverted; the bits after the data are 1.
+Symbols :: struct {
+    Data:   *u8;
+    End:    *u8;
+    Window: u64;
+    Range:  u32;
+    Count:  s64; // valid bits in Window after the first 16
+    Update: bool;
+}
+
+initSymbols :: (s: *Symbols, data: [] u8, update: bool) {
+    s.Data = data.Data;
+    s.End = data.Data + data.Count;
+    s.Window = (1 << 63) - 1;
+    s.Range = 0x8000;
+    s.Count = -15;
+    s.Update = update;
+    refill(s);
+}
+
+refill :: (s: *Symbols) {
+    shift := 40 - s.Count;
+    for shift >= 0 && s.Data != s.End {
+        s.Window ^= cast(u64) s.Data.* << shift;
+        s.Data += 1;
+        shift -= 8;
+    }
+    s.Count = 40 - shift;
+}
+
+normalize :: (s: *Symbols, range: u32) #force_inline {
+    bits := 15 - av1Log2(range);
+    s.Range = range << bits;
+    s.Window = ((s.Window + 1) << bits) - 1;
+    s.Count -= bits;
+    if s.Count < 0  refill(s);
+}
+
+readBool :: (s: *Symbols) -> s32 {
+    split := ((s.Range >> 8) << 7) + 4;
+    if (s.Window >> 48) >= split {
+        s.Window -= cast(u64) split << 48;
+        normalize(s, s.Range - split);
+        return 0;
+    }
+    normalize(s, split);
+    return 1;
+}
+
+readLiteral :: (s: *Symbols, bits: s64) -> s32 {
+    value: s32;
+    for 0..<bits  value = value * 2 + readBool(s);
+    return value;
+}
+
+// A value less than n.
+readUniform :: (s: *Symbols, n: s32) -> s32 {
+    w := av1Log2(cast(u32) n) + 1;
+    m: s32 = (1 << w) - n;
+    v := readLiteral(s, w - 1);
+    if v < m  return v;
+    return v * 2 - m + readLiteral(s, 1);
+}
+
+// A symbol with n values. cdf has n values, the last is 0, and the counter.
+readSymbol :: (s: *Symbols, cdf: *u16, n: s64) -> s32 {
+    value := cast(u32) (s.Window >> 48);
+    scale := s.Range >> 8;
+    previous: u32;
+    current := s.Range;
+    low := cast(u32) n * 4;
+    symbol: s64 = -1;
+    for true {
+        symbol += 1;
+        low -= 4;
+        previous = current;
+        current = ((scale * cast(u32) (cdf[symbol] >> 6)) >> 1) + low;
+        if value >= current  break;
+    }
+    s.Window -= cast(u64) current << 48;
+    normalize(s, previous - current);
+
+    if s.Update {
+        count := cdf[n];
+        rate := 4 + (count >> 4) + (ifx n > 3 then 1 else 0);
+        for i: 0..<symbol      cdf[i] += (32768 - cdf[i]) >> rate;
+        for i: symbol..<n - 1  cdf[i] -= cdf[i] >> rate;
+        if count < 32  cdf[n] = count + 1;
+    }
+    return cast(s32) symbol;
+}
+
+readFlag :: (s: *Symbols, cdf: *[3] u16) -> bool {
+    return readSymbol(s, *cdf.*[0], 2) != 0;
+}
+
+inverseRecenter :: (r: s32, v: s32) -> s32 {
+    if v > 2 * r     return v;
+    if (v & 1) != 0  return r - ((v + 1) >> 1);
+    return r + (v >> 1);
+}
+
+// A value from low to high, coded as the distance to reference.
+readSubexponential :: (s: *Symbols, low: s32, high: s32, bits: s32, reference: s32) -> s32 {
+    count := high - low + 1;
+    r := reference - low;
+    v: s32;
+    start: s32 = 0;
+    i: s32 = 0;
+    for true {
+        width := ifx i > 0 then bits + i - 1 else bits;
+        step: s32 = 1 << width;
+        if count <= start + 3 * step {
+            v = start + readUniform(s, count - start);
+            break;
+        }
+        if readBool(s) == 0 {
+            v = start + readLiteral(s, width);
+            break;
+        }
+        i += 1;
+        start += step;
+    }
+    if r * 2 <= count  return low + inverseRecenter(r, v);
+    return low + count - 1 - inverseRecenter(count - 1 - r, v);
+}
+
+isInside :: (t: *AV1Tile, row: s32, col: s32) -> bool #force_inline {
+    return col >= t.ColStart && col < t.ColEnd && row >= t.RowStart && row < t.RowEnd;
+}
+
+featureActive :: (d: *AV1Decoder, segment: s32, feature: s64) -> bool #force_inline {
+    return d.Frame.Segmentation && d.Frame.FeatureEnabled[segment][feature];
+}
+
+readRestorationUnit :: (d: *AV1Decoder, plane: s64, unit: *AV1RestorationUnit) {
+    t := *d.Tile;
+    s := *t.Symbols;
+    type := d.Frame.RestorationType[plane];
+    if type == {
+        case .Wiener;      unit.Type = ifx readFlag(s, *t.Modes.UseWiener) then AV1Restoration.Wiener else AV1Restoration.None;
+        case .SelfGuided;  unit.Type = ifx readFlag(s, *t.Modes.UseSgrproj) then AV1Restoration.SelfGuided else AV1Restoration.None;
+        case;              unit.Type = cast(AV1Restoration) readSymbol(s, *t.Modes.RestorationType[0], 3);
+    }
+    if unit.Type == .Wiener {
+        for pass: 0..<2 {
+            unit.Wiener[pass][0] = 0;
+            for j: (ifx plane > 0 then 1 else 0)..<3 {
+                v := readSubexponential(s, WIENER_MIN[j], WIENER_MAX[j], cast(s32) j + 1, t.Wiener[plane][pass][j]);
+                unit.Wiener[pass][j] = v;
+                t.Wiener[plane][pass][j] = v;
+            }
+        }
+    } else if unit.Type == .SelfGuided {
+        unit.Set = readLiteral(s, 4);
+        for i: 0..<2 {
+            v: s32 = 0;
+            // Sets 10 to 13 have no first filter, sets 14 and 15 no second filter.
+            present := ifx i == 0 then unit.Set < 10 || unit.Set > 13 else unit.Set < 14;
+            if present       v = readSubexponential(s, GUIDED_MIN[i], GUIDED_MAX[i], 4, t.Guided[plane][i]);
+            else if i == 1  v = Math.clamp(128 - t.Guided[plane][0], GUIDED_MIN[1], GUIDED_MAX[1]);
+            unit.Guided[i] = v;
+            t.Guided[plane][i] = v;
+        }
+    }
+}
+
+// Reads the restoration units that start in a superblock.
+readRestoration :: (d: *AV1Decoder, row: s32, col: s32, size: s32) {
+    f := *d.Frame;
+    for plane: 0..<cast(s64) d.PlaneCount {
+        if f.RestorationType[plane] == .None  continue;
+        subX := ifx plane > 0 then d.Sequence.SubX else 0;
+        subY := ifx plane > 0 then d.Sequence.SubY else 0;
+        unitSize := f.RestorationSize[plane];
+        height: s32 = 4 >> subY;
+        width: s32 = 4 >> subX;
+        unitWidth := unitSize;
+        if f.SuperresDenominator != 8 {
+            width *= f.SuperresDenominator;
+            unitWidth *= 8;
+        }
+        rowStart := (row * height + unitSize - 1) / unitSize;
+        rowEnd := Math.min(d.UnitRows[plane], ((row + size) * height + unitSize - 1) / unitSize);
+        colStart := (col * width + unitWidth - 1) / unitWidth;
+        colEnd := Math.min(d.UnitCols[plane], ((col + size) * width + unitWidth - 1) / unitWidth);
+        for y: rowStart..<rowEnd {
+            for x: colStart..<colEnd  readRestorationUnit(d, plane, *d.Units[plane][y * d.UnitCols[plane] + x]);
+        }
+    }
+}
+
+readPartition :: (d: *AV1Decoder, row: s32, col: s32, log2: s64, hasRows: bool, hasCols: bool) -> Partition {
+    t := *d.Tile;
+    at := row * d.ModeStride + col;
+    context_ := 0;
+    if isInside(t, row - 1, col) && BLOCK_WIDTHS[d.Modes[at - d.ModeStride].Size] < log2  context_ += 1;
+    if isInside(t, row, col - 1) && BLOCK_HEIGHTS[d.Modes[at - 1].Size] < log2            context_ += 2;
+    cdf: *u16;
+    count := 10;
+    if log2 == {
+        case 1;  cdf = *t.Modes.Partition8[context_][0];   count = 4;
+        case 2;  cdf = *t.Modes.Partition16[context_][0];
+        case 3;  cdf = *t.Modes.Partition32[context_][0];
+        case 4;  cdf = *t.Modes.Partition64[context_][0];
+        case;    cdf = *t.Modes.Partition128[context_][0]; count = 8;
+    }
+    if hasRows && hasCols  return cast(Partition) readSymbol(*t.Symbols, cdf, count);
+
+    // The probability of a split is the sum of the partitions that divide the block in the missing direction.
+    chance :: (cdf: *u16, p: Partition) -> u32 {
+        i := cast(s64) p;
+        above := ifx i > 0 then cast(u32) cdf[i - 1] else 32768;
+        return above - cast(u32) cdf[i];
+    }
+    sum := chance(cdf, .Split) + chance(cdf, .HorizontalA) + chance(cdf, .VerticalA);
+    if hasCols  sum += chance(cdf, .Vertical) + chance(cdf, .VerticalB);
+    else        sum += chance(cdf, .Horizontal) + chance(cdf, .HorizontalB);
+    if count == 10  sum += chance(cdf, ifx hasCols then Partition.Vertical4 else Partition.Horizontal4);
+    split: [3] u16;
+    split[0] = cast(u16) sum;
+    s := *t.Symbols;
+    update := s.Update;
+    s.Update = false;
+    isSplit := readFlag(s, *split);
+    s.Update = update;
+    if isSplit  return .Split;
+    return ifx hasCols then Partition.Horizontal else Partition.Vertical;
+}
+
+decodePartition :: (d: *AV1Decoder, row: s32, col: s32, log2: s64) {
+    f := *d.Frame;
+    t := *d.Tile;
+    if row >= f.MiRows || col >= f.MiCols || t.Corrupt  return;
+    if log2 == 0 {
+        decodeBlock(d, row, col, BLOCK_4X4);
+        return;
+    }
+    half: s32 = 1 << (log2 - 1);
+    quarter := half >> 1;
+    hasRows := row + half < f.MiRows;
+    hasCols := col + half < f.MiCols;
+    partition := Partition.Split;
+    if hasRows || hasCols  partition = readPartition(d, row, col, log2, hasRows, hasCols);
+
+    square := BLOCK_BY_SIZE[log2][log2];
+    small := BLOCK_BY_SIZE[log2 - 1][log2 - 1];
+    wide := BLOCK_BY_SIZE[log2 - 1][log2];
+    tall := BLOCK_BY_SIZE[log2][log2 - 1];
+    if partition == {
+        case .None;
+            decodeBlock(d, row, col, square);
+        case .Horizontal;
+            decodeBlock(d, row, col, wide);
+            if hasRows  decodeBlock(d, row + half, col, wide);
+        case .Vertical;
+            decodeBlock(d, row, col, tall);
+            if hasCols  decodeBlock(d, row, col + half, tall);
+        case .Split;
+            decodePartition(d, row, col, log2 - 1);
+            decodePartition(d, row, col + half, log2 - 1);
+            decodePartition(d, row + half, col, log2 - 1);
+            decodePartition(d, row + half, col + half, log2 - 1);
+        case .HorizontalA;
+            decodeBlock(d, row, col, small);
+            decodeBlock(d, row, col + half, small);
+            decodeBlock(d, row + half, col, wide);
+        case .HorizontalB;
+            decodeBlock(d, row, col, wide);
+            decodeBlock(d, row + half, col, small);
+            decodeBlock(d, row + half, col + half, small);
+        case .VerticalA;
+            decodeBlock(d, row, col, small);
+            decodeBlock(d, row + half, col, small);
+            decodeBlock(d, row, col + half, tall);
+        case .VerticalB;
+            decodeBlock(d, row, col, tall);
+            decodeBlock(d, row, col + half, small);
+            decodeBlock(d, row + half, col + half, small);
+        case .Horizontal4;
+            size := BLOCK_BY_SIZE[log2 - 2][log2];
+            for i: 0..<4 {
+                if row + quarter * i < f.MiRows  decodeBlock(d, row + quarter * cast(s32) i, col, size);
+            }
+        case .Vertical4;
+            size := BLOCK_BY_SIZE[log2][log2 - 2];
+            for i: 0..<4 {
+                if col + quarter * i < f.MiCols  decodeBlock(d, row, col + quarter * cast(s32) i, size);
+            }
+    }
+}
+
+// The segment from its coded distance to the predicted segment.
+segmentFromDistance :: (distance: s32, reference: s32, count: s32) -> s32 {
+    if reference == 0          return distance;
+    if reference >= count - 1  return count - distance - 1;
+    near := ifx (distance & 1) != 0 then reference + ((distance + 1) >> 1) else reference - (distance >> 1);
+    if 2 * reference < count {
+        return ifx distance <= 2 * reference then near else distance;
+    }
+    return ifx distance <= 2 * (count - reference - 1) then near else count - distance - 1;
+}
+
+readSegment :: (d: *AV1Decoder, b: *AV1Block) {
+    if !d.Frame.Segmentation  return;
+    t := *d.Tile;
+    at := b.Row * d.ModeStride + b.Col;
+    corner, above, left: s32 = -1, -1, -1;
+    if b.HasAbove && b.HasLeft  corner = cast(s32) d.Modes[at - d.ModeStride - 1].Segment;
+    if b.HasAbove                above = cast(s32) d.Modes[at - d.ModeStride].Segment;
+    if b.HasLeft                 left = cast(s32) d.Modes[at - 1].Segment;
+    predicted := ifx above < 0 then Math.max(left, 0) else ifx left < 0 || corner == above then above else left;
+    if b.Skip {
+        b.Segment = predicted;
+        return;
+    }
+    context_ := 0;
+    if corner >= 0 {
+        if corner == above && corner == left                              context_ = 2;
+        else if corner == above || corner == left || above == left  context_ = 1;
+    }
+    distance := readSymbol(*t.Symbols, *t.Modes.SegmentId[context_][0], 8);
+    segment := segmentFromDistance(distance, predicted, d.Frame.LastSegment + 1);
+    if segment < 0 || segment > d.Frame.LastSegment {
+        t.Corrupt = true;
+        return;
+    }
+    b.Segment = segment;
+}
+
+readCdefIndex :: (d: *AV1Decoder, b: *AV1Block) {
+    if b.Skip || !d.Frame.UseCdef  return;
+    at := (b.Row >> 4) * d.CdefStride + (b.Col >> 4);
+    if d.CdefIndex[at] >= 0  return;
+    index := cast(s8) readLiteral(*d.Tile.Symbols, d.Frame.CdefBits);
+    for y: 0..<(b.H4 + 15) >> 4 {
+        for x: 0..<(b.W4 + 15) >> 4  d.CdefIndex[at + y * d.CdefStride + x] = index;
+    }
+}
+
+// An absolute value with an escape for 3 and more, and its sign.
+readDelta :: (s: *Symbols, cdf: *u16) -> s32 {
+    value := readSymbol(s, cdf, 4);
+    if value == 3 {
+        bits := readLiteral(s, 3) + 1;
+        value = readLiteral(s, bits) + (1 << bits) + 1;
+    }
+    if value != 0 && readBool(s) != 0  return -value;
+    return value;
+}
+
+readDeltas :: (d: *AV1Decoder, b: *AV1Block) {
+    f := *d.Frame;
+    t := *d.Tile;
+    whole := b.Size == (ifx d.Sequence.Superblock128 then BLOCK_128X128 else BLOCK_64X64);
+    if !t.ReadDeltas || (whole && b.Skip)  return;
+    delta := readDelta(*t.Symbols, *t.Modes.DeltaQ[0]);
+    if delta != 0  t.QIndex = Math.clamp(t.QIndex + (delta << f.DeltaQShift), 1, 255);
+    if !f.DeltaLF  return;
+    count := ifx !f.DeltaLFMulti then 1 else ifx d.PlaneCount > 1 then 4 else 2;
+    for i: 0..<count {
+        cdf := ifx f.DeltaLFMulti then *t.Modes.DeltaLFMulti[i][0] else *t.Modes.DeltaLF[0];
+        change := readDelta(*t.Symbols, cdf);
+        t.DeltaLF[i] = Math.clamp(t.DeltaLF[i] + (change << f.DeltaLFShift), -63, 63);
+    }
+}
+
+// The motion vectors near the block, for the prediction of the vector of a block copy.
+MvStack :: struct {
+    Count:   s64;
+    Mvs:     [9] AV1Mv;
+    Weights: [9] s32;
+}
+
+roundMv :: (v: s32) -> s32 {
+    a := (Math.abs(v) + 3) >> 3;
+    return ifx v > 0 then a << 3 else -(a << 3);
+}
+
+addMv :: (d: *AV1Decoder, stack: *MvStack, row: s32, col: s32, weight: s32) {
+    at := row * d.ModeStride + col;
+    if !d.Modes[at].BlockCopy  return;
+    mv := AV1Mv.{ roundMv(d.Mvs[at].Row), roundMv(d.Mvs[at].Col) };
+    for i: 0..<stack.Count {
+        if stack.Mvs[i].Row == mv.Row && stack.Mvs[i].Col == mv.Col {
+            stack.Weights[i] += weight;
+            return;
+        }
+    }
+    if stack.Count >= 8  return;
+    stack.Mvs[stack.Count] = mv;
+    stack.Weights[stack.Count] = weight;
+    stack.Count += 1;
+}
+
+scanRow :: (d: *AV1Decoder, b: *AV1Block, stack: *MvStack, distance: s32) {
+    end := Math.min(Math.min(b.W4, d.Frame.MiCols - b.Col), 16);
+    row := b.Row - distance;
+    col := b.Col;
+    if distance > 1 {
+        row += b.Row & 1;
+        col += 1 - (b.Col & 1);
+    }
+    i: s32 = 0;
+    for i < end {
+        if !isInside(*d.Tile, row, col + i)  break;
+        length: s32 = 1 << BLOCK_WIDTHS[d.Modes[row * d.ModeStride + col + i].Size];
+        length = Math.min(b.W4, length);
+        if distance > 1  length = Math.max(2, length);
+        if b.W4 >= 16    length = Math.max(4, length);
+        addMv(d, stack, row, col + i, length * 2);
+        i += length;
+    }
+}
+
+scanCol :: (d: *AV1Decoder, b: *AV1Block, stack: *MvStack, distance: s32) {
+    end := Math.min(Math.min(b.H4, d.Frame.MiRows - b.Row), 16);
+    row := b.Row;
+    col := b.Col - distance;
+    if distance > 1 {
+        row += 1 - (b.Row & 1);
+        col += b.Col & 1;
+    }
+    i: s32 = 0;
+    for i < end {
+        if !isInside(*d.Tile, row + i, col)  break;
+        length: s32 = 1 << BLOCK_HEIGHTS[d.Modes[(row + i) * d.ModeStride + col].Size];
+        length = Math.min(b.H4, length);
+        if distance > 1  length = Math.max(2, length);
+        if b.H4 >= 16    length = Math.max(4, length);
+        addMv(d, stack, row + i, col, length * 2);
+        i += length;
+    }
+}
+
+scanPoint :: (d: *AV1Decoder, stack: *MvStack, row: s32, col: s32) {
+    if isInside(*d.Tile, row, col) && d.Modes[row * d.ModeStride + col].Decoded  addMv(d, stack, row, col, 4);
+}
+
+sortMvs :: (stack: *MvStack, start: s64, count: s64) {
+    end := count;
+    for end > start {
+        newEnd := start;
+        for i: start + 1..<end {
+            if stack.Weights[i - 1] < stack.Weights[i] {
+                weight := stack.Weights[i];
+                stack.Weights[i] = stack.Weights[i - 1];
+                stack.Weights[i - 1] = weight;
+                mv := stack.Mvs[i];
+                stack.Mvs[i] = stack.Mvs[i - 1];
+                stack.Mvs[i - 1] = mv;
+                newEnd = i;
+            }
+        }
+        end = newEnd;
+    }
+}
+
+predictMv :: (d: *AV1Decoder, b: *AV1Block) -> AV1Mv {
+    stack: MvStack;
+    scanRow(d, b, *stack, 1);
+    scanCol(d, b, *stack, 1);
+    if Math.max(b.W4, b.H4) <= 16  scanPoint(d, *stack, b.Row - 1, b.Col + b.W4);
+    nearest := stack.Count;
+    for i: 0..<nearest  stack.Weights[i] += 640;
+    scanPoint(d, *stack, b.Row - 1, b.Col - 1);
+    scanRow(d, b, *stack, 3);
+    scanCol(d, b, *stack, 3);
+    if b.H4 > 1  scanRow(d, b, *stack, 5);
+    if b.W4 > 1  scanCol(d, b, *stack, 5);
+    sortMvs(*stack, 0, nearest);
+    sortMvs(*stack, nearest, stack.Count);
+
+    border := 128 + b.H4 * 32;
+    side := 128 + b.W4 * 32;
+    for i: 0..<Math.min(stack.Count, 2) {
+        mv := stack.Mvs[i];
+        mv.Row = Math.clamp(mv.Row, -(b.Row * 32) - border, (d.Frame.MiRows - b.H4 - b.Row) * 32 + border);
+        mv.Col = Math.clamp(mv.Col, -(b.Col * 32) - side, (d.Frame.MiCols - b.W4 - b.Col) * 32 + side);
+        mv.Row = (mv.Row >> 3) << 3;
+        mv.Col = (mv.Col >> 3) << 3;
+        if mv.Row != 0 || mv.Col != 0  return mv;
+    }
+    size: s32 = ifx d.Sequence.Superblock128 then 32 else 16;
+    if b.Row - size < d.Tile.RowStart  return .{ 0, -(size * 4 + 256) * 8 };
+    return .{ -(size * 32), 0 };
+}
+
+// A part of a motion vector in units of 1/8 sample. It is a whole number of samples.
+readMvPart :: (t: *AV1Tile, part: s64) -> s32 {
+    s := *t.Symbols;
+    negative := readFlag(s, *t.Modes.MvSign[part]);
+    class := readSymbol(s, *t.Modes.MvClass[part][0], 11);
+    value: s32;
+    if class == 0 {
+        value = readSymbol(s, *t.Modes.MvClass0Bit[part][0], 2) * 8 + 8;
+    } else {
+        whole: s32;
+        for i: 0..<class  whole |= readSymbol(s, *t.Modes.MvBit[part][i][0], 2) << i;
+        value = (2 << (class + 2)) + whole * 8 + 8;
+    }
+    return ifx negative then -value else value;
+}
+
+// true when the source of a block copy is decoded and in the tile.
+isMvValid :: (d: *AV1Decoder, b: *AV1Block, mv: AV1Mv) -> bool {
+    t := *d.Tile;
+    if Math.abs(mv.Row) >= 1 << 14 || Math.abs(mv.Col) >= 1 << 14  return false;
+    top := b.Row * 4 + (mv.Row >> 3);
+    left := b.Col * 4 + (mv.Col >> 3);
+    bottom := top + b.H4 * 4;
+    right := left + b.W4 * 4;
+    if b.HasChroma {
+        if b.W4 == 1 && d.Sequence.SubX != 0  left -= 4;
+        if b.H4 == 1 && d.Sequence.SubY != 0  top -= 4;
+    }
+    if top < t.RowStart * 4 || left < t.ColStart * 4 || bottom > t.RowEnd * 4 || right > t.ColEnd * 4  return false;
+    log2: s32 = ifx d.Sequence.Superblock128 then 7 else 6;
+    row := (b.Row * 4) >> log2;
+    col := (b.Col * 4) >> 6;
+    sourceRow := (bottom - 1) >> log2;
+    sourceCol := (right - 1) >> 6;
+    perRow := ((t.ColEnd - t.ColStart - 1) >> 4) + 1;
+    if sourceRow * perRow + sourceCol >= row * perRow + col - 4  return false;
+    gradient: s32 = ifx d.Sequence.Superblock128 then 6 else 5;
+    return sourceRow <= row && sourceCol < col - 4 + gradient * (row - sourceRow);
+}
+
+readPaletteColors :: (d: *AV1Decoder, b: *AV1Block, plane: s64) {
+    t := *d.Tile;
+    s := *t.Symbols;
+    count := b.Palette[plane];
+    colors := *b.Colors[plane];
+    depth := d.Sequence.BitDepth;
+    limit: s32 = (1 << depth) - 1;
+
+    // The colors of the blocks above and on the left, sorted, without duplicates.
+    cache: [16] u16;
+    cached := 0;
+    at := b.Row * d.ModeStride + b.Col;
+    aboveCount: s64 = ifx b.HasAbove && (b.Row & 15) != 0 then cast(s64) d.Modes[at - d.ModeStride].Palette[plane] else 0;
+    leftCount: s64 = ifx b.HasLeft then cast(s64) d.Modes[at - 1].Palette[plane] else 0;
+    above := *d.AbovePalette[plane][b.Col];
+    left := *t.LeftPalette[plane][b.Row & 31];
+    i, j := 0, 0;
+    for i < aboveCount || j < leftCount {
+        color: u16;
+        if j >= leftCount || (i < aboveCount && above.*[i] <= left.*[j]) {
+            color = above.*[i];
+            i += 1;
+        } else {
+            color = left.*[j];
+            j += 1;
+        }
+        if cached == 0 || cache[cached - 1] != color {
+            cache[cached] = color;
+            cached += 1;
+        }
+    }
+
+    index := 0;
+    for k: 0..<cached {
+        if index >= count  break;
+        if readBool(s) != 0 {
+            colors.*[index] = cache[k];
+            index += 1;
+        }
+    }
+    if index < count {
+        colors.*[index] = cast(u16) readLiteral(s, depth);
+        index += 1;
+    }
+    if index < count {
+        bits := depth - 3 + readLiteral(s, 2);
+        step: s32 = ifx plane == 0 then 1 else 0;
+        for index < count {
+            color := Math.min(cast(s32) colors.*[index - 1] + readLiteral(s, bits) + step, limit);
+            colors.*[index] = cast(u16) color;
+            range := limit + 1 - color - step;
+            // The bits for a value less than range.
+            bits = Math.min(bits, ifx range < 2 then cast(s32) 0 else av1Log2(cast(u32) (range - 1)) + 1);
+            index += 1;
+        }
+    }
+    for k: 1..<cast(s64) count {
+        color := colors.*[k];
+        m := k;
+        for m > 0 && colors.*[m - 1] > color {
+            colors.*[m] = colors.*[m - 1];
+            m -= 1;
+        }
+        colors.*[m] = color;
+    }
+}
+
+readPaletteV :: (d: *AV1Decoder, b: *AV1Block) {
+    s := *d.Tile.Symbols;
+    depth := d.Sequence.BitDepth;
+    colors := *b.Colors[2];
+    count := b.Palette[1];
+    if readBool(s) == 0 {
+        for i: 0..<count  colors.*[i] = cast(u16) readLiteral(s, depth);
+        return;
+    }
+    bits := depth - 4 + readLiteral(s, 2);
+    value := readLiteral(s, depth);
+    colors.*[0] = cast(u16) value;
+    for i: 1..<count {
+        delta := readLiteral(s, bits);
+        if delta != 0 && readBool(s) != 0  delta = -delta;
+        value = (value + delta) & ((1 << depth) - 1);
+        colors.*[i] = cast(u16) value;
+    }
+}
+
+readPaletteModes :: (d: *AV1Decoder, b: *AV1Block) {
+    t := *d.Tile;
+    s := *t.Symbols;
+    at := b.Row * d.ModeStride + b.Col;
+    size := BLOCK_WIDTHS[b.Size] + BLOCK_HEIGHTS[b.Size] - 2;
+    if b.YMode == 0 {
+        context_ := 0;
+        if b.HasAbove && d.Modes[at - d.ModeStride].Palette[0] > 0  context_ += 1;
+        if b.HasLeft && d.Modes[at - 1].Palette[0] > 0             context_ += 1;
+        if readFlag(s, *t.Modes.PaletteYMode[size][context_]) {
+            b.Palette[0] = readSymbol(s, *t.Modes.PaletteYSize[size][0], 7) + 2;
+            readPaletteColors(d, b, 0);
+        }
+    }
+    if b.HasChroma && b.UVMode == 0 {
+        if readFlag(s, *t.Modes.PaletteUVMode[ifx b.Palette[0] > 0 then 1 else 0]) {
+            b.Palette[1] = readSymbol(s, *t.Modes.PaletteUVSize[size][0], 7) + 2;
+            readPaletteColors(d, b, 1);
+            readPaletteV(d, b);
+        }
+    }
+}
+
+// Reads the color index of each sample, in diagonals from the top right to the bottom left.
+readColorMap :: (d: *AV1Decoder, b: *AV1Block, plane: s64) #no_bounds_check {
+    t := *d.Tile;
+    s := *t.Symbols;
+    n := b.Palette[plane];
+    map := *t.ColorMap[plane][0];
+    blockHeight := b.H4 * 4;
+    blockWidth := b.W4 * 4;
+    height := Math.min(blockHeight, (d.Frame.MiRows - b.Row) * 4);
+    width := Math.min(blockWidth, (d.Frame.MiCols - b.Col) * 4);
+    if plane > 0 {
+        blockHeight >>= d.Sequence.SubY;
+        height >>= d.Sequence.SubY;
+        blockWidth >>= d.Sequence.SubX;
+        width >>= d.Sequence.SubX;
+        if blockWidth < 4 {
+            blockWidth += 2;
+            width += 2;
+        }
+        if blockHeight < 4 {
+            blockHeight += 2;
+            height += 2;
+        }
+    }
+    map[0] = cast(u8) readUniform(s, n);
+    for i: 1..<cast(s64) (height + width - 1) {
+        for < x: Math.max(0, i - height + 1)..=Math.min(i, cast(s64) width - 1) {
+            y := i - x;
+            p := map + y * 64 + x;
+            // The colors of the neighbors come first, the most frequent first.
+            colors: [3] u8;
+            scores: [3] s64;
+            count := 0;
+            if x > 0 {
+                colors[0] = p[-1];
+                scores[0] = 2;
+                count = 1;
+            }
+            if x > 0 && y > 0 {
+                if colors[0] == p[-65]  scores[0] += 1;
+                else {
+                    colors[1] = p[-65];
+                    scores[1] = 1;
+                    count = 2;
+                }
+            }
+            if y > 0 {
+                k := 0;
+                for k < count && colors[k] != p[-64]  k += 1;
+                colors[k] = p[-64];
+                scores[k] += 2;
+                if k == count  count += 1;
+            }
+            for k: 1..<count {
+                for < m: 1..=k {
+                    if scores[m] < scores[m - 1] || (scores[m] == scores[m - 1] && colors[m] > colors[m - 1])  continue;
+                    score := scores[m];
+                    scores[m] = scores[m - 1];
+                    scores[m - 1] = score;
+                    color := colors[m];
+                    colors[m] = colors[m - 1];
+                    colors[m - 1] = color;
+                }
+            }
+            context_ := PALETTE_CONTEXTS[scores[0] + scores[1] * 2 + scores[2] * 2];
+            cdf := ifx plane == 0 then *t.Modes.PaletteYColor[n - 2][context_][0] else *t.Modes.PaletteUVColor[n - 2][context_][0];
+            symbol := readSymbol(s, cdf, n);
+            if symbol < count {
+                p.* = colors[symbol];
+            } else {
+                // The other colors keep their order.
+                color: u8;
+                used: u32;
+                for k: 0..<count  used |= 1 << cast(u32) colors[k];
+                rest := symbol - count;
+                for true {
+                    if ((used >> color) & 1) == 0 {
+                        if rest == 0  break;
+                        rest -= 1;
+                    }
+                    color += 1;
+                }
+                p.* = color;
+            }
+        }
+    }
+    for y: 0..<height {
+        for x: width..<blockWidth  map[y * 64 + x] = map[y * 64 + width - 1];
+    }
+    for y: height..<blockHeight  copyBytes(map + y * 64, map + (height - 1) * 64, blockWidth);
+}
+
+aboveTxWidth :: (d: *AV1Decoder, b: *AV1Block, row: s32, col: s32) -> s32 {
+    if row == b.Row && !b.HasAbove  return 64;
+    mode := *d.Modes[(row - 1) * d.ModeStride + col];
+    if row == b.Row && mode.Skip && mode.BlockCopy  return 4 << BLOCK_WIDTHS[mode.Size];
+    return 1 << TX_WIDTHS[mode.TxSize];
+}
+
+leftTxHeight :: (d: *AV1Decoder, b: *AV1Block, row: s32, col: s32) -> s32 {
+    if col == b.Col && !b.HasLeft  return 64;
+    mode := *d.Modes[row * d.ModeStride + col - 1];
+    if col == b.Col && mode.Skip && mode.BlockCopy  return 4 << BLOCK_HEIGHTS[mode.Size];
+    return 1 << TX_HEIGHTS[mode.TxSize];
+}
+
+readTxSize :: (d: *AV1Decoder, b: *AV1Block) {
+    if b.Lossless {
+        b.TxSize = 0;
+        return;
+    }
+    size := BLOCK_TX[b.Size];
+    if b.Size != BLOCK_4X4 && d.Frame.SelectTxSize && !(b.Skip && b.BlockCopy) {
+        t := *d.Tile;
+        above, left: s32 = 0, 0;
+        at := b.Row * d.ModeStride + b.Col;
+        if b.HasAbove {
+            mode := *d.Modes[at - d.ModeStride];
+            above = ifx mode.BlockCopy then cast(s32) 4 << BLOCK_WIDTHS[mode.Size] else aboveTxWidth(d, b, b.Row, b.Col);
+        }
+        if b.HasLeft {
+            mode := *d.Modes[at - 1];
+            left = ifx mode.BlockCopy then cast(s32) 4 << BLOCK_HEIGHTS[mode.Size] else leftTxHeight(d, b, b.Row, b.Col);
+        }
+        context_ := (ifx above >= 1 << TX_WIDTHS[size] then 1 else 0) + (ifx left >= 1 << TX_HEIGHTS[size] then 1 else 0);
+        depth: s32;
+        if BLOCK_TX_DEPTH[b.Size] == {
+            case 4;  depth = readSymbol(*t.Symbols, *t.Modes.TxDepth64[context_][0], 3);
+            case 3;  depth = readSymbol(*t.Symbols, *t.Modes.TxDepth32[context_][0], 3);
+            case 2;  depth = readSymbol(*t.Symbols, *t.Modes.TxDepth16[context_][0], 3);
+            case;    depth = readSymbol(*t.Symbols, *t.Modes.TxDepth8[context_][0], 2);
+        }
+        for 0..<depth  size = TX_SPLIT[size];
+    }
+    b.TxSize = size;
+}
+
+// Reads the tree of transforms of a block copy.
+readTxTree :: (d: *AV1Decoder, b: *AV1Block, row: s32, col: s32, size: s32, depth: s32) {
+    f := *d.Frame;
+    if row >= f.MiRows || col >= f.MiCols  return;
+    t := *d.Tile;
+    split := false;
+    if size != 0 && depth < 2 {
+        context_ := 0;
+        if aboveTxWidth(d, b, row, col) < 1 << TX_WIDTHS[size]   context_ += 1;
+        if leftTxHeight(d, b, row, col) < 1 << TX_HEIGHTS[size]  context_ += 1;
+        largest := Math.min(4, Math.max(BLOCK_WIDTHS[b.Size], BLOCK_HEIGHTS[b.Size]));
+        if Math.max(TX_WIDTHS[size], TX_HEIGHTS[size]) - 2 != largest  context_ += 3;
+        context_ += (4 - largest) * 6;
+        split = readFlag(*t.Symbols, *t.Modes.TxSplit[context_]);
+    }
+    w4: s32 = 1 << (TX_WIDTHS[size] - 2);
+    h4: s32 = 1 << (TX_HEIGHTS[size] - 2);
+    if split {
+        part := TX_SPLIT[size];
+        stepX: s32 = 1 << (TX_WIDTHS[part] - 2);
+        stepY: s32 = 1 << (TX_HEIGHTS[part] - 2);
+        y: s32 = 0;
+        for y < h4 {
+            x: s32 = 0;
+            for x < w4 {
+                readTxTree(d, b, row + y, col + x, part, depth + 1);
+                x += stepX;
+            }
+            y += stepY;
+        }
+        return;
+    }
+    for y: 0..<h4 {
+        for x: 0..<w4  d.Modes[(row + y) * d.ModeStride + col + x].TxSize = cast(u8) size;
+    }
+    b.TxSize = size;
+}
+
+readIntraModes :: (d: *AV1Decoder, b: *AV1Block) {
+    t := *d.Tile;
+    s := *t.Symbols;
+    m := *t.Modes;
+    at := b.Row * d.ModeStride + b.Col;
+    above := ifx b.HasAbove then INTRA_MODE_CONTEXTS[d.Modes[at - d.ModeStride].YMode] else 0;
+    left := ifx b.HasLeft then INTRA_MODE_CONTEXTS[d.Modes[at - 1].YMode] else 0;
+    b.YMode = readSymbol(s, *m.IntraYMode[above][left][0], 13);
+    if b.Size >= BLOCK_8X8 && b.YMode >= V_PRED && b.YMode <= D67_PRED {
+        b.AngleDelta[0] = readSymbol(s, *m.AngleDelta[b.YMode - V_PRED][0], 7) - 3;
+    }
+    if b.HasChroma {
+        cfl := Math.max(b.W4, b.H4) <= 8;
+        if b.Lossless  cfl = (b.W4 >> d.Sequence.SubX) <= 1 && (b.H4 >> d.Sequence.SubY) <= 1;
+        b.UVMode = ifx cfl then readSymbol(s, *m.UVModeCfl[b.YMode][0], 14) else readSymbol(s, *m.UVMode[b.YMode][0], 13);
+        if b.UVMode == CFL_PRED {
+            signs := readSymbol(s, *m.CflSign[0], 8) + 1;
+            u := signs / 3;
+            v := signs % 3;
+            if u != 0 {
+                alpha := readSymbol(s, *m.CflAlpha[(u - 1) * 3 + v][0], 16) + 1;
+                b.CflAlpha[0] = ifx u == 1 then -alpha else alpha;
+            }
+            if v != 0 {
+                alpha := readSymbol(s, *m.CflAlpha[(v - 1) * 3 + u][0], 16) + 1;
+                b.CflAlpha[1] = ifx v == 1 then -alpha else alpha;
+            }
+        } else if b.Size >= BLOCK_8X8 && b.UVMode >= V_PRED && b.UVMode <= D67_PRED {
+            b.AngleDelta[1] = readSymbol(s, *m.AngleDelta[b.UVMode - V_PRED][0], 7) - 3;
+        }
+    }
+    if b.Size >= BLOCK_8X8 && b.W4 <= 16 && b.H4 <= 16 && d.Frame.ScreenContent  readPaletteModes(d, b);
+    if d.Sequence.FilterIntra && b.YMode == 0 && b.Palette[0] == 0 && Math.max(b.W4, b.H4) <= 8 {
+        if readFlag(s, *m.FilterIntra[b.Size])  b.FilterIntra = readSymbol(s, *m.FilterIntraMode[0], 5);
+    }
+}
+
+readBlockCopy :: (d: *AV1Decoder, b: *AV1Block) {
+    t := *d.Tile;
+    mv := predictMv(d, b);
+    joint := readSymbol(*t.Symbols, *t.Modes.MvJoint[0], 4);
+    if joint >= 2             mv.Row += readMvPart(t, 0);
+    if joint == 1 || joint == 3  mv.Col += readMvPart(t, 1);
+    if !isMvValid(d, b, mv)  t.Corrupt = true;
+    b.Mv = mv;
+}
+
+decodeBlock :: (d: *AV1Decoder, row: s32, col: s32, size: s32) {
+    t := *d.Tile;
+    f := *d.Frame;
+    if size == BLOCK_INVALID  t.Corrupt = true;
+    if t.Corrupt  return;
+    subX := d.Sequence.SubX;
+    subY := d.Sequence.SubY;
+    block := AV1Block.{ Row = row, Col = col, Size = size, FilterIntra = -1 };
+    b := *block;
+    b.W4 = 1 << BLOCK_WIDTHS[size];
+    b.H4 = 1 << BLOCK_HEIGHTS[size];
+    b.HasChroma = d.PlaneCount > 1 && !(b.H4 == 1 && subY != 0 && (row & 1) == 0) && !(b.W4 == 1 && subX != 0 && (col & 1) == 0);
+    b.HasAbove = isInside(t, row - 1, col);
+    b.HasLeft = isInside(t, row, col - 1);
+    b.HasAboveUV = ifx subY != 0 && b.H4 == 1 then isInside(t, row - 2, col) else b.HasAbove;
+    b.HasLeftUV = ifx subX != 0 && b.W4 == 1 then isInside(t, row, col - 2) else b.HasLeft;
+
+    if f.SegmentIdFirst  readSegment(d, b);
+    at := row * d.ModeStride + col;
+    if f.SegmentIdFirst && featureActive(d, b.Segment, 6) {
+        b.Skip = true;
+    } else {
+        context_ := 0;
+        if b.HasAbove && d.Modes[at - d.ModeStride].Skip  context_ += 1;
+        if b.HasLeft && d.Modes[at - 1].Skip             context_ += 1;
+        b.Skip = readFlag(*t.Symbols, *t.Modes.Skip[context_]);
+    }
+    if !f.SegmentIdFirst  readSegment(d, b);
+    b.Lossless = f.Lossless[b.Segment];
+    readCdefIndex(d, b);
+    readDeltas(d, b);
+    t.ReadDeltas = false;
+    b.BlockCopy = f.IntraBlockCopy && readFlag(*t.Symbols, *t.Modes.Intrabc);
+    if b.BlockCopy  readBlockCopy(d, b);
+    else            readIntraModes(d, b);
+    if t.Corrupt  return;
+    if b.Palette[0] > 0  readColorMap(d, b, 0);
+    if b.Palette[1] > 0  readColorMap(d, b, 1);
+
+    mode := AV1Mode.{
+        Decoded = true, Skip = b.Skip, BlockCopy = b.BlockCopy, Size = cast(u8) size, YMode = cast(u8) b.YMode,
+        UVMode = cast(u8) b.UVMode, Segment = cast(u8) b.Segment,
+    };
+    mode.Palette[0] = cast(u8) b.Palette[0];
+    mode.Palette[1] = cast(u8) b.Palette[1];
+    for i: 0..<4  mode.DeltaLF[i] = cast(s8) t.DeltaLF[i];
+
+    tree := b.BlockCopy && f.SelectTxSize && size != BLOCK_4X4 && !b.Skip && !b.Lossless;
+    if tree {
+        largest := BLOCK_TX[size];
+        stepX: s32 = 1 << (TX_WIDTHS[largest] - 2);
+        stepY: s32 = 1 << (TX_HEIGHTS[largest] - 2);
+        y: s32 = 0;
+        for y < b.H4 {
+            x: s32 = 0;
+            for x < b.W4 {
+                readTxTree(d, b, row + y, col + x, largest, 0);
+                x += stepX;
+            }
+            y += stepY;
+        }
+    } else {
+        readTxSize(d, b);
+        mode.TxSize = cast(u8) b.TxSize;
+    }
+
+    // Chroma of a block without chroma samples keeps the mode of the last block.
+    for y: 0..<b.H4 {
+        line := d.Modes.Data + at + y * d.ModeStride;
+        for x: 0..<b.W4 {
+            if tree           mode.TxSize = line[x].TxSize;
+            if !b.HasChroma  mode.UVMode = line[x].UVMode;
+            line[x] = mode;
+        }
+        if b.BlockCopy {
+            for x: 0..<b.W4  d.Mvs[at + y * d.ModeStride + x] = b.Mv;
+        }
+    }
+    for plane: 0..<2 {
+        if b.Palette[plane] == 0  continue;
+        for x: 0..<b.W4  d.AbovePalette[plane][col + x] = b.Colors[plane];
+        for y: 0..<b.H4  t.LeftPalette[plane][(row + y) & 31] = b.Colors[plane];
+    }
+
+    if b.Skip  resetContexts(d, b);
+    if !b.Skip  selectQuantizers(d, b);
+    if b.BlockCopy  copyBlock(d, b);
+    decodeResidual(d, b);
+}
+
+resetContexts :: (d: *AV1Decoder, b: *AV1Block) {
+    t := *d.Tile;
+    for plane: 0..<(ifx b.HasChroma then 3 else 1) {
+        subX := ifx plane > 0 then d.Sequence.SubX else 0;
+        subY := ifx plane > 0 then d.Sequence.SubY else 0;
+        width := (b.W4 + subX) >> subX;
+        height := (b.H4 + subY) >> subY;
+        col := b.Col >> subX;
+        row := (b.Row >> subY) & 31;
+        for x: 0..<width {
+            d.AboveLevel[plane][col + x] = 0;
+            d.AboveDC[plane][col + x] = 0;
+        }
+        for y: 0..<height {
+            t.LeftLevel[plane][row + y] = 0;
+            t.LeftDC[plane][row + y] = 0;
+        }
+    }
+}
+
+selectQuantizers :: (d: *AV1Decoder, b: *AV1Block) {
+    f := *d.Frame;
+    index := ifx f.DeltaQ then d.Tile.QIndex else f.BaseQ;
+    if featureActive(d, b.Segment, 0)  index = Math.clamp(index + f.FeatureData[b.Segment][0], 0, 255);
+    table := ((d.Sequence.BitDepth - 8) >> 1) * 256;
+    for plane: 0..<3 {
+        b.Steps[plane][0] = cast(s32) AV1_DC_STEPS[table + Math.clamp(index + f.DeltaDC[plane], 0, 255)];
+        b.Steps[plane][1] = cast(s32) AV1_AC_STEPS[table + Math.clamp(index + f.DeltaAC[plane], 0, 255)];
+    }
+}
+
+copyBlock :: (d: *AV1Decoder, b: *AV1Block) {
+    for plane: 0..<(ifx b.HasChroma then 3 else 1) {
+        subX := ifx plane > 0 then d.Sequence.SubX else 0;
+        subY := ifx plane > 0 then d.Sequence.SubY else 0;
+        x := (b.Col >> subX) * 4;
+        y := (b.Row >> subY) * 4;
+        width := Math.max((b.W4 * 4) >> subX, 4);
+        height := Math.max((b.H4 * 4) >> subY, 4);
+        av1CopyBlock(*d.Planes[plane], x, y, width, height, b.Mv, subX, subY);
+    }
+}
+
+txBySize :: (log2W: s32, log2H: s32) -> s32 {
+    for i: 0..<19 {
+        if TX_WIDTHS[i] == log2W && TX_HEIGHTS[i] == log2H  return cast(s32) i;
+    }
+    return 0;
+}
+
+// The transform size of the chroma samples of a block.
+chromaTxSize :: (d: *AV1Decoder, b: *AV1Block) -> s32 {
+    if b.Lossless  return 0;
+    w := Math.max(cast(s64) BLOCK_WIDTHS[b.Size] - d.Sequence.SubX, 0);
+    h := Math.max(cast(s64) BLOCK_HEIGHTS[b.Size] - d.Sequence.SubY, 0);
+    size := BLOCK_BY_SIZE[h][w];
+    if size == BLOCK_INVALID {
+        d.Tile.Corrupt = true;
+        return 0;
+    }
+    tx := BLOCK_TX[size];
+    if TX_WIDTHS[tx] < 6 && TX_HEIGHTS[tx] < 6  return tx;
+    return txBySize(Math.min(TX_WIDTHS[tx], 5), Math.min(TX_HEIGHTS[tx], 5));
+}
+
+decodeResidual :: (d: *AV1Decoder, b: *AV1Block) {
+    chromaSize := ifx b.HasChroma then chromaTxSize(d, b) else 0;
+    if d.Tile.Corrupt  return;
+    chunksX := Math.max(1, b.W4 >> 4);
+    chunksY := Math.max(1, b.H4 >> 4);
+    for chunkY: 0..<chunksY {
+        for chunkX: 0..<chunksX {
+            for plane: 0..<(ifx b.HasChroma then 3 else 1) {
+                subX := ifx plane > 0 then d.Sequence.SubX else 0;
+                subY := ifx plane > 0 then d.Sequence.SubY else 0;
+                width := (Math.min(b.W4, 16) + subX) >> subX;
+                height := (Math.min(b.H4, 16) + subY) >> subY;
+                if b.BlockCopy && !b.Lossless && plane == 0 {
+                    decodeTxTree(d, b, (b.Col + chunkX * 16) * 4, (b.Row + chunkY * 16) * 4, width * 4, height * 4);
+                    continue;
+                }
+                size := ifx plane == 0 then b.TxSize else chromaSize;
+                stepX: s32 = 1 << (TX_WIDTHS[size] - 2);
+                stepY: s32 = 1 << (TX_HEIGHTS[size] - 2);
+                startX := (chunkX * 16) >> subX;
+                startY := (chunkY * 16) >> subY;
+                y: s32 = 0;
+                for y < height {
+                    x: s32 = 0;
+                    for x < width {
+                        decodeTransform(d, b, plane, (b.Col >> subX) * 4, (b.Row >> subY) * 4, size, x + startX, y + startY);
+                        x += stepX;
+                    }
+                    y += stepY;
+                }
+            }
+        }
+    }
+}
+
+decodeTxTree :: (d: *AV1Decoder, b: *AV1Block, x: s32, y: s32, width: s32, height: s32) {
+    if x >= d.Frame.MiCols * 4 || y >= d.Frame.MiRows * 4  return;
+    size := d.Modes[(y >> 2) * d.ModeStride + (x >> 2)].TxSize;
+    if width <= 1 << TX_WIDTHS[size] && height <= 1 << TX_HEIGHTS[size] {
+        decodeTransform(d, b, 0, x, y, txBySize(av1Log2(cast(u32) width), av1Log2(cast(u32) height)), 0, 0);
+        return;
+    }
+    halfX := ifx width >= height then width / 2 else width;
+    halfY := ifx height >= width then height / 2 else height;
+    decodeTxTree(d, b, x, y, halfX, halfY);
+    if halfX < width                      decodeTxTree(d, b, x + halfX, y, halfX, halfY);
+    if halfY < height                     decodeTxTree(d, b, x, y + halfY, halfX, halfY);
+    if halfX < width && halfY < height  decodeTxTree(d, b, x + halfX, y + halfY, halfX, halfY);
+}
+
+// Predicts and reconstructs a transform block. x4 and y4 are its place in the block in units of 4 samples.
+decodeTransform :: (d: *AV1Decoder, b: *AV1Block, plane: s64, baseX: s32, baseY: s32, size: s32, x4: s32, y4: s32) {
+    t := *d.Tile;
+    f := *d.Frame;
+    subX := ifx plane > 0 then d.Sequence.SubX else 0;
+    subY := ifx plane > 0 then d.Sequence.SubY else 0;
+    x := baseX + x4 * 4;
+    y := baseY + y4 * 4;
+    if x >= (f.MiCols * 4) >> subX || y >= (f.MiRows * 4) >> subY  return;
+    stepX: s32 = 1 << (TX_WIDTHS[size] - 2);
+    stepY: s32 = 1 << (TX_HEIGHTS[size] - 2);
+    mask: s32 = ifx d.Sequence.Superblock128 then 31 else 15;
+    row := (((y << subY) >> 2) & mask) >> subY;
+    col := (((x << subX) >> 2) & mask) >> subX;
+
+    // The first line and column of Decoded are the blocks above and on the left of the superblock.
+    decoded := *t.Decoded[plane][(row + 1) * AV1_DECODED_STRIDE + col + 1];
+    if !b.BlockCopy {
+        if b.Palette[ifx plane > 0 then 1 else 0] > 0 {
+            predictPalette(d, b, plane, x, y, x4, y4, stepX * 4, stepY * 4);
+        } else {
+            edges := AV1Edges.{
+                Left = x4 > 0 || (ifx plane == 0 then b.HasLeft else b.HasLeftUV),
+                Above = y4 > 0 || (ifx plane == 0 then b.HasAbove else b.HasAboveUV),
+                AboveRight = decoded[stepX - AV1_DECODED_STRIDE],
+                BelowLeft = decoded[stepY * AV1_DECODED_STRIDE - 1],
+            };
+            av1PredictIntra(d, b, plane, x, y, TX_WIDTHS[size], TX_HEIGHTS[size], edges);
+            if plane > 0 && b.UVMode == CFL_PRED  av1PredictFromLuma(d, b, plane, x, y, stepX * 4, stepY * 4);
+        }
+        if plane == 0 {
+            b.LumaRight = x + stepX * 4;
+            b.LumaBottom = y + stepY * 4;
+        }
+    }
+    if !b.Skip  readCoefficients(d, b, plane, x, y, size);
+
+    txSizes := d.TxSizes[plane].Data + (y >> 2) * d.ModeStride + (x >> 2);
+    for i: 0..<stepY {
+        for j: 0..<stepX {
+            txSizes[i * d.ModeStride + j] = cast(u8) size;
+            decoded[i * AV1_DECODED_STRIDE + j] = true;
+        }
+    }
+}
+
+predictPalette :: (d: *AV1Decoder, b: *AV1Block, plane: s64, x: s32, y: s32, x4: s32, y4: s32, width: s32, height: s32) #no_bounds_check {
+    map := *d.Tile.ColorMap[ifx plane > 0 then 1 else 0][y4 * 256 + x4 * 4];
+    p := *d.Planes[plane];
+    for i: 0..<height {
+        line := p.Data + (y + i) * p.Stride + x;
+        for j: 0..<width  line[j] = b.Colors[plane][map[i * 64 + j]];
+    }
+}
+
+// The set of transform types: 0 has only DCT_DCT.
+txSet :: (d: *AV1Decoder, b: *AV1Block, size: s32) -> s64 {
+    least := Math.min(TX_WIDTHS[size], TX_HEIGHTS[size]);
+    most := Math.max(TX_WIDTHS[size], TX_HEIGHTS[size]);
+    if most > 5  return 0;
+    if b.BlockCopy {
+        if d.Frame.ReducedTxSet || most == 5  return 3;
+        return ifx least == 4 then 2 else 1;
+    }
+    if most == 5  return 0;
+    return ifx d.Frame.ReducedTxSet || least == 4 then 2 else 1;
+}
+
+readTxType :: (d: *AV1Decoder, b: *AV1Block, size: s32) -> s32 {
+    t := *d.Tile;
+    s := *t.Symbols;
+    m := *t.Modes;
+    set := txSet(d, b, size);
+    if set == 0 || d.Frame.SegmentQ[b.Segment] == 0  return 0;
+    square := Math.min(TX_WIDTHS[size], TX_HEIGHTS[size]) - 2;
+    if b.BlockCopy {
+        if set == {
+            case 1;  return INTER_TX_1[readSymbol(s, *m.InterTx1[square][0], 16)];
+            case 2;  return INTER_TX_2[readSymbol(s, *m.InterTx2[0], 12)];
+            case;    return ifx readFlag(s, *m.InterTx3[square]) then 0 else IDTX;
+        }
+    }
+    direction := ifx b.FilterIntra >= 0 then FILTER_INTRA_DIRECTIONS[b.FilterIntra] else b.YMode;
+    if set == 1  return INTRA_TX_1[readSymbol(s, *m.IntraTx1[square][direction][0], 7)];
+    return INTRA_TX_2[readSymbol(s, *m.IntraTx2[square][direction][0], 5)];
+}
+
+// Reads the coefficients of a transform block, and adds its residual to the prediction.
+readCoefficients :: (d: *AV1Decoder, b: *AV1Block, plane: s64, x: s32, y: s32, size: s32) #no_bounds_check {
+    t := *d.Tile;
+    f := *d.Frame;
+    s := *t.Symbols;
+    m := *t.Coeffs;
+    log2W := cast(s64) TX_WIDTHS[size];
+    log2H := cast(s64) TX_HEIGHTS[size];
+    w4 := 1 << (log2W - 2);
+    h4 := 1 << (log2H - 2);
+    kind := ifx plane > 0 then 1 else 0;
+    sizeContext := (Math.min(log2W, log2H) + Math.max(log2W, log2H) - 3) >> 1;
+
+    aboveLevel := d.AboveLevel[plane].Data + (x >> 2);
+    aboveDC := d.AboveDC[plane].Data + (x >> 2);
+    leftLevel := *t.LeftLevel[plane][(y >> 2) & 31];
+    leftDC := *t.LeftDC[plane][(y >> 2) & 31];
+    subX := ifx plane > 0 then d.Sequence.SubX else 0;
+    subY := ifx plane > 0 then d.Sequence.SubY else 0;
+    visibleW := Math.min(w4, cast(s64) (f.MiCols >> subX) - (x >> 2));
+    visibleH := Math.min(h4, cast(s64) (f.MiRows >> subY) - (y >> 2));
+
+    context_: s64;
+    if plane == 0 {
+        above, left: u8;
+        for i: 0..<visibleW  above = Math.max(above, aboveLevel[i]);
+        for i: 0..<visibleH  left = Math.max(left, leftLevel[i]);
+        most := Math.max(above, left);
+        least := Math.min(above, left);
+        if BLOCK_WIDTHS[b.Size] + 2 == log2W && BLOCK_HEIGHTS[b.Size] + 2 == log2H  context_ = 0;
+        else if most == 0   context_ = 1;
+        else if least == 0  context_ = ifx most > 3 then 3 else 2;
+        else if most <= 3   context_ = 4;
+        else if least <= 3  context_ = 5;
+        else                context_ = 6;
+    } else {
+        above, left: u8;
+        for i: 0..<visibleW  above |= aboveLevel[i] | aboveDC[i];
+        for i: 0..<visibleH  left |= leftLevel[i] | leftDC[i];
+        context_ = 7 + (ifx above != 0 then 1 else 0) + (ifx left != 0 then 1 else 0);
+        blockLog2 := Math.max(BLOCK_WIDTHS[b.Size] + 2 - cast(s64) subX, 2) + Math.max(BLOCK_HEIGHTS[b.Size] + 2 - cast(s64) subY, 2);
+        if blockLog2 > log2W + log2H  context_ += 3;
+    }
+
+    if readFlag(s, *m.TxbSkip[sizeContext][context_]) {
+        for i: 0..<w4 {
+            aboveLevel[i] = 0;
+            aboveDC[i] = 0;
+        }
+        for i: 0..<h4 {
+            leftLevel[i] = 0;
+            leftDC[i] = 0;
+        }
+        if plane == 0 && b.BlockCopy  setTxType(t, x, y, w4, h4, 0);
+        return;
+    }
+
+    type: s32 = 0;
+    if plane == 0 {
+        type = readTxType(d, b, size);
+        if b.BlockCopy  setTxType(t, x, y, w4, h4, type);
+        if b.Lossless   type = 0;
+    } else if !b.Lossless && Math.max(log2W, log2H) <= 5 {
+        set := txSet(d, b, size);
+        if b.BlockCopy {
+            row := Math.max(b.Row, (y >> 2) << subY);
+            col := Math.max(b.Col, (x >> 2) << subX);
+            type = cast(s32) t.TxTypes[(row & 31) * 32 + (col & 31)];
+            if ((INTER_TX_MASKS[set] >> type) & 1) == 0  type = 0;
+        } else {
+            type = MODE_TX_TYPES[b.UVMode];
+            if ((INTRA_TX_MASKS[set] >> type) & 1) == 0  type = 0;
+        }
+    }
+    // 0: both directions, 1: horizontal, 2: vertical
+    class := ifx type < 10 then 0 else ifx (type & 1) != 0 then 1 else 2;
+
+    codedW := Math.min(log2W, 5);
+    codedH := Math.min(log2H, 5);
+    flat := ifx class == 0 then 0 else 1;
+    point: s32;
+    if codedW + codedH - 4 == {
+        case 0;  point = readSymbol(s, *m.EobPt16[kind][flat][0], 5);
+        case 1;  point = readSymbol(s, *m.EobPt32[kind][flat][0], 6);
+        case 2;  point = readSymbol(s, *m.EobPt64[kind][flat][0], 7);
+        case 3;  point = readSymbol(s, *m.EobPt128[kind][flat][0], 8);
+        case 4;  point = readSymbol(s, *m.EobPt256[kind][flat][0], 9);
+        case 5;  point = readSymbol(s, *m.EobPt512[kind][0], 10);
+        case;    point = readSymbol(s, *m.EobPt1024[kind][0], 11);
+    }
+    end: s64 = 1;
+    if point > 0  end = (1 << (point - 1)) + 1;
+    if point > 1 {
+        if readFlag(s, *m.EobExtra[sizeContext][kind][point - 2])  end += 1 << (point - 2);
+        for < i: 0..<cast(s64) (point - 2)  end += cast(s64) readBool(s) << i;
+    }
+
+    // The levels have 4 zero columns and rows after the block, so a context reads no other data.
+    scan := d.Scans[class][size].Data;
+    width := 1 << codedW;
+    height := 1 << codedH;
+    stride := width + 4;
+    levels := *t.Levels[0];
+    zeroLevels(levels, (height + 4) * stride);
+    contexts: [] u8 = AV1_COEFF_CONTEXTS;
+    shape := ifx log2W == log2H then 0 else ifx log2W < log2H then 25 else 50;
+    offsets := contexts.Data + shape;
+    baseCdfs := *m.CoeffBase[sizeContext][kind];
+    rangeCdfs := *m.CoeffBr[Math.min(sizeContext, 3)][kind];
+    for < c: 0..<end {
+        position := cast(s64) scan[c];
+        row := position >> codedW;
+        col := position & (width - 1);
+        p := levels + row * stride + col;
+        level: s32;
+        if c == end - 1 {
+            area := width * height;
+            near := ifx c == 0 then 0 else ifx c <= area / 8 then 1 else ifx c <= area / 4 then 2 else 3;
+            level = readSymbol(s, *m.CoeffBaseEob[sizeContext][kind][near][0], 3) + 1;
+        } else {
+            sum := capLevel(p[1]) + capLevel(p[stride]);
+            index: s64;
+            if class == 0 {
+                sum += capLevel(p[stride + 1]) + capLevel(p[2]) + capLevel(p[2 * stride]);
+                index = ifx position == 0 then 0 else cast(s64) offsets[Math.min(row, 4) * 5 + Math.min(col, 4)] + Math.min((sum + 1) >> 1, 4);
+            } else if class == 1 {
+                sum += capLevel(p[2]) + capLevel(p[3]) + capLevel(p[4]);
+                index = 26 + Math.min(col, 2) * 5 + Math.min((sum + 1) >> 1, 4);
+            } else {
+                sum += capLevel(p[2 * stride]) + capLevel(p[3 * stride]) + capLevel(p[4 * stride]);
+                index = 26 + Math.min(row, 2) * 5 + Math.min((sum + 1) >> 1, 4);
+            }
+            level = readSymbol(s, *baseCdfs.*[index][0], 4);
+        }
+        if level > 2 {
+            sum := cast(s64) p[1] + cast(s64) p[stride];
+            near: bool;
+            if class == {
+                case 0;  sum += cast(s64) p[stride + 1]; near = row < 2 && col < 2;
+                case 1;  sum += cast(s64) p[2];          near = col == 0;
+                case;    sum += cast(s64) p[2 * stride]; near = row == 0;
+            }
+            index := Math.min((sum + 1) >> 1, 6);
+            if position != 0  index += ifx near then 7 else 14;
+            cdf := *rangeCdfs.*[index][0];
+            for 0..<4 {
+                more := readSymbol(s, cdf, 4);
+                level += more;
+                if more < 3  break;
+            }
+        }
+        p.* = cast(u8) level;
+    }
+
+    sum: s64;
+    for i: 0..<visibleW  sum += cast(s64) (aboveDC[i] >> 1) - cast(s64) (aboveDC[i] & 1);
+    for i: 0..<visibleH  sum += cast(s64) (leftDC[i] >> 1) - cast(s64) (leftDC[i] & 1);
+    signContext := ifx sum < 0 then 1 else ifx sum > 0 then 2 else 0;
+
+    matrix: *u8 = null;
+    if f.UseMatrices && !b.Lossless && type < IDTX  matrix = d.Matrices[plane][size].Data;
+    shift := ifx log2W + log2H > 10 then 2 else ifx log2W + log2H > 8 then 1 else 0;
+    limit: s32 = 1 << (7 + d.Sequence.BitDepth);
+    category: u8;
+    total: s64;
+    lastRow, lastCol := 0, 0;
+    for c: 0..<end {
+        position := cast(s64) scan[c];
+        row := position >> codedW;
+        col := position & (width - 1);
+        level := cast(s64) levels[row * stride + col];
+        if level == 0  continue;
+        negative := ifx c == 0 then readFlag(s, *m.DCSign[kind][signContext]) else readBool(s) != 0;
+        if level > 14 {
+            length := 1;
+            for readBool(s) == 0 {
+                length += 1;
+                if length > 20 {
+                    t.Corrupt = true;
+                    clearCoefficients(t, 32, 32);
+                    return;
+                }
+            }
+            level = ((1 << (length - 1)) | readLiteral(s, length - 1)) + 14;
+            level &= 0xF_FFFF;
+        }
+        if position == 0  category = ifx negative then 1 else 2;
+        total += level;
+        step := cast(s64) b.Steps[plane][ifx position == 0 then 0 else 1];
+        if matrix != null  step = (step * cast(s64) matrix[position] + 16) >> 5;
+        value := cast(s32) (((level * step) & 0xFF_FFFF) >> shift);
+        t.Coefficients[col * AV1_COEFFICIENT_STRIDE + row] = ifx negative then Math.max(-value, -limit) else Math.min(value, limit - 1);
+        lastRow = Math.max(lastRow, row);
+        lastCol = Math.max(lastCol, col);
+    }
+    level := cast(u8) Math.min(total, 63);
+    for i: 0..<w4 {
+        aboveLevel[i] = level;
+        aboveDC[i] = category;
+    }
+    for i: 0..<h4 {
+        leftLevel[i] = level;
+        leftDC[i] = category;
+    }
+
+    av1AddResidual(d, *d.Planes[plane], x, y, log2W, log2H, type, b.Lossless, lastRow + 1, lastCol + 1);
+    clearCoefficients(t, lastRow + 1, lastCol + 1);
+}
+
+capLevel :: (level: u8) -> s64 #force_inline {
+    return ifx level < 3 then cast(s64) level else 3;
+}
+
+zeroLevels :: (levels: *u8, count: s64) #no_bounds_check {
+    zero: #simd [16] u8;
+    i := 0;
+    for i < count {
+        Simd.storeUnaligned(levels + i, zero);
+        i += 16;
+    }
+}
+
+clearCoefficients :: (t: *AV1Tile, rows: s64, cols: s64) #no_bounds_check {
+    for col: 0..<cols {
+        line := *t.Coefficients[col * AV1_COEFFICIENT_STRIDE];
+        for row: 0..<rows  line[row] = 0;
+    }
+}
+
+setTxType :: (t: *AV1Tile, x: s32, y: s32, w4: s64, h4: s64, type: s32) {
+    for row: 0..<h4 {
+        for col: 0..<w4  t.TxTypes[((y >> 2) & 31) * 32 + row * 32 + ((x >> 2) & 31) + col] = cast(u8) type;
+    }
+}
+
+// Marks the blocks above and on the left of a superblock as decoded, when they are in the tile.
+beginSuperblock :: (d: *AV1Decoder, row: s32, col: s32, size: s32) {
+    t := *d.Tile;
+    for plane: 0..<cast(s64) d.PlaneCount {
+        subX := ifx plane > 0 then d.Sequence.SubX else 0;
+        subY := ifx plane > 0 then d.Sequence.SubY else 0;
+        cols := (t.ColEnd - col) >> subX;
+        rows := (t.RowEnd - row) >> subY;
+        for y: -1..=cast(s64) (size >> subY) {
+            line := *t.Decoded[plane][(y + 1) * AV1_DECODED_STRIDE];
+            for x: 0..<AV1_DECODED_STRIDE  line[x] = y < 0 && x - 1 < cols;
+            if y >= 0  line[0] = y < rows;
+        }
+        t.Decoded[plane][((size >> subY) + 1) * AV1_DECODED_STRIDE] = false;
+    }
+    if d.Frame.UseCdef {
+        at := (row >> 4) * d.CdefStride + (col >> 4);
+        for y: 0..<size >> 4 {
+            for x: 0..<size >> 4  d.CdefIndex[at + y * d.CdefStride + x] = -1;
+        }
+    }
+}
+
+// The order of the coefficients: 0 in diagonals, 1 in columns, 2 in rows.
+makeScan :: (class: s64, log2W: s64, log2H: s64, allocator: Allocator) -> [] u16 {
+    width := 1 << log2W;
+    height := 1 << log2H;
+    scan := newArray(width * height, u16, allocator);
+    if scan.Data == null  return scan;
+    at := 0;
+    if class == 0 {
+        for sum: 0..<width + height - 1 {
+            down := ifx width == height then (sum & 1) != 0 else width < height;
+            for i: 0..<height {
+                y := ifx down then i else height - 1 - i;
+                x := sum - y;
+                if x < 0 || x >= width  continue;
+                scan[at] = cast(u16) (y * width + x);
+                at += 1;
+            }
+        }
+    } else {
+        for i: 0..<width * height {
+            scan[i] = cast(u16) (ifx class == 1 then (i & (height - 1)) * width + (i >> log2H) else i);
+        }
+    }
+    return scan;
+}
+
+// Makes the quantizer matrices of the frame. All are samples of a 32x32 and a 16x32 matrix.
+makeMatrices :: (d: *AV1Decoder) -> Error {
+    PER_MATRIX :: 528 + 512;
+    data, err := zlibDecompress(AV1_QUANTIZER_MATRICES, 30 * PER_MATRIX, HEAP);
+    if err != .None  return err;
+    defer free(data.Data, data.Count, HEAP);
+    for plane: 0..<cast(s64) d.PlaneCount {
+        level := cast(s64) d.Frame.MatrixLevel[plane];
+        if level > 14  continue;
+        square, tall: [1024] u8;
+        at := (level * 2 + (ifx plane > 0 then 1 else 0)) * PER_MATRIX;
+        for y: 0..<32 {
+            value := ifx y > 0 then square[y * 32 - 32] else 32;
+            for x: 0..=y {
+                value += data[at];
+                at += 1;
+                square[y * 32 + x] = value;
+                square[x * 32 + y] = value;
+            }
+        }
+        for y: 0..<32 {
+            value := ifx y > 0 then tall[y * 32 - 32] else 32;
+            for x: 0..<16 {
+                value += data[at];
+                at += 1;
+                tall[y * 32 + x] = value;
+            }
+        }
+        for size: 0..<19 {
+            width := 1 << Math.min(TX_WIDTHS[size], 5);
+            height := 1 << Math.min(TX_HEIGHTS[size], 5);
+            matrix := newArray(width * height, u8, d.Allocator);
+            if matrix.Data == null  return .OutOfMemory;
+            source := ifx width == height then square else tall;
+            sourceWidth := ifx width == height then 32 else 16;
+            stepX := sourceWidth / Math.min(width, height);
+            stepY := 32 / Math.max(width, height);
+            startX := ifx stepX == 8 then 3 else ifx stepX == 4 then 1 else 0;
+            startY := ifx stepY == 8 then 3 else ifx stepY == 4 then 1 else 0;
+            for y: 0..<height {
+                for x: 0..<width {
+                    long := ifx width > height then x else y;
+                    short := ifx width > height then y else x;
+                    matrix[y * width + x] = source[(long * stepY + startY) * 32 + short * stepX + startX];
+                }
+            }
+            d.Matrices[plane][size] = matrix;
+        }
+    }
+    return .None;
+}
+
+#scope_export
+
+AV1_COEFFICIENT_STRIDE :: 32;
+AV1_DECODED_STRIDE     :: 36;
+
+AV1Block :: struct {
+    Row:         s32;
+    Col:         s32;
+    Size:        s32;
+    W4:          s32; // in units of 4 samples
+    H4:          s32;
+    HasChroma:   bool;
+    HasAbove:    bool;
+    HasLeft:     bool;
+    HasAboveUV:  bool;
+    HasLeftUV:   bool;
+    Skip:        bool;
+    Lossless:    bool;
+    BlockCopy:   bool;
+    Segment:     s32;
+    YMode:       s32;
+    UVMode:      s32;
+    AngleDelta:  [2] s32;
+    CflAlpha:    [2] s32;
+    FilterIntra: s32; // -1: not used
+    Palette:     [2] s32;
+    Colors:      [3] [8] u16;
+    TxSize:      s32;
+    Mv:          AV1Mv;
+    Steps:       [3] [2] s32; // DC, AC
+    LumaRight:   s32;
+    LumaBottom:  s32;
+}
+
+AV1Edges :: struct {
+    Left:       bool;
+    Above:      bool;
+    AboveRight: bool;
+    BelowLeft:  bool;
+}
+
+AV1Tile :: struct {
+    Symbols:      Symbols;
+    Modes:        AV1ModeCdfs;
+    Coeffs:       AV1CoeffCdfs;
+    RowStart:     s32;
+    RowEnd:       s32;
+    ColStart:     s32;
+    ColEnd:       s32;
+    Corrupt:      bool;
+    ReadDeltas:   bool;
+    QIndex:       s32;
+    DeltaLF:      [4] s32;
+    Wiener:       [3] [2] [3] s32;
+    Guided:       [3] [2] s32;
+    LeftLevel:    [3] [64] u8;
+    LeftDC:       [3] [64] u8;
+    LeftPalette:  [2] [32] [8] u16;
+    Decoded:      [3] [AV1_DECODED_STRIDE * AV1_DECODED_STRIDE] bool;
+    TxTypes:      [2048] u8;
+    ColorMap:     [2] [4096] u8;
+    Levels:       [1312] u8;
+    Coefficients: [1024] s32; // columns
+    Middle:       [4096] s32; // between the horizontal and the vertical transform
+}
+
+// Allocates the data of the frame in the header.
+av1BeginFrame :: (d: *AV1Decoder) -> Error {
+    f := *d.Frame;
+    a := d.Allocator;
+    d.NextTile = 0;
+    d.PlaneCount = ifx d.Sequence.Mono then 1 else 3;
+    d.ModeStride = f.MiCols + 32;
+    modeCount := d.ModeStride * (f.MiRows + 32);
+    d.Modes = newArray(modeCount, AV1Mode, a);
+    if d.Modes.Data == null  return .OutOfMemory;
+    if f.IntraBlockCopy {
+        d.Mvs = newArray(modeCount, AV1Mv, a);
+        if d.Mvs.Data == null  return .OutOfMemory;
+    }
+    if f.UseCdef {
+        d.CdefStride = (f.MiCols + 15) / 16 + 2;
+        d.CdefIndex = newArray(d.CdefStride * ((f.MiRows + 15) / 16 + 2), s8, a);
+        if d.CdefIndex.Data == null  return .OutOfMemory;
+    }
+    for plane: 0..<2 {
+        if !f.ScreenContent  break;
+        d.AbovePalette[plane] = newArray(f.MiCols + 32, [8] u16, a);
+        if d.AbovePalette[plane].Data == null  return .OutOfMemory;
+    }
+    for plane: 0..<cast(s64) d.PlaneCount {
+        subX := ifx plane > 0 then d.Sequence.SubX else 0;
+        subY := ifx plane > 0 then d.Sequence.SubY else 0;
+        d.Planes[plane] = av1NewPlane((Math.max(f.MiCols * 4, f.UpscaledWidth) + subX) >> subX, (f.MiRows * 4) >> subY, a);
+        d.TxSizes[plane] = newArray(modeCount, u8, a);
+        d.AboveLevel[plane] = newArray(f.MiCols + 32, u8, a);
+        d.AboveDC[plane] = newArray(f.MiCols + 32, u8, a);
+        if d.Planes[plane].Data == null || d.TxSizes[plane].Data == null || d.AboveLevel[plane].Data == null || d.AboveDC[plane].Data == null {
+            return .OutOfMemory;
+        }
+        if f.RestorationType[plane] != .None {
+            unit := f.RestorationSize[plane];
+            d.UnitRows[plane] = Math.max((((f.Height + subY) >> subY) + (unit >> 1)) / unit, 1);
+            d.UnitCols[plane] = Math.max((((f.UpscaledWidth + subX) >> subX) + (unit >> 1)) / unit, 1);
+            d.Units[plane] = newArray(cast(s64) d.UnitRows[plane] * d.UnitCols[plane], AV1RestorationUnit, a);
+            if d.Units[plane].Data == null  return .OutOfMemory;
+        }
+    }
+    if d.Scans[0][0].Data == null {
+        for class: 0..<3 {
+            for size: 0..<19 {
+                scan := makeScan(class, Math.min(TX_WIDTHS[size], 5), Math.min(TX_HEIGHTS[size], 5), a);
+                if scan.Data == null  return .OutOfMemory;
+                d.Scans[class][size] = scan;
+            }
+        }
+    }
+    d.Matrices = .[];
+    if f.UseMatrices  return makeMatrices(d);
+    return .None;
+}
+
+// Decodes a tile. false when the data is not correct.
+av1DecodeTile :: (d: *AV1Decoder, data: [] u8, tileRow: s32, tileCol: s32) -> bool {
+    f := *d.Frame;
+    t := *d.Tile;
+    t.RowStart = f.TileRowStarts[tileRow];
+    t.RowEnd = f.TileRowStarts[tileRow + 1];
+    t.ColStart = f.TileColStarts[tileCol];
+    t.ColEnd = f.TileColStarts[tileCol + 1];
+    t.Corrupt = false;
+    t.QIndex = f.BaseQ;
+    modeCdfs: [] u16 = AV1_MODE_CDFS;
+    coeffCdfs: [] u16 = AV1_COEFF_CDFS;
+    copyBytes(*t.Modes, modeCdfs.Data, sizeOf(AV1ModeCdfs));
+    set := ifx f.BaseQ <= 20 then 0 else ifx f.BaseQ <= 60 then 1 else ifx f.BaseQ <= 120 then 2 else 3;
+    copyBytes(*t.Coeffs, coeffCdfs.Data + set * (sizeOf(AV1CoeffCdfs) / 2), sizeOf(AV1CoeffCdfs));
+    initSymbols(*t.Symbols, data, f.UpdateCdfs);
+    for i: 0..<4  t.DeltaLF[i] = 0;
+    for plane: 0..<cast(s64) d.PlaneCount {
+        for i: 0..<6  t.Wiener[plane][i / 3][i % 3] = WIENER_MID[i % 3];
+        for i: 0..<2  t.Guided[plane][i] = GUIDED_MID[i];
+        for col: cast(s64) t.ColStart..<cast(s64) t.ColEnd {
+            d.AboveLevel[plane][col] = 0;
+            d.AboveDC[plane][col] = 0;
+        }
+    }
+
+    size: s32 = ifx d.Sequence.Superblock128 then 32 else 16;
+    log2 := ifx d.Sequence.Superblock128 then 5 else 4;
+    row := t.RowStart;
+    for row < t.RowEnd {
+        for plane: 0..<3 {
+            for * t.LeftLevel[plane]  it.* = 0;
+            for * t.LeftDC[plane]     it.* = 0;
+        }
+        col := t.ColStart;
+        for col < t.ColEnd {
+            t.ReadDeltas = f.DeltaQ;
+            beginSuperblock(d, row, col, size);
+            if f.UseRestoration  readRestoration(d, row, col, size);
+            decodePartition(d, row, col, log2);
+            if t.Corrupt  return false;
+            col += size;
+        }
+        row += size;
+    }
+    return true;
+}
