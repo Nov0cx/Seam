@@ -1,0 +1,247 @@
+// LSP textDocument/codeAction and workspace/executeCommand (Apache 2.0 license, see LICENSE).
+
+COMMAND_PREVIEW_EXPANSION :: "seam.previewExpansion";
+
+CodeAction :: struct {
+    Title:     string;
+    Kind:      string;
+    Edit:      WorkspaceEdit;
+    Command:   string; // instead of Edit; its arguments are the URI and the position of the request
+    Preferred: bool;
+}
+
+ActionContext :: struct {
+    S:       *Server;
+    Snap:    *AnalysisSnapshot;
+    Checked: *Check.CheckedFile;
+    Lf:      *Check.LspFile;
+    File:    *Source.SourceFile;
+    Text:    string;
+    Range:   Source.Span;
+    Chain:   [] *Ast.Node;          // the nodes around the start of Range
+    Diags:   [..] Diag.Diagnostic;  // of the file that touch Range
+    Fs:      Check.FsHooks;
+    Out:     [..] CodeAction;
+}
+
+handleCodeAction :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    td := ifx params != null && params.Kind == .Object then JSON.get(params, "textDocument") else null;
+    uri := ifx td != null && td.Kind == .Object then JSON.getString(td, "uri", "") else "";
+    if uri.Count == 0 {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid codeAction params");
+        return;
+    }
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || lf.Root == null {
+        sendRawResult(s, idVal, "[]");
+        return;
+    }
+    withTempMark {
+        ac := ActionContext.{ S = s, Snap = snap, Checked = snap.Checked, Lf = lf, File = lf.File, Text = lf.File.Text };
+        ac.Range = readRange(s, lf.File, JSON.get(params, "range"));
+        ac.Chain = findNodeChain(lf.Root, ac.Range.Lo, TEMP);
+        ac.Fs    = overlayFsHooks(*s.Store);
+        ac.Diags.Allocator = TEMP;
+        ac.Out.Allocator   = TEMP;
+        path := Check.canonicalPath(lf.File.Path, TEMP);
+        for d: snap.Diags.List {
+            if d.File == null || d.Severity == .Note || d.Span.Lo > ac.Range.Hi || d.Span.Hi < ac.Range.Lo  continue;
+            if Check.canonicalPath(d.File.Path, TEMP) == path  arrayAdd(*ac.Diags, d);
+        }
+
+        addImportActions(*ac);
+        addLoadActions(*ac);
+        addSignatureActions(*ac);
+        addInterfaceActions(*ac);
+        addFixActions(*ac);
+
+        sendActions(s, idVal, *ac, uri, JSON.get(params, "context"));
+    }
+}
+
+handleExecuteCommand :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    command := ifx params != null && params.Kind == .Object then JSON.getString(params, "command", "") else "";
+    args    := ifx command.Count > 0 then JSON.get(params, "arguments") else null;
+    if command != COMMAND_PREVIEW_EXPANSION {
+        sendError(s, idVal, ERR_INVALID_PARAMS, tprint("unknown command '%'", command));
+        return;
+    }
+    if args == null || args.Kind != .Array || args.Items.Count != 1 {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "the command needs a text document position");
+        return;
+    }
+    uri, pos, ok := extractTextDocPos(*args.Items[0]);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "the command needs a text document position");
+        return;
+    }
+    snap, lf := ensureFile(s, uri);
+    withTempMark {
+        text := "";
+        if snap != null && lf != null {
+            chain := checkedChain(snap.Checked, lf, positionToOffset(lf.File, pos, s.Encoding));
+            n := expansionAt(snap.Checked, chain);
+            if n != null  text = Check.expandNodeToString(n, snap.Checked, TEMP);
+        }
+        if text.Count == 0 {
+            sendError(s, idVal, ERR_REQUEST_FAILED, "there is no expansion here");
+        } else {
+            // A client that ignores the result shows the message.
+            b: StringBuilder;
+            builderInit(*b, text.Count + 128, TEMP);
+            w: JSON.Writer;
+            JSON.writerInit(*w, *b);
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "jsonrpc"); JSON.writeString(*w, "2.0");
+            JSON.writeKey(*w, "method");  JSON.writeString(*w, "window/showMessage");
+            JSON.writeKey(*w, "params");
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "type");    JSON.writeS64(*w, 3); // Info
+            JSON.writeKey(*w, "message"); JSON.writeString(*w, text);
+            JSON.writeObjectEnd(*w);
+            JSON.writeObjectEnd(*w);
+            writeMessage(s.IO, builderStringView(*b));
+
+            builderReset(*b);
+            JSON.writerInit(*w, *b);
+            JSON.writeString(*w, text);
+            sendRawResult(s, idVal, builderStringView(*b));
+        }
+    }
+}
+
+// The innermost #insert, macro call or #forward of the chain that has an expansion, or null.
+expansionAt :: (checked: *Check.CheckedFile, chain: [] *Ast.Node) -> *Ast.Node {
+    for < i: 0..<chain.Count {
+        n := chain[i];
+        if n.Kind == .Call {
+            exp, ok := HM.get(checked.Expansions, cast(*Ast.Call) n);
+            if ok && exp != null  return n;
+        } else if n.Kind == .Directive {
+            d := cast(*Ast.Directive) n;
+            if d.Name == "insert" && HM.contains(checked.Inserts, d) {
+                return ifx i > 0 && chain[i - 1].Kind == .ExprStmt then chain[i - 1] else n;
+            }
+            if d.Name == "forward" {
+                for fe: checked.ForwardExpansions  if fe.Directive == d  return n;
+            }
+        }
+    }
+    return null;
+}
+
+addAction :: (ac: *ActionContext, title: string, kind: string, preferred := false) -> *CodeAction {
+    arrayAdd(*ac.Out, CodeAction.{ Title = title, Kind = kind, Edit = makeWorkspaceEdit(), Preferred = preferred });
+    return *ac.Out[ac.Out.Count - 1];
+}
+
+editFile :: (ac: *ActionContext, a: *CodeAction, span: Source.Span, text: string) {
+    addEdit(*a.Edit, ac.S, ac.File, span, text);
+}
+
+insertAt :: (ac: *ActionContext, a: *CodeAction, offset: s64, text: string) {
+    editFile(ac, a, .{ cast(u32) offset, cast(u32) offset }, text);
+}
+
+textOf :: (file: *Source.SourceFile, n: *Ast.Node) -> string {
+    if n == null || file == null || cast(s64) n.Span.Hi > file.Text.Count  return "";
+    return file.Text[n.Span.Lo..<n.Span.Hi];
+}
+
+// The end of a statement with its ';'. The span of a statement does not have it.
+statementEnd :: (text: string, span: Source.Span) -> s64 {
+    i := cast(s64) span.Hi;
+    for i < text.Count && (text[i] == #char " " || text[i] == #char "\t")  i += 1;
+    return ifx i < text.Count && text[i] == #char ";" then i + 1 else cast(s64) span.Hi;
+}
+
+// The lines of a statement when only the statement is on them, else the statement.
+wholeLines :: (text: string, span: Source.Span) -> Source.Span {
+    end := statementEnd(text, span);
+    lo  := lineStart(text, cast(s64) span.Lo);
+    hi  := lineAfter(text, end);
+    before := Strings.trimSpace(text[lo..<span.Lo]);
+    after  := Strings.trimSpace(text[end..<hi]);
+    if before.Count > 0 || (after.Count > 0 && !Strings.startsWith(after, "//"))  return .{ span.Lo, cast(u32) end };
+    return .{ cast(u32) lo, cast(u32) hi };
+}
+
+lineStart :: (text: string, offset: s64) -> s64 {
+    i := offset;
+    for i > 0 && text[i - 1] != #char "\n"  i -= 1;
+    return i;
+}
+
+// The spaces at the start of the line of offset.
+indentAt :: (text: string, offset: s64) -> string {
+    lo := lineStart(text, offset);
+    hi := lo;
+    for hi < text.Count && (text[hi] == #char " " || text[hi] == #char "\t")  hi += 1;
+    return text[lo..<hi];
+}
+
+// The text in the first pair of single quotes after prefix, or "" when the message does not start with prefix.
+quotedAfter :: (message: string, prefix: string) -> string {
+    if !Strings.startsWith(message, prefix)  return "";
+    rest := message[prefix.Count..<message.Count];
+    _, after, found := Strings.cut(rest, "'");
+    if !found  return "";
+    name, _, closed := Strings.cut(after, "'");
+    return ifx closed then name else "";
+}
+
+isBefore :: (a: string, b: string) -> bool {
+    return Strings.compare(a, b) < 0;
+}
+
+#scope_file
+
+sendActions :: (s: *Server, idVal: *JSON.Value, ac: *ActionContext, uri: string, ctx: *JSON.Value) {
+    only := ifx ctx != null && ctx.Kind == .Object then JSON.get(ctx, "only") else null;
+    b: StringBuilder;
+    builderInit(*b, 512, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    JSON.writeArrayStart(*w);
+    for * a: ac.Out {
+        if !isWanted(a.Kind, only) || (a.Edit.NewFiles.Count > 0 && !s.CanCreateFiles)  continue;
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "title"); JSON.writeString(*w, a.Title);
+        JSON.writeKey(*w, "kind");  JSON.writeString(*w, a.Kind);
+        if a.Preferred {
+            JSON.writeKey(*w, "isPreferred"); JSON.writeBool(*w, true);
+        }
+        if a.Command.Count > 0 {
+            JSON.writeKey(*w, "command");
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "title");   JSON.writeString(*w, a.Title);
+            JSON.writeKey(*w, "command"); JSON.writeString(*w, a.Command);
+            JSON.writeKey(*w, "arguments");
+            JSON.writeArrayStart(*w);
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "textDocument");
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "uri"); JSON.writeString(*w, uri);
+            JSON.writeObjectEnd(*w);
+            JSON.writeKey(*w, "position"); writePosJson(*w, offsetToPosition(ac.File, ac.Range.Lo, s.Encoding));
+            JSON.writeObjectEnd(*w);
+            JSON.writeArrayEnd(*w);
+            JSON.writeObjectEnd(*w);
+        } else {
+            JSON.writeKey(*w, "edit"); writeWorkspaceEdit(*w, *a.Edit);
+        }
+        JSON.writeObjectEnd(*w);
+    }
+    JSON.writeArrayEnd(*w);
+    sendRawResult(s, idVal, builderStringView(*b));
+}
+
+// A kind matches itself and the kinds above it: 'source' has 'source.organizeImports'.
+isWanted :: (kind: string, only: *JSON.Value) -> bool {
+    if only == null || only.Kind != .Array || only.Items.Count == 0  return true;
+    for * o: only.Items {
+        if o.Kind != .String || !Strings.startsWith(kind, o.String)  continue;
+        if kind.Count == o.String.Count || o.String.Count == 0 || kind[o.String.Count] == #char "."  return true;
+    }
+    return false;
+}

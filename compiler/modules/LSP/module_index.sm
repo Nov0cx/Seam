@@ -1,0 +1,153 @@
+// The exported names of the modules in the search paths, for imports that the server adds
+// (Apache 2.0 license, see LICENSE).
+
+IndexedName :: struct {
+    Name:    string;
+    IsProc:  bool;
+    IsType:  bool;
+}
+
+IndexedModule :: struct {
+    Name:        string;
+    Path:        string; // of the entry file
+    IsInterface: bool;
+    Impl:        string; // the first impl of an interface, or ""
+    Names:       [..] IndexedName;
+}
+
+ModuleIndex :: struct {
+    Memory:  Arena;
+    Key:     string; // the search paths
+    Modules: [..] IndexedModule;
+}
+
+destroyModuleIndex :: (s: *Server) {
+    if s.Modules == null  return;
+    arenaFree(*s.Modules.Memory);
+    free(s.Modules, sizeOf(ModuleIndex), s.Allocator);
+    s.Modules = null;
+}
+
+// The index of the search paths. The server keeps it until a file is saved or closed.
+indexModules :: (s: *Server, paths: [] string) -> *ModuleIndex {
+    mark := tempMark();
+    defer tempRewind(mark);
+    key := Strings.join(paths, "\n", TEMP);
+    if s.Modules != null && s.Modules.Key == key  return s.Modules;
+    destroyModuleIndex(s);
+
+    index := new(ModuleIndex, s.Allocator);
+    arenaInit(*index.Memory, 64 * KiB, s.Allocator);
+    a := arenaAllocator(*index.Memory);
+    index.Key = Strings.clone(key, a);
+    index.Modules.Allocator = a;
+    s.Modules = index;
+
+    fs   := overlayFsHooks(*s.Store);
+    seen := HM.create(string, bool, 64, TEMP);
+    for dir: paths {
+        entries, ok := Check.fsListDirectory(fs, dir, TEMP);
+        if !ok  continue;
+        for e: entries {
+            name := ifx e.IsDirectory then e.Name else Strings.trimSuffix(e.Name, ".sm");
+            if name.Count == 0 || name[0] == #char "." || name == "Prelude" || HM.contains(seen, name)  continue;
+            if !e.IsDirectory && name.Count == e.Name.Count  continue;
+            path, isInterface := moduleEntry(fs, dir, name, e.IsDirectory);
+            if path.Count == 0  continue;
+            HM.set(seen, name, true);
+            m := IndexedModule.{ Name = Strings.clone(name, a), Path = Strings.clone(path, a), IsInterface = isInterface };
+            m.Names.Allocator = a;
+            if isInterface {
+                impls := interfaceImpls(fs, Check.dirOf(path));
+                if impls.Count > 0  m.Impl = Strings.clone(impls[0], a);
+            }
+            addExportedNames(fs, path, *m.Names, a, 0);
+            arrayAdd(*index.Modules, m);
+        }
+    }
+    return index;
+}
+
+// The names of the impls of the interface in dir, sorted.
+interfaceImpls :: (fs: Check.FsHooks, dir: string) -> [] string {
+    names: [..] string;
+    names.Allocator = TEMP;
+    entries, ok := Check.fsListDirectory(fs, dir, TEMP);
+    if !ok  return names;
+    for e: entries {
+        name := e.Name;
+        path := Check.joinPath(dir, name, TEMP);
+        if e.IsDirectory {
+            path = Check.joinPath(path, tprint("%.sm", name), TEMP);
+        } else if Strings.endsWith(name, ".sm") {
+            name = name[0..<(name.Count - 3)];
+        } else {
+            continue;
+        }
+        data, readOk := Check.fsReadEntireFile(fs, path, TEMP);
+        if !readOk || !Strings.contains(cast(string) data, "#implements")  continue;
+        at := names.Count;
+        for at > 0 && Strings.compare(names[at - 1], name) > 0  at -= 1;
+        arrayAdd(*names, name);
+        for < i: at..<(names.Count - 1)  names[i + 1] = names[i];
+        names[at] = name;
+    }
+    return names;
+}
+
+// The exported names of a file and of the files that it loads.
+exportedNames :: (fs: Check.FsHooks, path: string) -> [] IndexedName {
+    names: [..] IndexedName;
+    names.Allocator = TEMP;
+    addExportedNames(fs, path, *names, TEMP, 0);
+    return names;
+}
+
+#scope_file
+
+moduleEntry :: (fs: Check.FsHooks, dir: string, name: string, isDirectory: bool) -> string, bool {
+    if !isDirectory  return Check.joinPath(dir, tprint("%.sm", name), TEMP), false;
+    folder := Check.joinPath(dir, name, TEMP);
+    smi := Check.joinPath(folder, tprint("%.smi", name), TEMP);
+    if Check.fsIsRegularFile(fs, smi)  return smi, true;
+    module := Check.joinPath(folder, "Module.sm", TEMP);
+    if Check.fsIsRegularFile(fs, module)  return module, false;
+    named := Check.joinPath(folder, tprint("%.sm", name), TEMP);
+    if Check.fsIsRegularFile(fs, named)  return named, false;
+    return "", false;
+}
+
+// Adds the names of the top-level constants of a file and of the files that it loads.
+addExportedNames :: (fs: Check.FsHooks, path: string, out: *[..] IndexedName, allocator: Allocator, depth: s64) {
+    data, ok := Check.fsReadEntireFile(fs, path, TEMP);
+    if !ok || depth > 8  return;
+    tokens := lexText(cast(string) data);
+    nesting  := 0;
+    fileOnly := false;
+    for t, i: tokens {
+        if t.Kind == {
+            case .OpenBrace, .OpenParen, .OpenBracket;    nesting += 1;
+            case .CloseBrace, .CloseParen, .CloseBracket; nesting -= 1;
+            case .Directive;
+                if t.Text == "scope_file"         fileOnly = true;
+                else if t.Text == "scope_export"  fileOnly = false;
+                else if t.Text == "load" && tokens[i + 1].Kind == .String {
+                    loaded := Check.joinPath(Check.dirOf(path), unquoteSimple(tokens[i + 1].Text), TEMP);
+                    addExportedNames(fs, loaded, out, allocator, depth + 1);
+                }
+            case .Ident;
+                if nesting != 0 || fileOnly || i + 2 >= tokens.Count || tokens[i + 1].Kind != .ColonColon  continue;
+                value := tokens[i + 2];
+                if value.Kind == .Directive && value.Text == "import"  continue;
+                known := false;
+                for n: out.*  if n.Name == t.Text  known = true;
+                if known  continue;
+                arrayAdd(out, IndexedName.{
+                    Name   = Strings.clone(t.Text, allocator),
+                    IsProc = value.Kind == .OpenParen,
+                    IsType = value.Kind == .Struct || value.Kind == .Union || value.Kind == .Enum || value.Kind == .EnumFlags,
+                });
+            case;
+        }
+    }
+}

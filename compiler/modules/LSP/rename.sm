@@ -1,0 +1,323 @@
+// LSP textDocument/prepareRename and textDocument/rename (Apache 2.0 license, see LICENSE).
+
+handlePrepareRename :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid prepareRename params");
+        return;
+    }
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null {
+        sendNullResult(s, idVal);
+        return;
+    }
+    withTempMark {
+        offset := positionToOffset(lf.File, pos, s.Encoding);
+        name, span := identAt(lf.File.Text, offset);
+        sites := collectSites(snap.Checked, name);
+        err := renameTargetError(s, *sites, keyAt(*sites, lf.File, offset));
+        if err.Count > 0 {
+            sendError(s, idVal, ERR_REQUEST_FAILED, err);
+        } else {
+            b: StringBuilder;
+            builderInit(*b, 128, TEMP);
+            w: JSON.Writer;
+            JSON.writerInit(*w, *b);
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "range");       writeRangeJson(*w, spanToRange(lf.File, span, s.Encoding));
+            JSON.writeKey(*w, "placeholder"); JSON.writeString(*w, name);
+            JSON.writeObjectEnd(*w);
+            sendRawResult(s, idVal, builderStringView(*b));
+        }
+    }
+}
+
+handleRename :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    newName := ifx ok then JSON.getString(params, "newName", "") else "";
+    if !ok || newName.Count == 0 {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid rename params");
+        return;
+    }
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null {
+        sendError(s, idVal, ERR_REQUEST_FAILED, "the document cannot be analyzed");
+        return;
+    }
+    withTempMark {
+        we := makeWorkspaceEdit();
+        offset := positionToOffset(lf.File, pos, s.Encoding);
+        err := renameSymbol(s, snap, lf, offset, newName, *we);
+        if err.Count > 0 {
+            sendError(s, idVal, ERR_REQUEST_FAILED, err);
+        } else {
+            b: StringBuilder;
+            builderInit(*b, 512, TEMP);
+            w: JSON.Writer;
+            JSON.writerInit(*w, *b);
+            writeWorkspaceEdit(*w, *we);
+            sendRawResult(s, idVal, builderStringView(*b));
+        }
+    }
+}
+
+#scope_file
+
+SKIPPED_DIRECTORIES :: string.[ "build", "vendor", "node_modules" ];
+
+// Adds the edits of the rename to we. Returns the reason when the rename is not possible.
+renameSymbol :: (s: *Server, snap: *AnalysisSnapshot, lf: *Check.LspFile, offset: u32, newName: string, we: *WorkspaceEdit) -> string {
+    if !isValidName(newName)  return tprint("'%' is not a valid name", newName);
+    name, _ := identAt(lf.File.Text, offset);
+    if name.Count == 0  return "there is no name to rename here";
+    // The names must outlive the text of the snapshots.
+    name = Strings.clone(name, TEMP);
+
+    sites := collectSites(snap.Checked, name);
+    key   := keyAt(*sites, lf.File, offset);
+    err   := renameTargetError(s, *sites, key);
+    if err.Count > 0     return err;
+    if name == newName   return "";
+    key.Path   = Strings.clone(key.Path, TEMP);
+    key.Global = Strings.clone(key.Global, TEMP);
+
+    covered := HM.create(string, bool, 32, TEMP);
+    err = addRenameEdits(s, snap, *sites, key, newName, we, covered);
+    if err.Count > 0  return err;
+    if s.RootPath.Count == 0 || key.Lo == 1  return "";
+
+    // Other programs and impls in the workspace can use the name.
+    for path: filesThatReach(s, key.Path, name) {
+        if HM.contains(covered, Check.canonicalPath(path, TEMP))  continue;
+        other := buildSnapshot(s, path);
+        if other == null  continue;
+        if other.Checked != null && other.Checked.Lsp != null {
+            otherSites := collectSites(other.Checked, name);
+            err = addRenameEdits(s, other, *otherSites, key, newName, we, covered);
+            if err.Count > 0  err = Strings.clone(err, TEMP);
+        }
+        destroySnapshot(other);
+        if err.Count > 0  return err;
+    }
+    return "";
+}
+
+addRenameEdits :: (s: *Server, snap: *AnalysisSnapshot, sites: *SiteFinder, key: SymbolKey, newName: string, we: *WorkspaceEdit, covered: *HM.Map(string, bool)) -> string {
+    for lf: snap.Checked.Lsp.Files {
+        if lf.File != null  HM.set(covered, Check.canonicalPath(lf.File.Path, TEMP), true);
+    }
+    for site: sites.Sites {
+        if !sameKey(site.Key, key)  continue;
+        if !isEditable(s, sites.Checked, site.File)  return tprint("'%' is used in '%', which is outside of the workspace", sites.Name, site.File.Path);
+        err := collisionAt(sites, site, newName);
+        if err.Count > 0  return err;
+        addEdit(we, s, site.File, site.Span, newName);
+    }
+    return "";
+}
+
+renameTargetError :: (s: *Server, sites: *SiteFinder, key: SymbolKey) -> string {
+    if !hasKey(key)  return "there is no name that can be renamed here";
+    hasDecl := false;
+    for site: sites.Sites {
+        if !site.Decl || !sameKey(site.Key, key)  continue;
+        hasDecl = true;
+        if !isEditable(s, sites.Checked, site.File)  return tprint("'%' is declared in '%', which is outside of the workspace", sites.Name, site.File.Path);
+    }
+    if !hasDecl  return tprint("'%' has no declaration that can be renamed", sites.Name);
+    return "";
+}
+
+isValidName :: (name: string) -> bool {
+    if name == "_" || Strings.isDigit(name[0])  return false;
+    for c: cast([] u8) name  if !isIdentByte(c)  return false;
+    _, isKeyword := Lexer.keywordKind(name);
+    return !isKeyword;
+}
+
+// A file that the user edits: open, or in the workspace directory.
+isEditable :: (s: *Server, checked: *Check.CheckedFile, file: *Source.SourceFile) -> bool {
+    if storeFindByPath(*s.Store, file.Path) != null  return true;
+    if s.RootPath.Count > 0 {
+        root := Check.canonicalPath(s.RootPath, TEMP);
+        path := Check.canonicalPath(file.Path, TEMP);
+        return Strings.startsWith(path, root) && path.Count > root.Count && path[root.Count] == #char "/";
+    }
+    lf := lspFileOf(checked, file);
+    return lf != null && (lf.Module == null || !lf.Module.Standard);
+}
+
+// The reason why site cannot have the name newName, or "".
+collisionAt :: (sites: *SiteFinder, site: RefSite, newName: string) -> string {
+    lf := lspFileOf(sites.Checked, site.File);
+    if lf == null  return "";
+    chain := findNodeChain(lf.Root, site.Span.Lo, TEMP);
+
+    if site.Decl {
+        for < n: chain {
+            if n.Kind == .StructType || n.Kind == .EnumType {
+                if site.Key.Global.Count == 0 && hasMember(n, newName)  return tprint("the type already has a member '%'", newName);
+                break;
+            }
+            if n.Kind == .ProcLit || n.Kind == .ProcType {
+                if hasIdent(n, newName)  return tprint("'%' is already used in this procedure", newName);
+                break;
+            }
+        }
+        if site.Key.Global.Count > 0 && lf.Module != null {
+            exported := lf.Module.ExportScope != null && HM.contains(lf.Module.ExportScope.Entities, newName);
+            if exported  return tprint("the module already declares '%'", newName);
+            for other: sites.Checked.Lsp.Files {
+                if other.Module != lf.Module || other.Scope == null || (site.Key.Lo == 1 && other.File != lf.File)  continue;
+                if HM.contains(other.Scope.Entities, newName)  return tprint("'%' is already declared in '%'", newName, other.File.Path);
+            }
+        }
+    }
+    if site.Bare {
+        if lexicalLocal(lf, site.Span.Lo, newName) != null || lookupInFile(lf, newName) != null {
+            at := Source.lineCol(site.File, site.Span.Lo);
+            return tprint("'%' already has a meaning at %:%", newName, site.File.Path, at.Line);
+        }
+    }
+    return "";
+}
+
+hasMember :: (n: *Ast.Node, name: string) -> bool {
+    if n.Kind == .EnumType {
+        for m: (cast(*Ast.EnumType) n).Members {
+            id := enumMemberName(m);
+            if id != null && id.Name == name  return true;
+        }
+        return false;
+    }
+    for member: (cast(*Ast.StructType) n).Members {
+        m := member;
+        if m != null && m.Kind == .Using  m = (cast(*Ast.Using) m).Stmt;
+        if m == null || m.Kind != .Decl   continue;
+        for nm: (cast(*Ast.Decl) m).Names  if nm.Kind == .Ident && (cast(*Ast.Ident) nm).Name == name  return true;
+    }
+    return false;
+}
+
+hasIdent :: (n: *Ast.Node, name: string) -> bool {
+    if n.Kind == .Ident  return (cast(*Ast.Ident) n).Name == name;
+    // A name after a '.' or of a literal element does not come from the scope.
+    if n.Kind == .Selector {
+        sel := cast(*Ast.Selector) n;
+        return sel.Expr != null && hasIdent(sel.Expr, name);
+    }
+    if n.Kind == .ImplicitSelector  return false;
+    if n.Kind == .FieldValue {
+        fv := cast(*Ast.FieldValue) n;
+        return fv.Value != null && hasIdent(fv.Value, name);
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if hasIdent(c, name)  return true;
+    return false;
+}
+
+WorkspaceFile :: struct {
+    Path:    string;
+    Links:   [..] string; // the module names and base names of files that it imports or loads
+    HasName: bool;
+    Reaches: bool;
+}
+
+// The files of the workspace that have name in their text and can use the module of targetPath.
+filesThatReach :: (s: *Server, targetPath: string, name: string) -> [] string {
+    files: [..] *WorkspaceFile;
+    files.Allocator = TEMP;
+    fs := overlayFsHooks(*s.Store);
+    addWorkspaceFiles(s, fs, s.RootPath, name, *files, 0);
+
+    reached := HM.create(string, bool, 64, TEMP);
+    addModuleNames(reached, targetPath);
+    changed := true;
+    for changed {
+        changed = false;
+        for f: files {
+            if f.Reaches  continue;
+            for l: f.Links {
+                if !HM.contains(reached, l)  continue;
+                f.Reaches = true;
+                changed   = true;
+                addModuleNames(reached, f.Path);
+                break;
+            }
+        }
+    }
+
+    out: [..] string;
+    out.Allocator = TEMP;
+    for f: files  if f.Reaches && f.HasName  arrayAdd(*out, f.Path);
+    return out;
+}
+
+// The names by which other files can import or load the file: its stem, its folder, and the folder above
+// for <Interface>/<Impl>/<Impl>.sm.
+addModuleNames :: (names: *HM.Map(string, bool), path: string) {
+    base := Check.baseOf(path);
+    dir  := Check.dirOf(path);
+    dot  := Strings.lastIndexOf(base, #char ".");
+    addNameKey(names, ifx dot > 0 then base[0..<dot] else base);
+    addNameKey(names, Check.baseOf(dir));
+    addNameKey(names, Check.baseOf(Check.dirOf(dir)));
+}
+
+addNameKey :: (names: *HM.Map(string, bool), name: string) {
+    if name.Count > 0  HM.set(names, Strings.toLower(name, TEMP), true);
+}
+
+addWorkspaceFiles :: (s: *Server, fs: Check.FsHooks, dir: string, name: string, out: *[..] *WorkspaceFile, depth: s64) {
+    if depth > 16  return;
+    entries, ok := Check.fsListDirectory(fs, dir, TEMP);
+    if !ok  return;
+    for e: entries {
+        if e.Name.Count == 0 || e.Name[0] == #char "."  continue;
+        path := Check.joinPath(dir, e.Name, TEMP);
+        if e.IsDirectory {
+            skip := false;
+            for d: SKIPPED_DIRECTORIES  if e.Name == d  skip = true;
+            if !skip  addWorkspaceFiles(s, fs, path, name, out, depth + 1);
+            continue;
+        }
+        if !Strings.endsWith(e.Name, ".sm") && !Strings.endsWith(e.Name, ".smi")  continue;
+        data, readOk := Check.fsReadEntireFile(fs, path, TEMP);
+        if !readOk  continue;
+        text := cast(string) data;
+        f := new(WorkspaceFile, TEMP);
+        f.Path = path;
+        f.Links.Allocator = TEMP;
+        f.HasName = Strings.contains(text, name);
+        // An impl uses the interface next to it without an import.
+        if Strings.contains(text, "#implements")  arrayAdd(*f.Links, Strings.toLower(Check.baseOf(dir), TEMP));
+        addLinks(f, text);
+        arrayAdd(out, f);
+    }
+}
+
+// The strings after #import, #load, #interface and #implements, by a text scan.
+addLinks :: (f: *WorkspaceFile, text: string) {
+    i := 0;
+    for i < text.Count {
+        at := Strings.indexOf(text[i..<text.Count], #char "#");
+        if at < 0  return;
+        i += at + 1;
+        rest := text[i..<text.Count];
+        if !Strings.startsWith(rest, "import") && !Strings.startsWith(rest, "load") && !Strings.startsWith(rest, "interface") && !Strings.startsWith(rest, "implements")  continue;
+        end := Strings.indexOf(rest, #char "\n");
+        line := ifx end >= 0 then rest[0..<end] else rest;
+        for true {
+            _, after, found := Strings.cut(line, "\"");
+            if !found  break;
+            value, tail, closed := Strings.cut(after, "\"");
+            if !closed  break;
+            base := Check.baseOf(value);
+            base  = Strings.trimSuffix(base, ".sm");
+            if base.Count > 0  arrayAdd(*f.Links, Strings.toLower(base, TEMP));
+            line = tail;
+        }
+    }
+}

@@ -1,0 +1,205 @@
+// LSP textDocument/signatureHelp (Apache 2.0 license, see LICENSE).
+
+SignatureText :: struct {
+    Label:  string;
+    Params: [..] Source.Span; // the parameters in Label
+    Names:  [..] string;
+    Doc:    string;
+}
+
+handleSignatureHelp :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid signatureHelp params");
+        return;
+    }
+    withTempMark {
+        cs, open := readCursor(s, uri, pos);
+        sent := false;
+        if open && checkCursor(s, uri, *cs)  sent = sendSignatures(s, idVal, *cs);
+        closeCursor(*cs);
+        if !sent  sendNullResult(s, idVal);
+    }
+}
+
+// The signature of e as the source has it, with defaults and parameter names.
+describeSignature :: (checked: *Check.CheckedFile, e: *Check.Entity, name: string) -> SignatureText {
+    st: SignatureText;
+    st.Params.Allocator = TEMP;
+    st.Names.Allocator  = TEMP;
+    b: StringBuilder;
+    builderInit(*b, 128, TEMP);
+    builderAppend(*b, name);
+
+    params, owner := calleeParams(checked, e);
+    if owner == null || owner.File == null {
+        // A procedure of the compiler has no source.
+        if e.Type != null && Types.underlying(e.Type).Kind == .Proc  addTypeParams(*b, *st, Types.underlying(e.Type));
+        else                                                         builderAppend(*b, "(...)");
+        st.Label = builderTakeString(*b);
+        return st;
+    }
+    text := owner.File.Text;
+    builderAppend(*b, "(");
+    for p, i: params {
+        if i > 0  builderAppend(*b, ", ");
+        lo := cast(u32) builderLength(*b);
+        appendOneLine(*b, text[p.Span.Lo..<p.Span.Hi]);
+        arrayAdd(*st.Params, Source.Span.{ lo, cast(u32) builderLength(*b) });
+        arrayAdd(*st.Names, ifx p.Name != null then p.Name.Name else "");
+    }
+    builderAppend(*b, ")");
+    pt, _ := declaredProcType(checked, e);
+    if pt != null && pt.Results.Count > 0 {
+        builderAppend(*b, " -> ");
+        appendOneLine(*b, text[pt.Results[0].Span.Lo..<pt.Results[pt.Results.Count - 1].Span.Hi]);
+    }
+    st.Label = builderTakeString(*b);
+    st.Doc   = extractDocComment(owner.File, owner.Span, TEMP);
+    return st;
+}
+
+#scope_file
+
+appendOneLine :: (b: *StringBuilder, text: string) {
+    space := false;
+    for c: cast([] u8) text {
+        if c == #char "\n" || c == #char "\r" || c == #char "\t" || c == #char " " {
+            space = true;
+            continue;
+        }
+        if space  builderAppend(b, " ");
+        space = false;
+        builderAppendByte(b, c);
+    }
+}
+
+addTypeParams :: (b: *StringBuilder, st: *SignatureText, t: *Types.Type) {
+    builderAppend(b, "(");
+    for p, i: t.Params {
+        if i > 0  builderAppend(b, ", ");
+        lo := cast(u32) builderLength(b);
+        Types.write(b, p);
+        arrayAdd(*st.Params, Source.Span.{ lo, cast(u32) builderLength(b) });
+        arrayAdd(*st.Names, "");
+    }
+    builderAppend(b, ")");
+    for r, i: t.Results {
+        builderAppend(b, ifx i == 0 then " -> " else ", ");
+        Types.write(b, r);
+    }
+}
+
+sendSignatures :: (s: *Server, idVal: *JSON.Value, cs: *CursorSnapshot) -> bool {
+    checked := cs.Snap.Checked;
+    chain := checkedChain(checked, cs.Lf, cs.Offset);
+    call: *Ast.Call;
+    arg:  *Ast.Node;
+    for < i: 0..<chain.Count {
+        n := chain[i];
+        if n.Kind == .Block  break;
+        if n.Kind != .Call || i + 1 >= chain.Count || chain[i + 1] == (cast(*Ast.Call) n).Expr  continue;
+        call = cast(*Ast.Call) n;
+        arg  = chain[i + 1];
+        break;
+    }
+    if call == null  return false;
+
+    index := 0;
+    argName := "";
+    for a, i: call.Args {
+        if a != arg  continue;
+        index = i;
+        if a.Kind == .FieldValue && (cast(*Ast.FieldValue) a).Name.Kind == .Ident {
+            argName = (cast(*Ast.Ident) (cast(*Ast.FieldValue) a).Name).Name;
+        }
+    }
+
+    list: [..] SignatureText;
+    list.Allocator = TEMP;
+    active := 0;
+    e := calleeEntity(checked, call);
+    if e == null && call.Expr != null && call.Expr.Kind == .Ident {
+        // The checker does not record a callee whose arguments have errors in each case.
+        id := cast(*Ast.Ident) call.Expr;
+        if lexicalLocal(cs.Lf, id.Span.Lo, id.Name) == null  e = lookupInFile(cs.Lf, id.Name);
+    }
+    if e != null && (e.Kind == .Var || e.Kind == .FieldAlias)  e = null;
+    if e != null {
+        set := ifx e.Kind == .OverloadSet then e else e.OverloadSet;
+        if set != null {
+            for o, i: set.Overloads {
+                arrayAdd(*list, describeSignature(checked, o, e.Name));
+                if o == e  active = i;
+            }
+            // The first overload that has the parameter at the cursor.
+            if e == set {
+                for st, i: list {
+                    if st.Params.Count <= index  continue;
+                    active = i;
+                    break;
+                }
+            }
+        } else {
+            arrayAdd(*list, describeSignature(checked, e, e.Name));
+        }
+    } else if call.Expr != null && call.Expr.ExprType != null && Types.underlying(call.Expr.ExprType).Kind == .Proc {
+        st: SignatureText;
+        st.Params.Allocator = TEMP;
+        st.Names.Allocator  = TEMP;
+        b: StringBuilder;
+        builderInit(*b, 64, TEMP);
+        addTypeParams(*b, *st, Types.underlying(call.Expr.ExprType));
+        st.Label = builderTakeString(*b);
+        arrayAdd(*list, st);
+    }
+    if list.Count == 0  return false;
+
+    b: StringBuilder;
+    builderInit(*b, 512, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "signatures");
+    JSON.writeArrayStart(*w);
+    for st: list {
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "label"); JSON.writeString(*w, st.Label);
+        if st.Doc.Count > 0 {
+            JSON.writeKey(*w, "documentation"); writeMarkdownJson(*w, st.Doc);
+        }
+        JSON.writeKey(*w, "parameters");
+        JSON.writeArrayStart(*w);
+        for p: st.Params {
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "label");
+            JSON.writeArrayStart(*w);
+            JSON.writeS64(*w, utf8ByteOffsetToUtf16(st.Label[0..<p.Lo]));
+            JSON.writeS64(*w, utf8ByteOffsetToUtf16(st.Label[0..<p.Hi]));
+            JSON.writeArrayEnd(*w);
+            JSON.writeObjectEnd(*w);
+        }
+        JSON.writeArrayEnd(*w);
+        JSON.writeKey(*w, "activeParameter"); JSON.writeS64(*w, activeParameter(st, index, argName));
+        JSON.writeObjectEnd(*w);
+    }
+    JSON.writeArrayEnd(*w);
+    JSON.writeKey(*w, "activeSignature"); JSON.writeS64(*w, active);
+    JSON.writeKey(*w, "activeParameter"); JSON.writeS64(*w, activeParameter(list[active], index, argName));
+    JSON.writeObjectEnd(*w);
+    sendRawResult(s, idVal, builderStringView(*b));
+    return true;
+}
+
+// A named argument selects its parameter. More arguments than parameters go to a variadic last one.
+activeParameter :: (st: SignatureText, index: s64, argName: string) -> s64 {
+    if argName.Count > 0 {
+        for n, i: st.Names  if n == argName  return i;
+    }
+    count := st.Params.Count;
+    if count > 0 && index >= count {
+        last := st.Params[count - 1];
+        if Strings.contains(st.Label[last.Lo..<last.Hi], "..")  return count - 1;
+    }
+    return index;
+}

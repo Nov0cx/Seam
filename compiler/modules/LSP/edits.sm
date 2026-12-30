@@ -1,0 +1,120 @@
+// Workspace edits: text changes grouped by file, and new files (Apache 2.0 license, see LICENSE).
+
+TextEdit :: struct {
+    Range:   LspRange;
+    NewText: string;
+}
+
+FileEdits :: struct {
+    Path:  string; // canonical
+    Uri:   string;
+    Edits: [..] TextEdit;
+}
+
+NewFile :: struct {
+    Uri:  string;
+    Text: string;
+}
+
+// Lives in TEMP and has no pointers into a snapshot.
+WorkspaceEdit :: struct {
+    Files:    [..] FileEdits;
+    NewFiles: [..] NewFile;
+}
+
+makeWorkspaceEdit :: () -> WorkspaceEdit {
+    we: WorkspaceEdit;
+    we.Files.Allocator    = TEMP;
+    we.NewFiles.Allocator = TEMP;
+    return we;
+}
+
+uriOfPath :: (s: *Server, path: string) -> string {
+    doc := storeFindByPath(*s.Store, path);
+    return ifx doc != null then doc.Uri else pathToUri(path, TEMP);
+}
+
+// Adds a change once: the same range of a file changes one time.
+// The new lines get the line ends of the file.
+addEdit :: (we: *WorkspaceEdit, s: *Server, file: *Source.SourceFile, span: Source.Span, text: string) {
+    newText := text;
+    if Strings.contains(text, "\n") && Strings.contains(file.Text, "\r\n") {
+        newText = Strings.replaceAll(Strings.replaceAll(text, "\r\n", "\n", TEMP), "\n", "\r\n", TEMP);
+    }
+    path := Check.canonicalPath(file.Path, TEMP);
+    entry: *FileEdits;
+    for * f: we.Files  if f.Path == path  entry = f;
+    if entry == null {
+        arrayAdd(*we.Files, FileEdits.{ Path = path, Uri = Strings.clone(uriOfPath(s, file.Path), TEMP) });
+        entry = *we.Files[we.Files.Count - 1];
+        entry.Edits.Allocator = TEMP;
+    }
+    range := spanToRange(file, span, s.Encoding);
+    for e: entry.Edits {
+        if samePos(e.Range.Start, range.Start) && samePos(e.Range.End, range.End) && e.NewText == newText  return;
+    }
+    arrayAdd(*entry.Edits, TextEdit.{ Range = range, NewText = newText });
+}
+
+addNewFile :: (we: *WorkspaceEdit, path: string, text: string) {
+    arrayAdd(*we.NewFiles, NewFile.{ Uri = pathToUri(path, TEMP), Text = text });
+}
+
+samePos :: (a: LspPos, b: LspPos) -> bool {
+    return a.Line == b.Line && a.Character == b.Character;
+}
+
+writeTextEditJson :: (w: *JSON.Writer, e: TextEdit) {
+    JSON.writeObjectStart(w);
+    JSON.writeKey(w, "range");   writeRangeJson(w, e.Range);
+    JSON.writeKey(w, "newText"); JSON.writeString(w, e.NewText);
+    JSON.writeObjectEnd(w);
+}
+
+// New files need 'documentChanges'; edits alone use 'changes', which every client has.
+writeWorkspaceEdit :: (w: *JSON.Writer, we: *WorkspaceEdit) {
+    JSON.writeObjectStart(w);
+    if we.NewFiles.Count == 0 {
+        JSON.writeKey(w, "changes");
+        JSON.writeObjectStart(w);
+        for f: we.Files {
+            JSON.writeKey(w, f.Uri);
+            JSON.writeArrayStart(w);
+            for e: f.Edits  writeTextEditJson(w, e);
+            JSON.writeArrayEnd(w);
+        }
+        JSON.writeObjectEnd(w);
+        JSON.writeObjectEnd(w);
+        return;
+    }
+
+    JSON.writeKey(w, "documentChanges");
+    JSON.writeArrayStart(w);
+    for f: we.NewFiles {
+        JSON.writeObjectStart(w);
+        JSON.writeKey(w, "kind"); JSON.writeString(w, "create");
+        JSON.writeKey(w, "uri");  JSON.writeString(w, f.Uri);
+        JSON.writeObjectEnd(w);
+        edits := TextEdit.[ .{ NewText = f.Text } ];
+        writeDocumentEdits(w, f.Uri, edits);
+    }
+    for f: we.Files  writeDocumentEdits(w, f.Uri, f.Edits);
+    JSON.writeArrayEnd(w);
+    JSON.writeObjectEnd(w);
+}
+
+#scope_file
+
+writeDocumentEdits :: (w: *JSON.Writer, uri: string, edits: [] TextEdit) {
+    JSON.writeObjectStart(w);
+    JSON.writeKey(w, "textDocument");
+    JSON.writeObjectStart(w);
+    JSON.writeKey(w, "uri");     JSON.writeString(w, uri);
+    JSON.writeKey(w, "version"); JSON.writeNull(w);
+    JSON.writeObjectEnd(w);
+    JSON.writeKey(w, "edits");
+    JSON.writeArrayStart(w);
+    for e: edits  writeTextEditJson(w, e);
+    JSON.writeArrayEnd(w);
+    JSON.writeObjectEnd(w);
+}

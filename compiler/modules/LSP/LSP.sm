@@ -4,6 +4,8 @@
 //          safe #run policy, project root resolution, publishDiagnostics with relatedInformation.
 // Phase 2: hover, definition, typeDefinition, implementation, references, documentHighlight,
 //          documentSymbol, workspace/symbol.
+// Phase 3: completion, signatureHelp, inlayHint, semanticTokens/full, prepareRename, rename.
+// Phase 4: codeAction, workspace/executeCommand (expansion preview).
 
 #import "Core";
 Source   :: #import "Source";
@@ -26,7 +28,20 @@ HM       :: #import "HashMap"(impl = "SwissSWAR");
 #load "ast_lookup.sm";
 #load "hover.sm";
 #load "navigation.sm";
+#load "references.sm";
 #load "symbols.sm";
+#load "edits.sm";
+#load "rename.sm";
+#load "cursor.sm";
+#load "module_index.sm";
+#load "completion.sm";
+#load "signature_help.sm";
+#load "hints.sm";
+#load "tokens.sm";
+#load "actions.sm";
+#load "actions_import.sm";
+#load "actions_interface.sm";
+#load "actions_fix.sm";
 
 // JSON-RPC 2.0 & LSP error codes.
 ERR_PARSE_ERROR        :: cast(s64) -32700;
@@ -36,6 +51,7 @@ ERR_INVALID_PARAMS     :: cast(s64) -32602;
 ERR_INTERNAL_ERROR     :: cast(s64) -32603;
 ERR_SERVER_NOT_INIT    :: cast(s64) -32002;
 ERR_REQUEST_CANCELLED  :: cast(s64) -32800;
+ERR_REQUEST_FAILED     :: cast(s64) -32803;
 
 Config :: struct {
     ModulePaths:     [] string;
@@ -56,12 +72,14 @@ Server :: struct #no_copy {
     Snapshot:        *AnalysisSnapshot;
     Encoding:        PositionEncoding = .UTF16;
     RootPath:        string;
+    CanCreateFiles:  bool; // the client accepts new files in a workspace edit
     Initialized:     bool;
     ShutdownCalled:  bool;
     Exited:          bool;
     ExitCode:        s32;
     CancelledIds:    *HM.Map(string, bool);
     PublishedUris:   *HM.Map(string, string); // canon -> uri
+    Modules:         *ModuleIndex; // null until a request needs it
     Allocator:       Allocator;
 }
 
@@ -85,6 +103,7 @@ destroy :: (s: *Server) {
         destroySnapshot(s.Snapshot);
         s.Snapshot = null;
     }
+    destroyModuleIndex(s);
     Comptime.destroy(*s.Comptime);
     storeDestroy(*s.Store);
     if s.RootPath.Data != null {
@@ -235,10 +254,12 @@ handleMessage :: (s: *Server, payload: string) {
         return;
     }
     if method == "textDocument/didSave" {
+        destroyModuleIndex(s);
         handleDidSave(s, paramsVal);
         return;
     }
     if method == "textDocument/didClose" {
+        destroyModuleIndex(s);
         handleDidClose(s, paramsVal);
         return;
     }
@@ -277,6 +298,43 @@ handleMessage :: (s: *Server, payload: string) {
         return;
     }
 
+    if method == "textDocument/completion" {
+        handleCompletion(s, idVal, paramsVal);
+        return;
+    }
+    if method == "completionItem/resolve" {
+        handleCompletionResolve(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/signatureHelp" {
+        handleSignatureHelp(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/inlayHint" {
+        handleInlayHint(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/semanticTokens/full" {
+        handleSemanticTokens(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/codeAction" {
+        handleCodeAction(s, idVal, paramsVal);
+        return;
+    }
+    if method == "workspace/executeCommand" {
+        handleExecuteCommand(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/prepareRename" {
+        handlePrepareRename(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/rename" {
+        handleRename(s, idVal, paramsVal);
+        return;
+    }
+
     if isRequest {
         sendError(s, idVal, ERR_METHOD_NOT_FOUND, tprint("method not found: %", method));
     }
@@ -295,6 +353,12 @@ writePosJson :: (w: *JSON.Writer, pos: LspPos) {
     JSON.writeKey(w, "line");      JSON.writeS64(w, pos.Line);
     JSON.writeKey(w, "character"); JSON.writeS64(w, pos.Character);
     JSON.writeObjectEnd(w);
+}
+
+writeStringsJson :: (w: *JSON.Writer, list: [] string) {
+    JSON.writeArrayStart(w);
+    for t: list  JSON.writeString(w, t);
+    JSON.writeArrayEnd(w);
 }
 
 writeLocationJson :: (w: *JSON.Writer, uri: string, rng: LspRange) {
@@ -392,6 +456,15 @@ handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
             }
         }
 
+        if caps != null && caps.Kind == .Object {
+            ws := JSON.get(caps, "workspace");
+            we := ifx ws != null && ws.Kind == .Object then JSON.get(ws, "workspaceEdit") else null;
+            ops := ifx we != null && we.Kind == .Object && JSON.getBool(we, "documentChanges") then JSON.get(we, "resourceOperations") else null;
+            if ops != null && ops.Kind == .Array {
+                for * op: ops.Items  if op.Kind == .String && op.String == "create"  s.CanCreateFiles = true;
+            }
+        }
+
         // Opt-in initializationOptions for safe #run policy.
         initOpts := JSON.get(params, "initializationOptions");
         if initOpts != null && initOpts.Kind == .Object {
@@ -423,6 +496,43 @@ handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
         JSON.writeKey(*w, "documentHighlightProvider");  JSON.writeBool(*w, true);
         JSON.writeKey(*w, "documentSymbolProvider");     JSON.writeBool(*w, true);
         JSON.writeKey(*w, "workspaceSymbolProvider");    JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "completionProvider");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "resolveProvider"); JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "triggerCharacters");
+        writeStringsJson(*w, string.[ ".", "#", "@", "\"", "/" ]);
+        JSON.writeObjectEnd(*w);
+        JSON.writeKey(*w, "signatureHelpProvider");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "triggerCharacters");
+        writeStringsJson(*w, string.[ "(", "," ]);
+        JSON.writeObjectEnd(*w);
+        JSON.writeKey(*w, "inlayHintProvider"); JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "semanticTokensProvider");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "full"); JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "legend");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "tokenTypes");
+        writeStringsJson(*w, TOKEN_TYPES);
+        JSON.writeKey(*w, "tokenModifiers");
+        writeStringsJson(*w, TOKEN_MODIFIERS);
+        JSON.writeObjectEnd(*w);
+        JSON.writeObjectEnd(*w);
+        JSON.writeKey(*w, "codeActionProvider");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "codeActionKinds");
+        writeStringsJson(*w, string.[ "quickfix", "refactor", "refactor.extract", "refactor.rewrite", "source", "source.organizeImports", "source.removeUnusedImports", "source.expandSignatures", "source.collapseSignatures" ]);
+        JSON.writeObjectEnd(*w);
+        JSON.writeKey(*w, "executeCommandProvider");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "commands");
+        writeStringsJson(*w, string.[ COMMAND_PREVIEW_EXPANSION ]);
+        JSON.writeObjectEnd(*w);
+        JSON.writeKey(*w, "renameProvider");
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "prepareProvider"); JSON.writeBool(*w, true);
+        JSON.writeObjectEnd(*w);
         JSON.writeObjectEnd(*w);
         JSON.writeKey(*w, "serverInfo");
         JSON.writeObjectStart(*w);

@@ -62,10 +62,17 @@ findLspFileByCanon :: (lsp: *Check.LspInfo, canon: string) -> *Check.LspFile {
 
 // Returns the root-to-innermost chain of AST nodes whose Span contains offset.
 findNodeChain :: (root: *Ast.File, offset: u32, allocator := context.Allocator) -> [] *Ast.Node {
+    if root == null {
+        none: [] *Ast.Node;
+        return none;
+    }
+    return chainFrom(*root.Base, offset, allocator);
+}
+
+chainFrom :: (n: *Ast.Node, offset: u32, allocator := context.Allocator) -> [] *Ast.Node {
     chain: [..] *Ast.Node;
     chain.Allocator = allocator;
-    if root == null  return chain;
-    walkChain(*root.Base, offset, *chain);
+    walkChain(n, offset, *chain);
     return chain;
 }
 
@@ -329,23 +336,161 @@ spanStrictlyContains :: (sp: Source.Span, offset: u32) -> bool {
     return sp.Hi > sp.Lo && offset >= sp.Lo && offset < sp.Hi;
 }
 
-#scope_file
-
-attachConst :: (checked: *Check.CheckedFile, n: *Ast.Node, res: *ResolvedTarget) {
-    v, ok := HM.get(checked.Values, n);
-    if ok && v.Kind != .None {
-        res.HasConst = true;
-        res.ConstVal = v;
-    }
-}
-
-attachPolyCall :: (checked: *Check.CheckedFile, chain: [] *Ast.Node, idx: s64, res: *ResolvedTarget) {
-    if idx > 0 && chain[idx - 1].Kind == .Call {
-        call := cast(*Ast.Call) chain[idx - 1];
-        if call.Expr == chain[idx] {
-            lit, ok := HM.get(checked.PolyCalls, call);
-            if ok && lit != null  res.PolyLit = lit;
-        }
+// Appends the direct children of n in source order. Null children are left out.
+childNodes :: (n: *Ast.Node, out: *[..] *Ast.Node) {
+    if n == null  return;
+    if n.Kind == {
+        case .File;
+            f := cast(*Ast.File) n;
+            for s: f.Stmts  addChild(out, s);
+        case .Decl;
+            d := cast(*Ast.Decl) n;
+            for nm: d.Names  addChild(out, nm);
+            addChild(out, d.Type);
+            for v: d.Values  addChild(out, v);
+            for dir: d.Directives  addChild(out, *dir.Base);
+            for nt: d.Notes  addChild(out, *nt.Base);
+        case .ProcLit;
+            p := cast(*Ast.ProcLit) n;
+            if p.Type != null  addChild(out, *p.Type.Base);
+            if p.Body != null  addChild(out, *p.Body.Base);
+        case .ProcType;
+            p := cast(*Ast.ProcType) n;
+            for f: p.Params      addChild(out, *f.Base);
+            for f: p.Results     addChild(out, *f.Base);
+            for d: p.Directives  addChild(out, *d.Base);
+            for nt: p.Notes      addChild(out, *nt.Base);
+        case .StructType;
+            s := cast(*Ast.StructType) n;
+            for f: s.PolyParams  addChild(out, *f.Base);
+            for d: s.Directives  addChild(out, *d.Base);
+            for m: s.Members     addChild(out, m);
+        case .EnumType;
+            e := cast(*Ast.EnumType) n;
+            addChild(out, e.Backing);
+            for m: e.Members  addChild(out, m);
+        case .Field;
+            f := cast(*Ast.Field) n;
+            if f.Name != null  addChild(out, *f.Name.Base);
+            addChild(out, f.Type);
+            addChild(out, f.DefaultValue);
+        case .Block;
+            b := cast(*Ast.Block) n;
+            for s: b.Stmts  addChild(out, s);
+        case .ExprStmt;
+            addChild(out, (cast(*Ast.ExprStmt) n).Expr);
+        case .Assign;
+            a := cast(*Ast.Assign) n;
+            for l: a.Lhs  addChild(out, l);
+            for r: a.Rhs  addChild(out, r);
+        case .If;
+            s := cast(*Ast.If) n;
+            addChild(out, s.Cond);
+            addChild(out, s.Body);
+            addChild(out, s.ElseStmt);
+        case .Ifx;
+            s := cast(*Ast.Ifx) n;
+            addChild(out, s.Cond);
+            addChild(out, s.ThenExpr);
+            addChild(out, s.ElseExpr);
+        case .Switch;
+            s := cast(*Ast.Switch) n;
+            addChild(out, s.Subject);
+            for cc: s.Cases  addChild(out, *cc.Base);
+        case .CaseClause;
+            cc := cast(*Ast.CaseClause) n;
+            for v: cc.Values  addChild(out, v);
+            for s: cc.Body    addChild(out, s);
+        case .For;
+            f := cast(*Ast.For) n;
+            for nm: f.Names  addChild(out, *nm.Base);
+            addChild(out, f.ReverseIf);
+            addChild(out, f.Iter);
+            addChild(out, f.Body);
+        case .Return;
+            r := cast(*Ast.Return) n;
+            for e: r.Results  addChild(out, e);
+        case .Defer;
+            addChild(out, (cast(*Ast.Defer) n).Stmt);
+        case .Using;
+            addChild(out, (cast(*Ast.Using) n).Stmt);
+        case .PushContext;
+            p := cast(*Ast.PushContext) n;
+            addChild(out, p.Expr);
+            if p.Body != null  addChild(out, *p.Body.Base);
+        case .BacktickStmt;
+            addChild(out, (cast(*Ast.BacktickStmt) n).Stmt);
+        case .Call;
+            c := cast(*Ast.Call) n;
+            addChild(out, c.Expr);
+            for a: c.Args  addChild(out, a);
+            if c.Trailing != null  addChild(out, *c.Trailing.Base);
+        case .FieldValue;
+            fv := cast(*Ast.FieldValue) n;
+            addChild(out, fv.Name);
+            addChild(out, fv.Value);
+        case .Spread;
+            addChild(out, (cast(*Ast.Spread) n).Expr);
+        case .Index;
+            ix := cast(*Ast.Index) n;
+            addChild(out, ix.Expr);
+            addChild(out, ix.Index);
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            addChild(out, sel.Expr);
+            addChild(out, sel.Field);
+        case .Deref;
+            addChild(out, (cast(*Ast.Deref) n).Expr);
+        case .Unary;
+            addChild(out, (cast(*Ast.Unary) n).Expr);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            addChild(out, b.Left);
+            addChild(out, b.Right);
+        case .Paren;
+            addChild(out, (cast(*Ast.Paren) n).Expr);
+        case .OrBranch;
+            addChild(out, (cast(*Ast.OrBranch) n).Expr);
+        case .OrElse;
+            o := cast(*Ast.OrElse) n;
+            addChild(out, o.Expr);
+            addChild(out, o.Fallback);
+        case .ImplicitSelector;
+            imp := cast(*Ast.ImplicitSelector) n;
+            if imp.Name != null  addChild(out, *imp.Name.Base);
+        case .CompoundLit;
+            cl := cast(*Ast.CompoundLit) n;
+            addChild(out, cl.Type);
+            for e: cl.Elems  addChild(out, e);
+        case .Cast;
+            ca := cast(*Ast.Cast) n;
+            addChild(out, ca.Type);
+            addChild(out, ca.Expr);
+        case .ArrayType;
+            a := cast(*Ast.ArrayType) n;
+            addChild(out, a.Len);
+            addChild(out, a.Elem);
+        case .RelativePtrType;
+            rp := cast(*Ast.RelativePtrType) n;
+            addChild(out, rp.OffsetType);
+            addChild(out, rp.Elem);
+        case .VariadicType;
+            addChild(out, (cast(*Ast.VariadicType) n).Elem);
+        case .Poly;
+            p := cast(*Ast.Poly) n;
+            if p.Name != null  addChild(out, *p.Name.Base);
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            addChild(out, d.Target);
+            addChild(out, d.Operand);
+            for a: d.Args    addChild(out, a);
+            for p: d.Params  addChild(out, *p.Base);
+            addChild(out, d.Result);
+            if d.Block != null  addChild(out, *d.Block.Base);
+        case .Note;
+            nt := cast(*Ast.Note) n;
+            for a: nt.Args  addChild(out, a);
+        case;
     }
 }
 
@@ -375,6 +520,26 @@ unwrapPointer :: (t: *Types.Type) -> *Types.Type {
     return null;
 }
 
+#scope_file
+
+attachConst :: (checked: *Check.CheckedFile, n: *Ast.Node, res: *ResolvedTarget) {
+    v, ok := HM.get(checked.Values, n);
+    if ok && v.Kind != .None {
+        res.HasConst = true;
+        res.ConstVal = v;
+    }
+}
+
+attachPolyCall :: (checked: *Check.CheckedFile, chain: [] *Ast.Node, idx: s64, res: *ResolvedTarget) {
+    if idx > 0 && chain[idx - 1].Kind == .Call {
+        call := cast(*Ast.Call) chain[idx - 1];
+        if call.Expr == chain[idx] {
+            lit, ok := HM.get(checked.PolyCalls, call);
+            if ok && lit != null  res.PolyLit = lit;
+        }
+    }
+}
+
 findStructTypeForNode :: (checked: *Check.CheckedFile, stNode: *Ast.Node) -> *Types.Type {
     if checked == null || checked.Lsp == null  return null;
     for e: checked.Lsp.AllTopDecls {
@@ -386,185 +551,31 @@ findStructTypeForNode :: (checked: *Check.CheckedFile, stNode: *Ast.Node) -> *Ty
     return null;
 }
 
-walkChain :: (n: *Ast.Node, offset: u32, chain: *[..] *Ast.Node) {
-    if n == null  return;
-    // File node spans the whole file; other nodes must contain offset.
-    if n.Kind != .File && !spanContains(n.Span, offset)  return;
-    arrayAdd(chain, n);
-
-    bestChild: *Ast.Node;
-    tryChild :: (child: *Ast.Node, offset: u32, best: **Ast.Node) {
-        if child == null  return;
-        if !spanContains(child.Span, offset)  return;
-        if best.* == null {
-            best.* = child;
-            return;
+walkChain :: (root: *Ast.Node, offset: u32, chain: *[..] *Ast.Node) {
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    n := root;
+    for n != null {
+        arrayAdd(chain, n);
+        children.Count = 0;
+        childNodes(n, *children);
+        best: *Ast.Node;
+        for child: children {
+            if !spanContains(child.Span, offset)  continue;
+            if best == null || closerNode(child, best, offset)  best = child;
         }
-        // Prefer strict containment over boundary touch, and smaller span over larger span.
-        curStrict := spanStrictlyContains(best.*.Span, offset);
-        newStrict := spanStrictlyContains(child.Span, offset);
-        if newStrict && !curStrict {
-            best.* = child;
-            return;
-        }
-        if !newStrict && curStrict  return;
-        curLen := best.*.Span.Hi - best.*.Span.Lo;
-        newLen := child.Span.Hi - child.Span.Lo;
-        if newLen < curLen  best.* = child;
+        n = best;
     }
+}
 
-    if n.Kind == {
-        case .File;
-            f := cast(*Ast.File) n;
-            for s: f.Stmts  tryChild(s, offset, *bestChild);
-        case .Decl;
-            d := cast(*Ast.Decl) n;
-            for nm: d.Names  tryChild(nm, offset, *bestChild);
-            tryChild(d.Type, offset, *bestChild);
-            for v: d.Values  tryChild(v, offset, *bestChild);
-            for nt: d.Notes  tryChild(*nt.Base, offset, *bestChild);
-        case .ProcLit;
-            p := cast(*Ast.ProcLit) n;
-            if p.Type != null  tryChild(*p.Type.Base, offset, *bestChild);
-            if p.Body != null  tryChild(*p.Body.Base, offset, *bestChild);
-        case .ProcType;
-            p := cast(*Ast.ProcType) n;
-            for f: p.Params      tryChild(*f.Base, offset, *bestChild);
-            for f: p.Results     tryChild(*f.Base, offset, *bestChild);
-            for d: p.Directives  tryChild(*d.Base, offset, *bestChild);
-            for nt: p.Notes      tryChild(*nt.Base, offset, *bestChild);
-        case .StructType;
-            s := cast(*Ast.StructType) n;
-            for f: s.PolyParams  tryChild(*f.Base, offset, *bestChild);
-            for d: s.Directives  tryChild(*d.Base, offset, *bestChild);
-            for m: s.Members     tryChild(m, offset, *bestChild);
-        case .EnumType;
-            e := cast(*Ast.EnumType) n;
-            tryChild(e.Backing, offset, *bestChild);
-            for m: e.Members  tryChild(m, offset, *bestChild);
-        case .Field;
-            f := cast(*Ast.Field) n;
-            if f.Name != null  tryChild(*f.Name.Base, offset, *bestChild);
-            tryChild(f.Type, offset, *bestChild);
-            tryChild(f.DefaultValue, offset, *bestChild);
-        case .Block;
-            b := cast(*Ast.Block) n;
-            for s: b.Stmts  tryChild(s, offset, *bestChild);
-        case .ExprStmt;
-            tryChild((cast(*Ast.ExprStmt) n).Expr, offset, *bestChild);
-        case .Assign;
-            a := cast(*Ast.Assign) n;
-            for l: a.Lhs  tryChild(l, offset, *bestChild);
-            for r: a.Rhs  tryChild(r, offset, *bestChild);
-        case .If;
-            s := cast(*Ast.If) n;
-            tryChild(s.Cond, offset, *bestChild);
-            tryChild(s.Body, offset, *bestChild);
-            tryChild(s.ElseStmt, offset, *bestChild);
-        case .Ifx;
-            s := cast(*Ast.Ifx) n;
-            tryChild(s.Cond, offset, *bestChild);
-            tryChild(s.ThenExpr, offset, *bestChild);
-            tryChild(s.ElseExpr, offset, *bestChild);
-        case .Switch;
-            s := cast(*Ast.Switch) n;
-            tryChild(s.Subject, offset, *bestChild);
-            for cc: s.Cases  tryChild(*cc.Base, offset, *bestChild);
-        case .CaseClause;
-            cc := cast(*Ast.CaseClause) n;
-            for v: cc.Values  tryChild(v, offset, *bestChild);
-            for s: cc.Body    tryChild(s, offset, *bestChild);
-        case .For;
-            f := cast(*Ast.For) n;
-            for nm: f.Names  tryChild(*nm.Base, offset, *bestChild);
-            tryChild(f.ReverseIf, offset, *bestChild);
-            tryChild(f.Iter, offset, *bestChild);
-            tryChild(f.Body, offset, *bestChild);
-        case .Return;
-            r := cast(*Ast.Return) n;
-            for e: r.Results  tryChild(e, offset, *bestChild);
-        case .Defer;
-            tryChild((cast(*Ast.Defer) n).Stmt, offset, *bestChild);
-        case .Using;
-            tryChild((cast(*Ast.Using) n).Stmt, offset, *bestChild);
-        case .PushContext;
-            p := cast(*Ast.PushContext) n;
-            tryChild(p.Expr, offset, *bestChild);
-            if p.Body != null  tryChild(*p.Body.Base, offset, *bestChild);
-        case .BacktickStmt;
-            tryChild((cast(*Ast.BacktickStmt) n).Stmt, offset, *bestChild);
-        case .Call;
-            c := cast(*Ast.Call) n;
-            tryChild(c.Expr, offset, *bestChild);
-            for a: c.Args  tryChild(a, offset, *bestChild);
-            if c.Trailing != null  tryChild(*c.Trailing.Base, offset, *bestChild);
-        case .FieldValue;
-            fv := cast(*Ast.FieldValue) n;
-            tryChild(fv.Name, offset, *bestChild);
-            tryChild(fv.Value, offset, *bestChild);
-        case .Spread;
-            tryChild((cast(*Ast.Spread) n).Expr, offset, *bestChild);
-        case .Index;
-            ix := cast(*Ast.Index) n;
-            tryChild(ix.Expr, offset, *bestChild);
-            tryChild(ix.Index, offset, *bestChild);
-        case .Selector;
-            sel := cast(*Ast.Selector) n;
-            tryChild(sel.Expr, offset, *bestChild);
-            tryChild(sel.Field, offset, *bestChild);
-        case .Deref;
-            tryChild((cast(*Ast.Deref) n).Expr, offset, *bestChild);
-        case .Unary;
-            tryChild((cast(*Ast.Unary) n).Expr, offset, *bestChild);
-        case .Binary;
-            b := cast(*Ast.Binary) n;
-            tryChild(b.Left, offset, *bestChild);
-            tryChild(b.Right, offset, *bestChild);
-        case .Paren;
-            tryChild((cast(*Ast.Paren) n).Expr, offset, *bestChild);
-        case .OrBranch;
-            tryChild((cast(*Ast.OrBranch) n).Expr, offset, *bestChild);
-        case .OrElse;
-            o := cast(*Ast.OrElse) n;
-            tryChild(o.Expr, offset, *bestChild);
-            tryChild(o.Fallback, offset, *bestChild);
-        case .ImplicitSelector;
-            imp := cast(*Ast.ImplicitSelector) n;
-            if imp.Name != null  tryChild(*imp.Name.Base, offset, *bestChild);
-        case .CompoundLit;
-            cl := cast(*Ast.CompoundLit) n;
-            tryChild(cl.Type, offset, *bestChild);
-            for e: cl.Elems  tryChild(e, offset, *bestChild);
-        case .Cast;
-            ca := cast(*Ast.Cast) n;
-            tryChild(ca.Type, offset, *bestChild);
-            tryChild(ca.Expr, offset, *bestChild);
-        case .ArrayType;
-            a := cast(*Ast.ArrayType) n;
-            tryChild(a.Len, offset, *bestChild);
-            tryChild(a.Elem, offset, *bestChild);
-        case .RelativePtrType;
-            rp := cast(*Ast.RelativePtrType) n;
-            tryChild(rp.OffsetType, offset, *bestChild);
-            tryChild(rp.Elem, offset, *bestChild);
-        case .VariadicType;
-            tryChild((cast(*Ast.VariadicType) n).Elem, offset, *bestChild);
-        case .Poly;
-            p := cast(*Ast.Poly) n;
-            if p.Name != null  tryChild(*p.Name.Base, offset, *bestChild);
-        case .Directive;
-            d := cast(*Ast.Directive) n;
-            tryChild(d.Operand, offset, *bestChild);
-            for a: d.Args    tryChild(a, offset, *bestChild);
-            for p: d.Params  tryChild(*p.Base, offset, *bestChild);
-            if d.Block != null  tryChild(*d.Block.Base, offset, *bestChild);
-        case .Note;
-            nt := cast(*Ast.Note) n;
-            for a: nt.Args  tryChild(a, offset, *bestChild);
-        case;
-    }
+// Prefers strict containment over a boundary touch, and a small span over a large span.
+closerNode :: (n: *Ast.Node, best: *Ast.Node, offset: u32) -> bool {
+    newStrict := spanStrictlyContains(n.Span, offset);
+    oldStrict := spanStrictlyContains(best.Span, offset);
+    if newStrict != oldStrict  return newStrict;
+    return n.Span.Hi - n.Span.Lo < best.Span.Hi - best.Span.Lo;
+}
 
-    if bestChild != null {
-        walkChain(bestChild, offset, chain);
-    }
+addChild :: (out: *[..] *Ast.Node, n: *Ast.Node) {
+    if n != null  arrayAdd(out, n);
 }

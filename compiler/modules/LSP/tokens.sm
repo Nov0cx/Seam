@@ -1,0 +1,301 @@
+// LSP textDocument/semanticTokens/full (Apache 2.0 license, see LICENSE).
+
+// In the order of TOKEN_TYPES.
+TokenType :: enum u8 {
+    Namespace;
+    Type;
+    Struct;
+    Enum;
+    Interface;
+    TypeParameter;
+    Parameter;
+    Variable;
+    Property;
+    EnumMember;
+    Function;
+    Macro;
+    Keyword;
+    Comment;
+    String;
+    Number;
+    Decorator;
+}
+
+TOKEN_TYPES :: string.[
+    "namespace", "type", "struct", "enum", "interface", "typeParameter", "parameter", "variable", "property", "enumMember",
+    "function", "macro", "keyword", "comment", "string", "number", "decorator",
+];
+
+// In the order of TOKEN_MODIFIERS.
+TokenModifier :: enum_flags u8 {
+    Declaration;
+    ReadOnly;
+    DefaultLibrary;
+}
+
+TOKEN_MODIFIERS :: string.[ "declaration", "readonly", "defaultLibrary" ];
+
+NameStyle :: struct {
+    Type:      TokenType;
+    Modifiers: TokenModifier;
+}
+
+handleSemanticTokens :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    td := ifx params != null && params.Kind == .Object then JSON.get(params, "textDocument") else null;
+    uri := ifx td != null && td.Kind == .Object then JSON.getString(td, "uri", "") else "";
+    if uri.Count == 0 {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid semanticTokens params");
+        return;
+    }
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || lf.Root == null {
+        sendRawResult(s, idVal, "{\"data\":[]}");
+        return;
+    }
+    withTempMark {
+        styles := nameStyles(snap.Checked, lf);
+        b: StringBuilder;
+        builderInit(*b, lf.File.Text.Count + 64, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "data");
+        JSON.writeArrayStart(*w);
+        tw := TokenWriter.{ Out = *w, File = lf.File, Encoding = s.Encoding };
+        last: u32 = 0;
+        for t: lexText(lf.File.Text) {
+            writeComments(*tw, last, t.Lo);
+            last = t.Hi;
+            if t.Kind == {
+                case .Ident;
+                    style, ok := HM.get(styles, t.Lo);
+                    if ok  writeToken(*tw, t.Lo, t.Hi, style.Type, style.Modifiers);
+                case .Int, .Float;        writeToken(*tw, t.Lo, t.Hi, .Number, 0);
+                case .String, .RawString; writeToken(*tw, t.Lo, t.Hi, .String, 0);
+                case .Directive;          writeToken(*tw, t.Lo, t.Hi, .Keyword, 0);
+                case .Note;               writeToken(*tw, t.Lo, t.Hi, .Decorator, 0);
+                case;
+                    if Lexer.isKeyword(t.Kind)  writeToken(*tw, t.Lo, t.Hi, .Keyword, 0);
+            }
+        }
+        JSON.writeArrayEnd(*w);
+        JSON.writeObjectEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+#scope_file
+
+TokenWriter :: struct {
+    Out:       *JSON.Writer;
+    File:      *Source.SourceFile;
+    Encoding:  PositionEncoding;
+    Line:      s64;
+    Character: s64;
+}
+
+// Writes one token for each line of the range, relative to the last token.
+writeToken :: (tw: *TokenWriter, lo: u32, hi: u32, type: TokenType, modifiers: TokenModifier) {
+    text := tw.File.Text;
+    start := lo;
+    for start < hi {
+        end := start;
+        for end < hi && text[end] != #char "\n"  end += 1;
+        stop := ifx end > start && text[end - 1] == #char "\r" then end - 1 else end;
+        if stop > start {
+            pos := offsetToPosition(tw.File, start, tw.Encoding);
+            lineDelta := pos.Line - tw.Line;
+            JSON.writeS64(tw.Out, lineDelta);
+            JSON.writeS64(tw.Out, ifx lineDelta == 0 then pos.Character - tw.Character else pos.Character);
+            JSON.writeS64(tw.Out, offsetToPosition(tw.File, stop, tw.Encoding).Character - pos.Character);
+            JSON.writeS64(tw.Out, cast(s64) type);
+            JSON.writeS64(tw.Out, cast(s64) modifiers);
+            tw.Line      = pos.Line;
+            tw.Character = pos.Character;
+        }
+        start = end + 1;
+    }
+}
+
+// The lexer drops comments: each one is in the text between two tokens.
+writeComments :: (tw: *TokenWriter, lo: u32, hi: u32) {
+    text := tw.File.Text;
+    i := lo;
+    for i + 1 < hi {
+        if text[i] != #char "/" {
+            i += 1;
+            continue;
+        }
+        end := i + 2;
+        if text[i + 1] == #char "/" {
+            for end < hi && text[end] != #char "\n"  end += 1;
+        } else {
+            depth := 1;
+            for end < hi && depth > 0 {
+                if end + 1 < hi && text[end] == #char "/" && text[end + 1] == #char "*" {
+                    depth += 1;
+                    end += 1;
+                } else if end + 1 < hi && text[end] == #char "*" && text[end + 1] == #char "/" {
+                    depth -= 1;
+                    end += 1;
+                }
+                end += 1;
+            }
+        }
+        writeToken(tw, i, end, .Comment, 0);
+        i = end;
+    }
+}
+
+StyleFinder :: struct {
+    Checked: *Check.CheckedFile;
+    Lf:      *Check.LspFile;
+    Styles:  *HM.Map(u32, NameStyle);
+    Open:    [..] *Ast.Ident; // names that the checker did not resolve
+    Clone:   bool;
+}
+
+// The style of each name in the file by its offset.
+nameStyles :: (checked: *Check.CheckedFile, lf: *Check.LspFile) -> *HM.Map(u32, NameStyle) {
+    f := StyleFinder.{ Checked = checked, Lf = lf, Styles = HM.create(u32, NameStyle, 1024, TEMP) };
+    f.Open.Allocator = TEMP;
+    styleNode(*f, *lf.Root.Base, null);
+    f.Clone = true;
+    for info: checked.Procs {
+        if info.Template != null && info.Lit != null && info.File == lf.File  styleNode(*f, *info.Lit.Base, null);
+    }
+    slot: s64 = 0;
+    for true {
+        _, expPtr, ok := HM.nextEntry(checked.Expansions, *slot);
+        if !ok  break;
+        exp := expPtr.*;
+        if exp == null || exp.Info == null || exp.Info.File != lf.File  continue;
+        for n: exp.Body  styleNode(*f, n, null);
+    }
+    for id: f.Open {
+        if HM.contains(f.Styles, id.Span.Lo)  continue;
+        local := lexicalLocal(lf, id.Span.Lo, id.Name);
+        if local != null {
+            style, known := HM.get(f.Styles, local.Span.Lo);
+            HM.set(f.Styles, id.Span.Lo, .{ Type = ifx known then style.Type else TokenType.Variable });
+            continue;
+        }
+        e := lookupInFile(lf, id.Name);
+        if e != null  HM.set(f.Styles, id.Span.Lo, entityStyle(checked, e));
+    }
+    return f.Styles;
+}
+
+setStyle :: (f: *StyleFinder, id: *Ast.Ident, type: TokenType, modifiers: TokenModifier = 0) {
+    if id == null  return;
+    lo := id.Span.Lo;
+    if cast(s64) lo < f.Lf.File.Text.Count && f.Lf.File.Text[lo] == #char "`"  lo += 1;
+    if !HM.contains(f.Styles, lo)  HM.set(f.Styles, lo, .{ type, modifiers });
+}
+
+entityStyle :: (checked: *Check.CheckedFile, e: *Check.Entity) -> NameStyle {
+    builtin: TokenModifier = ifx e.File == null then TokenModifier.DefaultLibrary else 0;
+    if e.Kind == {
+        case .Module;    return .{ .Namespace, 0 };
+        case .Interface; return .{ .Interface, 0 };
+        case .Proc, .PolyProc, .OverloadSet, .Builtin;
+            first := ifx e.Kind == .OverloadSet && e.Overloads.Count > 0 then e.Overloads[0] else e;
+            pt, _ := declaredProcType(checked, first);
+            if pt != null {
+                for d: pt.Directives  if d.Name == "expand"  return .{ .Macro, builtin };
+            }
+            return .{ .Function, builtin };
+        case .PolyStruct; return .{ .Struct, builtin };
+        case .Type;
+            if e.IsPolyArg  return .{ .TypeParameter, 0 };
+            if e.Type != null {
+                u := Types.underlying(e.Type);
+                if u.Kind == .Struct || u.Kind == .Union  return .{ .Struct, builtin };
+                if u.Kind == .Enum                        return .{ .Enum, builtin };
+            }
+            return .{ .Type, builtin };
+        case .Const;      return .{ .Variable, builtin | .ReadOnly };
+        case .Context;    return .{ .Variable, .DefaultLibrary };
+        case .FieldAlias; return .{ .Property, 0 };
+        case;
+    }
+    if e.Owner != null && e.Owner.Type != null {
+        for p: e.Owner.Type.Params  if p.Name != null && p.Name.Name == e.Name && p.Name.Span.Lo == e.Span.Lo  return .{ .Parameter, 0 };
+    }
+    return .{ .Variable, 0 };
+}
+
+styleNode :: (f: *StyleFinder, n: *Ast.Node, parent: *Ast.Node) {
+    if n == null  return;
+    if f.Clone {
+        file, has := HM.get(f.Checked.NodeFiles, n);
+        if has && file != f.Lf.File  return;
+    }
+    if n.Kind == {
+        case .Ident;
+            id := cast(*Ast.Ident) n;
+            e, ok := HM.get(f.Checked.Defs, id);
+            isDecl := ok && e != null;
+            if !isDecl  e, ok = HM.get(f.Checked.Uses, id);
+            if ok && e != null {
+                style := entityStyle(f.Checked, e);
+                if isDecl  style.Modifiers |= .Declaration;
+                setStyle(f, id, style.Type, style.Modifiers);
+            } else if !f.Clone {
+                arrayAdd(*f.Open, id);
+            }
+            return;
+        case .Decl;
+            d := cast(*Ast.Decl) n;
+            if parent != null && parent.Kind == .StructType {
+                for nm: d.Names  if nm.Kind == .Ident  setStyle(f, cast(*Ast.Ident) nm, .Property, .Declaration);
+            }
+        case .EnumType;
+            for m: (cast(*Ast.EnumType) n).Members  setStyle(f, enumMemberName(m), .EnumMember, .Declaration | .ReadOnly);
+        case .Field;
+            fl := cast(*Ast.Field) n;
+            isType := parent != null && parent.Kind == .StructType || fl.IsPoly;
+            setStyle(f, fl.Name, ifx isType then TokenType.TypeParameter else TokenType.Parameter, .Declaration);
+        case .Poly;
+            setStyle(f, (cast(*Ast.Poly) n).Name, .TypeParameter, .Declaration);
+            return;
+        case .FieldValue;
+            fv := cast(*Ast.FieldValue) n;
+            if fv.Name != null && fv.Name.Kind == .Ident {
+                inLiteral := parent != null && parent.Kind == .CompoundLit;
+                setStyle(f, cast(*Ast.Ident) fv.Name, ifx inLiteral then TokenType.Property else TokenType.Parameter);
+            }
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            if sel.Field != null && sel.Field.Kind == .Ident {
+                id := cast(*Ast.Ident) sel.Field;
+                e, ok := HM.get(f.Checked.ModuleSelectors, sel);
+                _, isField := HM.get(f.Checked.SelectorPaths, sel);
+                if ok && e != null {
+                    style := entityStyle(f.Checked, e);
+                    setStyle(f, id, style.Type, style.Modifiers);
+                } else if isField || (sel.Expr != null && typeOfNode(f.Checked, sel.Expr) == null && sel.Expr.ExprType != null) {
+                    setStyle(f, id, .Property);
+                } else if sel.ExprType != null && Types.underlying(sel.ExprType).Kind == .Enum {
+                    setStyle(f, id, .EnumMember, .ReadOnly);
+                }
+            }
+            styleNode(f, sel.Expr, n);
+            if sel.Field != null && sel.Field.Kind != .Ident  styleNode(f, sel.Field, n);
+            return;
+        case .ImplicitSelector;
+            setStyle(f, (cast(*Ast.ImplicitSelector) n).Name, .EnumMember, .ReadOnly);
+            return;
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            if (d.Name == "interface" || d.Name == "implements") && d.Target != null && d.Target.Kind == .Ident {
+                setStyle(f, cast(*Ast.Ident) d.Target, .Interface);
+            }
+        case;
+    }
+    inner := ifx n.Kind == .Using then parent else n;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  styleNode(f, c, inner);
+}

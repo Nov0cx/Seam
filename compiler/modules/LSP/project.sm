@@ -128,6 +128,15 @@ destroyProjectRoot :: (pr: *ProjectRoot, allocator: Allocator) {
 
 // Runs Check + Comptime (with safe #run policy) for docPath and updates s.Snapshot.
 analyzeDocument :: (s: *Server, docPath: string) -> *AnalysisSnapshot {
+    snap := buildSnapshot(s, docPath);
+    if snap == null  return null;
+    if s.Snapshot != null  destroySnapshot(s.Snapshot);
+    s.Snapshot = snap;
+    return snap;
+}
+
+// Runs Check + Comptime (with safe #run policy) for docPath. The caller destroys the snapshot.
+buildSnapshot :: (s: *Server, docPath: string) -> *AnalysisSnapshot {
     withTempMark {
         pr := resolveProject(s, docPath, TEMP);
         fs := overlayFsHooks(*s.Store);
@@ -182,10 +191,6 @@ analyzeDocument :: (s: *Server, docPath: string) -> *AnalysisSnapshot {
         sess := Check.beginWithHooks(fs, snap.RootFile, snap.RootAst, *snap.Diags, s.Allocator, opts);
         for Check.step(sess) != .Done {}
         snap.Checked = Check.finish(sess);
-
-        // Replace previous snapshot.
-        if s.Snapshot != null  destroySnapshot(s.Snapshot);
-        s.Snapshot = snap;
         return snap;
     }
 }
@@ -276,6 +281,17 @@ publishDiagnostics :: (s: *Server) {
             }
         }
     }
+}
+
+unquoteSimple :: (s: string) -> string {
+    if s.Count >= 2 && s[0] == #char "\"" && s[s.Count - 1] == #char "\"" {
+        return s[1..<(s.Count - 1)];
+    }
+    return s;
+}
+
+minS64 :: (a: s64, b: s64) -> s64 {
+    return ifx a < b then a else b;
 }
 
 #scope_file
@@ -451,7 +467,7 @@ fileLoadsTarget :: (fs: Check.FsHooks, filePath: string, targetCanon: string) ->
     fileDir := Check.dirOf(filePath);
 
     for i: 0..<(tokens.Count - 1) {
-        if tokens[i].Kind == .Directive && tokens[i].Text == "#load" && tokens[i + 1].Kind == .String {
+        if tokens[i].Kind == .Directive && tokens[i].Text == "load" && tokens[i + 1].Kind == .String {
             rel := unquoteSimple(tokens[i + 1].Text);
             if rel.Count == 0  continue;
             full := ifx Check.isAbsPath(rel) then rel else Check.joinPath(fileDir, rel, TEMP);
@@ -496,15 +512,4 @@ fileHasMainOrRun :: (fs: Check.FsHooks, filePath: string) -> bool {
     if !ok  return false;
     text := cast(string) data;
     return Strings.contains(text, "main ::") || Strings.contains(text, "main::") || Strings.contains(text, "#run");
-}
-
-unquoteSimple :: (s: string) -> string {
-    if s.Count >= 2 && s[0] == #char "\"" && s[s.Count - 1] == #char "\"" {
-        return s[1..<(s.Count - 1)];
-    }
-    return s;
-}
-
-minS64 :: (a: s64, b: s64) -> s64 {
-    return ifx a < b then a else b;
 }

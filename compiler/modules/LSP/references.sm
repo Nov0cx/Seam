@@ -1,0 +1,646 @@
+// Finds the sites of a name and what each site refers to: the base of references, highlights and rename
+// (Apache 2.0 license, see LICENSE).
+
+// What a name refers to. Equal in each check of the same files, so sites of different snapshots compare.
+SymbolKey :: struct {
+    Path:   string; // canonical path of the module entry for a top-level name, else of the declaring file
+    Lo:     u32;    // offset of the declaring name; 0 for an exported name, 1 for a file-private one
+    Global: string; // the name when it is top-level, or ""
+}
+
+RefSite :: struct {
+    File:  *Source.SourceFile;
+    Path:  string; // canonical path of File
+    Span:  Source.Span;
+    Key:   SymbolKey;
+    Write: bool;
+    Decl:  bool;
+    Bare:  bool; // found by scope lookup: not after a '.', and not the name of a field or an argument
+}
+
+SiteFinder :: struct {
+    Checked: *Check.CheckedFile;
+    Name:    string;
+    Sites:   [..] RefSite;
+    Top:     *HM.Map(*Check.Entity, bool);
+    Paths:   *HM.Map(*Source.SourceFile, string);
+    Seen:    *HM.Map(string, bool);
+    Solved:  *HM.Map(string, bool); // positions with a key
+    Open:    [..] OpenSite;
+    Stack:   [..] *Ast.Node;
+    Depth:   s64; // procedures, structs and enums around the node
+    Clone:   bool; // the walk is in a cloned body; its nodes without a use are not open sites
+}
+
+OpenSite :: struct {
+    File:     *Source.SourceFile;
+    Ident:    *Ast.Ident;
+    Selector: *Ast.Selector;
+    Write:    bool;
+    Decl:     bool;
+}
+
+hasKey :: (k: SymbolKey) -> bool #force_inline {
+    return k.Path.Count > 0;
+}
+
+sameKey :: (a: SymbolKey, b: SymbolKey) -> bool {
+    return a.Lo == b.Lo && a.Path.Count > 0 && a.Global == b.Global && a.Path == b.Path;
+}
+
+initSites :: (f: *SiteFinder, checked: *Check.CheckedFile, name: string) {
+    f.Checked = checked;
+    f.Name    = name;
+    f.Sites.Allocator = TEMP;
+    f.Open.Allocator  = TEMP;
+    f.Stack.Allocator = TEMP;
+    f.Paths  = HM.create(*Source.SourceFile, string, 32, TEMP);
+    f.Seen   = HM.create(string, bool, 32, TEMP);
+    f.Solved = HM.create(string, bool, 32, TEMP);
+    f.Top    = HM.create(*Check.Entity, bool, checked.Lsp.AllTopDecls.Count, TEMP);
+    for e: checked.Lsp.AllTopDecls  HM.set(f.Top, e, true);
+}
+
+// Finds every site of name in the program with its key. The sites live in TEMP.
+collectSites :: (checked: *Check.CheckedFile, name: string) -> SiteFinder {
+    f: SiteFinder;
+    if checked == null || checked.Lsp == null || name.Count == 0  return f;
+    initSites(*f, checked, name);
+
+    for lf: checked.Lsp.Files {
+        if lf.File == null || lf.Root == null || !Strings.contains(lf.File.Text, name)  continue;
+        walkSites(*f, lf.File, *lf.Root.Base, false);
+    }
+
+    // The checker resolves polymorphic procedures, macros and inserted code on copies of their nodes.
+    f.Clone = true;
+    f.Depth = 1;
+    for info: checked.Procs {
+        if info.Template == null || info.Lit == null || info.File == null  continue;
+        if Strings.contains(info.File.Text, name)  walkSites(*f, info.File, *info.Lit.Base, false);
+    }
+    slot: s64 = 0;
+    for true {
+        _, expPtr, ok := HM.nextEntry(checked.Expansions, *slot);
+        if !ok  break;
+        exp := expPtr.*;
+        if exp == null || exp.Info == null || exp.Info.File == null  continue;
+        for n: exp.Body  walkSites(*f, exp.Info.File, n, false);
+    }
+    slot = 0;
+    for true {
+        _, nodesPtr, ok := HM.nextEntry(checked.Inserts, *slot);
+        if !ok  break;
+        for n: nodesPtr.* {
+            file, has := HM.get(checked.NodeFiles, n);
+            if has && file != null  walkSites(*f, file, n, false);
+        }
+    }
+
+    for site: f.Open {
+        if HM.contains(f.Solved, positionKey(*f, site.File, site.Ident.Span.Lo))  continue;
+        lf := lspFileOf(checked, site.File);
+        if lf == null  continue;
+        if site.Selector != null {
+            addSite(*f, site.File, site.Ident.Span, lexicalSelectorKey(*f, lf, site.Selector), site.Write, false, false);
+        } else {
+            key := lexicalKey(*f, lf, site.Ident.Span.Lo, name);
+            addSite(*f, site.File, site.Ident.Span, key, site.Write, site.Decl, true);
+        }
+    }
+    return f;
+}
+
+// The key of the site at offset, or an empty key.
+keyAt :: (f: *SiteFinder, file: *Source.SourceFile, offset: u32) -> SymbolKey {
+    path := pathOf(f, file);
+    for s: f.Sites {
+        if s.Path == path && spanContains(s.Span, offset)  return s.Key;
+    }
+    return .{};
+}
+
+// The identifier around offset in text.
+identAt :: (text: string, offset: u32) -> name: string, span: Source.Span {
+    lo := cast(s64) offset;
+    hi := lo;
+    for lo > 0 && isIdentByte(text[lo - 1])  lo -= 1;
+    for hi < text.Count && isIdentByte(text[hi])  hi += 1;
+    if lo == hi || Strings.isDigit(text[lo])  return "", .{ cast(u32) lo, cast(u32) lo };
+    return text[lo..<hi], .{ cast(u32) lo, cast(u32) hi };
+}
+
+isIdentByte :: (c: u8) -> bool {
+    return c == #char "_" || c >= 0x80 || Strings.isAlnum(c);
+}
+
+lspFileOf :: (checked: *Check.CheckedFile, file: *Source.SourceFile) -> *Check.LspFile {
+    for * lf: checked.Lsp.Files  if lf.File == file  return lf;
+    return null;
+}
+
+lspFileAt :: (checked: *Check.CheckedFile, path: string) -> *Check.LspFile {
+    for * lf: checked.Lsp.Files  if lf.File != null && lf.File.Path == path  return lf;
+    return null;
+}
+
+// The entity that a name means at the top level of a file: its own names, the module, the interface of
+// an impl, the imports and the built-in names.
+lookupInFile :: (lf: *Check.LspFile, name: string) -> *Check.Entity {
+    if lf == null || lf.Scope == null  return null;
+    e, found := HM.get(lf.Scope.Entities, name);
+    if found  return e;
+    mod := lf.Module;
+    if mod != null && mod.ExportScope != null {
+        e, found = HM.get(mod.ExportScope.Entities, name);
+        if found  return e;
+        if mod.Instance != null && mod.Instance.ExportScope != null {
+            e, found = HM.get(mod.Instance.ExportScope.Entities, name);
+            if found  return e;
+        }
+    }
+    for m: lf.Scope.Imports {
+        e, found = HM.get(m.ExportScope.Entities, name);
+        if found  return e;
+    }
+    if mod != null && mod.ExportScope != null {
+        for m: mod.ExportScope.Imports {
+            e, found = HM.get(m.ExportScope.Entities, name);
+            if found  return e;
+        }
+    }
+    p := lf.Scope.Parent;
+    for p != null {
+        e, found = HM.get(p.Entities, name);
+        if found  return e;
+        for m: p.Imports {
+            e, found = HM.get(m.ExportScope.Entities, name);
+            if found  return e;
+        }
+        p = p.Parent;
+    }
+    return null;
+}
+
+// The entity that a call calls, or null for a call through a value.
+calleeEntity :: (checked: *Check.CheckedFile, call: *Ast.Call) -> *Check.Entity {
+    n := call.Expr;
+    for n != null && n.Kind == .Paren  n = (cast(*Ast.Paren) n).Expr;
+    if n == null  return null;
+    if n.Kind == .Ident {
+        e, ok := HM.get(checked.Uses, cast(*Ast.Ident) n);
+        return ifx ok then e else null;
+    }
+    if n.Kind == .Selector {
+        e, ok := HM.get(checked.ModuleSelectors, cast(*Ast.Selector) n);
+        return ifx ok then e else null;
+    }
+    return null;
+}
+
+// The procedure type in the declaration of e and the entity whose file has it. '#signature' gives the
+// declaration of the interface.
+declaredProcType :: (checked: *Check.CheckedFile, e: *Check.Entity) -> *Ast.ProcType, *Check.Entity {
+    v := declaredValue(e);
+    if v == null  return null, null;
+    if v.Kind == .ProcLit   return (cast(*Ast.ProcLit) v).Type, e;
+    if v.Kind == .ProcType  return cast(*Ast.ProcType) v, e;
+    if v.Kind == .Directive && (cast(*Ast.Directive) v).Name == "signature" {
+        me, ok := HM.get(checked.Lsp.SignatureDecls, cast(*Ast.Directive) v);
+        if ok && me != null && me != e  return declaredProcType(checked, me);
+    }
+    return null, null;
+}
+
+declaredValue :: (e: *Check.Entity) -> *Ast.Node {
+    if e == null || e.Decl == null || e.Index < 0 || e.Index >= e.Decl.Values.Count  return null;
+    return e.Decl.Values[e.Index];
+}
+
+// The parameters that a call can name, and the entity whose file has them.
+calleeParams :: (checked: *Check.CheckedFile, e: *Check.Entity) -> [] *Ast.Field, *Check.Entity {
+    none: [] *Ast.Field;
+    v := declaredValue(e);
+    if v != null && v.Kind == .StructType  return (cast(*Ast.StructType) v).PolyParams, e;
+    pt, owner := declaredProcType(checked, e);
+    if pt == null  return none, null;
+    return pt.Params, owner;
+}
+
+// The syntax of an enum type.
+enumNode :: (checked: *Check.CheckedFile, et: *Types.Type) -> *Ast.EnumType, *Check.LspFile {
+    if et == null || et.File == null  return null, null;
+    for * lf: checked.Lsp.Files {
+        if lf.File == null || lf.File.Path != et.File.Path  continue;
+        for n: findNodeChain(lf.Root, et.Span.Lo, TEMP) {
+            if n.Kind == .EnumType && n.Span.Lo == et.Span.Lo  return cast(*Ast.EnumType) n, lf;
+        }
+    }
+    return null, null;
+}
+
+enumMemberName :: (m: *Ast.Node) -> *Ast.Ident {
+    if m == null  return null;
+    if m.Kind == .Ident  return cast(*Ast.Ident) m;
+    n: *Ast.Node;
+    if m.Kind == .ExprStmt {
+        n = (cast(*Ast.ExprStmt) m).Expr;
+    } else if m.Kind == .Assign {
+        a := cast(*Ast.Assign) m;
+        if a.Lhs.Count == 1  n = a.Lhs[0];
+    } else if m.Kind == .Decl {
+        d := cast(*Ast.Decl) m;
+        if d.Names.Count == 1  n = d.Names[0];
+    }
+    if n != null && n.Kind == .Ident  return cast(*Ast.Ident) n;
+    return null;
+}
+
+entityKey :: (f: *SiteFinder, e: *Check.Entity) -> SymbolKey {
+    if e == null  return .{};
+    if e.Kind == .OverloadSet  return ifx e.Overloads.Count > 0 then entityKey(f, e.Overloads[0]) else SymbolKey.{};
+    if e.Kind == .FieldAlias && e.UsingBase != null && e.UsingSteps.Count > 0 {
+        return stepsKey(f, e.UsingBase.Type, e.UsingSteps);
+    }
+    if e.File == null  return .{};
+    if HM.contains(f.Top, e) {
+        if e.IsFilePrivate  return .{ Path = pathOf(f, e.File), Lo = 1, Global = e.Name };
+        return .{ Path = modulePath(f, e.Module, e.Name, e.File), Global = e.Name };
+    }
+
+    // The parameters of a '#signature' procedure have the span of the directive.
+    slot: s64 = 0;
+    for true {
+        sd, mePtr, ok := HM.nextEntry(f.Checked.Lsp.SignatureDecls, *slot);
+        if !ok  break;
+        if sd.Span.Lo != e.Span.Lo || sd.Span.Hi != e.Span.Hi  continue;
+        lit, hasLit := HM.get(f.Checked.Lsp.SignatureLits, sd);
+        if !hasLit  continue;
+        info, hasInfo := HM.get(f.Checked.Lits, lit);
+        if hasInfo && info != null && info.File != e.File  continue;
+        return paramKey(f, mePtr.*, e.Name);
+    }
+
+    // A type parameter has the span of its procedure.
+    if e.Span.Hi > e.Span.Lo && cast(s64) (e.Span.Hi - e.Span.Lo) != e.Name.Count {
+        lf := lspFileAt(f.Checked, e.File.Path);
+        if lf == null  return .{};
+        for n: findNodeChain(lf.Root, e.Span.Lo, TEMP) {
+            if n.Span.Lo != e.Span.Lo || n.Kind != .ProcLit  continue;
+            id := declaredParam((cast(*Ast.ProcLit) n).Type, e.Name);
+            if id != null  return .{ Path = pathOf(f, e.File), Lo = id.Span.Lo };
+        }
+    }
+    return .{ Path = pathOf(f, e.File), Lo = e.Span.Lo };
+}
+
+lexicalKey :: (f: *SiteFinder, lf: *Check.LspFile, offset: u32, name: string) -> SymbolKey {
+    local := lexicalLocal(lf, offset, name);
+    if local != null  return .{ Path = pathOf(f, lf.File), Lo = local.Span.Lo };
+    return entityKey(f, lookupInFile(lf, name));
+}
+
+// The declaration of a local name, parameter or type parameter that is visible at offset, by syntax only.
+lexicalLocal :: (lf: *Check.LspFile, offset: u32, name: string) -> *Ast.Ident {
+    chain := findNodeChain(lf.Root, offset, TEMP);
+    for < n: chain {
+        id: *Ast.Ident;
+        if n.Kind == {
+            case .Block;      id = declaredBefore((cast(*Ast.Block) n).Stmts, offset, name);
+            case .CaseClause; id = declaredBefore((cast(*Ast.CaseClause) n).Body, offset, name);
+            case .For;
+                for nm: (cast(*Ast.For) n).Names  if nm.Name == name  id = nm;
+            case .ProcLit;
+                id = declaredParam((cast(*Ast.ProcLit) n).Type, name);
+            case .ProcType;
+                id = declaredParam(cast(*Ast.ProcType) n, name);
+            case .StructType;
+                for p: (cast(*Ast.StructType) n).PolyParams  if p.Name != null && p.Name.Name == name  id = p.Name;
+            case;
+        }
+        if id != null  return id;
+    }
+    return null;
+}
+
+pathOf :: (f: *SiteFinder, file: *Source.SourceFile) -> string {
+    if file == null  return "";
+    known, ok := HM.get(f.Paths, file);
+    if ok  return known;
+    path := Check.canonicalPath(file.Path, TEMP);
+    HM.set(f.Paths, file, path);
+    return path;
+}
+
+#scope_file
+
+positionKey :: (f: *SiteFinder, file: *Source.SourceFile, lo: u32) -> string {
+    return tprint("%:%", pathOf(f, file), lo);
+}
+
+modulePath :: (f: *SiteFinder, mod: *Check.Module, name: string, file: *Source.SourceFile) -> string {
+    if mod == null  return pathOf(f, file);
+    if mod.Iface != null && mod.Iface.EntryFile != null  return pathOf(f, mod.Iface.EntryFile);
+    inst := mod.Instance;
+    if inst != null && inst.Iface != null && inst.ExportScope != null && HM.contains(inst.ExportScope.Entities, name) {
+        return pathOf(f, inst.Iface.EntryFile);
+    }
+    if mod.EntryPath.Count == 0  return pathOf(f, file);
+    return Check.canonicalPath(mod.EntryPath, TEMP);
+}
+
+stepsKey :: (f: *SiteFinder, base: *Types.Type, steps: [] Check.FieldStep) -> SymbolKey {
+    if steps.Count == 0  return .{};
+    parent := resolveStepParent(base, steps);
+    index  := steps[steps.Count - 1].Index;
+    if parent == null || index < 0 || index >= parent.Fields.Count  return .{};
+    field := parent.Fields[index];
+    if field.File == null || field.Name != f.Name  return .{};
+    return .{ Path = pathOf(f, field.File), Lo = field.Span.Lo };
+}
+
+enumKey :: (f: *SiteFinder, t: *Types.Type) -> SymbolKey {
+    if t == null  return .{};
+    et := Types.underlying(t);
+    if et.Kind != .Enum  return .{};
+    en, lf := enumNode(f.Checked, et);
+    if en == null  return .{};
+    for m: en.Members {
+        id := enumMemberName(m);
+        if id != null && id.Name == f.Name  return .{ Path = pathOf(f, lf.File), Lo = id.Span.Lo };
+    }
+    return .{};
+}
+
+paramKey :: (f: *SiteFinder, e: *Check.Entity, name: string) -> SymbolKey {
+    params, owner := calleeParams(f.Checked, e);
+    for p: params {
+        if p.Name != null && p.Name.Name == name  return .{ Path = pathOf(f, owner.File), Lo = p.Name.Span.Lo };
+    }
+    return .{};
+}
+
+moduleParamKey :: (f: *SiteFinder, params: [] Check.ModuleParam) -> SymbolKey {
+    for p: params {
+        if p.Name == f.Name && p.File != null  return .{ Path = pathOf(f, p.File), Lo = p.Span.Lo };
+    }
+    return .{};
+}
+
+declaredBefore :: (stmts: [] *Ast.Node, offset: u32, name: string) -> *Ast.Ident {
+    found: *Ast.Ident;
+    for st: stmts {
+        n := st;
+        if n != null && n.Kind == .Using  n = (cast(*Ast.Using) n).Stmt;
+        if n == null || n.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) n;
+        if d.Span.Lo > offset && !d.IsConstant  break;
+        for nm: d.Names  if nm.Kind == .Ident && (cast(*Ast.Ident) nm).Name == name  found = cast(*Ast.Ident) nm;
+    }
+    return found;
+}
+
+declaredParam :: (pt: *Ast.ProcType, name: string) -> *Ast.Ident {
+    if pt == null  return null;
+    for p: pt.Params {
+        if p.Name != null && p.Name.Name == name  return p.Name;
+        id := declaredPoly(p.Type, name);
+        if id != null  return id;
+    }
+    return null;
+}
+
+declaredPoly :: (n: *Ast.Node, name: string) -> *Ast.Ident {
+    if n == null  return null;
+    if n.Kind == .Poly {
+        p := cast(*Ast.Poly) n;
+        return ifx p.Name != null && p.Name.Name == name then p.Name else null;
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children {
+        id := declaredPoly(c, name);
+        if id != null  return id;
+    }
+    return null;
+}
+
+lexicalSelectorKey :: (f: *SiteFinder, lf: *Check.LspFile, sel: *Ast.Selector) -> SymbolKey {
+    if sel.Expr == null || sel.Expr.Kind != .Ident  return .{};
+    base := cast(*Ast.Ident) sel.Expr;
+    e, ok := HM.get(f.Checked.Uses, base);
+    if !ok || e == null {
+        if lexicalLocal(lf, base.Span.Lo, base.Name) != null  return .{};
+        e = lookupInFile(lf, base.Name);
+    }
+    if e == null  return .{};
+    if e.Kind == .Module && e.Mod != null && e.Mod.ExportScope != null {
+        me, has := HM.get(e.Mod.ExportScope.Entities, f.Name);
+        return ifx has then entityKey(f, me) else SymbolKey.{};
+    }
+    if e.Kind == .Type  return enumKey(f, e.Type);
+    return .{};
+}
+
+addSite :: (f: *SiteFinder, file: *Source.SourceFile, span: Source.Span, key: SymbolKey, write: bool, decl: bool, bare: bool) {
+    if !hasKey(key) || file == null  return;
+    at := span;
+    if cast(s64) at.Lo < file.Text.Count && file.Text[at.Lo] == #char "`"  at.Lo += 1;
+    // Generated names have the span of the code that made them.
+    if cast(s64) at.Hi > file.Text.Count || at.Hi < at.Lo || file.Text[at.Lo..<at.Hi] != f.Name  return;
+    pos := positionKey(f, file, span.Lo);
+    HM.set(f.Solved, pos, true);
+    id := tprint("%|%|%|%", pos, key.Path, key.Lo, key.Global);
+    if HM.contains(f.Seen, id)  return;
+    HM.set(f.Seen, id, true);
+    arrayAdd(*f.Sites, RefSite.{ File = file, Path = pathOf(f, file), Span = at, Key = key, Write = write, Decl = decl, Bare = bare });
+}
+
+addOpenSite :: (f: *SiteFinder, site: OpenSite) {
+    if !f.Clone  arrayAdd(*f.Open, site);
+}
+
+useSite :: (f: *SiteFinder, file: *Source.SourceFile, id: *Ast.Ident, write: bool) {
+    if id.Name != f.Name  return;
+    e, ok := HM.get(f.Checked.Defs, id);
+    isDecl := ok && e != null;
+    if !isDecl  e, ok = HM.get(f.Checked.Uses, id);
+    if ok && e != null {
+        addSite(f, file, id.Span, entityKey(f, e), write || isDecl, isDecl, true);
+    } else {
+        addOpenSite(f, .{ File = file, Ident = id, Write = write });
+    }
+}
+
+declSite :: (f: *SiteFinder, file: *Source.SourceFile, id: *Ast.Ident) {
+    if id == null || id.Name != f.Name  return;
+    if f.Depth == 0 {
+        e, ok := HM.get(f.Checked.Defs, id);
+        if ok && e != null {
+            addSite(f, file, id.Span, entityKey(f, e), true, true, true);
+        } else {
+            addOpenSite(f, .{ File = file, Ident = id, Write = true, Decl = true });
+        }
+        return;
+    }
+    addSite(f, file, id.Span, .{ Path = pathOf(f, file), Lo = id.Span.Lo }, true, true, true);
+}
+
+walkChildren :: (f: *SiteFinder, file: *Source.SourceFile, n: *Ast.Node, write: bool) {
+    first := f.Stack.Count;
+    childNodes(n, *f.Stack);
+    last := f.Stack.Count;
+    for i: first..<last  walkSites(f, file, f.Stack[i], write);
+    f.Stack.Count = first;
+}
+
+walkSites :: (f: *SiteFinder, inFile: *Source.SourceFile, n: *Ast.Node, write: bool) {
+    if n == null  return;
+    file := inFile;
+    if f.Clone {
+        nf, has := HM.get(f.Checked.NodeFiles, n);
+        if has && nf != null  file = nf;
+    }
+    if n.Kind == {
+        case .Ident;
+            useSite(f, file, cast(*Ast.Ident) n, write);
+        case .Decl;
+            d := cast(*Ast.Decl) n;
+            for nm: d.Names {
+                if nm.Kind == .Ident  declSite(f, file, cast(*Ast.Ident) nm);
+                else                  walkSites(f, file, nm, true);
+            }
+            walkSites(f, file, d.Type, false);
+            for v: d.Values        walkSites(f, file, v, false);
+            for dir: d.Directives  walkSites(f, file, *dir.Base, false);
+            for nt: d.Notes        walkSites(f, file, *nt.Base, false);
+        case .For;
+            s := cast(*Ast.For) n;
+            for nm: s.Names  declSite(f, file, nm);
+            walkSites(f, file, s.ReverseIf, false);
+            walkSites(f, file, s.Iter, false);
+            walkSites(f, file, s.Body, false);
+        case .Field;
+            fl := cast(*Ast.Field) n;
+            f.Depth += 1;
+            declSite(f, file, fl.Name);
+            f.Depth -= 1;
+            walkSites(f, file, fl.Type, false);
+            walkSites(f, file, fl.DefaultValue, false);
+        case .Poly;
+            f.Depth += 1;
+            declSite(f, file, (cast(*Ast.Poly) n).Name);
+            f.Depth -= 1;
+        case .ProcLit, .StructType;
+            f.Depth += 1;
+            walkChildren(f, file, n, false);
+            f.Depth -= 1;
+        case .EnumType;
+            en := cast(*Ast.EnumType) n;
+            walkSites(f, file, en.Backing, false);
+            f.Depth += 1;
+            for m: en.Members {
+                declSite(f, file, enumMemberName(m));
+                if m.Kind == .Decl {
+                    for v: (cast(*Ast.Decl) m).Values  walkSites(f, file, v, false);
+                } else if m.Kind == .Assign {
+                    for v: (cast(*Ast.Assign) m).Rhs   walkSites(f, file, v, false);
+                }
+            }
+            f.Depth -= 1;
+        case .Assign;
+            a := cast(*Ast.Assign) n;
+            for l: a.Lhs  walkSites(f, file, l, true);
+            for r: a.Rhs  walkSites(f, file, r, false);
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            walkSites(f, file, sel.Expr, false);
+            if sel.Field == null || sel.Field.Kind != .Ident {
+                walkSites(f, file, sel.Field, false);
+                return;
+            }
+            id := cast(*Ast.Ident) sel.Field;
+            if id.Name != f.Name  return;
+            e, isMod := HM.get(f.Checked.ModuleSelectors, sel);
+            steps, isField := HM.get(f.Checked.SelectorPaths, sel);
+            if isMod && e != null {
+                addSite(f, file, id.Span, entityKey(f, e), write, false, false);
+            } else if isField && steps.Count > 0 {
+                addSite(f, file, id.Span, stepsKey(f, sel.Expr.ExprType, steps), write, false, false);
+            } else {
+                key := enumKey(f, sel.ExprType);
+                if hasKey(key)  addSite(f, file, id.Span, key, false, false, false);
+                else            addOpenSite(f, .{ File = file, Ident = id, Selector = sel, Write = write });
+            }
+        case .ImplicitSelector;
+            imp := cast(*Ast.ImplicitSelector) n;
+            if imp.Name != null && imp.Name.Name == f.Name {
+                addSite(f, file, imp.Name.Span, enumKey(f, imp.ExprType), false, false, false);
+            }
+        case .CompoundLit;
+            cl := cast(*Ast.CompoundLit) n;
+            walkSites(f, file, cl.Type, false);
+            for el: cl.Elems {
+                id := argumentName(f, el);
+                if id != null {
+                    steps, ok := HM.get(f.Checked.CompoundPaths, cast(*Ast.FieldValue) el);
+                    if ok  addSite(f, file, id.Span, stepsKey(f, cl.ExprType, steps), true, false, false);
+                }
+                walkSites(f, file, argumentValue(el), false);
+            }
+        case .Call;
+            call := cast(*Ast.Call) n;
+            walkSites(f, file, call.Expr, false);
+            for a: call.Args {
+                id := argumentName(f, a);
+                if id != null  addSite(f, file, id.Span, paramKey(f, calleeEntity(f.Checked, call), f.Name), false, false, false);
+                walkSites(f, file, argumentValue(a), false);
+            }
+            if call.Trailing != null  walkSites(f, file, *call.Trailing.Base, false);
+        case .FieldValue;
+            walkSites(f, file, (cast(*Ast.FieldValue) n).Value, false);
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            if d.Name == "import" {
+                target, ok := HM.get(f.Checked.Lsp.ImportTargets, d);
+                for a: d.Args {
+                    id := argumentName(f, a);
+                    if id != null && ok && target.Module != null {
+                        mod := target.Module;
+                        key: SymbolKey;
+                        if mod.Iface != null  key = moduleParamKey(f, mod.Iface.Params);
+                        if !hasKey(key) && mod.ImplMod != null && mod.ImplMod.ImplSchema != null {
+                            key = moduleParamKey(f, mod.ImplMod.ImplSchema.Params);
+                        }
+                        addSite(f, file, id.Span, key, false, false, false);
+                    }
+                    walkSites(f, file, argumentValue(a), false);
+                }
+                return;
+            }
+            // The target of these names a module, not a declaration.
+            if d.Name == "interface" || d.Name == "implements" {
+                for p: d.Params  walkSites(f, file, *p.Base, false);
+                walkSites(f, file, d.Operand, false);
+                return;
+            }
+            walkChildren(f, file, n, false);
+        case .Index, .Deref, .Paren;
+            walkChildren(f, file, n, write);
+        case;
+            walkChildren(f, file, n, false);
+    }
+}
+
+argumentName :: (f: *SiteFinder, n: *Ast.Node) -> *Ast.Ident {
+    if n == null || n.Kind != .FieldValue  return null;
+    name := (cast(*Ast.FieldValue) n).Name;
+    if name == null || name.Kind != .Ident || (cast(*Ast.Ident) name).Name != f.Name  return null;
+    return cast(*Ast.Ident) name;
+}
+
+argumentValue :: (n: *Ast.Node) -> *Ast.Node {
+    if n != null && n.Kind == .FieldValue  return (cast(*Ast.FieldValue) n).Value;
+    return n;
+}

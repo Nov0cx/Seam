@@ -1,0 +1,236 @@
+// Code actions that complete or correct statements (Apache 2.0 license, see LICENSE).
+
+addFixActions :: (ac: *ActionContext) {
+    for d: ac.Diags {
+        if Strings.startsWith(d.Message, "cannot copy '#no_copy' type ") {
+            a := addAction(ac, "Move the value with 'move'", "quickfix", true);
+            editFile(ac, a, d.Span, tprint("move(%)", ac.Text[d.Span.Lo..<d.Span.Hi]));
+        } else if Strings.startsWith(d.Tag, "unused_") && d.Tag != "unused_import" {
+            addUnusedActions(ac, d);
+        }
+    }
+    addMissingCases(ac);
+    addMissingFields(ac);
+    if expansionAt(ac.Checked, checkedChain(ac.Checked, ac.Lf, ac.Range.Lo)) != null {
+        a := addAction(ac, "Show the expansion", "");
+        a.Command = COMMAND_PREVIEW_EXPANSION;
+        a.Kind    = "refactor";
+    }
+}
+
+#scope_file
+
+addUnusedActions :: (ac: *ActionContext, d: Diag.Diagnostic) {
+    name  := ac.Text[d.Span.Lo..<d.Span.Hi];
+    chain := findNodeChain(ac.Lf.Root, d.Span.Lo, TEMP);
+    decl: *Ast.Decl;
+    lit:  *Ast.ProcLit;
+    for < n: chain {
+        if n.Kind == .Decl && decl == null  decl = cast(*Ast.Decl) n;
+        if n.Kind == .ProcLit && lit == null  lit = cast(*Ast.ProcLit) n;
+        if decl != null || lit != null  break;
+    }
+
+    if d.Tag == "unused_param" {
+        if lit == null || lit.Body == null  return;
+        a := addAction(ac, tprint("Mark '%' as used", name), "quickfix");
+        body := cast(s64) lit.Body.Span.Lo + 1;
+        end  := lineAfter(ac.Text, body);
+        if Strings.trimSpace(ac.Text[body..<end]).Count == 0 && end > body {
+            insertAt(ac, a, end, tprint("%    _ = %;\n", indentAt(ac.Text, cast(s64) lit.Body.Span.Lo), name));
+        } else {
+            insertAt(ac, a, body, tprint(" _ = %;", name));
+        }
+        return;
+    }
+    if decl == null  return;
+    assigned := Strings.endsWith(d.Message, "is assigned but never read");
+    if decl.Names.Count == 1 && !assigned {
+        keep := false;
+        for v: decl.Values  if hasEffect(v)  keep = true;
+        if keep && !decl.IsConstant && decl.Values.Count == 1 {
+            a := addAction(ac, tprint("Remove '%' and keep its value", name), "quickfix", true);
+            editFile(ac, a, .{ decl.Span.Lo, decl.Values[0].Span.Lo }, "_ = ");
+        } else {
+            a := addAction(ac, tprint("Remove '%'", name), "quickfix", true);
+            editFile(ac, a, wholeLines(ac.Text, decl.Span), "");
+        }
+    } else if !assigned && !decl.IsConstant && decl.Type == null {
+        a := addAction(ac, tprint("Replace '%' with '_'", name), "quickfix", true);
+        editFile(ac, a, d.Span, "_");
+    }
+    if d.Tag == "unused_var" {
+        a := addAction(ac, tprint("Mark '%' as used", name), "quickfix");
+        stop := statementEnd(ac.Text, decl.Span);
+        end  := lineAfter(ac.Text, stop);
+        if Strings.trimSpace(ac.Text[stop..<end]).Count == 0 && ac.Text[end - 1] == #char "\n" {
+            insertAt(ac, a, end, tprint("%_ = %;\n", indentAt(ac.Text, cast(s64) decl.Span.Lo), name));
+        } else {
+            insertAt(ac, a, stop, tprint(" _ = %;", name));
+        }
+    }
+}
+
+// True when the value can do more than give a value: it has a call or code that runs.
+hasEffect :: (n: *Ast.Node) -> bool {
+    if n == null || n.Kind == .ProcLit  return false;
+    if n.Kind == .Call || n.Kind == .OrBranch || n.Kind == .Directive  return true;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if hasEffect(c)  return true;
+    return false;
+}
+
+addMissingCases :: (ac: *ActionContext) {
+    chain := checkedChain(ac.Checked, ac.Lf, ac.Range.Lo);
+    sw: *Ast.Switch;
+    for < i: 0..<chain.Count {
+        n := chain[i];
+        if n.Kind == .Switch  sw = cast(*Ast.Switch) n;
+        // The body of an if has no part in its switch.
+        if n.Kind == .If && (cast(*Ast.If) n).Cond != null && (cast(*Ast.If) n).Cond.Kind == .Switch && i == chain.Count - 1  sw = cast(*Ast.Switch) (cast(*Ast.If) n).Cond;
+        if sw != null || n.Kind == .Block  break;
+    }
+    if sw == null || sw.Subject == null || sw.Subject.ExprType == null  return;
+    et := Types.underlying(sw.Subject.ExprType);
+    if et.Kind != .Enum || et.IsFlags  return;
+
+    covered := HM.create(string, bool, et.Members.Count, TEMP);
+    for cc: sw.Cases {
+        if cc.Values.Count == 0  return;
+        for v: cc.Values {
+            value, ok := HM.get(ac.Checked.Values, v);
+            for m: et.Members {
+                byValue := ok && value.Kind == .Int && Types.s128Eq(value.IntVal, m.Value);
+                if byValue || memberNameOf(v) == m.Name  HM.set(covered, m.Name, true);
+            }
+        }
+    }
+    text := ac.Text;
+    close := cast(s64) sw.Span.Hi - 1;
+    if close <= 0 || close >= text.Count || text[close] != #char "}"  return;
+    ownLine := Strings.trimSpace(text[lineStart(text, close)..<close]).Count == 0;
+    indent  := ifx sw.Cases.Count > 0 then indentAt(text, cast(s64) sw.Cases[0].Span.Lo) else tprint("%    ", indentAt(text, close));
+
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    values := HM.create(s64, bool, et.Members.Count, TEMP);
+    count := 0;
+    for m: et.Members {
+        if HM.contains(covered, m.Name)  HM.set(values, Types.s128ToS64(m.Value), true);
+    }
+    for m: et.Members {
+        value := Types.s128ToS64(m.Value);
+        if HM.contains(values, value)  continue;
+        HM.set(values, value, true);
+        count += 1;
+        if ownLine  formatToBuilder(*b, "%case .%;\n", indent, m.Name);
+        else        formatToBuilder(*b, "case .%; ", m.Name);
+    }
+    if count == 0  return;
+    a := addAction(ac, ifx count == 1 then "Add the missing case" else tprint("Add the % missing cases", count), "quickfix");
+    insertAt(ac, a, ifx ownLine then lineStart(text, close) else close, builderTakeString(*b));
+}
+
+memberNameOf :: (n: *Ast.Node) -> string {
+    if n.Kind == .ImplicitSelector {
+        name := (cast(*Ast.ImplicitSelector) n).Name;
+        return ifx name != null then name.Name else "";
+    }
+    if n.Kind == .Selector {
+        field := (cast(*Ast.Selector) n).Field;
+        if field != null && field.Kind == .Ident  return (cast(*Ast.Ident) field).Name;
+    }
+    return "";
+}
+
+addMissingFields :: (ac: *ActionContext) {
+    chain := checkedChain(ac.Checked, ac.Lf, ac.Range.Lo);
+    at: s64 = -1;
+    for < i: 0..<chain.Count {
+        if chain[i].Kind == .Block  break;
+        if chain[i].Kind != .CompoundLit  continue;
+        at = i;
+        break;
+    }
+    if at < 0  return;
+    cl := cast(*Ast.CompoundLit) chain[at];
+    t  := literalType(ac.Checked, ac.Lf, chain, at);
+    if cl.IsArray || t == null || t.Kind != .Struct  return;
+    used := HM.create(string, bool, 8, TEMP);
+    for e: cl.Elems {
+        if e.Kind != .FieldValue  return; // positional
+        name := (cast(*Ast.FieldValue) e).Name;
+        if name != null && name.Kind == .Ident  HM.set(used, (cast(*Ast.Ident) name).Name, true);
+    }
+
+    defaults, hasDefaults := HM.get(ac.Checked.FieldDefaults, t);
+    fields: [..] string;
+    fields.Allocator = TEMP;
+    length := 0;
+    for f, i: t.Fields {
+        if f.Name.Count == 0 || f.Name == "_" || HM.contains(used, f.Name)  continue;
+        if f.IsUsing && namesField(unwrapPointer(f.Type), used)  continue;
+        value := zeroText(ac.Checked, f.Type);
+        if f.HasDefault && hasDefaults {
+            node, ok := HM.get(defaults, i);
+            if !ok  continue;
+            value = textOf(f.File, node);
+        }
+        if value.Count == 0  continue;
+        line := tprint("% = %", f.Name, value);
+        length += line.Count + 2;
+        arrayAdd(*fields, line);
+    }
+    if fields.Count == 0  return;
+
+    text   := ac.Text;
+    close  := cast(s64) cl.Span.Hi - 1;
+    open   := close;
+    for open > 0 && Strings.isSpace(text[open - 1])  open -= 1;
+    multi  := Strings.contains(text[cl.Span.Lo..<cl.Span.Hi], #char "\n") || length > 90;
+    base   := indentAt(text, cast(s64) cl.Span.Lo);
+    comma  := cl.Elems.Count > 0 && text[open - 1] != #char ",";
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    if comma  builderAppend(*b, ",");
+    for f, i: fields {
+        if multi  formatToBuilder(*b, "\n%    %,", base, f);
+        else      formatToBuilder(*b, ifx i > 0 then ", %" else " %", f);
+    }
+    if multi  formatToBuilder(*b, "\n%", base);
+    else      builderAppend(*b, " ");
+    a := addAction(ac, ifx fields.Count == 1 then "Add the missing field" else tprint("Add the % missing fields", fields.Count), "refactor.rewrite");
+    editFile(ac, a, .{ cast(u32) open, cast(u32) close }, builderTakeString(*b));
+}
+
+namesField :: (t: *Types.Type, used: *HM.Map(string, bool)) -> bool {
+    if t == null || (t.Kind != .Struct && t.Kind != .Union)  return false;
+    for f: t.Fields {
+        if HM.contains(used, f.Name) || (f.IsUsing && namesField(unwrapPointer(f.Type), used))  return true;
+    }
+    return false;
+}
+
+// The text of the zero value of a type, or "" when no literal has it.
+zeroText :: (checked: *Check.CheckedFile, type: *Types.Type) -> string {
+    if type == null  return "";
+    _ = checked;
+    t := Types.underlying(type);
+    if t.Kind == {
+        case .Int;                         return "0";
+        case .Float;                       return "0.0";
+        case .Bool;                        return "false";
+        case .String;                      return "\"\"";
+        case .Pointer, .RelativePtr, .Proc; return "null";
+        case .Slice;                       return ".[]";
+        case .Struct;                      return ifx t.IsAny then "" else ".{}";
+        case .Enum;
+            if t.IsFlags  return "0";
+            for m: t.Members  if Types.s128ToS64(m.Value) == 0  return tprint(".%", m.Name);
+            return ifx t.Members.Count > 0 then tprint(".%", t.Members[0].Name) else "";
+        case;
+    }
+    return "";
+}

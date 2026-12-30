@@ -1,0 +1,150 @@
+// LSP textDocument/inlayHint (Apache 2.0 license, see LICENSE).
+
+HintKind :: enum s64 {
+    Type      :: 1;
+    Parameter :: 2;
+}
+
+InlayHint :: struct {
+    Offset: u32;
+    Label:  string;
+    Kind:   HintKind;
+}
+
+handleInlayHint :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    td := ifx params != null && params.Kind == .Object then JSON.get(params, "textDocument") else null;
+    uri := ifx td != null && td.Kind == .Object then JSON.getString(td, "uri", "") else "";
+    if uri.Count == 0 {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid inlayHint params");
+        return;
+    }
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || lf.Root == null {
+        sendRawResult(s, idVal, "[]");
+        return;
+    }
+    withTempMark {
+        range := readRange(s, lf.File, JSON.get(params, "range"));
+        hints: [..] InlayHint;
+        hints.Allocator = TEMP;
+        collectHints(snap.Checked, *lf.Root.Base, range, *hints);
+
+        b: StringBuilder;
+        builderInit(*b, hints.Count * 96 + 16, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        for h: hints {
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "position"); writePosJson(*w, offsetToPosition(lf.File, h.Offset, s.Encoding));
+            JSON.writeKey(*w, "label");    JSON.writeString(*w, h.Label);
+            JSON.writeKey(*w, "kind");     JSON.writeS64(*w, cast(s64) h.Kind);
+            JSON.writeKey(*w, "paddingRight"); JSON.writeBool(*w, h.Kind == .Parameter);
+            JSON.writeObjectEnd(*w);
+        }
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+// The offsets of an LSP range. A missing range is the whole file.
+readRange :: (s: *Server, file: *Source.SourceFile, range: *JSON.Value) -> Source.Span {
+    all := Source.Span.{ 0, cast(u32) file.Text.Count };
+    if range == null || range.Kind != .Object  return all;
+    start := JSON.get(range, "start");
+    end   := JSON.get(range, "end");
+    if start == null || start.Kind != .Object || end == null || end.Kind != .Object  return all;
+    lo := positionToOffset(file, .{ JSON.getS64(start, "line"), JSON.getS64(start, "character") }, s.Encoding);
+    hi := positionToOffset(file, .{ JSON.getS64(end, "line"), JSON.getS64(end, "character") }, s.Encoding);
+    return .{ lo, ifx hi < lo then lo else hi };
+}
+
+typeText :: (t: *Types.Type) -> string {
+    b: StringBuilder;
+    builderInit(*b, 32, TEMP);
+    Types.write(*b, t);
+    return builderTakeString(*b);
+}
+
+#scope_file
+
+MAX_HINT_LENGTH :: 48;
+
+collectHints :: (checked: *Check.CheckedFile, n: *Ast.Node, range: Source.Span, out: *[..] InlayHint) {
+    if n.Kind != .File && (n.Span.Hi < range.Lo || n.Span.Lo > range.Hi)  return;
+    if n.Kind == {
+        case .Decl;
+            d := cast(*Ast.Decl) n;
+            if d.Type == null && !d.IsConstant && d.HasValues {
+                for nm, i: d.Names {
+                    v := ifx i < d.Values.Count then d.Values[i] else null;
+                    if nm.Kind == .Ident && !showsType(v)  addTypeHint(checked, cast(*Ast.Ident) nm, out);
+                }
+            }
+        case .For;
+            for nm: (cast(*Ast.For) n).Names  addTypeHint(checked, nm, out);
+        case .Call;
+            addParameterHints(checked, cast(*Ast.Call) n, out);
+        case .Directive;
+            d := cast(*Ast.Directive) n;
+            if d.Name == "signature" {
+                me, ok := HM.get(checked.Lsp.SignatureDecls, d);
+                if ok && me != null {
+                    st := describeSignature(checked, me, "");
+                    arrayAdd(out, InlayHint.{ d.Span.Lo + 1 + cast(u32) d.Name.Count, st.Label, .Type });
+                }
+            }
+        case;
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  collectHints(checked, c, range, out);
+}
+
+// True when the value has its type in the text.
+showsType :: (v: *Ast.Node) -> bool {
+    if v == null  return false;
+    if v.Kind == .Cast  return true;
+    return v.Kind == .CompoundLit && (cast(*Ast.CompoundLit) v).Type != null;
+}
+
+addTypeHint :: (checked: *Check.CheckedFile, id: *Ast.Ident, out: *[..] InlayHint) {
+    if id.Name == "_"  return;
+    e, ok := HM.get(checked.Defs, id);
+    if !ok || e == null || e.Type == null || e.Type.Kind == .Invalid  return;
+    text := typeText(e.Type);
+    if text.Count > MAX_HINT_LENGTH  text = tprint("%...", text[0..<(MAX_HINT_LENGTH - 3)]);
+    arrayAdd(out, InlayHint.{ id.Span.Hi, tprint(": %", text), .Type });
+}
+
+addParameterHints :: (checked: *Check.CheckedFile, call: *Ast.Call, out: *[..] InlayHint) {
+    e := calleeEntity(checked, call);
+    if e == null || e.Kind == .OverloadSet  return;
+    pt, _ := declaredProcType(checked, e);
+    plan, ok := HM.get(checked.CallPlans, call);
+    if pt == null || !ok || pt.Params.Count < 2  return;
+    for a: call.Args {
+        if a.Kind == .FieldValue || a.Kind == .Spread  continue;
+        for ev: plan.Evals {
+            if ev.Expr != a || ev.ParamIndex < 0 || ev.ParamIndex >= pt.Params.Count || ev.ParamIndex == plan.VariadicParam  continue;
+            p := pt.Params[ev.ParamIndex];
+            if p.Name == null || p.Name.Name == "_" || namesParameter(a, p.Name.Name)  continue;
+            arrayAdd(out, InlayHint.{ a.Span.Lo, tprint("% =", p.Name.Name), .Parameter });
+        }
+    }
+}
+
+// True when the argument already has the name of the parameter.
+namesParameter :: (n: *Ast.Node, name: string) -> bool {
+    if n == null  return false;
+    if n.Kind == {
+        case .Ident;    return Strings.equalsIgnoreCase((cast(*Ast.Ident) n).Name, name);
+        case .Selector; return namesParameter((cast(*Ast.Selector) n).Field, name);
+        case .Unary;    return namesParameter((cast(*Ast.Unary) n).Expr, name);
+        case .Cast;     return namesParameter((cast(*Ast.Cast) n).Expr, name);
+        case .Deref;    return namesParameter((cast(*Ast.Deref) n).Expr, name);
+        case;
+    }
+    return false;
+}

@@ -1,0 +1,328 @@
+// The analysis of a document with an unfinished statement at the cursor
+// (Apache 2.0 license, see LICENSE).
+
+// Stands for the name at the cursor in the text that the server checks.
+CURSOR_NAME :: "__lsp_cursor__";
+
+// A check of the document with CURSOR_NAME at the cursor and the open brackets of the statement closed.
+CursorSnapshot :: struct {
+    Snap:   *AnalysisSnapshot;
+    Lf:     *Check.LspFile;
+    Offset: u32;    // of CURSOR_NAME
+    Text:   string; // the text of the document, in TEMP
+    WordLo: s64;    // the word around the cursor in Text
+    WordHi: s64;
+    Cursor: s64;
+}
+
+// The text of an open document and the cursor, without a check.
+readCursor :: (s: *Server, uri: string, pos: LspPos) -> CursorSnapshot, bool {
+    cs: CursorSnapshot;
+    doc := storeFindByUri(*s.Store, uri);
+    if doc == null  return cs, false;
+    cs.Text   = Strings.clone(doc.Text, TEMP);
+    file     := Source.makeFile(doc.Path, cs.Text, TEMP);
+    cs.Cursor = cast(s64) positionToOffset(file, pos, s.Encoding);
+    cs.WordLo = cs.Cursor;
+    cs.WordHi = cs.Cursor;
+    for cs.WordLo > 0 && isIdentByte(cs.Text[cs.WordLo - 1])               cs.WordLo -= 1;
+    for cs.WordHi < cs.Text.Count && isIdentByte(cs.Text[cs.WordHi])  cs.WordHi += 1;
+    return cs, true;
+}
+
+// Checks the patched document. The caller calls closeCursor.
+checkCursor :: (s: *Server, uri: string, cs: *CursorSnapshot) -> bool {
+    doc := storeFindByUri(*s.Store, uri);
+    if doc == null  return false;
+    inText  := inTextOrComment(cs.Text, cs.Cursor);
+    patched := ifx inText then cs.Text else patchAtCursor(cs.Text, cs.WordLo, cs.WordHi);
+    saved := doc.Text;
+    doc.Text = patched;
+    cs.Snap  = buildSnapshot(s, doc.Path);
+    doc.Text = saved;
+    if cs.Snap == null || cs.Snap.Checked == null || cs.Snap.Checked.Lsp == null  return false;
+    cs.Lf     = findLspFileByCanon(cs.Snap.Checked.Lsp, doc.Canon);
+    cs.Offset = cast(u32) (ifx inText then cs.Cursor else cs.WordLo);
+    return cs.Lf != null;
+}
+
+closeCursor :: (cs: *CursorSnapshot) {
+    if cs.Snap != null  destroySnapshot(cs.Snap);
+    cs.Snap = null;
+}
+
+// Puts CURSOR_NAME in place of the word and ends the statement when the rest of the line does not.
+patchAtCursor :: (text: string, wordLo: s64, wordHi: s64) -> string {
+    open: [..] Lexer.TokenKind;
+    open.Allocator = TEMP;
+    prev := Lexer.TokenKind.Semicolon;
+    blocks := 0; // brackets up to the last block brace are not part of the statement
+    for t: lexText(text[0..<wordLo]) {
+        if t.Kind == {
+            case .OpenParen, .OpenBracket, .OpenBrace;
+                arrayAdd(*open, t.Kind);
+                if t.Kind == .OpenBrace && prev != .Dot  blocks = open.Count;
+            case .CloseParen, .CloseBracket, .CloseBrace;
+                if open.Count > 0  arrayPop(*open);
+                if blocks > open.Count {
+                    blocks = 0;
+                    for k, i: open  if k == .OpenBrace  blocks = i + 1;
+                }
+            case;
+        }
+        prev = t.Kind;
+    }
+
+    lineEnd := wordHi;
+    for lineEnd < text.Count && text[lineEnd] != #char "\n"  lineEnd += 1;
+    last: Lexer.TokenKind = .Ident;
+    restEnd := wordHi;
+    ended := false;
+    for t: lexText(text[wordHi..<lineEnd]) {
+        if t.Kind == .EOF  break;
+        if t.Kind == {
+            case .OpenParen, .OpenBracket;
+                arrayAdd(*open, t.Kind);
+            case .OpenBrace;
+                ended = true;
+            case .CloseParen, .CloseBracket, .CloseBrace;
+                if open.Count > blocks  arrayPop(*open);
+                else                    ended = true;
+            case;
+        }
+        if t.Kind == .Semicolon  ended = true;
+        last    = t.Kind;
+        restEnd = wordHi + cast(s64) t.Hi;
+        if ended  break;
+    }
+
+    b: StringBuilder;
+    builderInit(*b, text.Count + 64, TEMP);
+    builderAppend(*b, text[0..<wordLo]);
+    builderAppend(*b, CURSOR_NAME);
+    builderAppend(*b, text[wordHi..<restEnd]);
+    if !ended {
+        next: Lexer.TokenKind = .EOF;
+        following := text[lineEnd..<text.Count];
+        // The next token is enough; long lines after it are not read.
+        for t: lexText(following[0..<minS64(following.Count, 400)]) {
+            next = t.Kind;
+            break;
+        }
+        inBracket := open.Count > blocks;
+        closes := next == .CloseParen || next == .CloseBracket || (next == .CloseBrace && inBracket && open[open.Count - 1] == .OpenBrace);
+        if inBracket && (closes || last == .Comma) {
+            // The statement continues on the next line.
+        } else {
+            for < i: blocks..<open.Count {
+                builderAppend(*b, ifx open[i] == .OpenParen then ")" else ifx open[i] == .OpenBracket then "]" else "}");
+            }
+            builderAppend(*b, ";");
+        }
+    }
+    builderAppend(*b, text[restEnd..<text.Count]);
+    return builderTakeString(*b);
+}
+
+// True when the cursor is in a string or a comment.
+inTextOrComment :: (text: string, cursor: s64) -> bool {
+    lo := 0;
+    for t: lexText(text) {
+        if cast(s64) t.Lo >= cursor  break;
+        if cast(s64) t.Hi >= cursor  return t.Kind == .String || t.Kind == .RawString;
+        lo = cast(s64) t.Hi;
+    }
+    gap := text[lo..<cursor];
+    open := Strings.lastIndexOf(gap, "/*");
+    if open >= 0 && Strings.indexOf(gap[open..<gap.Count], "*/") < 0  return true;
+    line := gap[(Strings.lastIndexOf(gap, #char "\n") + 1)..<gap.Count];
+    return Strings.contains(line, "//");
+}
+
+// The tokens of a text, without errors. The last one is EOF.
+lexText :: (text: string) -> [] Lexer.Token {
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, TEMP);
+    return Lexer.tokenize(Source.makeFile("", text, TEMP), *diags, TEMP);
+}
+
+// The nodes around offset. In the body of a polymorphic procedure or a macro these are the nodes of an
+// instance or expansion when there is one, because only those have types.
+checkedChain :: (checked: *Check.CheckedFile, lf: *Check.LspFile, offset: u32) -> [] *Ast.Node {
+    chain := findNodeChain(lf.Root, offset, TEMP);
+    lit: *Ast.ProcLit;
+    for n: chain {
+        if n.Kind != .ProcLit  continue;
+        lit = cast(*Ast.ProcLit) n;
+        break;
+    }
+    if lit == null  return chain;
+    _, isChecked := HM.get(checked.Lits, lit);
+    if isChecked && !hasExpand(lit)  return chain;
+    for info: checked.Procs {
+        if info.Template == null || info.Lit == null || info.File != lf.File || info.Lit.Span.Lo != lit.Span.Lo || info.IsMacro  continue;
+        return chainFrom(*info.Lit.Base, offset, TEMP);
+    }
+    slot: s64 = 0;
+    for true {
+        _, expPtr, ok := HM.nextEntry(checked.Expansions, *slot);
+        if !ok  break;
+        exp := expPtr.*;
+        if exp == null || exp.Info == null || exp.Info.File != lf.File || exp.Info.Lit.Span.Lo != lit.Span.Lo  continue;
+        for n: exp.Body  if n != null && spanContains(n.Span, offset)  return chainFrom(n, offset, TEMP);
+    }
+    return chain;
+}
+
+hasExpand :: (lit: *Ast.ProcLit) -> bool {
+    if lit.Type == null  return false;
+    for d: lit.Type.Directives  if d.Name == "expand"  return true;
+    return false;
+}
+
+// The type of a node that is a type expression.
+typeOfNode :: (checked: *Check.CheckedFile, n: *Ast.Node) -> *Types.Type {
+    if n == null  return null;
+    t, ok := HM.get(checked.TypeValues, n);
+    if ok && t != null  return t;
+    if n.Kind == .Ident {
+        e, found := HM.get(checked.Uses, cast(*Ast.Ident) n);
+        if found && e != null && e.Kind == .Type  return e.Type;
+    } else if n.Kind == .Selector {
+        e, found := HM.get(checked.ModuleSelectors, cast(*Ast.Selector) n);
+        if found && e != null && e.Kind == .Type  return e.Type;
+    } else if n.Kind == .Paren {
+        return typeOfNode(checked, (cast(*Ast.Paren) n).Expr);
+    }
+    return null;
+}
+
+// The type that the place of chain[at] expects, or null.
+expectedType :: (checked: *Check.CheckedFile, lf: *Check.LspFile, chain: [] *Ast.Node, at: s64) -> *Types.Type {
+    if at <= 0  return null;
+    n := chain[at];
+    p := chain[at - 1];
+    if p.Kind == {
+        case .Paren, .Ifx;
+            return expectedType(checked, lf, chain, at - 1);
+        case .Binary;
+            b := cast(*Ast.Binary) p;
+            other := ifx b.Left == n then b.Right else b.Left;
+            if other != null && other.ExprType != null && !Types.isUntyped(other.ExprType) && other.ExprType.Kind != .Invalid  return other.ExprType;
+            return expectedType(checked, lf, chain, at - 1);
+        case .Assign;
+            a := cast(*Ast.Assign) p;
+            for r, i: a.Rhs  if r == n && i < a.Lhs.Count  return a.Lhs[i].ExprType;
+        case .Decl;
+            d := cast(*Ast.Decl) p;
+            if d.Type != n && d.Type != null  return typeOfNode(checked, d.Type);
+        case .Field;
+            f := cast(*Ast.Field) p;
+            if f.Type != n && f.Type != null  return typeOfNode(checked, f.Type);
+        case .CaseClause;
+            if at >= 2 && chain[at - 2].Kind == .Switch {
+                subject := (cast(*Ast.Switch) chain[at - 2]).Subject;
+                if subject != null  return subject.ExprType;
+            }
+        case .OrElse;
+            o := cast(*Ast.OrElse) p;
+            if o.Fallback == n && o.Expr != null  return o.Expr.ExprType;
+        case .Cast;
+            c := cast(*Ast.Cast) p;
+            if c.Expr == n  return typeOfNode(checked, c.Type);
+        case .Return;
+            index := 0;
+            for r, i: (cast(*Ast.Return) p).Results  if r == n  index = i;
+            for < q: chain {
+                if q.Kind != .ProcLit  continue;
+                info, ok := HM.get(checked.Lits, cast(*Ast.ProcLit) q);
+                if ok && info != null && info.Type != null && index < info.Type.Results.Count  return info.Type.Results[index];
+                return null;
+            }
+        case .FieldValue;
+            fv := cast(*Ast.FieldValue) p;
+            if at < 2 || fv.Name == null || fv.Name.Kind != .Ident  return null;
+            name := (cast(*Ast.Ident) fv.Name).Name;
+            if chain[at - 2].Kind == .Call {
+                return paramType(checked, cast(*Ast.Call) chain[at - 2], -1, name);
+            }
+            if chain[at - 2].Kind == .CompoundLit {
+                return memberType(literalType(checked, lf, chain, at - 2), name);
+            }
+        case .Call;
+            call := cast(*Ast.Call) p;
+            for a, i: call.Args  if a == n  return paramType(checked, call, i, "");
+        case .CompoundLit;
+            cl := cast(*Ast.CompoundLit) p;
+            t := literalType(checked, lf, chain, at - 1);
+            if t == null || cl.Type == n  return null;
+            if t.Kind == .Array || t.Kind == .Slice || t.Kind == .DynamicArray || t.Kind == .Simd  return t.Elem;
+            if t.Kind == .Struct {
+                for e, i: cl.Elems  if e == n && i < t.Fields.Count  return t.Fields[i].Type;
+            }
+        case;
+    }
+    return null;
+}
+
+// The underlying type of the compound literal chain[at]. An array literal 'T.[...]' has the element type.
+literalType :: (checked: *Check.CheckedFile, lf: *Check.LspFile, chain: [] *Ast.Node, at: s64) -> *Types.Type {
+    cl := cast(*Ast.CompoundLit) chain[at];
+    t := cl.ExprType;
+    if (t == null || t.Kind == .Invalid) && cl.Type != null && !cl.IsArray  t = typeOfNode(checked, cl.Type);
+    if (t == null || t.Kind == .Invalid) && cl.Type == null                 t = expectedType(checked, lf, chain, at);
+    return ifx t == null then null else Types.underlying(t);
+}
+
+// The type of a parameter of the called procedure: by position, or by name when index < 0. When the call
+// is not resolved to one overload, the first enum parameter at that place of an overload.
+paramType :: (checked: *Check.CheckedFile, call: *Ast.Call, index: s64, name: string) -> *Types.Type {
+    e := calleeEntity(checked, call);
+    if e == null {
+        if call.Expr == null || call.Expr.ExprType == null  return null;
+        t := Types.underlying(call.Expr.ExprType);
+        return ifx t.Kind == .Proc && index >= 0 && index < t.Params.Count then t.Params[index] else null;
+    }
+    if e.Kind == .OverloadSet {
+        fallback: *Types.Type;
+        for o: e.Overloads {
+            t := entityParamType(checked, o, index, name);
+            if t == null  continue;
+            if Types.underlying(t).Kind == .Enum  return t;
+            if fallback == null  fallback = t;
+        }
+        return fallback;
+    }
+    return entityParamType(checked, e, index, name);
+}
+
+memberType :: (t: *Types.Type, name: string) -> *Types.Type {
+    if t == null || (t.Kind != .Struct && t.Kind != .Union)  return null;
+    for f: t.Fields {
+        if f.Name == name  return f.Type;
+        if f.IsUsing {
+            inner := memberType(unwrapPointer(f.Type), name);
+            if inner != null  return inner;
+        }
+    }
+    return null;
+}
+
+#scope_file
+
+entityParamType :: (checked: *Check.CheckedFile, e: *Check.Entity, index: s64, name: string) -> *Types.Type {
+    if e.Type == null  return null;
+    t := Types.underlying(e.Type);
+    if t.Kind != .Proc  return null;
+    at := index;
+    if at < 0 {
+        params, _ := calleeParams(checked, e);
+        for p, i: params  if p.Name != null && p.Name.Name == name  at = i;
+    }
+    if at < 0  return null;
+    if t.IsVariadic && at >= t.Params.Count - 1 {
+        last := t.Params[t.Params.Count - 1];
+        return ifx last.Kind == .Slice then last.Elem else last;
+    }
+    return ifx at < t.Params.Count then t.Params[at] else null;
+}

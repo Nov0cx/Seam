@@ -1,0 +1,356 @@
+// Code actions for #signature and the impls of interfaces (Apache 2.0 license, see LICENSE).
+
+addSignatureActions :: (ac: *ActionContext) {
+    for i: 0..<ac.Chain.Count {
+        n := ac.Chain[i];
+        if n.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) n;
+        a := CodeAction.{ Edit = makeWorkspaceEdit(), Kind = "refactor.rewrite" };
+        if expandSignature(ac, d, *a) {
+            a.Title = "Write the full signature";
+            arrayAdd(*ac.Out, a);
+        } else if collapseSignature(ac, d, *a) {
+            a.Title = "Use '#signature'";
+            arrayAdd(*ac.Out, a);
+        }
+        break;
+    }
+
+    all := CodeAction.{ Title = "Write all signatures of the file", Kind = "source.expandSignatures", Edit = makeWorkspaceEdit() };
+    short := CodeAction.{ Title = "Use '#signature' in all of the file", Kind = "source.collapseSignatures", Edit = makeWorkspaceEdit() };
+    for st: ac.Lf.Root.Stmts {
+        if st == null || st.Kind != .Decl  continue;
+        expandSignature(ac, cast(*Ast.Decl) st, *all);
+        collapseSignature(ac, cast(*Ast.Decl) st, *short);
+    }
+    if all.Edit.Files.Count > 0    arrayAdd(*ac.Out, all);
+    if short.Edit.Files.Count > 0  arrayAdd(*ac.Out, short);
+}
+
+addInterfaceActions :: (ac: *ActionContext) {
+    // 1. New impls: from the interface file, or from an import that names an impl that does not exist.
+    for n: ac.Chain {
+        if n.Kind == .Directive && (cast(*Ast.Directive) n).Name == "interface" && Strings.endsWith(ac.File.Path, ".smi") {
+            addNewImpls(ac, ac.File.Path, "");
+        }
+    }
+    for d: ac.Diags {
+        interfaceName := quotedAfter(d.Message, "the interface ");
+        if interfaceName.Count == 0 || !Strings.contains(d.Message, "' has no impl '")  continue;
+        implName := quotedAfter(d.Message, tprint("the interface '%' has no impl ", interfaceName));
+        for * m: indexModules(ac.S, ac.Checked.Lsp.SearchPaths).Modules {
+            if m.Name == interfaceName && implName.Count > 0  addNewImpls(ac, m.Path, implName);
+        }
+    }
+
+    // 2. Members of this impl.
+    mod := ac.Lf.Module;
+    if mod == null || mod.ImplSchema == null || mod.ImplSchema.EntryFile != ac.File || mod.Instance == null || mod.Instance.Iface == null  return;
+    if mod.ExportScope == null || !touches(ac.Range, mod.ImplSchema.DirectiveSpan)  return;
+    // '#forward' gives the members that the impl does not declare.
+    for st: ac.Lf.Root.Stmts {
+        if st != null && st.Kind == .Directive && (cast(*Ast.Directive) st).Name == "forward"  return;
+        if st != null && st.Kind == .ExprStmt {
+            v := (cast(*Ast.ExprStmt) st).Expr;
+            if v != null && v.Kind == .Directive && (cast(*Ast.Directive) v).Name == "forward"  return;
+        }
+    }
+    reported := HM.create(string, bool, 8, TEMP);
+    prefix := tprint("the impl '%' of the interface '%' does not declare ", mod.ImplSchema.Name, mod.Instance.Iface.Name);
+    for d: ac.Snap.Diags.List {
+        name := quotedAfter(d.Message, prefix);
+        if name.Count > 0  HM.set(reported, name, true);
+    }
+    members := readInterface(ac.Fs, mod.Instance.Iface.EntryFile.Path);
+    missing: StringBuilder;
+    builderInit(*missing, 256, TEMP);
+    count := 0;
+    for * m: members.List {
+        if HM.contains(mod.ExportScope.Entities, m.Name)  continue;
+        if m.Kind != .Default && (m.Kind != .Optional || HM.contains(reported, m.Name)) {
+            builderAppend(*missing, "\n");
+            writeStub(*missing, *members, m);
+            count += 1;
+            continue;
+        }
+        b: StringBuilder;
+        builderInit(*b, 256, TEMP);
+        builderAppend(*b, "\n");
+        writeStub(*b, *members, m);
+        isDefault := m.Kind == .Default;
+        a := addAction(ac, tprint(ifx isDefault then "Override the default procedure '%'" else "Implement the optional procedure '%'", m.Name), "refactor.rewrite");
+        insertMember(ac, a, builderTakeString(*b));
+    }
+    if count > 0 {
+        a := addAction(ac, ifx count == 1 then "Add the missing member of the interface" else tprint("Add the % missing members of the interface", count), "quickfix", true);
+        insertMember(ac, a, builderTakeString(*missing));
+    }
+}
+
+touches :: (a: Source.Span, b: Source.Span) -> bool {
+    return a.Lo <= b.Hi && a.Hi >= b.Lo;
+}
+
+#scope_file
+
+MemberKind :: enum u8 {
+    Procedure;
+    Default;
+    Optional;
+    Opaque;
+    Constant;
+}
+
+InterfaceMember :: struct {
+    Name:       string;
+    Kind:       MemberKind;
+    Value:      *Ast.Node;
+    Overloaded: bool;
+}
+
+InterfaceMembers :: struct {
+    Name:  string;
+    File:  *Source.SourceFile;
+    Root:  *Ast.File;
+    List:  [..] InterfaceMember; // the members that an impl can declare
+}
+
+// Reads the members of an interface from its syntax, so it also works when no program has an instance.
+readInterface :: (fs: Check.FsHooks, path: string) -> InterfaceMembers {
+    im: InterfaceMembers;
+    im.List.Allocator = TEMP;
+    im.Name = Strings.trimSuffix(Check.baseOf(path), ".smi");
+    file, ok := Check.fsLoadSource(fs, path, TEMP);
+    if !ok  return im;
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, TEMP);
+    im.File = file;
+    im.Root = Parser.parseTokens(file, Lexer.tokenize(file, *diags, TEMP), *diags, TEMP);
+    if im.Root == null  return im;
+    for st: im.Root.Stmts {
+        if st == null || st.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) st;
+        if !d.IsConstant || d.Names.Count != 1 || d.Names[0].Kind != .Ident || d.Values.Count != 1  continue;
+        m := InterfaceMember.{ Name = (cast(*Ast.Ident) d.Names[0]).Name, Value = d.Values[0] };
+        pt := procTypeOf(m.Value);
+        if pt != null {
+            m.Kind = ifx hasDirective(pt.Directives, "default") then MemberKind.Default else ifx hasDirective(pt.Directives, "optional") then MemberKind.Optional else MemberKind.Procedure;
+        } else if m.Value.Kind == .StructType {
+            if !hasDirective((cast(*Ast.StructType) m.Value).Directives, "opaque")  continue;
+            m.Kind = .Opaque;
+        } else if m.Value.Kind == .Ident || m.Value.Kind == .Selector || m.Value.Kind == .ArrayType || m.Value.Kind == .Unary {
+            m.Kind = .Constant;
+        } else {
+            continue;
+        }
+        for * other: im.List {
+            if other.Name != m.Name  continue;
+            other.Overloaded = true;
+            m.Overloaded     = true;
+        }
+        arrayAdd(*im.List, m);
+    }
+    return im;
+}
+
+procTypeOf :: (v: *Ast.Node) -> *Ast.ProcType {
+    if v == null              return null;
+    if v.Kind == .ProcType    return cast(*Ast.ProcType) v;
+    if v.Kind == .ProcLit     return (cast(*Ast.ProcLit) v).Type;
+    return null;
+}
+
+hasDirective :: (list: [] *Ast.Directive, name: string) -> bool {
+    for d: list  if d.Name == name  return true;
+    return false;
+}
+
+// Directives of the interface that say what an impl must declare, not what the procedure is.
+isContractDirective :: (name: string) -> bool {
+    return name == "default" || name == "optional" || name == "required_if" || name == "modify";
+}
+
+sourceOf :: (file: *Source.SourceFile, span: Source.Span) -> string {
+    return file.Text[span.Lo..<span.Hi];
+}
+
+// The parameters, results and directives of a procedure type as its file has them.
+signatureSource :: (file: *Source.SourceFile, pt: *Ast.ProcType) -> string {
+    b: StringBuilder;
+    builderInit(*b, 128, TEMP);
+    builderAppend(*b, "(");
+    for p, i: pt.Params {
+        if i > 0  builderAppend(*b, ", ");
+        builderAppend(*b, sourceOf(file, p.Span));
+    }
+    builderAppend(*b, ")");
+    if pt.Results.Count > 0 {
+        builderAppend(*b, " -> ");
+        builderAppend(*b, sourceOf(file, .{ pt.Results[0].Span.Lo, pt.Results[pt.Results.Count - 1].Span.Hi }));
+    }
+    for d: pt.Directives {
+        if isContractDirective(d.Name)  continue;
+        builderAppend(*b, " ");
+        builderAppend(*b, sourceOf(file, d.Span));
+    }
+    return builderTakeString(*b);
+}
+
+expandSignature :: (ac: *ActionContext, d: *Ast.Decl, a: *CodeAction) -> bool {
+    if d.Values.Count != 1 || d.Values[0].Kind != .Directive  return false;
+    sd := cast(*Ast.Directive) d.Values[0];
+    if sd.Name != "signature"  return false;
+    me, ok := HM.get(ac.Checked.Lsp.SignatureDecls, sd);
+    if !ok || me == null  return false;
+    pt, owner := declaredProcType(ac.Checked, me);
+    if pt == null || owner.File == null  return false;
+    editFile(ac, a, .{ sd.Span.Lo, sd.Span.Lo + 1 + cast(u32) sd.Name.Count }, signatureSource(owner.File, pt));
+    return true;
+}
+
+// Only a signature with the types, names, defaults and directives of the interface is the same.
+collapseSignature :: (ac: *ActionContext, d: *Ast.Decl, a: *CodeAction) -> bool {
+    mod := ac.Lf.Module;
+    if mod == null || mod.Instance == null || mod.Instance.ExportScope == null  return false;
+    if !d.IsConstant || d.Names.Count != 1 || d.Names[0].Kind != .Ident || d.Values.Count != 1 || d.Values[0].Kind != .ProcLit  return false;
+    name := (cast(*Ast.Ident) d.Names[0]).Name;
+    me, found := HM.get(mod.Instance.ExportScope.Entities, name);
+    ie, hasDef := HM.get(ac.Checked.Defs, cast(*Ast.Ident) d.Names[0]);
+    if !found || !hasDef || me.Kind == .OverloadSet || ie.IsFilePrivate || ie.OverloadSet != null  return false;
+    lit := cast(*Ast.ProcLit) d.Values[0];
+    pt, owner := declaredProcType(ac.Checked, me);
+    if pt == null || owner.File == null || lit.Type == null || lit.Body == null || lit.Type.Params.Count != pt.Params.Count  return false;
+
+    sameText := Check.stripSpace(signatureSource(owner.File, pt)) == Check.stripSpace(signatureSource(ac.File, lit.Type));
+    if !sameText {
+        if me.Type == null || me.Type != ie.Type  return false;
+        for p, i: pt.Params {
+            own := lit.Type.Params[i];
+            if p.Name == null || own.Name == null || p.Name.Name != own.Name.Name  return false;
+            if textOf(owner.File, p.DefaultValue) != textOf(ac.File, own.DefaultValue)  return false;
+        }
+        for dir: lit.Type.Directives  if !hasDirective(pt.Directives, dir.Name)  return false;
+        for dir: pt.Directives  if !isContractDirective(dir.Name) && !hasDirective(lit.Type.Directives, dir.Name)  return false;
+    }
+    editFile(ac, a, .{ lit.Span.Lo, lit.Body.Span.Lo }, "#signature ");
+    return true;
+}
+
+// Before '#scope_file', which would hide the member, or at the end. The text starts with an empty line.
+insertMember :: (ac: *ActionContext, a: *CodeAction, text: string) {
+    for t: lexText(ac.Text) {
+        if t.Kind != .Directive || t.Text != "scope_file"  continue;
+        at := lineStart(ac.Text, cast(s64) t.Lo);
+        hasEmptyLine := Strings.endsWith(Strings.replaceAll(ac.Text[0..<at], "\r", "", TEMP), "\n\n");
+        insertAt(ac, a, at, tprint("%\n", ifx hasEmptyLine then text[1..<text.Count] else text));
+        return;
+    }
+    needsLine := ac.Text.Count > 0 && ac.Text[ac.Text.Count - 1] != #char "\n";
+    insertAt(ac, a, ac.Text.Count, ifx needsLine then tprint("\n%", text) else text);
+}
+
+addNewImpls :: (ac: *ActionContext, smiPath: string, wanted: string) {
+    im := readInterface(ac.Fs, smiPath);
+    if im.Root == null  return;
+    dir := Check.dirOf(smiPath);
+
+    b: StringBuilder;
+    builderInit(*b, 512, TEMP);
+    name := ifx wanted.Count > 0 then wanted else freeImplName(ac.Fs, dir, "New");
+    formatToBuilder(*b, "#implements %, \"%\";\n", im.Name, name);
+    for * m: im.List {
+        if m.Kind == .Default || (m.Kind == .Optional && !isRequiredOptional(m))  continue;
+        builderAppend(*b, "\n");
+        writeStub(*b, *im, m);
+    }
+    text := builderTakeString(*b);
+    preferred := wanted.Count > 0;
+    a := addAction(ac, tprint("Create the impl '%' of '%'", name, im.Name), "quickfix", preferred);
+    if wanted.Count == 0  a.Kind = "refactor.rewrite";
+    addNewFile(*a.Edit, Check.joinPath(dir, tprint("%.sm", name), TEMP), text);
+    a = addAction(ac, tprint("Create the impl '%' of '%' in a folder", name, im.Name), ifx preferred then "quickfix" else "refactor.rewrite");
+    addNewFile(*a.Edit, Check.joinPath(dir, tprint("%/%.sm", name, name), TEMP), text);
+
+    wrapper := ifx wanted.Count > 0 then wanted else freeImplName(ac.Fs, dir, "Wrapper");
+    a = addAction(ac, tprint("Create the impl '%' that forwards to another impl of '%'", wrapper, im.Name), ifx preferred then "quickfix" else "refactor.rewrite");
+    addNewFile(*a.Edit, Check.joinPath(dir, tprint("%.sm", wrapper), TEMP), tprint("#implements %, \"%\"(inner: %);\n#forward inner;\n", im.Name, wrapper, im.Name));
+}
+
+// '#optional' with a '#required_if' can be required: the impl decides with its constants.
+isRequiredOptional :: (m: *InterfaceMember) -> bool {
+    return hasDirective(procTypeOf(m.Value).Directives, "required_if");
+}
+
+freeImplName :: (fs: Check.FsHooks, dir: string, stem: string) -> string {
+    name := stem;
+    n := 2;
+    for true {
+        file, _   := Check.fsExists(fs, Check.joinPath(dir, tprint("%.sm", name), TEMP));
+        folder, _ := Check.fsExists(fs, Check.joinPath(dir, name, TEMP));
+        if !file && !folder  return name;
+        name = tprint("%%", stem, n);
+        n += 1;
+    }
+    return name;
+}
+
+// A declaration of the member that an impl can start from. It returns zero values.
+writeStub :: (b: *StringBuilder, im: *InterfaceMembers, m: *InterfaceMember) {
+    if m.Kind == .Opaque {
+        st := cast(*Ast.StructType) m.Value;
+        formatToBuilder(b, "% :: %", m.Name, ifx st.IsUnion then "union" else "struct");
+        for p, i: st.PolyParams {
+            builderAppend(b, ifx i == 0 then " (" else ", ");
+            builderAppend(b, sourceOf(im.File, p.Span));
+        }
+        builderAppend(b, ifx st.PolyParams.Count > 0 then ") {\n}\n" else " {\n}\n");
+        return;
+    }
+    if m.Kind == .Constant {
+        type := textOf(im.File, m.Value);
+        formatToBuilder(b, "% : % : %;\n", m.Name, type, zeroOfSyntax(im, m.Value));
+        return;
+    }
+    pt := procTypeOf(m.Value);
+    formatToBuilder(b, "% :: %", m.Name, ifx m.Overloaded then signatureSource(im.File, pt) else "#signature");
+    if m.Kind == .Default && m.Value.Kind == .ProcLit {
+        body := (cast(*Ast.ProcLit) m.Value).Body;
+        formatToBuilder(b, " %\n", Strings.replaceAll(sourceOf(im.File, body.Span), "\r\n", "\n", TEMP));
+        return;
+    }
+    builderAppend(b, " {\n    // @Incomplete\n");
+    for r, i: pt.Results  formatToBuilder(b, "    result%: %;\n", i, textOf(im.File, r.Type));
+    for r, i: pt.Results {
+        _ = r;
+        formatToBuilder(b, ifx i == 0 then "    return result%" else ", result%", i);
+    }
+    if pt.Results.Count > 0  builderAppend(b, ";\n");
+    builderAppend(b, "}\n");
+}
+
+zeroOfSyntax :: (im: *InterfaceMembers, type: *Ast.Node) -> string {
+    text := textOf(im.File, type);
+    if text == {
+        case "string";                          return "\"\"";
+        case "bool";                            return "false";
+        case "f16", "f32", "f64", "float";      return "0.0";
+        case "s8", "s16", "s32", "s64", "s128"; return "0";
+        case "u8", "u16", "u32", "u64", "u128"; return "0";
+        case;
+    }
+    if type.Kind == .Unary  return "null";
+    if type.Kind == .Ident {
+        for st: im.Root.Stmts {
+            if st == null || st.Kind != .Decl  continue;
+            d := cast(*Ast.Decl) st;
+            if d.Names.Count != 1 || d.Values.Count != 1 || d.Names[0].Kind != .Ident || (cast(*Ast.Ident) d.Names[0]).Name != text || d.Values[0].Kind != .EnumType  continue;
+            en := cast(*Ast.EnumType) d.Values[0];
+            if en.IsFlags  return "0";
+            if en.Members.Count > 0 {
+                id := enumMemberName(en.Members[0]);
+                if id != null  return tprint(".%", id.Name);
+            }
+        }
+    }
+    return ".{}";
+}

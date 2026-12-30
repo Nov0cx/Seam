@@ -1,0 +1,640 @@
+// LSP textDocument/completion and completionItem/resolve (Apache 2.0 license, see LICENSE).
+
+CompletionKind :: enum s64 {
+    None      :: 0;
+    Function  :: 3;
+    Field     :: 5;
+    Variable  :: 6;
+    Interface :: 8;
+    Module    :: 9;
+    Property  :: 10;
+    Enum      :: 13;
+    Keyword   :: 14;
+    File      :: 17;
+    Folder    :: 19;
+    Member    :: 20;
+    Constant  :: 21;
+    Struct    :: 22;
+}
+
+CompletionItem :: struct {
+    Label:      string;
+    Kind:       CompletionKind;
+    Detail:     string;
+    Sort:       u8; // items with a small value come first
+    InsertText: string;
+    Path:       string; // the declaration, for the documentation
+    Lo:         u32;
+    Import:     string; // the text of an #import that the item needs
+}
+
+CompletionList :: struct {
+    Items:      [..] CompletionItem;
+    Seen:       *HM.Map(string, bool);
+    Lo:         s64; // the range of the document that an item replaces
+    Hi:         s64;
+    Incomplete: bool;
+    ImportAt:   s64; // the offset for a new #import
+}
+
+STATEMENT_DIRECTIVES :: string.[
+    "import", "load", "if", "run", "insert", "assert", "scope_file", "scope_export", "add_context", "no_bounds_check",
+    "no_warnings", "where", "forward", "module_parameters", "interface", "implements", "export_instance", "code",
+];
+EXPRESSION_DIRECTIVES :: string.[
+    "run", "code", "char", "string", "exists", "caller_location", "import", "interface", "signature", "type", "if", "insert",
+    "unquote", "compiles", "procedure_name", "caller_scope", "filepath", "file", "line", "simd", "library", "system_library",
+    "plugin", "force_inline", "tail", "procedure_of_call",
+];
+PROCEDURE_DIRECTIVES :: string.[
+    "expand", "force_inline", "cold", "foreign", "c_call", "default", "optional", "required_if", "compile_time", "modify",
+    "export", "no_bounds_check", "no_warnings", "no_context", "symmetric", "c_variadic", "compiler", "intrinsic", "static",
+    "target_features",
+];
+OTHER_DIRECTIVES :: string.[ "opaque", "c_layout", "no_copy", "align", "pack", "bits", "distinct", "thread_local", "complete", "likely", "unlikely" ];
+
+KEYWORDS :: string.[
+    "if", "else", "then", "ifx", "for", "return", "defer", "errdefer", "or_return", "or_else", "or_break", "case", "break",
+    "continue", "struct", "union", "enum", "enum_flags", "using", "cast", "xx", "null", "true", "false", "push_context", "operator",
+];
+
+NOTES :: string.[ "test", "help", "short", "name", "positional", "label", "hide", "jsonRequired", "location", "binding", "range", "builtin", "format", "storage", "save" ];
+
+handleCompletion :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid completion params");
+        return;
+    }
+    withTempMark {
+        list: CompletionList;
+        list.Items.Allocator = TEMP;
+        list.Seen = HM.create(string, bool, 256, TEMP);
+        cs, open := readCursor(s, uri, pos);
+        if open  collectCompletions(s, uri, *cs, *list);
+        sendCompletions(s, idVal, *cs, *list);
+        closeCursor(*cs);
+    }
+}
+
+// Adds the documentation of the declaration to an item.
+handleCompletionResolve :: (s: *Server, idVal: *JSON.Value, item: *JSON.Value) {
+    if item == null || item.Kind != .Object {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid completion item");
+        return;
+    }
+    withTempMark {
+        docText := "";
+        data := JSON.get(item, "data");
+        if data != null && data.Kind == .Object {
+            file, ok := Check.fsLoadSource(overlayFsHooks(*s.Store), JSON.getString(data, "path"), TEMP);
+            lo := JSON.getS64(data, "lo", -1);
+            if ok && lo >= 0 && lo < file.Text.Count  docText = extractDocComment(file, .{ cast(u32) lo, cast(u32) lo }, TEMP);
+        }
+        b: StringBuilder;
+        builderInit(*b, 512, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeObjectStart(*w);
+        for * m: JSON.members(item) {
+            JSON.writeKey(*w, m.Key);
+            JSON.writeValue(*w, *m.Value);
+        }
+        if docText.Count > 0 {
+            JSON.writeKey(*w, "documentation");
+            writeMarkdownJson(*w, docText);
+        }
+        JSON.writeObjectEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+writeMarkdownJson :: (w: *JSON.Writer, text: string) {
+    JSON.writeObjectStart(w);
+    JSON.writeKey(w, "kind");  JSON.writeString(w, "markdown");
+    JSON.writeKey(w, "value"); JSON.writeString(w, text);
+    JSON.writeObjectEnd(w);
+}
+
+// The offset of the line after the last #import or #load at the top of a file, or after its first
+// comment and #interface or #implements line.
+importOffset :: (text: string) -> s64 {
+    after := 0;
+    nesting := 0;
+    tokens := lexText(text);
+    for t, i: tokens {
+        if t.Kind == .OpenBrace   nesting += 1;
+        if t.Kind == .CloseBrace  nesting -= 1;
+        if nesting != 0 || t.Kind != .Directive  continue;
+        if t.Text == "scope_file" || t.Text == "scope_export"  break;
+        if t.Text != "import" && t.Text != "load" && t.Text != "interface" && t.Text != "implements"  continue;
+        for j: i..<tokens.Count {
+            if tokens[j].Kind != .Semicolon  continue;
+            after = lineAfter(text, cast(s64) tokens[j].Hi);
+            break;
+        }
+    }
+    if after > 0  return after;
+    for after < text.Count && Strings.startsWith(text[after..<text.Count], "//")  after = lineAfter(text, after);
+    if after > 0 && after < text.Count && text[after] == #char "\n"  after += 1;
+    return after;
+}
+
+// The offset of the start of the line after offset.
+lineAfter :: (text: string, offset: s64) -> s64 {
+    i := offset;
+    for i < text.Count && text[i] != #char "\n"  i += 1;
+    return ifx i < text.Count then i + 1 else i;
+}
+
+#scope_file
+
+collectCompletions :: (s: *Server, uri: string, cs: *CursorSnapshot, list: *CompletionList) {
+    text := cs.Text;
+    list.Lo = cs.WordLo;
+    list.Hi = cs.WordHi;
+    list.ImportAt = importOffset(text);
+    if completeString(s, uri, cs, list)  return;
+    if inTextOrComment(text, cs.Cursor)        return;
+
+    before: u8 = ifx cs.WordLo > 0 then text[cs.WordLo - 1] else 0;
+    word := text[cs.WordLo..<cs.Cursor];
+    if word.Count > 0 && Strings.isDigit(word[0])  return;
+    if before == #char "#" {
+        completeDirective(text, cs.WordLo - 1, list);
+        return;
+    }
+    if before == #char "@" {
+        for n: NOTES  addItem(list, .{ Label = n, Kind = .Property });
+        addUsedNotes(s, list);
+        return;
+    }
+    if before == #char "." && cs.WordLo >= 2 && (text[cs.WordLo - 2] == #char "." || isNumberBefore(text, cs.WordLo - 1))  return;
+    if !checkCursor(s, uri, cs)  return;
+
+    checked := cs.Snap.Checked;
+    chain := checkedChain(checked, cs.Lf, cs.Offset);
+    if chain.Count == 0  return;
+    last := chain.Count - 1;
+    if before == #char "." {
+        if chain[last].Kind == .Ident && last > 0  last -= 1;
+        if chain[last].Kind == .Selector {
+            completeSelector(checked, cs.Lf, cast(*Ast.Selector) chain[last], list);
+        } else if chain[last].Kind == .ImplicitSelector {
+            t := expectedType(checked, cs.Lf, chain, last);
+            if t != null  addEnumMembers(checked, t, list);
+        }
+        return;
+    }
+
+    if chain[last].Kind == .Ident && last > 0  addNamedElements(checked, cs.Lf, chain, last, list);
+    addNames(checked, cs.Lf, chain, cs.Offset, list);
+    for k: KEYWORDS  addItem(list, .{ Label = k, Kind = .Keyword, Sort = 6 });
+    addImports(s, checked, cs, word, list);
+}
+
+addItem :: (list: *CompletionList, item: CompletionItem) {
+    if item.Label.Count == 0 || item.Label == CURSOR_NAME || HM.contains(list.Seen, item.Label)  return;
+    if item.Kind != .File && item.Kind != .Folder && !isIdentByte(item.Label[0])  return;
+    HM.set(list.Seen, item.Label, true);
+    arrayAdd(*list.Items, item);
+}
+
+addEntity :: (checked: *Check.CheckedFile, e: *Check.Entity, sort: u8, list: *CompletionList) {
+    if e == null || e.Name.Count == 0 || e.Name == "_" || HM.contains(list.Seen, e.Name)  return;
+    item := CompletionItem.{ Label = e.Name, Sort = sort };
+    b: StringBuilder;
+    builderInit(*b, 64, TEMP);
+    if e.Kind == {
+        case .Proc, .PolyProc, .OverloadSet, .Builtin;
+            item.Kind = .Function;
+            first := ifx e.Kind == .OverloadSet && e.Overloads.Count > 0 then e.Overloads[0] else e;
+            pt, _ := declaredProcType(checked, first);
+            if pt != null  Ast.writeToBuilder(*b, *pt.Base);
+            if e.Overloads.Count > 1  formatToBuilder(*b, " (+% overloads)", e.Overloads.Count - 1);
+        case .Type, .PolyStruct;
+            item.Kind = .Struct;
+            if e.Type != null && Types.underlying(e.Type).Kind == .Enum  item.Kind = .Enum;
+        case .Const;
+            item.Kind = .Constant;
+            if e.Type != null && e.Type.Kind != .Invalid  Types.write(*b, e.Type);
+            if e.Value.Kind != .None {
+                builderAppend(*b, " : ");
+                formatConstValue(*b, e.Value, e.Type);
+            }
+        case .Module;
+            item.Kind = .Module;
+            if e.Mod != null  builderAppend(*b, e.Mod.Name);
+        case .Interface;
+            item.Kind = .Interface;
+        case;
+            item.Kind = ifx e.Kind == .FieldAlias then CompletionKind.Field else CompletionKind.Variable;
+            if e.Type != null && e.Type.Kind != .Invalid  Types.write(*b, e.Type);
+    }
+    item.Detail = shortText(builderTakeString(*b));
+    if e.File != null {
+        item.Path = Strings.clone(e.File.Path, TEMP);
+        item.Lo   = e.Span.Lo;
+    }
+    addItem(list, item);
+}
+
+// One line of text for the detail of an item.
+shortText :: (text: string) -> string {
+    end := Strings.indexOf(text, #char "\n");
+    line := ifx end >= 0 then text[0..<end] else text;
+    return ifx line.Count > 160 then tprint("%...", line[0..<157]) else line;
+}
+
+addScope :: (checked: *Check.CheckedFile, entities: *HM.Map(string, *Check.Entity), before: s64, sort: u8, list: *CompletionList) {
+    slot: s64 = 0;
+    for true {
+        _, ePtr, ok := HM.nextEntry(entities, *slot);
+        if !ok  break;
+        e := ePtr.*;
+        if e == null || (before >= 0 && cast(s64) e.Span.Lo >= before && e.Kind != .Const && e.Kind != .Proc && e.Kind != .Type)  continue;
+        addEntity(checked, e, sort, list);
+    }
+}
+
+// The names that are visible at offset, from the innermost scope to the built-in names.
+addNames :: (checked: *Check.CheckedFile, lf: *Check.LspFile, chain: [] *Ast.Node, offset: u32, list: *CompletionList) {
+    scope: *Check.Scope;
+    for < n: chain {
+        found, ok := HM.get(checked.Lsp.NodeScopes, n);
+        if !ok || found == null  continue;
+        scope = found;
+        break;
+    }
+    for scope != null && scope.Module == null && scope != checked.Lsp.Universe {
+        addScope(checked, scope.Entities, cast(s64) offset, 0, list);
+        scope = scope.Parent;
+    }
+    addSyntaxNames(lf, offset, list);
+
+    if lf.Scope != null  addScope(checked, lf.Scope.Entities, -1, 2, list);
+    mod := lf.Module;
+    if mod != null && mod.ExportScope != null {
+        addScope(checked, mod.ExportScope.Entities, -1, 2, list);
+        if mod.Instance != null && mod.Instance.ExportScope != null  addScope(checked, mod.Instance.ExportScope.Entities, -1, 2, list);
+        for m: mod.ExportScope.Imports  addScope(checked, m.ExportScope.Entities, -1, 3, list);
+    }
+    if lf.Scope != null {
+        for m: lf.Scope.Imports  addScope(checked, m.ExportScope.Entities, -1, 3, list);
+    }
+    universe := checked.Lsp.Universe;
+    if universe != null {
+        for m: universe.Imports  addScope(checked, m.ExportScope.Entities, -1, 5, list);
+        addScope(checked, universe.Entities, -1, 5, list);
+    }
+}
+
+// The local names of code that the checker did not check, such as a template without an instance.
+addSyntaxNames :: (lf: *Check.LspFile, offset: u32, list: *CompletionList) {
+    for < n: findNodeChain(lf.Root, offset, TEMP) {
+        if n.Kind == {
+            case .Block;      addDeclNames((cast(*Ast.Block) n).Stmts, offset, list);
+            case .CaseClause; addDeclNames((cast(*Ast.CaseClause) n).Body, offset, list);
+            case .For;
+                for nm: (cast(*Ast.For) n).Names  addItem(list, .{ Label = Strings.clone(nm.Name, TEMP), Kind = .Variable });
+            case .ProcLit;
+                pt := (cast(*Ast.ProcLit) n).Type;
+                if pt == null  continue;
+                for p: pt.Params {
+                    if p.Name != null  addItem(list, .{ Label = Strings.clone(p.Name.Name, TEMP), Kind = .Variable, Detail = nodeDetail(p.Type) });
+                    addPolyNames(p.Type, list);
+                }
+            case .StructType;
+                for p: (cast(*Ast.StructType) n).PolyParams {
+                    if p.Name != null  addItem(list, .{ Label = Strings.clone(p.Name.Name, TEMP), Kind = .Struct });
+                }
+            case;
+        }
+    }
+}
+
+nodeDetail :: (n: *Ast.Node) -> string {
+    if n == null  return "";
+    b: StringBuilder;
+    builderInit(*b, 32, TEMP);
+    Ast.writeToBuilder(*b, n);
+    return shortText(builderTakeString(*b));
+}
+
+addPolyNames :: (n: *Ast.Node, list: *CompletionList) {
+    if n == null  return;
+    if n.Kind == .Poly {
+        p := cast(*Ast.Poly) n;
+        if p.Name != null  addItem(list, .{ Label = Strings.clone(p.Name.Name, TEMP), Kind = .Struct });
+        return;
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  addPolyNames(c, list);
+}
+
+addDeclNames :: (stmts: [] *Ast.Node, offset: u32, list: *CompletionList) {
+    for st: stmts {
+        if st == null || st.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) st;
+        if !d.IsConstant && d.Span.Hi > offset  continue;
+        for nm: d.Names {
+            if nm.Kind != .Ident  continue;
+            addItem(list, .{ Label = Strings.clone((cast(*Ast.Ident) nm).Name, TEMP), Kind = ifx d.IsConstant then CompletionKind.Constant else CompletionKind.Variable, Detail = nodeDetail(d.Type) });
+        }
+    }
+}
+
+// The fields of a struct literal and the parameters of a call that the program can name here.
+addNamedElements :: (checked: *Check.CheckedFile, lf: *Check.LspFile, chain: [] *Ast.Node, at: s64, list: *CompletionList) {
+    p := chain[at - 1];
+    if p.Kind == .CompoundLit {
+        cl := cast(*Ast.CompoundLit) p;
+        if cl.IsArray || cl.Type == chain[at]  return;
+        t := literalType(checked, lf, chain, at - 1);
+        if t == null || (t.Kind != .Struct && t.Kind != .Union)  return;
+        used := usedNames(cl.Elems);
+        addFields(t, list, " = ", used, 0);
+    } else if p.Kind == .Call {
+        call := cast(*Ast.Call) p;
+        e := calleeEntity(checked, call);
+        if e == null || call.Expr == chain[at]  return;
+        used := usedNames(call.Args);
+        count := ifx e.Kind == .OverloadSet then e.Overloads.Count else 1;
+        for i: 0..<count {
+            o := ifx e.Kind == .OverloadSet then e.Overloads[i] else e;
+            params, _ := calleeParams(checked, o);
+            for f: params {
+                if f.Name == null || HM.contains(used, f.Name.Name)  continue;
+                name := Strings.clone(f.Name.Name, TEMP);
+                addItem(list, .{ Label = tprint("% =", name), InsertText = tprint("% = ", name), Kind = .Property, Detail = nodeDetail(f.Type), Sort = 1 });
+            }
+        }
+    }
+}
+
+usedNames :: (elems: [] *Ast.Node) -> *HM.Map(string, bool) {
+    used := HM.create(string, bool, 8, TEMP);
+    for e: elems {
+        if e == null || e.Kind != .FieldValue  continue;
+        name := (cast(*Ast.FieldValue) e).Name;
+        if name != null && name.Kind == .Ident  HM.set(used, (cast(*Ast.Ident) name).Name, true);
+    }
+    return used;
+}
+
+addFields :: (t: *Types.Type, list: *CompletionList, suffix: string, used: *HM.Map(string, bool), depth: s64) {
+    if t == null || depth > 8 || (t.Kind != .Struct && t.Kind != .Union)  return;
+    for f: t.Fields {
+        if f.Name.Count > 0 && f.Name != "_" && (used == null || !HM.contains(used, f.Name)) {
+            b: StringBuilder;
+            builderInit(*b, 32, TEMP);
+            if f.Type != null  Types.write(*b, f.Type);
+            name := Strings.clone(f.Name, TEMP);
+            item := CompletionItem.{ Label = name, Kind = .Field, Detail = shortText(builderTakeString(*b)), Sort = cast(u8) (ifx depth > 0 then 1 else 0) };
+            if suffix.Count > 0  item.InsertText = tprint("%%", name, suffix);
+            if f.File != null {
+                item.Path = Strings.clone(f.File.Path, TEMP);
+                item.Lo   = f.Span.Lo;
+            }
+            addItem(list, item);
+        }
+        if f.IsUsing  addFields(unwrapPointer(f.Type), list, suffix, used, depth + 1);
+    }
+}
+
+addEnumMembers :: (checked: *Check.CheckedFile, type: *Types.Type, list: *CompletionList) {
+    t := Types.underlying(type);
+    if t.Kind != .Enum  return;
+    en, lf := enumNode(checked, t);
+    for m: t.Members {
+        b: StringBuilder;
+        builderInit(*b, 24, TEMP);
+        Types.write(*b, type);
+        builderAppend(*b, " = ");
+        Types.s128Write(*b, m.Value);
+        item := CompletionItem.{ Label = Strings.clone(m.Name, TEMP), Kind = .Member, Detail = builderTakeString(*b) };
+        if en != null {
+            for node: en.Members {
+                id := enumMemberName(node);
+                if id == null || id.Name != m.Name  continue;
+                item.Path = Strings.clone(lf.File.Path, TEMP);
+                item.Lo   = id.Span.Lo;
+            }
+        }
+        addItem(list, item);
+    }
+}
+
+completeSelector :: (checked: *Check.CheckedFile, lf: *Check.LspFile, sel: *Ast.Selector, list: *CompletionList) {
+    base := sel.Expr;
+    for base != null && base.Kind == .Paren  base = (cast(*Ast.Paren) base).Expr;
+    if base == null  return;
+    if base.Kind == .Ident {
+        id := cast(*Ast.Ident) base;
+        e, ok := HM.get(checked.Uses, id);
+        if (!ok || e == null) && lexicalLocal(lf, id.Span.Lo, id.Name) == null  e = lookupInFile(lf, id.Name);
+        if e != null && e.Kind == .Module && e.Mod != null && e.Mod.ExportScope != null {
+            addScope(checked, e.Mod.ExportScope.Entities, -1, 0, list);
+            return;
+        }
+    }
+    type := typeOfNode(checked, base);
+    if type != null {
+        addEnumMembers(checked, type, list);
+        return;
+    }
+    if base.ExprType == null  return;
+    t := unwrapPointer(base.ExprType);
+    if t == null  return;
+    if t.Kind == {
+        case .Struct, .Union;
+            addFields(t, list, "", null, 0);
+        case .String;
+            addItem(list, .{ Label = "Data",  Kind = .Field, Detail = "*u8" });
+            addItem(list, .{ Label = "Count", Kind = .Field, Detail = "s64" });
+        case .Slice, .Array, .DynamicArray;
+            b: StringBuilder;
+            builderInit(*b, 24, TEMP);
+            builderAppend(*b, "*");
+            Types.write(*b, t.Elem);
+            addItem(list, .{ Label = "Data",  Kind = .Field, Detail = builderTakeString(*b) });
+            addItem(list, .{ Label = "Count", Kind = .Field, Detail = "s64" });
+            if t.Kind == .DynamicArray {
+                addItem(list, .{ Label = "Allocated", Kind = .Field, Detail = "s64" });
+                addItem(list, .{ Label = "Allocator", Kind = .Field, Detail = "Allocator" });
+            }
+        case .Simd;
+            if t.Len > 4  return;
+            for set: string.[ "XYZW", "RGBA" ] {
+                for i: 0..<t.Len  addItem(list, .{ Label = set[i..<(i + 1)], Kind = .Field });
+                for i: 1..<t.Len  if i == 1 || i == 3  addItem(list, .{ Label = set[0..<(i + 1)], Kind = .Field, Sort = 1 });
+            }
+        case;
+    }
+}
+
+// Names and modules that need a new #import.
+addImports :: (s: *Server, checked: *Check.CheckedFile, cs: *CursorSnapshot, word: string, list: *CompletionList) {
+    list.Incomplete = word.Count < 2;
+    index := indexModules(s, checked.Lsp.SearchPaths);
+    lower := Strings.toLower(word, TEMP);
+    ownPath := ifx cs.Lf.Module != null then cs.Lf.Module.EntryPath else "";
+    for * m: index.Modules {
+        if Check.canonicalPath(m.Path, TEMP) == ownPath  continue;
+        text := ifx m.IsInterface then tprint("% :: #import \"%\"(impl = \"%\");\n", m.Name, m.Name, m.Impl) else tprint("% :: #import \"%\";\n", m.Name, m.Name);
+        if !m.IsInterface || m.Impl.Count > 0 {
+            addItem(list, .{ Label = m.Name, Kind = .Module, Sort = 7, Import = text, Detail = "new #import" });
+        }
+        if word.Count < 2 || m.IsInterface  continue;
+        for n: m.Names {
+            if !Strings.startsWith(Strings.toLower(n.Name, TEMP), lower)  continue;
+            kind := ifx n.IsProc then CompletionKind.Function else ifx n.IsType then CompletionKind.Struct else CompletionKind.Constant;
+            addItem(list, .{ Label = n.Name, Kind = kind, Sort = 8, Import = tprint("#import \"%\";\n", m.Name), Detail = tprint("new #import \"%\"", m.Name) });
+        }
+    }
+}
+
+addUsedNotes :: (s: *Server, list: *CompletionList) {
+    if s.Snapshot == null || s.Snapshot.Checked == null || s.Snapshot.Checked.Lsp == null  return;
+    for lf: s.Snapshot.Checked.Lsp.Files {
+        if lf.File == null || !Strings.contains(lf.File.Text, #char "@") || (lf.Module != null && lf.Module.Standard)  continue;
+        for t: lexText(lf.File.Text) {
+            if t.Kind == .Note  addItem(list, .{ Label = Strings.clone(t.Text, TEMP), Kind = .Property, Sort = 1 });
+        }
+    }
+}
+
+completeDirective :: (text: string, hash: s64, list: *CompletionList) {
+    prev := Lexer.TokenKind.Semicolon;
+    for t: lexText(text[0..<hash])  if t.Kind != .EOF  prev = t.Kind;
+    atStatement  := prev == .Semicolon || prev == .OpenBrace || prev == .CloseBrace;
+    afterSignature := prev == .CloseParen || prev == .Ident || prev == .Directive;
+    list.Lo = hash;
+    addDirectives(list, STATEMENT_DIRECTIVES, cast(u8) (ifx atStatement then 0 else 2));
+    addDirectives(list, PROCEDURE_DIRECTIVES, cast(u8) (ifx afterSignature then 0 else 2));
+    addDirectives(list, EXPRESSION_DIRECTIVES, cast(u8) (ifx !atStatement && !afterSignature then 0 else 1));
+    addDirectives(list, OTHER_DIRECTIVES, 1);
+    for * item: list.Items  item.Label = tprint("#%", item.Label);
+}
+
+addDirectives :: (list: *CompletionList, names: [] string, sort: u8) {
+    for n: names {
+        added := HM.contains(list.Seen, n);
+        addItem(list, .{ Label = n, Kind = .Keyword, Sort = sort });
+        if !added  continue;
+        for * item: list.Items  if item.Label == n && sort < item.Sort  item.Sort = sort;
+    }
+}
+
+isNumberBefore :: (text: string, dot: s64) -> bool {
+    i := dot;
+    for i > 0 && isIdentByte(text[i - 1])  i -= 1;
+    return i < dot && Strings.isDigit(text[i]);
+}
+
+// Completes the string of #import, #load and impl. Returns true when the cursor is in a string on its line.
+completeString :: (s: *Server, uri: string, cs: *CursorSnapshot, list: *CompletionList) -> bool {
+    text := cs.Text;
+    lineLo := cs.Cursor;
+    for lineLo > 0 && text[lineLo - 1] != #char "\n"  lineLo -= 1;
+    quote: s64 = -1;
+    i := lineLo;
+    for i < cs.Cursor {
+        c := text[i];
+        if quote < 0 && c == #char "/" && i + 1 < cs.Cursor && text[i + 1] == #char "/"  return false;
+        if c == #char "\\" && quote >= 0  i += 1;
+        else if c == #char "\""           quote = ifx quote >= 0 then cast(s64) -1 else i;
+        i += 1;
+    }
+    if quote < 0  return false;
+
+    typed := text[(quote + 1)..<cs.Cursor];
+    hi := cs.Cursor;
+    for hi < text.Count && text[hi] != #char "\"" && text[hi] != #char "\n" && text[hi] != #char ";" && text[hi] != #char ")"  hi += 1;
+    list.Lo = quote + 1;
+    list.Hi = hi;
+    before := Strings.trimSpace(text[lineLo..<quote]);
+    doc := storeFindByUri(*s.Store, uri);
+    fs  := overlayFsHooks(*s.Store);
+    paths: [] string;
+    snap, _ := ensureFile(s, uri);
+    if snap != null  paths = snap.Checked.Lsp.SearchPaths;
+
+    if Strings.endsWith(before, "#import") || Strings.endsWith(before, "#interface") {
+        onlyInterfaces := Strings.endsWith(before, "#interface");
+        for m: indexModules(s, paths).Modules {
+            if onlyInterfaces && !m.IsInterface  continue;
+            addItem(list, .{ Label = m.Name, Kind = ifx m.IsInterface then CompletionKind.Interface else CompletionKind.Module, Detail = m.Path });
+        }
+    } else if Strings.endsWith(before, "#load") {
+        slash := Strings.lastIndexOf(typed, #char "/");
+        folder := typed[0..<(slash + 1)];
+        list.Lo += slash + 1;
+        dir := ifx folder.Count > 0 then Check.joinPath(Check.dirOf(doc.Path), folder, TEMP) else Check.dirOf(doc.Path);
+        entries, ok := Check.fsListDirectory(fs, dir, TEMP);
+        if !ok  return true;
+        for e: entries {
+            if e.IsDirectory  addItem(list, .{ Label = e.Name, InsertText = tprint("%/", e.Name), Kind = .Folder, Sort = 1 });
+            else if Strings.endsWith(e.Name, ".sm") && e.Name != Check.baseOf(doc.Path)  addItem(list, .{ Label = e.Name, Kind = .File });
+        }
+    } else if Strings.endsWith(before, "=") {
+        name := Strings.trimSpace(before[0..<(before.Count - 1)]);
+        if !Strings.endsWith(name, "impl")  return true;
+        _, rest, found := Strings.cutLast(name, "#import");
+        if !found  return true;
+        _, rest, found = Strings.cut(rest, "\"");
+        interfaceName, _, closed := Strings.cut(rest, "\"");
+        if !found || !closed  return true;
+        for m: indexModules(s, paths).Modules {
+            if !m.IsInterface || m.Name != interfaceName  continue;
+            for impl: interfaceImpls(fs, Check.dirOf(m.Path))  addItem(list, .{ Label = impl, Kind = .Module });
+        }
+    }
+    return true;
+}
+
+sendCompletions :: (s: *Server, idVal: *JSON.Value, cs: *CursorSnapshot, list: *CompletionList) {
+    b: StringBuilder;
+    builderInit(*b, 256 + list.Items.Count * 160, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "isIncomplete"); JSON.writeBool(*w, list.Incomplete);
+    JSON.writeKey(*w, "items");
+    JSON.writeArrayStart(*w);
+    if list.Items.Count > 0 {
+        file  := Source.makeFile("", cs.Text, TEMP);
+        range := spanToRange(file, .{ cast(u32) list.Lo, cast(u32) list.Hi }, s.Encoding);
+        importRange := spanToRange(file, .{ cast(u32) list.ImportAt, cast(u32) list.ImportAt }, s.Encoding);
+        for item: list.Items {
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "label"); JSON.writeString(*w, item.Label);
+            JSON.writeKey(*w, "kind");  JSON.writeS64(*w, cast(s64) item.Kind);
+            if item.Detail.Count > 0 {
+                JSON.writeKey(*w, "detail"); JSON.writeString(*w, item.Detail);
+            }
+            JSON.writeKey(*w, "sortText"); JSON.writeString(*w, tprint("%%", item.Sort, item.Label));
+            JSON.writeKey(*w, "textEdit");
+            writeTextEditJson(*w, .{ Range = range, NewText = ifx item.InsertText.Count > 0 then item.InsertText else item.Label });
+            if item.Import.Count > 0 {
+                JSON.writeKey(*w, "additionalTextEdits");
+                JSON.writeArrayStart(*w);
+                writeTextEditJson(*w, .{ Range = importRange, NewText = item.Import });
+                JSON.writeArrayEnd(*w);
+            }
+            if item.Path.Count > 0 {
+                JSON.writeKey(*w, "data");
+                JSON.writeObjectStart(*w);
+                JSON.writeKey(*w, "path"); JSON.writeString(*w, item.Path);
+                JSON.writeKey(*w, "lo");   JSON.writeS64(*w, cast(s64) item.Lo);
+                JSON.writeObjectEnd(*w);
+            }
+            JSON.writeObjectEnd(*w);
+        }
+    }
+    JSON.writeArrayEnd(*w);
+    JSON.writeObjectEnd(*w);
+    sendRawResult(s, idVal, builderStringView(*b));
+}

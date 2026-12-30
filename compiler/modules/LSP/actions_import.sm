@@ -1,0 +1,513 @@
+// Code actions for #import and #load (Apache 2.0 license, see LICENSE).
+
+addImportActions :: (ac: *ActionContext) {
+    for d: ac.Diags {
+        name := quotedAfter(d.Message, "undeclared name ");
+        if name.Count > 0  addMissingName(ac, name, d.Span);
+        if d.Tag == "unused_import" {
+            stmt := topStatementAt(ac.Lf, d.Span.Lo);
+            if stmt == null  continue;
+            a := addAction(ac, "Remove the unused #import", "quickfix", true);
+            editFile(ac, a, wholeLines(ac.Text, stmt.Span), "");
+        }
+    }
+    addRemoveUnused(ac);
+    addConvertImport(ac);
+    addOrganizeImports(ac);
+}
+
+addLoadActions :: (ac: *ActionContext) {
+    for d: ac.Diags {
+        path := quotedAfter(d.Message, "cannot load ");
+        if path.Count == 0 || Check.isAbsPath(path) || !Strings.endsWith(path, ".sm")  continue;
+        full := Check.joinPath(Check.dirOf(ac.File.Path), path, TEMP);
+        exists, _ := Check.fsExists(ac.Fs, full);
+        if exists  continue;
+        a := addAction(ac, tprint("Create '%'", path), "quickfix", true);
+        addNewFile(*a.Edit, full, "");
+    }
+    addExtractToFile(ac);
+}
+
+// Adds lines at the place of the imports of the file.
+insertImport :: (ac: *ActionContext, a: *CodeAction, line: string) {
+    insertAt(ac, a, importOffset(ac.Text), line);
+}
+
+// The import or load of a top-level statement, and its name for 'Name :: #import'.
+importOf :: (n: *Ast.Node) -> *Ast.Directive, *Ast.Ident {
+    if n == null  return null, null;
+    v := n;
+    name: *Ast.Ident;
+    if n.Kind == .ExprStmt {
+        v = (cast(*Ast.ExprStmt) n).Expr;
+    } else if n.Kind == .Decl {
+        d := cast(*Ast.Decl) n;
+        if !d.IsConstant || d.Names.Count != 1 || d.Values.Count != 1 || d.Names[0].Kind != .Ident || d.Notes.Count > 0  return null, null;
+        name = cast(*Ast.Ident) d.Names[0];
+        v    = d.Values[0];
+    }
+    if v == null || v.Kind != .Directive  return null, null;
+    dir := cast(*Ast.Directive) v;
+    if dir.Name != "import" && (dir.Name != "load" || name != null)  return null, null;
+    return dir, name;
+}
+
+topStatementAt :: (lf: *Check.LspFile, offset: u32) -> *Ast.Node {
+    for st: lf.Root.Stmts  if st != null && spanContains(st.Span, offset)  return st;
+    return null;
+}
+
+#scope_file
+
+MAX_IMPL_ACTIONS :: 8;
+
+addMissingName :: (ac: *ActionContext, name: string, span: Source.Span) {
+    checked := ac.Checked;
+    lf      := ac.Lf;
+
+    // A module that the file already has under a name.
+    imported := HM.create(string, bool, 8, TEMP);
+    addQualified :: (ac: *ActionContext, entities: *HM.Map(string, *Check.Entity), name: string, span: Source.Span, imported: *HM.Map(string, bool)) {
+        slot: s64 = 0;
+        for true {
+            _, ePtr, ok := HM.nextEntry(entities, *slot);
+            if !ok  break;
+            e := ePtr.*;
+            if e.Kind != .Module || e.Mod == null || e.Mod.ExportScope == null || !HM.contains(e.Mod.ExportScope.Entities, name)  continue;
+            HM.set(imported, e.Mod.EntryPath, true);
+            a := addAction(ac, tprint("Use '%.%'", e.Name, name), "quickfix", true);
+            insertAt(ac, a, cast(s64) span.Lo, tprint("%.", e.Name));
+        }
+    }
+    if lf.Scope != null  addQualified(ac, lf.Scope.Entities, name, span, imported);
+    if lf.Module != null && lf.Module.ExportScope != null  addQualified(ac, lf.Module.ExportScope.Entities, name, span, imported);
+
+    for * m: indexModules(ac.S, checked.Lsp.SearchPaths).Modules {
+        path := Check.canonicalPath(m.Path, TEMP);
+        if HM.contains(imported, path) || (lf.Module != null && lf.Module.EntryPath == path)  continue;
+        if m.Name == name {
+            if !m.IsInterface {
+                a := addAction(ac, tprint("Add '% :: #import \"%\"'", name, name), "quickfix", true);
+                insertImport(ac, a, tprint("% :: #import \"%\";\n", name, name));
+            } else {
+                for impl, i: interfaceImpls(ac.Fs, Check.dirOf(m.Path)) {
+                    if i >= MAX_IMPL_ACTIONS  break;
+                    a := addAction(ac, tprint("Add '% :: #import \"%\"(impl = \"%\")'", name, name, impl), "quickfix");
+                    insertImport(ac, a, tprint("% :: #import \"%\"(impl = \"%\");\n", name, name, impl));
+                }
+            }
+        }
+        if m.IsInterface  continue;
+        for n: m.Names {
+            if n.Name != name  continue;
+            a := addAction(ac, tprint("Add '#import \"%\"'", m.Name), "quickfix");
+            insertImport(ac, a, tprint("#import \"%\";\n", m.Name));
+            if lexicalLocal(lf, span.Lo, m.Name) == null && lookupInFile(lf, m.Name) == null {
+                a = addAction(ac, tprint("Add '% :: #import \"%\"' and use '%.%'", m.Name, m.Name, m.Name, name), "quickfix");
+                insertImport(ac, a, tprint("% :: #import \"%\";\n", m.Name, m.Name));
+                insertAt(ac, a, cast(s64) span.Lo, tprint("%.", m.Name));
+            }
+            break;
+        }
+    }
+
+    // A file next to this one that the module does not load.
+    if lf.Module == null || lf.Module.LoadedFiles == null  return;
+    dir := Check.dirOf(ac.File.Path);
+    entries, ok := Check.fsListDirectory(ac.Fs, dir, TEMP);
+    if !ok  return;
+    for e: entries {
+        if e.IsDirectory || !Strings.endsWith(e.Name, ".sm")  continue;
+        path := Check.joinPath(dir, e.Name, TEMP);
+        canon := Check.canonicalPath(path, TEMP);
+        if canon == Check.canonicalPath(ac.File.Path, TEMP) || canon == lf.Module.EntryPath || HM.contains(lf.Module.LoadedFiles, canon)  continue;
+        if isImplFile(ac.Fs, path)  continue;
+        for n: exportedNames(ac.Fs, path) {
+            if n.Name != name  continue;
+            a := addAction(ac, tprint("Add '#load \"%\"'", e.Name), "quickfix");
+            insertImport(ac, a, tprint("#load \"%\";\n", e.Name));
+            break;
+        }
+    }
+}
+
+isImplFile :: (fs: Check.FsHooks, path: string) -> bool {
+    data, ok := Check.fsReadEntireFile(fs, path, TEMP);
+    if !ok  return true;
+    tokens := lexText(cast(string) data);
+    return tokens.Count > 0 && tokens[0].Kind == .Directive && tokens[0].Text == "implements";
+}
+
+unusedStatements :: (ac: *ActionContext) -> *HM.Map(*Ast.Node, bool) {
+    unused := HM.create(*Ast.Node, bool, 8, TEMP);
+    for d: ac.Snap.Diags.List {
+        if d.Tag != "unused_import" || d.File != ac.File  continue;
+        st := topStatementAt(ac.Lf, d.Span.Lo);
+        dir, _ := importOf(st);
+        if dir != null  HM.set(unused, st, true);
+    }
+    return unused;
+}
+
+addRemoveUnused :: (ac: *ActionContext) {
+    unused := unusedStatements(ac);
+    if HM.count(unused) < 2  return;
+    a := addAction(ac, "Remove all unused #import", "source.removeUnusedImports");
+    slot: s64 = 0;
+    for true {
+        st, _, ok := HM.nextEntry(unused, *slot);
+        if !ok  break;
+        editFile(ac, a, wholeLines(ac.Text, st.Span), "");
+    }
+}
+
+ImportUse :: struct {
+    File: *Source.SourceFile;
+    Id:   *Ast.Ident;
+}
+
+ImportUses :: struct {
+    Checked:     *Check.CheckedFile;
+    Target:      *Check.Module;
+    File:        *Source.SourceFile;
+    Lf:          *Check.LspFile;
+    Seen:        *HM.Map(u32, bool);
+    Out:         [..] ImportUse;
+    HasOperator: bool; // an operator of target: only a bare import gives it
+}
+
+// The names without a qualifier that come from target in one file, also in templates and macros.
+collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *Check.LspFile) -> ImportUses {
+    iu := ImportUses.{ Checked = checked, Target = target, File = lf.File, Lf = lf, Seen = HM.create(u32, bool, 32, TEMP) };
+    iu.Out.Allocator = TEMP;
+    walkImportUses(*iu, *lf.Root.Base, false);
+    for info: checked.Procs {
+        if info.Template != null && info.Lit != null && info.File == lf.File  walkImportUses(*iu, *info.Lit.Base, true);
+    }
+    return iu;
+}
+
+walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
+    call := operatorCallOf(iu.Checked, n);
+    if call != null {
+        e := calleeEntity(iu.Checked, call);
+        if e != null && e.Module == iu.Target  iu.HasOperator = true;
+    }
+    if n.Kind == .Ident {
+        id := cast(*Ast.Ident) n;
+        if HM.contains(iu.Seen, id.Span.Lo)  return;
+        e, ok := HM.get(iu.Checked.Uses, id);
+        if !ok && !clone && !HM.contains(iu.Checked.Defs, id) && lexicalLocal(iu.Lf, id.Span.Lo, id.Name) == null {
+            e = lookupInFile(iu.Lf, id.Name);
+        }
+        if e == null || !exports(iu.Target, e)  return;
+        HM.set(iu.Seen, id.Span.Lo, true);
+        arrayAdd(*iu.Out, ImportUse.{ iu.File, id });
+        return;
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    if n.Kind == .Selector {
+        sel := cast(*Ast.Selector) n;
+        if sel.Expr != null  walkImportUses(iu, sel.Expr, clone);
+        return;
+    }
+    if n.Kind == .FieldValue {
+        value := (cast(*Ast.FieldValue) n).Value;
+        if value != null  walkImportUses(iu, value, clone);
+        return;
+    }
+    if n.Kind == .ImplicitSelector || n.Kind == .EnumType  return;
+    childNodes(n, *children);
+    for c: children  walkImportUses(iu, c, clone);
+}
+
+// The call of a user-defined operator that the node stands for, or null.
+operatorCallOf :: (checked: *Check.CheckedFile, n: *Ast.Node) -> *Ast.Call {
+    op, isOperator := HM.get(checked.OperatorCalls, n);
+    if isOperator  return op.Call;
+    if n.Kind == .Assign {
+        assign, isAssign := HM.get(checked.AssignOps, cast(*Ast.Assign) n);
+        if isAssign  return assign.Call;
+    }
+    if n.Kind == .Index {
+        write, isWrite := HM.get(checked.IndexWrites, cast(*Ast.Index) n);
+        if isWrite  return write;
+    }
+    return null;
+}
+
+exports :: (mod: *Check.Module, e: *Check.Entity) -> bool {
+    if mod == null || mod.ExportScope == null || e.Kind == .FieldAlias  return false;
+    found, ok := HM.get(mod.ExportScope.Entities, Check.scopeKey(e));
+    return ok && (found == e || found == e.OverloadSet || (found.Kind == .OverloadSet && e.Kind == .OverloadSet));
+}
+
+// The files that see the names of an import: its file, or each file of the module for an exported one.
+filesOfImport :: (ac: *ActionContext, isPrivate: bool) -> [] *Check.LspFile {
+    files: [..] *Check.LspFile;
+    files.Allocator = TEMP;
+    seen := HM.create(string, bool, 8, TEMP);
+    for * lf: ac.Checked.Lsp.Files {
+        if lf.File == null || lf.Root == null || lf.Module != ac.Lf.Module || (isPrivate && lf.File != ac.File)  continue;
+        if HM.contains(seen, lf.File.Path)  continue;
+        HM.set(seen, lf.File.Path, true);
+        arrayAdd(*files, lf);
+    }
+    return files;
+}
+
+importsModule :: (list: [..] *Check.Module, m: *Check.Module) -> bool {
+    for list  if it == m  return true;
+    return false;
+}
+
+addConvertImport :: (ac: *ActionContext) {
+    st := topStatementAt(ac.Lf, ac.Range.Lo);
+    d, name := importOf(st);
+    if d == null || d.Name != "import" || d.Operand == null  return;
+    info, ok := HM.get(ac.Checked.Lsp.ImportTargets, d);
+    if !ok || info.Module == null || info.Module.ExportScope == null || ac.Lf.Scope == null || ac.Lf.Module == null  return;
+    target := info.Module;
+
+    if name == null {
+        alias := Check.baseOf(unquoteSimple(textOf(ac.File, d.Operand)));
+        isPrivate := importsModule(ac.Lf.Scope.Imports, target);
+        if alias.Count == 0 || !isIdentByte(alias[0])  return;
+        a := CodeAction.{ Title = tprint("Convert to '% :: #import'", alias), Kind = "refactor.rewrite", Edit = makeWorkspaceEdit() };
+        for lf: filesOfImport(ac, isPrivate) {
+            if lookupInFile(lf, alias) != null  return;
+            if lf.File != ac.File && importsModule(lf.Scope.Imports, target)  continue;
+            uses := collectImportUses(ac.Checked, target, lf);
+            if uses.HasOperator  return;
+            for use: uses.Out {
+                if lexicalLocal(lf, use.Id.Span.Lo, alias) != null  return;
+                addEdit(*a.Edit, ac.S, lf.File, .{ use.Id.Span.Lo, use.Id.Span.Lo }, tprint("%.", alias));
+            }
+        }
+        editFile(ac, *a, .{ st.Span.Lo, st.Span.Lo }, tprint("% :: ", alias));
+        arrayAdd(*ac.Out, a);
+        return;
+    }
+
+    // To a bare import. Each use must be 'Name.member', and no member can have another meaning in the file.
+    e, hasDef := HM.get(ac.Checked.Defs, name);
+    if !hasDef || e == null  return;
+    a := CodeAction.{ Title = tprint("Convert to '#import' without the name '%'", name.Name), Kind = "refactor.rewrite", Edit = makeWorkspaceEdit() };
+    files := filesOfImport(ac, e.IsFilePrivate);
+    for lf: files  if !canImportBare(lf, target)  return;
+    sites := collectSites(ac.Checked, name.Name);
+    key   := keyAt(*sites, ac.File, name.Span.Lo);
+    for site: sites.Sites {
+        if site.Decl || !sameKey(site.Key, key)  continue;
+        text := site.File.Text;
+        i := cast(s64) site.Span.Hi;
+        if i >= text.Count || text[i] != #char "."  return;
+        member, _ := identAt(text, cast(u32) (i + 1));
+        lf := lspFileOf(ac.Checked, site.File);
+        if member.Count == 0 || lf == null || lexicalLocal(lf, site.Span.Lo, member) != null || lookupInFile(lf, member) != null  return;
+        addEdit(*a.Edit, ac.S, site.File, .{ site.Span.Lo, site.Span.Hi + 1 }, "");
+    }
+    editFile(ac, *a, .{ st.Span.Lo, d.Span.Lo }, "");
+    arrayAdd(*ac.Out, a);
+}
+
+// False when the file already has another meaning for a name that target exports.
+canImportBare :: (lf: *Check.LspFile, target: *Check.Module) -> bool {
+    clashes :: (imports: [..] *Check.Module, target: *Check.Module) -> bool {
+        for m: imports {
+            if m == target  return true;
+            slot: s64 = 0;
+            for true {
+                key, _, ok := HM.nextEntry(target.ExportScope.Entities, *slot);
+                if !ok  break;
+                if isIdentByte(key[0]) && HM.contains(m.ExportScope.Entities, key)  return true;
+            }
+        }
+        return false;
+    }
+    tokens := lexText(lf.File.Text);
+    for t, i: tokens {
+        if t.Kind != .Ident || (i > 0 && tokens[i - 1].Kind == .Dot)  continue;
+        if !HM.contains(target.ExportScope.Entities, t.Text) || lookupInFile(lf, t.Text) == null  continue;
+        if lexicalLocal(lf, t.Lo, t.Text) == null  return false;
+    }
+    return !clashes(lf.Scope.Imports, target) && !clashes(lf.Module.ExportScope.Imports, target);
+}
+
+ImportLine :: struct {
+    Name:   string; // "" for a bare import
+    Text:   string; // the directive up to the end of the line
+    IsLoad: bool;
+}
+
+// Sorts each run of imports: bare imports, named imports with aligned '::', then the loads in their order.
+addOrganizeImports :: (ac: *ActionContext) {
+    unused := unusedStatements(ac);
+    a := CodeAction.{ Title = "Organize #import and #load", Kind = "source.organizeImports", Edit = makeWorkspaceEdit() };
+    stmts := ac.Lf.Root.Stmts;
+    i := 0;
+    for i < stmts.Count {
+        dir, _ := importOf(stmts[i]);
+        if dir == null {
+            i += 1;
+            continue;
+        }
+        first := i;
+        lines: [..] ImportLine;
+        lines.Allocator = TEMP;
+        end := cast(s64) stmts[i].Span.Lo;
+        for i < stmts.Count {
+            d, name := importOf(stmts[i]);
+            if d == null  break;
+            lo := cast(s64) stmts[i].Span.Lo;
+            if i > first && Strings.trimSpace(ac.Text[end..<lo]).Count > 0  break;
+            end = lineAfter(ac.Text, cast(s64) stmts[i].Span.Hi);
+            if !HM.contains(unused, stmts[i]) {
+                line := ImportLine.{ Text = Strings.trimSpace(ac.Text[d.Span.Lo..<end]), IsLoad = d.Name == "load" };
+                if name != null  line.Name = name.Name;
+                insertLine(*lines, line);
+            }
+            i += 1;
+        }
+        // Two statements on one line stay as they are.
+        if end < cast(s64) stmts[i - 1].Span.Hi || lineStart(ac.Text, cast(s64) stmts[first].Span.Lo) != cast(s64) stmts[first].Span.Lo  continue;
+        sorted := writeLines(lines);
+        if sorted == Strings.replaceAll(ac.Text[stmts[first].Span.Lo..<end], "\r\n", "\n", TEMP)  continue;
+        editFile(ac, *a, .{ stmts[first].Span.Lo, cast(u32) end }, sorted);
+    }
+    if a.Edit.Files.Count > 0  arrayAdd(*ac.Out, a);
+}
+
+lineRank :: (l: ImportLine) -> s64 {
+    return ifx l.IsLoad then 2 else ifx l.Name.Count > 0 then 1 else 0;
+}
+
+insertLine :: (lines: *[..] ImportLine, line: ImportLine) {
+    for l: lines.*  if l.Text == line.Text && l.Name == line.Name  return;
+    at := lines.*.Count;
+    for at > 0 {
+        prev := lines.*[at - 1];
+        if lineRank(prev) < lineRank(line)  break;
+        if lineRank(prev) == lineRank(line) {
+            if line.IsLoad  break;
+            if line.Name.Count > 0 && !isBefore(line.Name, prev.Name)  break;
+            if line.Name.Count == 0 && !isBefore(line.Text, prev.Text)  break;
+        }
+        at -= 1;
+    }
+    arrayAdd(lines, line);
+    for < i: at..<(lines.*.Count - 1)  lines.*[i + 1] = lines.*[i];
+    lines.*[at] = line;
+}
+
+writeLines :: (lines: [] ImportLine) -> string {
+    width := 0;
+    for l: lines  if l.Name.Count > width  width = l.Name.Count;
+    b: StringBuilder;
+    builderInit(*b, 512, TEMP);
+    for l, i: lines {
+        if l.IsLoad && i > 0 && !lines[i - 1].IsLoad  builderAppend(*b, "\n");
+        if l.Name.Count > 0 {
+            builderAppend(*b, l.Name);
+            for l.Name.Count..<width  builderAppend(*b, " ");
+            builderAppend(*b, " :: ");
+        }
+        builderAppend(*b, l.Text);
+        builderAppend(*b, "\n");
+    }
+    return builderTakeString(*b);
+}
+
+// Moves the selected top-level declarations to a new file that this file loads.
+addExtractToFile :: (ac: *ActionContext) {
+    if ac.Range.Hi <= ac.Range.Lo || !Strings.endsWith(ac.File.Path, ".sm")  return;
+    first: *Ast.Node;
+    last:  *Ast.Node;
+    name := "";
+    for st: ac.Lf.Root.Stmts {
+        if st == null || st.Span.Hi <= ac.Range.Lo || st.Span.Lo >= ac.Range.Hi  continue;
+        dir, _ := importOf(st);
+        if st.Kind != .Decl || dir != null  return;
+        d := cast(*Ast.Decl) st;
+        for nm: d.Names {
+            if nm.Kind != .Ident  return;
+            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
+            if !ok || e == null || e.IsFilePrivate  return;
+            if name.Count == 0  name = (cast(*Ast.Ident) nm).Name;
+        }
+        if usesFileScope(ac, st)  return;
+        if first == null  first = st;
+        last = st;
+    }
+    if first == null  return;
+
+    lo := lineStart(ac.Text, cast(s64) first.Span.Lo);
+    for lo > 0 {
+        above := lineStart(ac.Text, lo - 1);
+        if !Strings.startsWith(Strings.trimSpace(ac.Text[above..<lo]), "//")  break;
+        lo = above;
+    }
+    // The first comment of a file describes the file.
+    if lo == 0 && first.Span.Lo > 0  lo = lineStart(ac.Text, cast(s64) first.Span.Lo);
+    end   := statementEnd(ac.Text, last.Span);
+    hi    := lineAfter(ac.Text, end);
+    after := Strings.trimSpace(ac.Text[end..<hi]);
+    if after.Count > 0 && !Strings.startsWith(after, "//")  return;
+    moved := ac.Text[lo..<hi];
+    if hi < ac.Text.Count && ac.Text[hi] == #char "\n"  hi += 1;
+
+    stem := snakeCase(name);
+    dir  := Check.dirOf(ac.File.Path);
+    file := tprint("%.sm", stem);
+    n := 2;
+    for true {
+        exists, _ := Check.fsExists(ac.Fs, Check.joinPath(dir, file, TEMP));
+        if !exists  break;
+        file = tprint("%_%.sm", stem, n);
+        n += 1;
+    }
+    a := addAction(ac, tprint("Move to a new file '%'", file), "refactor.extract");
+    addNewFile(*a.Edit, Check.joinPath(dir, file, TEMP), moved);
+    at := importOffset(ac.Text);
+    if at >= lo && at <= hi {
+        editFile(ac, a, .{ cast(u32) lo, cast(u32) hi }, tprint("#load \"%\";\n", file));
+    } else {
+        insertAt(ac, a, at, tprint("#load \"%\";\n", file));
+        editFile(ac, a, .{ cast(u32) lo, cast(u32) hi }, "");
+    }
+}
+
+// True when the code has a name that only this file declares or imports.
+usesFileScope :: (ac: *ActionContext, n: *Ast.Node) -> bool {
+    if n.Kind == .Ident {
+        name  := (cast(*Ast.Ident) n).Name;
+        scope := ac.Lf.Scope;
+        if scope == null || lexicalLocal(ac.Lf, n.Span.Lo, name) != null  return false;
+        if HM.contains(scope.Entities, name)  return true;
+        if ac.Lf.Module != null && ac.Lf.Module.ExportScope != null && HM.contains(ac.Lf.Module.ExportScope.Entities, name)  return false;
+        for m: scope.Imports  if HM.contains(m.ExportScope.Entities, name)  return true;
+        return false;
+    }
+    if n.Kind == .Selector {
+        sel := cast(*Ast.Selector) n;
+        return sel.Expr != null && usesFileScope(ac, sel.Expr);
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if usesFileScope(ac, c)  return true;
+    return false;
+}
+
+snakeCase :: (name: string) -> string {
+    b: StringBuilder;
+    builderInit(*b, name.Count + 8, TEMP);
+    for c, i: cast([] u8) name {
+        isWordStart := Strings.isUpper(c) && i > 0 && (Strings.isLower(name[i - 1]) || (i + 1 < name.Count && Strings.isLower(name[i + 1]) && name[i - 1] != #char "_"));
+        if isWordStart  builderAppend(*b, "_");
+        builderAppendByte(*b, Strings.toLower(c));
+    }
+    return builderTakeString(*b);
+}
