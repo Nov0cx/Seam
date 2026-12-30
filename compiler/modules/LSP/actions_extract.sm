@@ -3,9 +3,10 @@
 // A top-level statement of the file and what it uses that only this file has.
 FileStmt :: struct {
     Node:      *Ast.Node;
+    Decls:     [..] *Ast.Decl; // the declaration, or those in a top-level '#if'
     Names:     *HM.Map(string, bool); // the file-private declarations, by scope key
     Imports:   [..] *Ast.Node;
-    Unknown:   bool; // it uses an import that is not a top-level statement
+    Unknown:   bool; // it cannot move: it uses an import that is not a top-level statement, or a '#if' has other code
     Selected:  bool;
     IsPrivate: bool;
     Moves:     bool;
@@ -124,15 +125,18 @@ fileStmts :: (ac: *ActionContext) -> [] FileStmt {
         s.Node  = n;
         s.Names = HM.create(string, bool, 8, TEMP);
         s.Imports.Allocator = TEMP;
+        s.Decls.Allocator   = TEMP;
         if n == null  continue;
         dir, _ := importOf(n);
         if dir != null  continue;
         collectFileUses(ac, n, s);
-        if n.Kind != .Decl  continue;
-        for nm: (cast(*Ast.Decl) n).Names {
-            if nm.Kind != .Ident  continue;
-            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
-            if ok && e != null && e.IsFilePrivate  s.IsPrivate = true;
+        if n.Kind == .Decl || n.Kind == .If  collectDecls(n, s);
+        for d: s.Decls {
+            for nm: d.Names {
+                if nm.Kind != .Ident  continue;
+                e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
+                if ok && e != null && e.IsFilePrivate  s.IsPrivate = true;
+            }
         }
     }
     // The names and operators that the instances of the templates use.
@@ -143,6 +147,22 @@ fileStmts :: (ac: *ActionContext) -> [] FileStmt {
         }
     }
     return stmts;
+}
+
+// Adds the declarations of a top-level declaration or '#if'.
+collectDecls :: (n: *Ast.Node, s: *FileStmt) {
+    if n == null  return;
+    dir, _ := importOf(n);
+    if n.Kind == .Decl && dir == null {
+        arrayAdd(*s.Decls, cast(*Ast.Decl) n);
+    } else if n.Kind == .Block {
+        for st: (cast(*Ast.Block) n).Stmts  collectDecls(st, s);
+    } else if n.Kind == .If && (cast(*Ast.If) n).IsStatic {
+        collectDecls((cast(*Ast.If) n).Body, s);
+        collectDecls((cast(*Ast.If) n).ElseStmt, s);
+    } else {
+        s.Unknown = true;
+    }
 }
 
 // Adds the imports and the declarations of only this file that the code uses.
@@ -211,9 +231,11 @@ declaringStmts :: (ac: *ActionContext, stmts: [] FileStmt, key: string, out: *[.
     if !ok  return false;
     add :: (stmts: [] FileStmt, e: *Check.Entity, out: *[..] *FileStmt) -> bool {
         for * s: stmts {
-            if s.Node == null || e.Decl == null || s.Node != *e.Decl.Base  continue;
-            arrayAdd(out, s);
-            return true;
+            for d: s.Decls {
+                if d != e.Decl  continue;
+                arrayAdd(out, s);
+                return true;
+            }
         }
         return false;
     }
@@ -269,21 +291,23 @@ movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
                 changed   = true;
             }
             if !s.Exports  continue;
-            for v: (cast(*Ast.Decl) s.Node).Values {
-                if v == null || v.Kind != .ProcLit  continue;
+            for d: s.Decls {
                 results := FileStmt.{ Names = HM.create(string, bool, 8, TEMP) };
                 results.Imports.Allocator = TEMP;
-                for r: (cast(*Ast.ProcLit) v).Type.Results  collectFileUses(ac, *r.Base, *results);
+                for v: d.Values {
+                    if v == null || v.Kind != .ProcLit  continue;
+                    for r: (cast(*Ast.ProcLit) v).Type.Results  collectFileUses(ac, *r.Base, *results);
+                }
                 slot: s64 = 0;
                 for true {
                     key, _, ok := HM.nextEntry(results.Names, *slot);
                     if !ok  break;
                     decls.Count = 0;
                     if !declaringStmts(ac, stmts, key, *decls)  return false;
-                    for d: decls {
-                        if d.Exports  continue;
-                        d.Exports = true;
-                        changed   = true;
+                    for owner: decls {
+                        if owner.Exports  continue;
+                        owner.Exports = true;
+                        changed       = true;
                     }
                 }
             }
@@ -297,12 +321,15 @@ exportedByMove :: (ac: *ActionContext, stmts: [] FileStmt) -> [] string {
     names.Allocator = TEMP;
     for s: stmts {
         if !s.Exports  continue;
-        for nm: (cast(*Ast.Decl) s.Node).Names {
-            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
-            if !ok || e == null || e.Name == "_"  continue;
-            known := false;
-            for names  if it == Check.scopeKey(e)  known = true;
-            if !known  arrayAdd(*names, Check.scopeKey(e));
+        for d: s.Decls {
+            for nm: d.Names {
+                if nm.Kind != .Ident  continue;
+                e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
+                if !ok || e == null || e.Name == "_"  continue;
+                known := false;
+                for names  if it == Check.scopeKey(e)  known = true;
+                if !known  arrayAdd(*names, Check.scopeKey(e));
+            }
         }
     }
     return names;

@@ -206,6 +206,7 @@ OperatorSite :: struct {
     Swapped: bool;
     Negate:  bool;
     Deref:   bool;
+    Callee:  *Check.Entity; // the operator of the first node
 }
 
 OperatorUse :: enum u8 {
@@ -316,8 +317,14 @@ noteSite :: (iu: *ImportUses, key: u64, op: Check.OperatorCall, form: AssignForm
     site, known := HM.get(iu.Sites, key);
     if !known {
         site = .{ Form = form, Swapped = op.Swapped, Negate = op.Negate, Deref = op.Deref };
+        if op.Call != null  site.Callee = calleeEntity(iu.Checked, op.Call);
     } else if site.Form != form || site.Swapped != op.Swapped || site.Negate != op.Negate || site.Deref != op.Deref {
         site.Mixed = true;
+    } else if op.Swapped && op.Call != null {
+        // The arguments of a swapped operator can need the names of the parameters.
+        a0, a1 := operandNames(iu, site.Callee);
+        b0, b1 := operandNames(iu, calleeEntity(iu.Checked, op.Call));
+        if a0 != b0 || a1 != b1  site.Mixed = true;
     }
     site.Nodes += 1;
     if isTargetOperator(iu, op.Call) {
@@ -350,12 +357,9 @@ keepOperator :: (iu: *ImportUses, n: *Ast.Node) {
     for < c: findNodeChain(iu.Lf.Root, n.Span.Lo, TEMP) {
         if c.Kind != .ProcLit  continue;
         lit := cast(*Ast.ProcLit) c;
-        // The names in a macro do not see an import in its body.
-        if hasExpand(lit) {
-            body = null;
-            break;
-        }
-        if body == null && lit.Body != null && isInside(n, lit.Body)  body = lit.Body;
+        if lit.Body == null || !isInside(n, lit.Body)  continue;
+        body = lit.Body;
+        break;
     }
     if body == null || !canImportIn(iu, *body.Base, body) {
         iu.Blocked = true;
@@ -514,6 +518,22 @@ calleeText :: (iu: *ImportUses, call: *Ast.Call) -> string {
     return tprint("%.operator %(", iu.Alias, name["operator".Count..<name.Count]);
 }
 
+// The names of the parameters of a binary operator, or "".
+operandNames :: (iu: *ImportUses, e: *Check.Entity) -> string, string {
+    params, _ := calleeParams(iu.Checked, e);
+    if params.Count != 2 || params[0].Name == null || params[1].Name == null  return "", "";
+    return params[0].Name.Name, params[1].Name.Name;
+}
+
+// The arguments of a '#symmetric' operator whose left operand is its second parameter. Named arguments
+// keep the order of the operands. "" when a parameter has no name.
+swappedArgs :: (iu: *ImportUses, call: *Ast.Call, left: string, gap: string, right: string, canSwap: bool) -> string {
+    if canSwap  return tprint("%, %%", right, gap, left);
+    first, second := operandNames(iu, calleeEntity(iu.Checked, call));
+    if first.Count == 0 || first == "_" || second == "_"  return "";
+    return tprint("% = %, %% = %", second, left, gap, first, right);
+}
+
 // The operator expression n as a call of 'Alias.operator +', or "" when that can change the program.
 operatorByName :: (iu: *ImportUses, n: *Ast.Node, op: Check.OperatorCall, clone: bool) -> string {
     callee := calleeText(iu, op.Call);
@@ -531,16 +551,12 @@ operatorByName :: (iu: *ImportUses, n: *Ast.Node, op: Check.OperatorCall, clone:
         return tprint("%%%, %%%)%", callee, ifx op.Deref then "*" else "", left, gap, index, tail, ifx op.Deref then ".*" else "");
     }
     b := cast(*Ast.Binary) n;
-    if op.Swapped && !canSwap(iu, b.Left, b.Right, clone)  return "";
     gap   := commentsIn(iu, b.Left.Span.Hi, b.Right.Span.Lo);
     left  := editedText(iu, b.Left, clone);
     right := editedText(iu, b.Right, clone);
-    if op.Swapped {
-        t := left;
-        left  = right;
-        right = t;
-    }
-    return tprint("%%%, %%)", ifx op.Negate then "!" else "", callee, left, gap, right);
+    args  := tprint("%, %%", left, gap, right);
+    if op.Swapped  args = swappedArgs(iu, op.Call, left, gap, right, canSwap(iu, b.Left, b.Right, clone));
+    return ifx args.Count > 0 then tprint("%%%)", ifx op.Negate then "!" else "", callee, args) else "";
 }
 
 // Replaces the operators of an assignment by calls. False when it has none from target.
@@ -585,11 +601,12 @@ assignText :: (iu: *ImportUses, a: *Ast.Assign, call: *Ast.Call, form: AssignFor
     if form == .Fallback {
         // The left side is in the new text two times.
         swapped := call.Args[0] != l;
-        if !isPure(iu, l, clone) || (swapped && !canSwap(iu, l, r, clone))  return "";
+        if !isPure(iu, l, clone)  return "";
         left  := editedText(iu, l, clone);
         right := editedText(iu, r, clone);
-        if swapped  return tprint("% = %%, %%)", left, calleeText(iu, call), right, gap, left);
-        return tprint("% = %%, %%)", left, calleeText(iu, call), left, gap, right);
+        args  := tprint("%, %%", left, gap, right);
+        if swapped  args = swappedArgs(iu, call, left, gap, right, canSwap(iu, l, r, clone));
+        return ifx args.Count > 0 then tprint("% = %%)", left, calleeText(iu, call), args) else "";
     }
 
     ix := cast(*Ast.Index) l;
@@ -602,7 +619,7 @@ assignText :: (iu: *ImportUses, a: *Ast.Assign, call: *Ast.Call, form: AssignFor
     }
 
     // The operand and the index are in the new text two times.
-    if !isPure(iu, ix.Expr, clone) || !isPure(iu, ix.Index, clone) || (binary.Swapped && !isConstant(iu, r))  return "";
+    if !isPure(iu, ix.Expr, clone) || !isPure(iu, ix.Index, clone)  return "";
     left    := editedText(iu, ix.Expr, clone);
     index   := editedText(iu, ix.Index, clone);
     right   := editedText(iu, r, clone);
@@ -610,8 +627,10 @@ assignText :: (iu: *ImportUses, a: *Ast.Assign, call: *Ast.Call, form: AssignFor
     old     := ifx readUse == .ByName then tprint("%%, %)", calleeText(iu, read.Call), left, index) else element;
     result: string;
     if binaryUse == .ByName {
-        if binary.Swapped  result = tprint("%%, %%)", calleeText(iu, binary.Call), right, gap, old);
-        else               result = tprint("%%, %%)", calleeText(iu, binary.Call), old, gap, right);
+        args := tprint("%, %%", old, gap, right);
+        if binary.Swapped  args = swappedArgs(iu, binary.Call, old, gap, right, isConstant(iu, r));
+        if args.Count == 0  return "";
+        result = tprint("%%)", calleeText(iu, binary.Call), args);
     } else {
         op := Strings.trimSpace(operatorText(iu, a));
         if !isOperand(r)  right = tprint("(%)", right);
