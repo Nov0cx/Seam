@@ -35,6 +35,21 @@ BOX_DIMG :: 0x64696D67;
 BOX_FTYP :: 0x66747970;
 BOX_AVIF :: 0x61766966;
 BOX_AVIS :: 0x61766973;
+BOX_MOOV :: 0x6D6F6F76;
+BOX_TRAK :: 0x7472616B;
+BOX_TKHD :: 0x746B6864;
+BOX_TREF :: 0x74726566;
+BOX_MDIA :: 0x6D646961;
+BOX_HDLR :: 0x68646C72;
+BOX_MINF :: 0x6D696E66;
+BOX_STBL :: 0x7374626C;
+BOX_STSD :: 0x73747364;
+BOX_STSZ :: 0x7374737A;
+BOX_STCO :: 0x7374636F;
+BOX_CO64 :: 0x636F3634;
+BOX_AUXI :: 0x61757869;
+BOX_PICT :: 0x70696374;
+BOX_AUXV :: 0x61757876;
 
 // Reads big endian values. After the end of the data the values are 0 and Failed is true.
 Reader :: struct {
@@ -96,6 +111,12 @@ Container :: struct {
     IPrp:    [] u8;
     IPCo:    [] u8;
     Primary: u32;
+    // The first frame of an image sequence, for a file without a still image: item 1 is the color track, item 2 the alpha
+    // track.
+    IsSequence:    bool;
+    Premultiplied: bool;
+    Frames:        [2] Item;
+    FrameData:     [2] [] u8;
 }
 
 Item :: struct {
@@ -107,6 +128,7 @@ Item :: struct {
     HasColor:       bool;
     Matrix:         s32;
     Primaries:      s32;
+    Transfer:       s32;
     FullRange:      bool;
     Rotation:       s32; // quarter turns to the left
     Mirror:         s32; // -1: no, 0: top and bottom, 1: left and right
@@ -130,7 +152,11 @@ Cells :: struct {
 openContainer :: (data: [] u8) -> Container, Error {
     c := Container.{ File = data };
     meta, found := findBox(data, BOX_META);
-    if !found || meta.Count < 4  return c, .InvalidHeader;
+    if !found {
+        err := openSequence(*c);
+        return c, err;
+    }
+    if meta.Count < 4  return c, .InvalidHeader;
     meta = meta[4..<meta.Count];
     primary, hasPrimary := findBox(meta, BOX_PITM);
     if !hasPrimary  return c, .InvalidHeader;
@@ -145,6 +171,102 @@ openContainer :: (data: [] u8) -> Container, Error {
     c.IPrp, _ = findBox(meta, BOX_IPRP);
     c.IPCo, _ = findBox(c.IPrp, BOX_IPCO);
     return c, .None;
+}
+
+// Reads a track of the movie into frame: its images, its first frame and its number.
+readTrack :: (c: *Container, track: [] u8, item: *Item, frame: *[] u8, alpha: bool) -> u32, Error {
+    head, _ := findBox(track, BOX_TKHD);
+    r := Reader.{ Data = head };
+    version := read(*r, 4) >> 24;
+    r.At += ifx version == 1 then 16 else 8;
+    id := cast(u32) read(*r, 4);
+    // The matrix turns or scales the frames.
+    r.At += (ifx version == 1 then 12 else 8) + 16;
+    for i: 0..<9 {
+        unit: u64 = ifx i == 8 then 0x4000_0000 else ifx i % 4 == 0 then 0x0001_0000 else 0;
+        if read(*r, 4) != unit  return id, ifx r.Failed then Error.InvalidHeader else Error.UnsupportedFeature;
+    }
+
+    media, _ := findBox(track, BOX_MDIA);
+    handler, _ := findBox(media, BOX_HDLR);
+    r = .{ Data = handler, At = 8 };
+    if handler.Count < 12 || read(*r, 4) != (ifx alpha then BOX_AUXV else BOX_PICT)  return 0, .None;
+    info, _ := findBox(media, BOX_MINF);
+    table, _ := findBox(info, BOX_STBL);
+    entries, _ := findBox(table, BOX_STSD);
+    if entries.Count < 8  return id, .InvalidHeader;
+    entry, hasEntry := findBox(entries[8..<entries.Count], BOX_AV01);
+    if !hasEntry  return id, .UnsupportedFeature;
+    SAMPLE_ENTRY_SIZE :: 78;
+    if entry.Count < SAMPLE_ENTRY_SIZE  return id, .InvalidHeader;
+    r = .{ Data = entry, At = 24 };
+    item.* = .{ Type = BOX_AV01, Mirror = -1, Layer = -1 };
+    item.Width = cast(s32) read(*r, 2);
+    item.Height = cast(s32) read(*r, 2);
+    r.At = SAMPLE_ENTRY_SIZE;
+    for true {
+        type, body, ok := nextBox(*r);
+        if !ok  break;
+        readProperty(item, ifx type == BOX_AUXI then cast(u32) BOX_AUXC else type, body, false);
+    }
+
+    sizes, _ := findBox(table, BOX_STSZ);
+    r = .{ Data = sizes };
+    read(*r, 4);
+    size := read(*r, 4);
+    if read(*r, 4) == 0  return id, .InvalidHeader;
+    if size == 0  size = read(*r, 4);
+    chunks, isShort := findBox(table, BOX_STCO);
+    if !isShort  chunks, _ = findBox(table, BOX_CO64);
+    offsets := Reader.{ Data = chunks };
+    read(*offsets, 8);
+    offset := read(*offsets, ifx isShort then 4 else 8);
+    if r.Failed || offsets.Failed  return id, .InvalidHeader;
+    count := cast(u64) c.File.Count;
+    if offset > count || size > count - offset  return id, .CorruptData;
+    frame.* = c.File[cast(s64) offset..<cast(s64) (offset + size)];
+    return id, .None;
+}
+
+// True when the track refers to the track id.
+refersTo :: (track: [] u8, type: u32, id: u32) -> bool {
+    references, _ := findBox(track, BOX_TREF);
+    ids, _ := findBox(references, type);
+    r := Reader.{ Data = ids };
+    for 0..<ids.Count / 4  if cast(u32) read(*r, 4) == id  return true;
+    return false;
+}
+
+openSequence :: (c: *Container) -> Error {
+    movie, found := findBox(c.File, BOX_MOOV);
+    if !found  return .InvalidHeader;
+    color, alpha: u32;
+    colorTrack: [] u8;
+    for pass: 0..<2 {
+        r := Reader.{ Data = movie };
+        for true {
+            type, track, ok := nextBox(*r);
+            if !ok  break;
+            if type != BOX_TRAK || (pass == 1 && !refersTo(track, BOX_AUXL, color))  continue;
+            id, err := readTrack(c, track, *c.Frames[pass], *c.FrameData[pass], pass == 1);
+            if err != .None  return err;
+            if id == 0 || (pass == 1 && !c.Frames[1].IsAlpha)  continue;
+            if pass == 0 {
+                color = id;
+                colorTrack = track;
+            } else {
+                alpha = id;
+            }
+            break;
+        }
+        if color == 0  return .InvalidHeader;
+    }
+    c.IsSequence = true;
+    c.Primary = 1;
+    c.Frames[0].ID = 1;
+    c.Frames[1].ID = ifx alpha != 0 then 2 else 0;
+    c.Premultiplied = alpha != 0 && refersTo(colorTrack, BOX_PREM, alpha);
+    return .None;
 }
 
 itemType :: (c: *Container, id: u32) -> u32 {
@@ -175,7 +297,7 @@ readProperty :: (item: *Item, type: u32, body: [] u8, essential: bool) {
             if read(*r, 4) != BOX_NCLX  return;
             item.HasColor = true;
             item.Primaries = cast(s32) read(*r, 2);
-            read(*r, 2);
+            item.Transfer = cast(s32) read(*r, 2);
             item.Matrix = cast(s32) read(*r, 2);
             item.FullRange = (read(*r, 1) & 0x80) != 0;
         case BOX_IROT;
@@ -206,6 +328,7 @@ readProperty :: (item: *Item, type: u32, body: [] u8, essential: bool) {
 
 // The item with its properties.
 readItem :: (c: *Container, id: u32) -> Item {
+    if c.IsSequence  return c.Frames[ifx id == 1 then 0 else 1];
     item := Item.{ ID = id, Type = itemType(c, id), Mirror = -1, Layer = -1 };
     boxes := Reader.{ Data = c.IPrp };
     for true {
@@ -263,6 +386,7 @@ nextReference :: (c: *Container, boxes: *Reader, type: u32) -> Reference, bool {
 
 // The alpha image of an item. 0: none.
 findAlpha :: (c: *Container, id: u32) -> u32 {
+    if c.IsSequence  return ifx id == 1 then c.Frames[1].ID else 0;
     boxes: Reader;
     for true {
         reference, ok := nextReference(c, *boxes, BOX_AUXL);
@@ -275,6 +399,7 @@ findAlpha :: (c: *Container, id: u32) -> u32 {
 }
 
 isPremultiplied :: (c: *Container, color: u32, alpha: u32) -> bool {
+    if c.IsSequence  return c.Premultiplied;
     boxes: Reader;
     for true {
         reference, ok := nextReference(c, *boxes, BOX_PREM);
@@ -285,6 +410,7 @@ isPremultiplied :: (c: *Container, color: u32, alpha: u32) -> bool {
 
 // The data of an item. More than one part is joined in memory of the allocator.
 itemData :: (c: *Container, id: u32, allocator: Allocator) -> [] u8, Error {
+    if c.IsSequence  return c.FrameData[ifx id == 1 then 0 else 1], .None;
     r := Reader.{ Data = c.ILoc };
     version := cast(s64) (read(*r, 4) >> 24);
     sizes := read(*r, 2);
@@ -437,8 +563,11 @@ readHeader :: (h: *Header, data: [] u8, allocator: Allocator) -> Error {
         h.Item.HasColor = true;
         h.Item.Matrix = first.Matrix;
         h.Item.Primaries = first.Primaries;
+        h.Item.Transfer = first.Transfer;
         h.Item.FullRange = first.FullRange;
     }
+    // 10 bits that keep RGB with 8 bits.
+    if h.Item.HasColor && h.Item.Matrix == YCGCO_RE && (first.Config[2] & 0x20) == 0  h.Deep = false;
 
     alpha := findAlpha(c, c.Primary);
     if alpha != 0 {
@@ -531,6 +660,31 @@ rangeScale :: (depth: s32, full: bool, chroma: bool) -> Scale {
     return .{ 1 / size, -zero / size };
 }
 
+// Matrix coefficients.
+YCGCO    :: 8;
+BT2020CL :: 10;
+YCGCO_RE :: 16; // without loss, 2 bits more than RGB
+YCGCO_RO :: 17; // without loss, 1 bit more than RGB
+
+// The transfer function of BT.709 and BT.2020.
+toLinear :: (value: f32) -> f32 {
+    if value < 0.0812428583  return value / 4.5;
+    return Math.pow((value + 0.0992968268) / 1.0992968268, 1.0 / 0.45);
+}
+
+fromLinear :: (value: f32) -> f32 {
+    if value < 0.0180539685  return value * 4.5;
+    return 1.0992968268 * Math.pow(value, 0.45) - 0.0992968268;
+}
+
+// Luma is the transfer function of the linear luminance, so green comes from the linear values.
+constantLuminance :: (y: f32, u: f32, v: f32) -> f32, f32, f32 {
+    b := y + u * (ifx u <= 0 then 1.9404 else 1.5816);
+    r := y + v * (ifx v <= 0 then 1.7184 else 0.9936);
+    g := (toLinear(y) - 0.2627 * toLinear(r) - 0.0593 * toLinear(b)) / 0.6780;
+    return r, fromLinear(g), b;
+}
+
 // The weights of red and blue in luma.
 lumaWeights :: (matrix: s32, primaries: s32) -> f32, f32, bool {
     m := matrix;
@@ -584,8 +738,17 @@ convert :: (h: *Header, color: *AV1Picture, alpha: *AV1Picture, out: [] $T, chan
     primaries := ifx h.Item.HasColor then h.Item.Primaries else color.Primaries;
     kr, kb, known := lumaWeights(matrix, primaries);
     identity := matrix == 0;
-    YCGCO :: 8;
-    if !color.Mono && !known && !identity && matrix != YCGCO  return .UnsupportedFeature;
+    // The matrix that comes from the primaries is the same for BT.2020.
+    if matrix == 13 && primaries == 9  matrix = BT2020CL;
+    constant := matrix == BT2020CL;
+    lifting := !color.Mono && (matrix == YCGCO_RE || matrix == YCGCO_RO);
+    if !color.Mono && !known && !identity && matrix != YCGCO && !constant && !lifting  return .UnsupportedFeature;
+    if !color.Mono && constant {
+        transfer := ifx h.Item.HasColor then h.Item.Transfer else color.Transfer;
+        if transfer != 1 && transfer != 6 && transfer != 14 && transfer != 15  return .UnsupportedFeature;
+    }
+    rgbBits := color.BitDepth - (ifx matrix == YCGCO_RE then 2 else 1);
+    if lifting && (!full || color.SubX != 0 || color.SubY != 0 || rgbBits < 8)  return .UnsupportedFeature;
     kg := 1 - kr - kb;
     redV := 2 * (1 - kr);
     blueU := 2 * (1 - kb);
@@ -602,6 +765,11 @@ convert :: (h: *Header, color: *AV1Picture, alpha: *AV1Picture, out: [] $T, chan
     alphas := work[4 * size..<5 * size];
     lumaScale := rangeScale(color.BitDepth, full, false);
     chromaScale := ifx identity then lumaScale else rangeScale(color.BitDepth, full, true);
+    if lifting {
+        lumaScale = .{ 1, 0 };
+        chromaScale = .{ 1, -cast(f32) (1 << (color.BitDepth - 1)) };
+    }
+    rgbScale := 1 / (cast(f32) (1 << rgbBits) - 1);
     alphaScale := rangeScale(alpha.BitDepth, alpha.FullRange, false);
 
     // The place of a pixel in the output is origin + x * stepX + y * stepY.
@@ -656,6 +824,16 @@ convert :: (h: *Header, color: *AV1Picture, alpha: *AV1Picture, out: [] $T, chan
                     g = g + u;
                     r = r - u + v;
                     b = b - u - v;
+                } else if lifting {
+                    cg := cast(s32) u;
+                    co := cast(s32) v;
+                    base := cast(s32) r - (cg >> 1);
+                    blue := base - (co >> 1);
+                    r = cast(f32) (blue + co) * rgbScale;
+                    g = cast(f32) (base + cg) * rgbScale;
+                    b = cast(f32) blue * rgbScale;
+                } else if constant {
+                    r, g, b = constantLuminance(r, u, v);
                 } else {
                     r += redV * v;
                     g += greenU * u + greenV * v;
