@@ -11,6 +11,7 @@ FileStmt :: struct {
     IsPrivate: bool;
     Moves:     bool;
     Exports:   bool; // file-private, and the statements that stay use it too
+    Forwards:  bool; // the same for operators or 'forExpansion' that cannot be exported: each file has its own
 }
 
 // Moves the selected top-level declarations to a new file that this file loads. The file-private
@@ -34,6 +35,7 @@ addExtractToFile :: (ac: *ActionContext) {
         last = i;
     }
     if first < 0  return;
+    if Check.isOperatorName(name)  name = Check.operatorSymbol(name, TEMP);
 
     stmts := fileStmts(ac);
     for i: first..=last {
@@ -49,9 +51,13 @@ addExtractToFile :: (ac: *ActionContext) {
     for e: exported {
         if canExport(ac, e) || canJoin(ac, e)  continue;
         free := freeName(ac, name, e);
-        if free.Count == 0 || !addRenames(ac, e, free, *edits)  return;
-        arrayAdd(*renames, NameChange.{ e, free });
+        if free.Count == 0  return;
+        change := NameChange.{ Old = e, New = free };
+        if !hasFixedName(e) && !addRenames(ac, stmts, *change, *edits)  return;
+        arrayAdd(*renames, change);
     }
+    splits := false;
+    for s: stmts  if s.Selected && s.Forwards  splits = true;
 
     // The selected declarations stay together. The others follow in their order.
     public, private: StringBuilder;
@@ -59,10 +65,12 @@ addExtractToFile :: (ac: *ActionContext) {
     builderInit(*private, 512, TEMP);
     imports: [..] *Ast.Node;
     imports.Allocator = TEMP;
-    removed: [..] Source.Span;
+    removed: [..] Removed;
     removed.Allocator = TEMP;
+    aliases: StringBuilder;
+    builderInit(*aliases, 128, TEMP);
     for step: 0..<2 {
-        for s, i: stmts {
+        for * s, i: stmts {
             if !s.Moves || s.Selected != (step == 0)  continue;
             if s.Unknown  return;
             for st: s.Imports {
@@ -70,14 +78,35 @@ addExtractToFile :: (ac: *ActionContext) {
                 for imports  if it == st  known = true;
                 if !known  arrayAdd(*imports, st);
             }
-            if s.Selected && i != first  continue;
-            span, ok := declLines(ac.Text, s.Node, ifx s.Selected then stmts[last].Node else s.Node);
-            if !ok  return;
-            appendDecl(ifx s.IsPrivate && !s.Exports then *private else *public, replaceIn(ac.Text, span, edits));
-            if cast(s64) span.Hi < ac.Text.Count && ac.Text[span.Hi] == #char "\n"  span.Hi += 1;
-            arrayAdd(*removed, span);
+            inFirst := s.Selected && !splits && i != first;
+            if !inFirst {
+                span, ok := declLines(ac.Text, s.Node, ifx s.Selected && !splits then stmts[last].Node else s.Node);
+                if !ok  return;
+                appendDecl(ifx s.IsPrivate && !s.Exports then *private else *public, replaceIn(ac.Text, span, edits));
+                if cast(s64) span.Hi < ac.Text.Count && ac.Text[span.Hi] == #char "\n"  span.Hi += 1;
+                arrayAdd(*removed, Removed.{ span, "" });
+            }
+            rest := *removed[removed.Count - 1];
+            if s.Forwards {
+                text, ok := forwardText(ac, s, renames, edits);
+                if !ok  return;
+                if text.Count > 0  rest.Text = tprint("%%\n", rest.Text, text);
+            }
+            for * c: renames {
+                if c.IsAliased || (!c.OldAlias && !c.NewAlias) || !declares(ac, s, c.Old)  continue;
+                // The other branch of a '#if' does not have to declare the name.
+                if s.Node.Kind != .Decl  return;
+                c.IsAliased = true;
+                alias := tprint("% :: %;\n", c.Old, c.New);
+                if c.OldAlias  rest.Text = tprint("%%", rest.Text, alias);
+                if c.NewAlias  builderAppend(*aliases, alias);
+            }
         }
     }
+    for c: renames {
+        if hasFixedName(c.Old)  appendDecl(*public, tprint("% :: %;\n", c.New, Check.displayName(c.Old)));
+    }
+    if builderStringView(*aliases).Count > 0  appendDecl(*private, builderStringView(*aliases));
     moved := builderStringView(*public);
     hidden := builderStringView(*private);
     if imports.Count > 0 || hidden.Count > 0 {
@@ -116,18 +145,18 @@ addExtractToFile :: (ac: *ActionContext) {
     at   := importOffset(ac.Text);
     used := false;
     for r: removed {
-        inside := !used && at >= cast(s64) r.Lo && at <= cast(s64) r.Hi;
+        inside := !used && at >= cast(s64) r.Span.Lo && at <= cast(s64) r.Span.Hi;
         if inside  used = true;
-        editFile(ac, a, r, ifx inside then load else "");
+        editFile(ac, a, r.Span, ifx inside then tprint("%%", load, r.Text) else r.Text);
     }
     if !used  insertAt(ac, a, at, load);
     for e: edits {
         inMoved := false;
-        for r: removed  if e.Span.Lo >= r.Lo && e.Span.Hi <= r.Hi  inMoved = true;
+        for r: removed  if e.Span.Lo >= r.Span.Lo && e.Span.Hi <= r.Span.Hi  inMoved = true;
         if !inMoved  editFile(ac, a, e.Span, e.Text);
     }
     for s, i: stmts {
-        if isEmptyScope(stmts, i)  editFile(ac, a, scopeLines(ac.Text, s.Node, removed), "");
+        if isEmptyScope(stmts, i, removed)  editFile(ac, a, scopeLines(ac.Text, s.Node, removed), "");
     }
 }
 
@@ -136,8 +165,17 @@ addExtractToFile :: (ac: *ActionContext) {
 MAX_TITLE_NAMES :: 3;
 
 NameChange :: struct {
-    Old: string;
-    New: string;
+    Old:       string;
+    New:       string;
+    OldAlias:  bool; // code in a string uses Old in this file, so it stays as an alias
+    NewAlias:  bool; // the same in the new file
+    IsAliased: bool;
+}
+
+// Lines that the action removes from the file, and the text at their place.
+Removed :: struct {
+    Span: Source.Span;
+    Text: string;
 }
 
 fileStmts :: (ac: *ActionContext) -> [] FileStmt {
@@ -171,6 +209,20 @@ fileStmts :: (ac: *ActionContext) -> [] FileStmt {
             if s.Node != null && info.Lit.Span.Lo >= s.Node.Span.Lo && info.Lit.Span.Hi <= s.Node.Span.Hi  collectFileUses(ac, *info.Lit.Base, s);
         }
     }
+    // The names in inserted text.
+    slot: s64 = 0;
+    for true {
+        _, nodes, ok := HM.nextEntry(ac.Checked.Inserts, *slot);
+        if !ok  break;
+        for n: nodes.* {
+            file, has := HM.get(ac.Checked.NodeFiles, n);
+            at := ifx has && file != null then insertOffset(ac, file.Path) else -1;
+            if at < 0  continue;
+            for * s: stmts {
+                if s.Node != null && at >= cast(s64) s.Node.Span.Lo && at < cast(s64) s.Node.Span.Hi  collectInsertedUses(ac, n, s);
+            }
+        }
+    }
     return stmts;
 }
 
@@ -194,31 +246,10 @@ collectDecls :: (n: *Ast.Node, s: *FileStmt) {
 collectFileUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
     scope := ac.Lf.Scope;
     if scope == null  return;
-    call := operatorCallOf(ac.Checked, n);
-    if call != null {
-        e := calleeEntity(ac.Checked, call);
-        if e != null && e.IsFilePrivate && e.File == ac.File {
-            HM.set(s.Names, Check.scopeKey(e), true);
-        } else if e != null && e.Module != null && importsModule(scope.Imports, e.Module) {
-            addFileImport(ac, s, e.Module, "");
-        }
-    }
-    if n.Kind == .For && HM.contains(scope.Entities, "forExpansion")  HM.set(s.Names, "forExpansion", true);
+    addOperatorUse(ac, n, s);
     if n.Kind == .Ident {
         name := (cast(*Ast.Ident) n).Name;
-        if lexicalLocal(ac.Lf, n.Span.Lo, name) != null  return;
-        e, found := HM.get(scope.Entities, name);
-        if found {
-            if e.Kind == .Module  addFileImport(ac, s, null, name);
-            else                  HM.set(s.Names, name, true);
-            return;
-        }
-        if ac.Lf.Module != null && ac.Lf.Module.ExportScope != null && HM.contains(ac.Lf.Module.ExportScope.Entities, name)  return;
-        for m: scope.Imports {
-            if !HM.contains(m.ExportScope.Entities, name)  continue;
-            addFileImport(ac, s, m, "");
-            return;
-        }
+        if lexicalLocal(ac.Lf, n.Span.Lo, name) == null  addNameUse(ac, name, s);
         return;
     }
     if n.Kind == .Selector {
@@ -231,10 +262,86 @@ collectFileUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
         if value != null  collectFileUses(ac, value, s);
         return;
     }
+    if n.Kind == .Directive && (cast(*Ast.Directive) n).Name == "insert" {
+        // A template without an instance has no inserted nodes.
+        text := (cast(*Ast.Directive) n).Operand;
+        if text != null && text.Kind == .BasicLit && (cast(*Ast.BasicLit) text).TokKind == .String {
+            code, _ := Check.unquoteString((cast(*Ast.BasicLit) text).Text, TEMP);
+            for t, i: lexText(code) {
+                if t.Kind != .Ident || (i > 0 && code[t.Lo - 1] == #char ".")  continue;
+                if lexicalLocal(ac.Lf, n.Span.Lo, t.Text) == null  addNameUse(ac, t.Text, s);
+            }
+        }
+    }
     children: [..] *Ast.Node;
     children.Allocator = TEMP;
     childNodes(n, *children);
     for c: children  collectFileUses(ac, c, s);
+}
+
+// Adds the operator or the 'forExpansion' that the node n uses.
+addOperatorUse :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
+    scope := ac.Lf.Scope;
+    call  := operatorCallOf(ac.Checked, n);
+    if call != null {
+        e := calleeEntity(ac.Checked, call);
+        if e != null && e.IsFilePrivate && e.File == ac.File {
+            HM.set(s.Names, Check.scopeKey(e), true);
+        } else if e != null && e.Module != null && importsModule(scope.Imports, e.Module) {
+            addFileImport(ac, s, e.Module, "");
+        }
+    }
+    if n.Kind == .For && HM.contains(scope.Entities, "forExpansion")  HM.set(s.Names, "forExpansion", true);
+}
+
+// Adds the declaration or the import that gives the file-level name.
+addNameUse :: (ac: *ActionContext, name: string, s: *FileStmt) {
+    scope := ac.Lf.Scope;
+    e, found := HM.get(scope.Entities, name);
+    if found {
+        if e.Kind == .Module  addFileImport(ac, s, null, name);
+        else                  HM.set(s.Names, name, true);
+        return;
+    }
+    if ac.Lf.Module != null && ac.Lf.Module.ExportScope != null && HM.contains(ac.Lf.Module.ExportScope.Entities, name)  return;
+    for m: scope.Imports {
+        if !HM.contains(m.ExportScope.Entities, name)  continue;
+        addFileImport(ac, s, m, "");
+        return;
+    }
+}
+
+// Adds what the inserted code n uses.
+collectInsertedUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
+    addOperatorUse(ac, n, s);
+    if n.Kind == .Ident {
+        id     := cast(*Ast.Ident) n;
+        e, ok  := HM.get(ac.Checked.Uses, id);
+        target := lookupInFile(ac.Lf, id.Name);
+        if target == null  return;
+        isUse := ifx ok && e != null then e == target || (target.Kind == .OverloadSet && e.Name == target.Name) else target.Kind == .Module;
+        if isUse  addNameUse(ac, id.Name, s);
+        return;
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  collectInsertedUses(ac, c, s);
+}
+
+// The offset in the file of the '#insert' whose text is the file with the path, or -1. The path is
+// 'path(line:column #insert)'.
+insertOffset :: (ac: *ActionContext, path: string) -> s64 {
+    base := ac.File.Path;
+    if !Strings.startsWith(path, base) || !Strings.startsWith(path[base.Count..<path.Count], "(")  return -1;
+    head, _, _ := Strings.cut(path[(base.Count + 1)..<path.Count], " ");
+    line, col, _ := Strings.cut(head, ":");
+    lineNo, lineOk := Strings.parseS64(line);
+    colNo, colOk   := Strings.parseS64(col);
+    if !lineOk || !colOk  return -1;
+    at := 0;
+    for 1..<lineNo  at = lineAfter(ac.Text, at);
+    return at + colNo - 1;
 }
 
 // Adds the top-level import of the file with the name, or the bare import of the module mod, and what its
@@ -310,6 +417,30 @@ movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
             for d: decls  if d.Moves  d.Exports = true;
         }
     }
+    for * s: stmts {
+        if !s.Exports  continue;
+        count := 0;
+        for d: s.Decls {
+            key := fixedNameOf(d);
+            if key.Count > 0 && !canExport(ac, key) && !canJoin(ac, key)  count += 1;
+        }
+        if count == 0  continue;
+        if count != s.Decls.Count  return false;
+        s.Forwards = true;
+        s.Exports  = false;
+        // This file declares them again, so it needs the names outside of their bodies.
+        head := FileStmt.{ Names = HM.create(string, bool, 8, TEMP) };
+        head.Imports.Allocator = TEMP;
+        collectHeadUses(ac, s.Node, *head);
+        slot: s64 = 0;
+        for true {
+            key, _, ok := HM.nextEntry(head.Names, *slot);
+            if !ok  break;
+            decls.Count = 0;
+            if !declaringStmts(ac, stmts, key, *decls)  return false;
+            for d: decls  if !d.Forwards  d.Exports = true;
+        }
+    }
 
     // The selected declarations are one text. An exported procedure cannot return a file-private type.
     changed = true;
@@ -318,7 +449,7 @@ movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
         together := false;
         for s: stmts  if s.Selected && s.Exports  together = true;
         for * s: stmts {
-            if s.Selected && together && !s.Exports {
+            if s.Selected && together && !s.Exports && !s.Forwards {
                 s.Exports = true;
                 changed   = true;
             }
@@ -337,7 +468,7 @@ movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
                     decls.Count = 0;
                     if !declaringStmts(ac, stmts, key, *decls)  return false;
                     for owner: decls {
-                        if owner.Exports  continue;
+                        if owner.Exports || owner.Forwards  continue;
                         owner.Exports = true;
                         changed       = true;
                     }
@@ -352,7 +483,7 @@ exportedByMove :: (ac: *ActionContext, stmts: [] FileStmt) -> [] string {
     names: [..] string;
     names.Allocator = TEMP;
     for s: stmts {
-        if !s.Exports  continue;
+        if !s.Exports && !s.Forwards  continue;
         for d: s.Decls {
             for nm: d.Names {
                 if nm.Kind != .Ident  continue;
@@ -412,6 +543,82 @@ canJoin :: (ac: *ActionContext, key: string) -> bool {
         }
     }
     return true;
+}
+
+// The name of an operator or 'forExpansion' that d declares, or "". Also in a branch of a '#if' that is not active.
+fixedNameOf :: (d: *Ast.Decl) -> string {
+    if d.Names.Count != 1 || d.Names[0].Kind != .Ident  return "";
+    name := (cast(*Ast.Ident) d.Names[0]).Name;
+    return ifx hasFixedName(name) then name else "";
+}
+
+// Adds the uses of the declaration or '#if' outside of the bodies of its procedures.
+collectHeadUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
+    if n == null  return;
+    if n.Kind == .Block {
+        for st: (cast(*Ast.Block) n).Stmts  collectHeadUses(ac, st, s);
+    } else if n.Kind == .If {
+        i := cast(*Ast.If) n;
+        if i.Cond != null  collectFileUses(ac, i.Cond, s);
+        collectHeadUses(ac, i.Body, s);
+        collectHeadUses(ac, i.ElseStmt, s);
+    } else if n.Kind == .Decl {
+        for v: (cast(*Ast.Decl) n).Values {
+            if v != null && v.Kind == .ProcLit  collectFileUses(ac, *(cast(*Ast.ProcLit) v).Type.Base, s);
+        }
+    }
+}
+
+// The declarations of s for this file: an operator calls the exported name of the moved one, and 'forExpansion'
+// is an alias of it. False when a parameter cannot be an argument.
+forwardText :: (ac: *ActionContext, s: *FileStmt, renames: [] NameChange, edits: [] SpanEdit) -> string, bool {
+    changes: [..] SpanEdit;
+    changes.Allocator = TEMP;
+    for d: s.Decls {
+        key  := fixedNameOf(d);
+        name := "";
+        for renames  if it.Old == key  name = it.New;
+        e, _ := HM.get(ac.Checked.Defs, cast(*Ast.Ident) d.Names[0]);
+        if name.Count == 0 || d.Values.Count != 1 || d.Values[0].Kind != .ProcLit  return "", false;
+        if key == "forExpansion" {
+            // One alias has all the overloads.
+            if s.Node.Kind != .Decl  return "", false;
+            first, _ := HM.get(ac.Lf.Scope.Entities, key);
+            if first.Kind == .OverloadSet && first.Overloads[0] != e  return "", true;
+            return tprint("% :: %;", key, name), true;
+        }
+        lit := cast(*Ast.ProcLit) d.Values[0];
+        if lit.Body == null  return "", false;
+        b: StringBuilder;
+        builderInit(*b, 64, TEMP);
+        formatToBuilder(*b, "{ %%(", ifx lit.Type.Results.Count > 0 then "return " else "", name);
+        for p, k: lit.Type.Params {
+            if p.Name == null || p.Name.Name == "_"  return "", false;
+            if e != null && e.Type != null && e.Type.Kind == .Proc && k < e.Type.Params.Count && Types.isNoCopy(e.Type.Params[k])  return "", false;
+            formatToBuilder(*b, "%%", ifx k > 0 then ", " else "", p.Name.Name);
+        }
+        builderAppend(*b, "); }");
+        arrayAdd(*changes, SpanEdit.{ lit.Body.Span, builderTakeString(*b) });
+    }
+    // The edits in the old bodies are not for this text.
+    bodies := changes.Count;
+    for e: edits {
+        inBody := false;
+        for i: 0..<bodies  if e.Span.Lo >= changes[i].Span.Lo && e.Span.Hi <= changes[i].Span.Hi  inBody = true;
+        if !inBody  arrayAdd(*changes, e);
+    }
+    return replaceIn(ac.Text, .{ s.Node.Span.Lo, cast(u32) statementEnd(ac.Text, s.Node.Span) }, changes), true;
+}
+
+declares :: (ac: *ActionContext, s: *FileStmt, key: string) -> bool {
+    for d: s.Decls {
+        for nm: d.Names {
+            if nm.Kind != .Ident  continue;
+            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
+            if ok && e != null && e.IsFilePrivate && Check.scopeKey(e) == key  return true;
+        }
+    }
+    return false;
 }
 
 hasFixedName :: (key: string) -> bool {
@@ -484,8 +691,9 @@ isPlain :: (t: *Types.Type) -> bool {
 
 // A name for the exported declaration key that no file has, made from the name of the first moved declaration,
 // or "" when the declaration cannot change its name.
-freeName :: (ac: *ActionContext, first: string, key: string) -> string {
-    if hasFixedName(key) || !isIdentByte(key[0]) || ac.Lf.Module == null || ac.Lf.Module.ExportScope == null  return "";
+freeName :: (ac: *ActionContext, first: string, name: string) -> string {
+    key := ifx Check.isOperatorName(name) then Check.operatorSymbol(name, TEMP) else name;
+    if !isIdentByte(key[0]) || ac.Lf.Module == null || ac.Lf.Module.ExportScope == null  return "";
     hasLower := false;
     for c: cast([] u8) key  if Strings.isLower(c)  hasLower = true;
     base := key;
@@ -511,15 +719,23 @@ freeName :: (ac: *ActionContext, first: string, key: string) -> string {
     return "";
 }
 
-// Adds the edits that give the file-private declaration key a new name. False when a use of it is not known.
-addRenames :: (ac: *ActionContext, key: string, newName: string, edits: *[..] SpanEdit) -> bool {
+// Adds the edits that give the file-private declaration change.Old a new name. False when a use of it is not known.
+addRenames :: (ac: *ActionContext, stmts: [] FileStmt, change: *NameChange, edits: *[..] SpanEdit) -> bool {
+    key := change.Old;
     e, ok := HM.get(ac.Lf.Scope.Entities, key);
     if !ok  return false;
     sites  := collectSites(ac.Checked, key);
     wanted := entityKey(*sites, e);
+    for site: sites.Sites {
+        if !sameKey(site.Key, wanted) || site.File == ac.File  continue;
+        at := insertOffset(ac, site.File.Path);
+        if at < 0  return false;
+        addAlias(stmts, change, at);
+    }
+    hasInsert := Strings.contains(ac.Text, "#insert");
     for t, i: lexText(ac.Text) {
-        // Code in a string has no sites.
-        if t.Kind == .String && Strings.contains(t.Text, key) && Strings.contains(ac.Text, "#insert")  return false;
+        // The text of a string can be code that no instance inserts.
+        if hasInsert && t.Kind == .String && hasWord(t.Text, key)  addAlias(stmts, change, cast(s64) t.Lo);
         if t.Kind != .Ident || t.Text != key  continue;
         same, other: bool;
         for site: sites.Sites {
@@ -535,9 +751,35 @@ addRenames :: (ac: *ActionContext, key: string, newName: string, edits: *[..] Sp
             if !same && i > 0 && ac.Text[t.Lo - 1] == #char "."  continue;
             return false;
         }
-        if same  arrayAdd(edits, SpanEdit.{ .{ t.Lo, t.Hi }, newName });
+        if same  arrayAdd(edits, SpanEdit.{ .{ t.Lo, t.Hi }, change.New });
     }
-    return true;
+    // A variable has no alias.
+    return e.Kind != .Var || (!change.OldAlias && !change.NewAlias);
+}
+
+// Keeps the old name in the file that gets the code at offset.
+addAlias :: (stmts: [] FileStmt, change: *NameChange, offset: s64) {
+    for s: stmts {
+        if s.Node == null || !s.Moves || offset < cast(s64) s.Node.Span.Lo || offset >= cast(s64) s.Node.Span.Hi  continue;
+        change.NewAlias = true;
+        return;
+    }
+    change.OldAlias = true;
+}
+
+hasWord :: (text: string, word: string) -> bool {
+    at := 0;
+    for true {
+        i := Strings.indexOf(text[at..<text.Count], word);
+        if i < 0  return false;
+        lo := at + i;
+        hi := lo + word.Count;
+        // The letter before can be of an escape sequence: '\n' and the word.
+        starts := lo == 0 || !isIdentByte(text[lo - 1]) || (lo > 1 && text[lo - 2] == #char "\\");
+        if starts && (hi == text.Count || !isIdentByte(text[hi]))  return true;
+        at = hi;
+    }
+    return false;
 }
 
 // The lines of the statements first to last with the comment above them. False when other code is on them.
@@ -570,7 +812,7 @@ appendDecl :: (b: *StringBuilder, text: string) {
 }
 
 // True for a '#scope_file' that has only moved declarations.
-isEmptyScope :: (stmts: [] FileStmt, index: s64) -> bool {
+isEmptyScope :: (stmts: [] FileStmt, index: s64, removed: [] Removed) -> bool {
     isScope :: (n: *Ast.Node, name: string) -> bool {
         return n != null && n.Kind == .Directive && (cast(*Ast.Directive) n).Name == name;
     }
@@ -579,18 +821,21 @@ isEmptyScope :: (stmts: [] FileStmt, index: s64) -> bool {
     for i: (index + 1)..<stmts.Count {
         if isScope(stmts[i].Node, "scope_export") || isScope(stmts[i].Node, "scope_file")  break;
         if !stmts[i].Moves  return false;
+        for r: removed {
+            if r.Text.Count > 0 && stmts[i].Node.Span.Lo >= r.Span.Lo && stmts[i].Node.Span.Hi <= r.Span.Hi  return false;
+        }
         count += 1;
     }
     return count > 0;
 }
 
 // The line of a '#scope_file' and the empty line after it, or before it when the rest of the file is removed.
-scopeLines :: (text: string, n: *Ast.Node, removed: [] Source.Span) -> Source.Span {
+scopeLines :: (text: string, n: *Ast.Node, removed: [] Removed) -> Source.Span {
     lo := lineStart(text, cast(s64) n.Span.Lo);
     hi := lineAfter(text, cast(s64) n.Span.Hi);
     if hi < text.Count && text[hi] == #char "\n"  hi += 1;
     isLast := false;
-    for r: removed  if cast(s64) r.Hi == text.Count  isLast = true;
+    for r: removed  if cast(s64) r.Span.Hi == text.Count  isLast = true;
     if isLast && lo > 1 && text[lo - 1] == #char "\n" && text[lo - 2] == #char "\n"  lo -= 1;
     return .{ cast(u32) lo, cast(u32) hi };
 }
