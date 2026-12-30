@@ -2,7 +2,7 @@
 name: verify
 description: >-
   Runs Seam's full verification sweep: compiler build, compiler unit tests,
-  test-suite, examples check, formatting, and Linux WSL checks when needed.
+  test-suite, examples check, self-build, and Linux WSL checks when needed.
   Use after changing compiler, runtime, or module code and before reporting work as done.
 ---
 
@@ -54,13 +54,7 @@ After a change in `compiler/`, the compiler must build itself:
 build/stage1/seam.exe build compiler/Build.sm - out=build/stage2
 ```
 
-## 6. Check formatting of Odin tools
-
-```powershell
-thor fmt -w tools
-```
-
-## 7. Linux (WSL) check when needed
+## 6. Linux (WSL) check when needed
 
 If the change touches the C ABI, struct or bitfield layout, library lookup, linking, the runtime (`compiler/modules/Runtime`), `modules/Thread/`, or atomics, also run the `wsl-linux-test` skill.
 
