@@ -223,4 +223,3 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
 - LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
-- A backticked name in inserted `Code` does not find a local variable of the macro that has the `#insert`; it finds the names at the call. By the design ("Hygiene") it must resolve at the `#insert`.
