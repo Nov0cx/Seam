@@ -200,6 +200,78 @@ fixtureNewFile :: (a: *JSON.Value, path: string) -> string {
 
 #scope_export
 
+// A check is used again only when no file of the program changed.
+lspSnapshotCache :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        serial :: (f: *LspFixture) -> u64 { return f.Server.Snapshot.Checked.Serial; }
+        A :: "/ws/a.sm";
+        B :: "/ws/b.sm";
+        textA := "#import \"Part\";\nmain :: () { _ = partValue(); }\n";
+        textB := "main :: () { }\n";
+        fixtureFile("/ws/modules/Part.sm", "partValue :: () -> s64 { return 1; }\n");
+
+        // The same text again, a save, and a change back from another program.
+        fixtureOpen(*f, A, textA);
+        first := serial(*f);
+        fixtureOpen(*f, A, textA);
+        expectEq(serial(*f), first);
+        lspSend(*f.Server, tprint("{\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file://%\"}}}", A));
+        expectEq(serial(*f), first);
+        fixtureOpen(*f, B, textB);
+        expect(serial(*f) != first);
+        _ = fixtureAsk(*f, "documentSymbol", A, 0, 0);
+        expectEq(serial(*f), first);
+
+        // An imported file that changed on disk or in the editor.
+        fixtureFile("/ws/modules/Part.sm", "partValue :: () -> s64 { return true; }\n");
+        fixtureOpen(*f, A, textA);
+        second := serial(*f);
+        expect(second != first);
+        expectEq(f.Server.Snapshot.Diags.ErrorCount, cast(s64) 1);
+        fixtureOpen(*f, "/ws/modules/Part.sm", "partValue :: () -> s64 { return 2; }\n");
+        fixtureOpen(*f, A, textA);
+        expect(serial(*f) != second);
+        expectNoErrors(*f, A);
+
+        // A file that was not there: a module, and a module that is found before the first one.
+        missing := "#import \"Late\";\nmain :: () { late(); }\n";
+        fixtureOpen(*f, A, missing);
+        expect(f.Server.Snapshot.Diags.ErrorCount > 0);
+        fixtureFile("/ws/modules/Late.sm", "late :: () { }\n");
+        fixtureOpen(*f, A, missing);
+        expectNoErrors(*f, A);
+
+        // More letters of the word at the cursor need no new check. Other text does.
+        result := fixtureAskAt(*f, "completion", A, "Pair :: struct { Left: s64; }\nmain :: () { p: Pair; p.L| }\n");
+        expect(fixtureHas(result, "Left"));
+        cursorSerial :: (f: *LspFixture) -> u64 {
+            for snap: f.Server.Snapshots  if snap.ForCursor  return snap.Checked.Serial;
+            return 0;
+        }
+        cursor := cursorSerial(*f);
+        result = fixtureAskAt(*f, "completion", A, "Pair :: struct { Left: s64; }\nmain :: () { p: Pair; p.Lef| }\n");
+        expect(fixtureHas(result, "Left"));
+        expectEq(cursorSerial(*f), cursor);
+        result = fixtureAskAt(*f, "completion", A, "Pair :: struct { Right: s64; }\nmain :: () { p: Pair; p.R| }\n");
+        expect(fixtureHas(result, "Right") && !fixtureHas(result, "Left"));
+        expect(cursorSerial(*f) != cursor);
+
+        // The cache has a limit and keeps the current program.
+        for i: 0..<6 {
+            path := tprint("/ws/many%.sm", i);
+            fixtureOpen(*f, path, tprint("value% :: 1;\nmain :: () { }\n", i));
+            expect(f.Server.Snapshots.Count <= LSP.MAX_SNAPSHOTS);
+            expectNoErrors(*f, path);
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
 // Changes that wait in the input get one check, a request gets the changed text, with one thread and with more.
 lspQueuedChanges :: () @test {
     tracker: TrackingAllocator;
@@ -706,9 +778,50 @@ main :: () {
 }
 END;
         expectAction(*f, MAIN, opsBare, "#import \"VecOps", "Convert to 'VecOps :: #import'", opsNamed);
-        // The order of the operands, a comment, and an operator that another instance can replace.
-        for code: string.[ "v = 2 * v;", "v = v - /* w */ v;", "v = less(v);" ] {
-            expectNoAction(*f, MAIN, tprint("Vec :: #import \"Vec\";\n#import \"VecOps\";\nless :: (a: $T) -> T { return a - a; }\nmain :: () { v := Vec.V.{ 1 }; % }\n", code), "#import \"VecOps", "Convert to 'VecOps :: #import'");
+        // The order of the operands, comments, and assignments that read their left side.
+        fixtureFile("/ws/modules/Grid.sm", "Grid :: struct { Cells: [4] s64; }\nHolder :: struct { Item: Grid; At: s64; }\n");
+        fixtureFile("/ws/modules/GridOps.sm", #string END
+#import "Grid";
+operator +   :: (g: Grid, n: s64) -> Grid #symmetric { r := g; r.Cells[0] += n; return r; }
+operator []  :: (g: Grid, i: s64) -> s64 { return g.Cells[i]; }
+operator []= :: (g: *Grid, i: s64, n: s64) { g.Cells[i] = n; }
+END);
+        Rewrite :: struct { Old: string; New: string; }
+        rewrites := Rewrite.[
+            .{ "g = 2 + g;",                      "g = GridOps.operator +(g, 2);" },
+            .{ "g = h.At + g;",                   "g = GridOps.operator +(g, h.At);" },
+            .{ "g = next() + 2;",                 "g = GridOps.operator +(next(), 2);" },
+            .{ "g = 2 + next();",                 "g = GridOps.operator +(next(), 2);" },
+            .{ "g = (1 + g) + 2;",                "g = GridOps.operator +((GridOps.operator +(g, 1)), 2);" },
+            .{ "g = g + /* two */ 2;",            "g = GridOps.operator +(g, /* two */ 2);" },
+            .{ "g = g /* a /* b */ */ + 2;",      "g = GridOps.operator +(g, /* a /* b */ */ 2);" },
+            .{ "g = g + // two\n        2;",      "g = GridOps.operator +(g, // two\n        2);" },
+            .{ "n = g[/* one */ 1 /* end */];",   "n = GridOps.operator [](g, /* one */ 1 /* end */ );" },
+            .{ "g += 1;",                         "g = GridOps.operator +(g, 1);" },
+            .{ "h.Item += g[1];",                 "h.Item = GridOps.operator +(h.Item, GridOps.operator [](g, 1));" },
+            .{ "g[1] = /* n */ 3;",               "GridOps.operator []=(*g, 1, /* n */ 3);" },
+            .{ "g[1] += 3;",                      "GridOps.operator []=(*g, 1, GridOps.operator [](g, 1) + 3);" },
+            .{ "h.Item[h.At] *= n - g[0];",       "GridOps.operator []=(*h.Item, h.At, GridOps.operator [](h.Item, h.At) * (n - GridOps.operator [](g, 0)));" },
+            .{ "g[1] <<= 3;",                     "GridOps.operator []=(*g, 1, GridOps.operator [](g, 1) << 3);" },
+            .{ "g = same(g); n = same(n);",       "g = same(g); n = same(n);" },
+            .{ "g = more(g); g = more(1 + g);",   "g = more(g); g = more(GridOps.operator +(g, 1));" },
+            .{ "bump(*g); bump(*g);",             "bump(*g); bump(*g);" },
+        ];
+        gridHead := "same :: (a: $T) -> T { return a; }\nnext :: () -> Grid.Grid { return .{}; }\n";
+        gridOld  := "more :: (a: $T) -> T { b := 1 + a; b += 1; return b + 1; }\nbump :: (g: *Grid.Grid) #expand { g.* = g.* + 1; n := g.*[0]; g.*[n] = 2; }\n";
+        gridNew  := "more :: (a: $T) -> T { b := GridOps.operator +(a, 1); b = GridOps.operator +(b, 1); return GridOps.operator +(b, 1); }\nbump :: (g: *Grid.Grid) #expand { g.* = GridOps.operator +(g.*, 1); n := GridOps.operator [](g.*, 0); GridOps.operator []=(*g.*, n, 2); }\n";
+        gridMain := "main :: () { g: Grid.Grid; h: Grid.Holder; n := 0; g = g + n; g = more(g); bump(*g); _ = h; _ = next(); _ = same(n); % }\n";
+        gridWant := "main :: () { g: Grid.Grid; h: Grid.Holder; n := 0; g = GridOps.operator +(g, n); g = more(g); bump(*g); _ = h; _ = next(); _ = same(n); % }\n";
+        for r: rewrites {
+            old  := tprint("Grid :: #import \"Grid\";\n#import \"GridOps\";\n%%%", gridHead, gridOld, tprint(gridMain, r.Old));
+            want := tprint("Grid :: #import \"Grid\";\nGridOps :: #import \"GridOps\";\n%%%", gridHead, gridNew, tprint(gridWant, r.New));
+            expectAction(*f, MAIN, old, "#import \"GridOps", "Convert to 'GridOps :: #import'", want);
+        }
+        // A call that would run two times or in another order, and a template whose instances use different operators.
+        for code: string.[ "g = at() + next();", "pick().Item += 1;", "g[at()] += 1;", "g = more(g); n = more(n);" ] {
+            text := tprint("Grid :: #import \"Grid\";\n#import \"GridOps\";\n%%at :: () -> s64 { return 1; }\nheld: Grid.Holder;\npick :: () -> *Grid.Holder { return *held; }\n%", gridHead, gridOld, tprint(gridMain, code));
+            expectNoAction(*f, MAIN, text, "#import \"GridOps", "Convert to 'GridOps :: #import'");
+            expectNoErrors(*f, MAIN);
         }
 
         // Unused imports and order.
