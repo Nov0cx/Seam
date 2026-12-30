@@ -83,6 +83,7 @@ Before a test is written, list realistic inputs and usages. Test only cases that
 - Run a command in the repository: `wsl -d Ubuntu-24.04 --cd /mnt/d/seam -- <command>`.
 - Build to `build/linux/` so the Windows build stays: `bash tools/bootstrap.sh build/linux/stage0` once, then `./build/linux/stage0/seam build compiler/Build.sm - out=build/linux`. Then run the unit tests (`- test out=build/linux/tests`) and `./build/linux/seam test-suite`.
 - Run the Linux tests after a change to the C ABI, the struct or bitfield layout, library lookup, linking, the runtime, the `Thread` module or atomics.
+- Windows and Linux run the address sanitizer: `seam build -sanitize address`, and the suite markers `// suite: asan` (no report) and `// suite: asan-error` (the report contains the expected output).
 - Only Linux runs the thread sanitizer: `seam build -sanitize thread`, and the suite markers `// suite: tsan` (no report) and `// suite: tsan-race` (a race report).
 
 ## English

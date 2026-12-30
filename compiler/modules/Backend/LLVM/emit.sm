@@ -27,11 +27,12 @@ ATTR_ZEROEXT         :: 7;
 ATTR_UWTABLE         :: 8;
 ATTR_COLD            :: 9;
 ATTR_NORETURN        :: 10;
-ATTR_SANITIZE_THREAD :: 11;
-ATTR_COUNT           :: 12;
+ATTR_SANITIZE_THREAD  :: 11;
+ATTR_SANITIZE_ADDRESS :: 12;
+ATTR_COUNT           :: 13;
 
 ATTR_NAMES := [ATTR_COUNT] string.[
-    "swiftself", "noalias", "readonly", "sret", "byval", "align", "signext", "zeroext", "uwtable", "cold", "noreturn", "sanitize_thread",
+    "swiftself", "noalias", "readonly", "sret", "byval", "align", "signext", "zeroext", "uwtable", "cold", "noreturn", "sanitize_thread", "sanitize_address",
 ];
 
 // The math intrinsics, in the order of LIR.Op.MathSqrt..MathFma, for f32 and f64.
@@ -445,7 +446,8 @@ ensureProc :: (e: *Emitter, i: s64) -> ValueRef {
         // An exported definition of an ELF shared library can be preempted, so it is not dso_local.
         if p.Linkage == .DllExport  setDLLStorageClass(fn, DLL_EXPORT);
         addFnAttr(e, fn, ATTR_UWTABLE, 2);
-        if e.Opts.SanitizeThread  addFnAttr(e, fn, ATTR_SANITIZE_THREAD, 0);
+        if e.Opts.Sanitize == .Thread   addFnAttr(e, fn, ATTR_SANITIZE_THREAD, 0);
+        if e.Opts.Sanitize == .Address  addFnAttr(e, fn, ATTR_SANITIZE_ADDRESS, 0);
         if e.Opts.NoBuiltins {
             key :: "no-builtins";
             addAttributeAtIndex(fn, ATTRIBUTE_FUNCTION_INDEX, createStringAttribute(e.Ctx, key.Data, cast(u32) key.Count, null, 0));
@@ -795,10 +797,10 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
         case .MathSqrt, .MathFloor, .MathCeil, .MathTrunc, .MathRound, .MathAbs, .MathFma;
             if LIR.isVec(instr.Type)  emitVecMathIntrinsic(e, instr);
             else                      emitMathIntrinsic(e, instr);
-        case .Syscall;
-            emitSyscall(e, instr);
         case .LeadingZeros, .TrailingZeros, .PopCount;
             emitBitCount(e, instr);
+        case .Syscall;
+            emitSyscall(e, instr);
         case .VecCmp, .VecSplat, .VecExtract, .VecInsert, .VecShuffle, .VecSelect, .VecReduce,
              .VecAny, .VecAll, .VecExtractMask, .VecMinS, .VecMinU, .VecMinF, .VecMaxS, .VecMaxU,
              .VecMaxF, .VecAbsS, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU,
@@ -1061,8 +1063,6 @@ emitSyscall :: (e: *Emitter, instr: LIR.Instr) {
     setReg(e, instr, buildCall2(e.B, ft, asm, args.Data, cast(u32) n, rname(e, instr.Dst)));
 }
 
-emitMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {
-    slot  := cast(s64) instr.Op - cast(s64) LIR.Op.MathSqrt;
 emitBitCount :: (e: *Emitter, instr: LIR.Instr) {
     t      := ty(e, instr.Type);
     prefix := "llvm.ctpop.i";
@@ -1076,6 +1076,8 @@ emitBitCount :: (e: *Emitter, instr: LIR.Instr) {
     setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], count, rname(e, instr.Dst)));
 }
 
+emitMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {
+    slot  := cast(s64) instr.Op - cast(s64) LIR.Op.MathSqrt;
     isF64 := instr.Type.Bits == 64;
     key   := slot * 2 + ifx isF64 then cast(s64) 1 else cast(s64) 0;
     ft    := ifx isF64 then e.TF64 else e.TF32;

@@ -49,7 +49,7 @@ commands:
     build <file>        compile a program through LLVM to an executable or a library
                         flags: -o <path>, -build-mode exe|dll|lib, -release, -O2, -O0, -cpu <name>,
                         -features <list>, -no-cache, -part-procs <N>, -clang <path>, -keep-ll,
-                        -module-path <dir>, -library-path <dir>, -sanitize thread (Linux), -Werror, -no-warnings
+                        -module-path <dir>, -library-path <dir>, -sanitize address|thread (thread: Linux), -Werror, -no-warnings
     run <file> [-- args]
                         build a program through LLVM, run it with args and return its exit code
                         flags: as build
@@ -468,7 +468,7 @@ BuildArgs :: struct {
     Release:          bool;
     KeepLL:           bool;
     NoCache:          bool;
-    Sanitize:         bool;
+    Sanitize:         Target.Sanitizer;
     NoWarnings:       bool;
     WarningsAsErrors: bool;
     Timings:          bool;
@@ -496,7 +496,7 @@ BuildFlags :: struct {
     O0:           bool        @short("O0")            @help("Do not optimize (default)");
     KeepLL:       bool        @short("keep-ll")       @help("Write the LLVM module as text next to the output");
     NoCache:      bool        @short("no-cache")      @help("Do not use the cache of object files, linker commands and #run results");
-    Sanitize:     string      @short("sanitize")      @help("thread (Linux)");
+    Sanitize:     string      @short("sanitize")      @help("address or thread (thread: Linux)");
     Werror:       bool        @short("Werror")        @help("Warnings are errors");
     NoWarnings:   bool        @short("no-warnings")   @help("Report no warnings");
     Timings:      bool        @short("timings")       @help("Print time per compiler phase to stderr");
@@ -619,15 +619,18 @@ parseBuildArgs :: (command: string, args: [] string, allocator: Allocator) -> Bu
         }
     }
     if f.Sanitize.Count > 0 {
-        if f.Sanitize != "thread" {
-            eprint("error: -sanitize requires 'thread'\n");
+        if f.Sanitize == "address" {
+            out.Sanitize = .Address;
+        } else if f.Sanitize == "thread" {
+            if !Target.hostTarget().SDK.Runtime.SupportsThreadSanitizer {
+                eprint("error: the thread sanitizer needs Linux; clang does not support it on Windows\n");
+                return out, 2;
+            }
+            out.Sanitize = .Thread;
+        } else {
+            eprint("error: unknown sanitizer '%'; expected address or thread\n", f.Sanitize);
             return out, 2;
         }
-        if !Target.hostTarget().SDK.Runtime.SupportsThreadSanitizer {
-            eprint("error: the thread sanitizer needs Linux; clang does not support it on Windows\n");
-            return out, 2;
-        }
-        out.Sanitize = true;
     }
     if command == "run" && out.OutputType != .Executable {
         eprint("error: run builds only executables; use build for a library\n");
@@ -722,6 +725,7 @@ runBuild :: (command: string, args: [] string, diags: *Diag.Diagnostics, allocat
         OutputPath       = b.OutputPath,
         OutputType       = b.OutputType,
         Release          = b.Release,
+        SanitizeAddress  = b.Sanitize == .Address,
         ModulePaths      = b.ModulePaths,
         LibraryPaths     = b.LibraryPaths,
         DefaultStdDirs   = stdModuleDirs(allocator),

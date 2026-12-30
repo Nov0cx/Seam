@@ -12,6 +12,7 @@ Lower     :: #import "Lower";
 Workspace :: #import "Workspace";
 Build     :: #import "Build";
 Link      :: #import "Link";
+Target    :: #import "Target";
 Check     :: #import "Check";
 Strings   :: #import "Strings";
 OSFS      :: #import "FileSystem"(impl = "OS");
@@ -228,7 +229,7 @@ validateSuiteMarkers :: (text: string, allocator: Allocator) -> string {
         if !Strings.startsWith(l, "// suite:")  continue;
         marker := Strings.trimSpace(l[9..<l.Count]);
         if marker != "llvm-only" && marker != "linux" && marker != "dynamic-library" &&
-           marker != "tsan" && marker != "tsan-race" {
+           marker != "tsan" && marker != "tsan-race" && marker != "asan" && marker != "asan-error" {
             return aprint(allocator, "unknown suite marker '%'", marker);
         }
     }
@@ -534,7 +535,7 @@ runChecked :: (args: [] string, allocator: Allocator) -> string {
 }
 
 // Builds the lowered program m and runs the executable. Returns an error message, or the output.
-buildAndRun :: (opts: Options, m: *IR.Module, clang: string, exePath: string, cacheDir: string, release: bool, sanitize: bool, allocator: Allocator, buildNs: *s64 = null, runNs: *s64 = null) -> string, s32, string {
+buildAndRun :: (opts: Options, m: *IR.Module, clang: string, exePath: string, cacheDir: string, release: bool, sanitize: Target.Sanitizer, allocator: Allocator, buildNs: *s64 = null, runNs: *s64 = null) -> string, s32, string {
     t0 := OSClock.now();
     bd: Diag.Diagnostics;
     Diag.init(*bd, allocator);
@@ -574,7 +575,11 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
         return false;
     }
 
-    llvmOnly := hasSuiteMarker(file.Text, "llvm-only");
+    // '// suite: asan': no report and the expected output. '// suite: asan-error': the program has an
+    // error, runs only with the address sanitizer, and its report contains the expected output.
+    asan      := hasSuiteMarker(file.Text, "asan");
+    asanError := hasSuiteMarker(file.Text, "asan-error");
+    llvmOnly  := asanError || hasSuiteMarker(file.Text, "llvm-only");
     if llvmOnly && !haveClang  return true;
     // '// suite: linux': a program for Linux hosts, for example with system calls.
     if OS != .Linux && hasSuiteMarker(file.Text, "linux")  return true;
@@ -605,6 +610,7 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
         Out            = *runOut,
         FullPath       = opts.FullPath,
         Pool           = innerPoolOf(opts),
+        SanitizeAddress = asan || asanError,
     }, a);
     defer Workspace.destroy(*h);
     m: IR.Module;
@@ -653,13 +659,34 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
     }
     if !haveClang  return true;
 
+    if asan || asanError {
+        for release: bool.[ false, true ] {
+            if release && opts.NoRelease  continue;
+            kind := ifx release then "asan-release" else "asan-debug";
+            exePath := Workspace.exePathIn(tmpDir, aprint(a, "run_%_%", idx, kind), a);
+            err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, release, .Address, a);
+            if err.Count > 0 {
+                setFailure(res, kind, err);
+                return false;
+            }
+            passed := ifx asanError
+                then code != 0 && Strings.contains(output, "ERROR: AddressSanitizer") && Strings.contains(output, Strings.trimSpace(expected))
+                else code == 0 && output == expected;
+            if !passed {
+                setFailure(res, kind, aprint(a, "exited with %, expected:\n%\ngot:\n%", code, expected, output));
+                return false;
+            }
+        }
+        if asanError  return true;
+    }
+
     for release: bool.[ false, true ] {
         if release && opts.NoRelease  continue;
         kind := ifx release then "llvm-release" else "llvm-debug";
         exePath := Workspace.exePathIn(tmpDir, aprint(a, "run_%_%", idx, ifx release then "rel" else "dbg"), a);
         bNs := ifx release then *res.RelBuildNs else *res.DbgBuildNs;
         rNs := ifx release then *res.RelRunNs   else *res.DbgRunNs;
-        err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, release, false, a, bNs, rNs);
+        err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, release, .None, a, bNs, rNs);
         if err.Count > 0 {
             setFailure(res, kind, err);
             return false;
@@ -681,7 +708,7 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
         tsanRace := hasSuiteMarker(file.Text, "tsan-race");
         if tsan || tsanRace {
             exePath := Workspace.exePathIn(tmpDir, aprint(a, "run_%_tsan", idx), a);
-            err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, false, true, a);
+            err, code, output := buildAndRun(opts, *m, clang, exePath, tmpDir, false, .Thread, a);
             if err.Count > 0 {
                 setFailure(res, "tsan", err);
                 return false;

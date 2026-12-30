@@ -1,15 +1,40 @@
 // Memory module, Windows: the process heap of kernel32 and memory functions (zlib license, see
 // LICENSE-ZLIB).
 
+// The address sanitizer checks only the blocks of the C runtime.
+osAllocate :: (size: u64) -> *void {
+    #if #compiles(SANITIZE_ADDRESS) {
+        #if SANITIZE_ADDRESS  return cMalloc(size);
+    }
+    return HeapAlloc(GetProcessHeap(), 0, size);
+}
+
+osReallocate :: (block: *void, size: u64) -> *void {
+    #if #compiles(SANITIZE_ADDRESS) {
+        #if SANITIZE_ADDRESS  return cRealloc(block, size);
+    }
+    return HeapReAlloc(GetProcessHeap(), 0, block, size);
+}
+
+osFree :: (block: *void) {
+    #if #compiles(SANITIZE_ADDRESS) {
+        #if SANITIZE_ADDRESS {
+            cFree(block);
+            return;
+        }
+    }
+    _ = HeapFree(GetProcessHeap(), 0, block);
+}
+
 // A block of the process heap has 16-byte alignment. The 8 bytes in front of the aligned memory keep
 // the offset from the start of the block, so heapFree needs no alignment. alignment is 16 or more.
 heapAllocate :: (size: s64, alignment: s64) -> *void {
-    block := HeapAlloc(GetProcessHeap(), 0, cast(u64) (size + alignment));
+    block := osAllocate(cast(u64) (size + alignment));
     if block == null  return null;
     return alignInBlock(block, alignment);
 }
 
-// HeapReAlloc keeps the bytes from the start of the block; when the offset of the aligned memory
+// osReallocate keeps the bytes from the start of the block; when the offset of the aligned memory
 // changes, the bytes move to the new offset. If shrinking from a larger alignment would truncate
 // the old data before moving, copy into a fresh block instead.
 heapResize :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
@@ -22,7 +47,7 @@ heapResize :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void 
         heapFree(memory);
         return p;
     }
-    block := HeapReAlloc(GetProcessHeap(), 0, cast(*u8) memory - oldOffset, cast(u64) (size + alignment));
+    block := osReallocate(cast(*u8) memory - oldOffset, cast(u64) (size + alignment));
     if block == null  return null;
     a := cast(u64) alignment;
     p := (cast(u64) block + 8 + a - 1) & ~(a - 1);
@@ -33,7 +58,7 @@ heapResize :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void 
 }
 
 heapFree :: (memory: *void) {
-    _ = HeapFree(GetProcessHeap(), 0, cast(*u8) memory - blockOffset(memory));
+    osFree(cast(*u8) memory - blockOffset(memory));
 }
 
 zeroBytes :: (memory: *void, size: s64) {
@@ -69,6 +94,11 @@ STD_OUTPUT_HANDLE :: cast(u32) 0xFFFF_FFF5;
 STD_ERROR_HANDLE  :: cast(u32) 0xFFFF_FFF4;
 
 GetProcessHeap :: () -> *void #foreign KERNEL32;
+LIBC :: #system_library "libc";
+cMalloc  :: (size: u64) -> *void #foreign LIBC "malloc";
+cRealloc :: (memory: *void, size: u64) -> *void #foreign LIBC "realloc";
+cFree    :: (memory: *void) #foreign LIBC "free";
+
 HeapAlloc :: (heap: *void, flags: u32, bytes: u64) -> *void #foreign KERNEL32;
 HeapReAlloc :: (heap: *void, flags: u32, memory: *void, bytes: u64) -> *void #foreign KERNEL32;
 HeapFree :: (heap: *void, flags: u32, memory: *void) -> s32 #foreign KERNEL32;

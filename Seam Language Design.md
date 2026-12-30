@@ -538,6 +538,7 @@ print("% of % files, 100\%\n", done, total);
 - `OS`: target operating system, of built-in type `OperatingSystem :: enum { Windows; Linux; MacOS; }`.
 - `ARCH`: target CPU architecture, of built-in type `Architecture :: enum { X86_64; ARM64; }`.
 - `CPU_FEATURES`: baseline target CPU features set by the build flags (`-cpu`, `-features`), of built-in type `CpuFeature :: enum_flags u64 { SSE2; SSE4_1; AVX; AVX2; FMA; NEON; }`.
+- `SANITIZE_ADDRESS`: `true` in a build with `-sanitize address`, of type `bool`. `HEAP` then gives blocks of the C heap, which the address sanitizer checks.
 
 Code selects platform or target code with `#if OS == .Windows`, `#if ARCH == .X86_64` and `#if (CPU_FEATURES & .AVX2) != 0`.
 
@@ -1114,7 +1115,6 @@ main :: () {
 | Value | `syscall` is not a procedure value |
 | Numbers | The module gives no numbers. The OS code of each module declares the numbers it uses as constants |
 
-## SIMD
 ## Bit counts
 
 The `Bits` module declares three `#intrinsic` procedures for each integer type. They work in `#run` and at runtime.
@@ -1127,6 +1127,7 @@ popCount      :: (x: $T) -> s64 #intrinsic;
 
 `leadingZeros` and `trailingZeros` of 0 give the width of `T` in bits. A signed value counts the bits of its two's complement. An untyped constant has the type `s64`.
 
+## SIMD
 
 Seam provides portable SIMD vector types in the language, a portable `Simd` standard module, and architecture-specific intrinsic modules gated by `#if ARCH` and CPU feature checks.
 
@@ -1969,6 +1970,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread`, `Math`, `Bits`, `Syscall`, `Simd` and target SIMD modules; the declared names select the intrinsic; not a procedure value |
 | `syscall` | `#intrinsic` of the `Syscall` module: number and 0 to 6 integer, enum or pointer arguments as `s64`, result `s64`; Linux x86-64 only (compile error on other targets); an error in `#run` (decided 2026-12-13) |
 | Target constants | Built-in `OS` (`OperatingSystem`), `ARCH` (`Architecture`: `X86_64`, `ARM64`) and `CPU_FEATURES` (`CpuFeature` flags from `-cpu`/`-features`) (updated 2026-12-22) |
+| Address sanitizer | `-sanitize address` on Windows and Linux: the LLVM pass and the runtime of clang. The built-in constant `SANITIZE_ADDRESS` moves `HEAP` to the C heap (decided 2026-12-30) |
+| `Bits` module | `leadingZeros`, `trailingZeros` and `popCount` as `#intrinsic`; the zero counts of 0 are the width of the type (decided 2026-12-30) |
 | Atomics | `#intrinsic` procedures of the `Thread` module (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |
 | Memory order | `MemoryOrder` of the `Thread` module (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |
 | `Thread` module | Threads, `Mutex`, `Condition`, `Semaphore`, `Once` in one module; no allocation; the caller owns the `Thread`; phase 1 uses `#if OS` and `#foreign` |

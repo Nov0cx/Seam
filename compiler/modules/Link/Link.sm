@@ -30,7 +30,7 @@ Options :: struct {
     RuntimeObject: string; // the object file of the runtime (Build compiles it)
     ExtraObjects:  [] string; // more object files of the program, after objectPath
     Release:       bool;
-    Sanitize:      bool;   // the thread sanitizer
+    Sanitize:      Target.Sanitizer;
     NoCRuntime:    bool;   // Target.noCRuntime: link without the C runtime
     ImportLibraries: [] string; // with NoCRuntime: the import libraries of SDK.NoCRuntime.Imports (makeImportLibrary)
     CacheDir:      string; // not empty: keeps the linker command of the clang driver here, so later links run the linker without clang
@@ -47,12 +47,38 @@ link :: (objectPath: string, outputPath: string, libraries: [] Library, opts: Op
             aside := ifx opts.Kind == .StaticLibrary then "" else moveRunningOutput(outputPath);
         }
         result = linkTemp(objectPath, outputPath, libraries, opts, allocator);
+        if result.Count == 0 && opts.Sanitize == .Address && opts.Kind != .StaticLibrary  result = copySanitizerDLL(outputPath, opts, allocator);
         #if OS == .Windows {
             // A failed link leaves the program that was there.
             if result.Count > 0 && aside.Count > 0  moveFile(aside, outputPath);
         }
     }
     return result;
+}
+
+// Puts the DLL of the address sanitizer next to the program, when the target has one. Returns the error.
+copySanitizerDLL :: (outputPath: string, opts: Options, allocator: Allocator) -> string {
+    target := ifx opts.Target.SDK != null then opts.Target else Target.hostTarget();
+    name   := target.SDK.Runtime.AddressSanitizerDLL;
+    if name.Count == 0  return "";
+    dir  := dirOfPath(outputPath);
+    path := ifx dir.Count == 0 then name else tprint("%/%", dir, name);
+    exists, _ := OSFS.exists(path);
+    if exists  return "";
+    clang, clangErr := findClang(opts, TEMP);
+    if clangErr.Count > 0  return Strings.clone(clangErr, allocator);
+    code, output := runProgram(.[ clang, tprint("-print-file-name=%", name) ], TEMP);
+    data, err := OSFS.readEntireFile(Strings.trimSpace(output), TEMP);
+    if code != 0 || err != .None  return aprint(allocator, "cannot find '%' of clang", name);
+    // Builds that run at the same time can use the same directory.
+    temp := tprint("%.%.tmp", path, hex(hashBytes(FNV_OFFSET, cast([] u8) uniqueName("", "", TEMP)), TEMP));
+    if OSFS.writeEntireFile(temp, data) != .None  return aprint(allocator, "cannot write '%'", path);
+    if !moveFile(temp, path) {
+        OSFS.remove(temp);
+        exists, _ = OSFS.exists(path);
+        if !exists  return aprint(allocator, "cannot write '%'", path);
+    }
+    return "";
 }
 
 // The directory for temporary files.
@@ -660,7 +686,8 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
     arrayAdd(*args, ifx opts.Clang.Count > 0 then opts.Clang else sdk.Linker.Driver);
     // The linker writes the debug information (a PDB on Windows).
     if !opts.Release  arrayAdd(*args, sdk.Linker.DebugFlag);
-    if opts.Sanitize  arrayAdd(*args, "-fsanitize=thread");
+    if opts.Sanitize == .Thread   arrayAdd(*args, "-fsanitize=thread");
+    if opts.Sanitize == .Address  arrayAdd(*args, "-fsanitize=address");
     if opts.Kind == .SharedLibrary  arrayAdd(*args, sdk.Linker.SharedFlag);
     if opts.NoCRuntime {
         for sdk.NoCRuntime.Flags  arrayAdd(*args, it);
