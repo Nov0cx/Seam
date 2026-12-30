@@ -182,12 +182,6 @@ addRemoveUnused :: (ac: *ActionContext) {
     }
 }
 
-// A change that a named import needs.
-ImportEdit :: struct {
-    Span: Source.Span;
-    Text: string;
-}
-
 AssignForm :: enum u8 {
     None;     // no operator, or not an assignment
     Write;    // a[i] = v with 'operator []='
@@ -224,16 +218,17 @@ ImportUses :: struct {
     Sites:   *HM.Map(u64, OperatorSite); // the operators of the instances and expansions, by siteKey
     Done:    *HM.Map(u64, bool);         // the operators with an edit, by siteKey
     Alias:   string;           // the name of the new import
-    Edits:   [..] ImportEdit;  // they do not overlap
+    Edits:   [..] SpanEdit;    // they do not overlap
     Clones:  [..] *Ast.Node;   // the instances of templates and the expansions of macros of File
     Bodies:  [..] *Ast.Block;  // the procedures that keep the operator syntax and get their own bare import
     Blocked: bool;             // a use of target cannot get a name
+    Keep:    bool;             // the file keeps the bare import, so only names get a qualifier
 }
 
 // The changes for the names without a qualifier and the operators that come from target in one file, also in
 // templates and macros.
-collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *Check.LspFile, alias: string) -> ImportUses {
-    iu := ImportUses.{ Checked = checked, Target = target, File = lf.File, Lf = lf, Alias = alias };
+collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *Check.LspFile, alias: string, keep: bool) -> ImportUses {
+    iu := ImportUses.{ Checked = checked, Target = target, File = lf.File, Lf = lf, Alias = alias, Keep = keep };
     iu.Seen  = HM.create(u32, bool, 32, TEMP);
     iu.Sites = HM.create(u64, OperatorSite, 32, TEMP);
     iu.Done  = HM.create(u64, bool, 32, TEMP);
@@ -252,7 +247,7 @@ collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *C
         if exp == null || exp.Info == null || exp.Info.File != lf.File  continue;
         for n: exp.Body  if n != null  arrayAdd(*iu.Clones, n);
     }
-    for n: iu.Clones  noteOperators(*iu, n);
+    if !keep  for n: iu.Clones  noteOperators(*iu, n);
     // Each new body removes the edits in it, so the walk starts again.
     for true {
         bodies := iu.Bodies.Count;
@@ -424,7 +419,7 @@ operatorStays :: (iu: *ImportUses, n: *Ast.Node) -> bool {
 
 walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
     for b: iu.Bodies  if isInside(n, b)  return;
-    if isOperatorNode(n) || n.Kind == .Assign {
+    if !iu.Keep && (isOperatorNode(n) || n.Kind == .Assign) {
         if HM.contains(iu.Done, siteKey(n))  return;
         if n.Kind == .Assign {
             if assignByName(iu, cast(*Ast.Assign) n, clone)  return;
@@ -450,8 +445,11 @@ walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
         if e == null || !exports(iu.Target, e)  return;
         HM.set(iu.Seen, id.Span.Lo, true);
         // The name resolves in the file of the caller.
-        if id.Backtick  iu.Blocked = true;
-        arrayAdd(*iu.Edits, ImportEdit.{ .{ id.Span.Lo, id.Span.Lo }, tprint("%.", iu.Alias) });
+        if id.Backtick {
+            if !iu.Keep  iu.Blocked = true;
+            return;
+        }
+        arrayAdd(*iu.Edits, SpanEdit.{ .{ id.Span.Lo, id.Span.Lo }, tprint("%.", iu.Alias) });
         return;
     }
     children: [..] *Ast.Node;
@@ -473,7 +471,7 @@ walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
 
 replaceUse :: (iu: *ImportUses, n: *Ast.Node, span: Source.Span, text: string) {
     HM.set(iu.Done, siteKey(n), true);
-    arrayAdd(*iu.Edits, ImportEdit.{ span, text });
+    arrayAdd(*iu.Edits, SpanEdit.{ span, text });
 }
 
 operatorSpan :: (n: *Ast.Node) -> Source.Span {
@@ -485,31 +483,13 @@ operatorSpan :: (n: *Ast.Node) -> Source.Span {
 // The text of n after its edits.
 editedText :: (iu: *ImportUses, n: *Ast.Node, clone: bool) -> string {
     outer := iu.Edits;
-    inner: [..] ImportEdit;
+    inner: [..] SpanEdit;
     inner.Allocator = TEMP;
     iu.Edits = inner;
     walkImportUses(iu, n, clone);
     edits := iu.Edits;
     iu.Edits = outer;
-
-    b: StringBuilder;
-    builderInit(*b, 128, TEMP);
-    at := n.Span.Lo;
-    for at < n.Span.Hi {
-        next: *ImportEdit;
-        for * e: edits  if e.Span.Lo >= at && (next == null || e.Span.Lo < next.Span.Lo)  next = e;
-        if next == null  break;
-        builderAppend(*b, iu.File.Text[at..<next.Span.Lo]);
-        builderAppend(*b, next.Text);
-        at = next.Span.Hi;
-        // A name stays after its new qualifier.
-        if next.Span.Hi == next.Span.Lo {
-            builderAppendByte(*b, iu.File.Text[at]);
-            at += 1;
-        }
-    }
-    builderAppend(*b, iu.File.Text[at..<n.Span.Hi]);
-    return builderTakeString(*b);
+    return replaceIn(iu.File.Text, n.Span, edits);
 }
 
 // 'Alias.operator +(' for the operator that call calls.
@@ -772,25 +752,8 @@ addConvertImport :: (ac: *ActionContext) {
         alias := Check.baseOf(unquoteSimple(textOf(ac.File, d.Operand)));
         isPrivate := importsModule(ac.Lf.Scope.Imports, target);
         if alias.Count == 0 || !isIdentByte(alias[0])  return;
-        a := CodeAction.{ Title = tprint("Convert to '% :: #import'", alias), Kind = "refactor.rewrite", Edit = makeWorkspaceEdit() };
-        for lf: filesOfImport(ac, isPrivate) {
-            if lookupInFile(lf, alias) != null  return;
-            if lf.File != ac.File && importsModule(lf.Scope.Imports, target)  continue;
-            uses := collectImportUses(ac.Checked, target, lf, alias);
-            if uses.Blocked  return;
-            for e: uses.Edits    if lexicalLocal(lf, e.Span.Lo, alias) != null  return;
-            for e: uses.Edits    addEdit(*a.Edit, ac.S, lf.File, e.Span, e.Text);
-            // The arguments of the import can be names of only this file.
-            if uses.Bodies.Count > 0 && lf.File != ac.File && d.HasArgs  return;
-            line := ac.Text[st.Span.Lo..<statementEnd(ac.Text, st.Span)];
-            for b: uses.Bodies {
-                isOuter := true;
-                for o: uses.Bodies  if o != b && isInside(*b.Base, o)  isOuter = false;
-                if isOuter  addBodyLine(ac, *a, lf.File, b, line);
-            }
-        }
-        editFile(ac, *a, .{ st.Span.Lo, st.Span.Lo }, tprint("% :: ", alias));
-        arrayAdd(*ac.Out, a);
+        files := filesOfImport(ac, isPrivate);
+        if !addNamedImport(ac, st, d, target, alias, files, false)  _ = addNamedImport(ac, st, d, target, alias, files, true);
         return;
     }
 
@@ -814,6 +777,40 @@ addConvertImport :: (ac: *ActionContext) {
     }
     editFile(ac, *a, .{ st.Span.Lo, d.Span.Lo }, "");
     arrayAdd(*ac.Out, a);
+}
+
+// Adds the action that gives the bare import st a name. With keep, the file gets a named import for the names
+// and keeps the bare one for its operators. False when the action is not possible.
+addNamedImport :: (ac: *ActionContext, st: *Ast.Node, d: *Ast.Directive, target: *Check.Module, alias: string, files: [] *Check.LspFile, keep: bool) -> bool {
+    // A second '#distinct' import is another instance.
+    if keep && d.Flag  return false;
+    title := tprint("Convert to '% :: #import'", alias);
+    if keep  title = tprint("% and keep '#import' for the operators", title);
+    a := CodeAction.{ Title = title, Kind = "refactor.rewrite", Edit = makeWorkspaceEdit() };
+    line    := ac.Text[st.Span.Lo..<statementEnd(ac.Text, st.Span)];
+    changed := false;
+    for lf: files {
+        if lookupInFile(lf, alias) != null  return false;
+        if lf.File != ac.File && importsModule(lf.Scope.Imports, target)  continue;
+        uses := collectImportUses(ac.Checked, target, lf, alias, keep);
+        if uses.Blocked  return false;
+        // The arguments of the import can be names of only this file.
+        if uses.Bodies.Count > 0 && lf.File != ac.File && d.HasArgs  return false;
+        for e: uses.Edits {
+            if lexicalLocal(lf, e.Span.Lo, alias) != null  return false;
+            addEdit(*a.Edit, ac.S, lf.File, e.Span, e.Text);
+            changed = true;
+        }
+        for b: uses.Bodies {
+            isOuter := true;
+            for o: uses.Bodies  if o != b && isInside(*b.Base, o)  isOuter = false;
+            if isOuter  addBodyLine(ac, *a, lf.File, b, line);
+        }
+    }
+    if keep && !changed  return false;
+    editFile(ac, *a, .{ st.Span.Lo, st.Span.Lo }, ifx keep then tprint("% :: %\n", alias, line) else tprint("% :: ", alias));
+    arrayAdd(*ac.Out, a);
+    return true;
 }
 
 // Adds a line at the start of the body of a procedure.
