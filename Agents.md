@@ -97,3 +97,7 @@ Before a test is written, list realistic inputs and usages. Test only cases that
 - Work on `master`. Do not create branches.
 - Do not add Claude or any agent as a co-author. No `Co-Authored-By` line.
 - Commit in small, logical chunks with short and precise messages.
+
+## Gaps
+
+- Always add encountered gaps to the plan file (short and precise) in A section at the end named `## Gaps`. Also report in Chat.
