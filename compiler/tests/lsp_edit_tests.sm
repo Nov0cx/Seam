@@ -198,6 +198,16 @@ fixtureNewFile :: (a: *JSON.Value, path: string) -> string {
     return "";
 }
 
+// The text of an open file after the edits of an action that also makes a new file.
+fixtureDocument :: (a: *JSON.Value, path: string, text: string) -> string {
+    uri := tprint("file://%", path);
+    for * c: JSON.get(JSON.get(a, "edit"), "documentChanges").Items {
+        td := JSON.get(c, "textDocument");
+        if td != null && JSON.getString(td, "uri", "") == uri  return aprint(TEMP, "%", applyEdits(JSON.get(c, "edits"), text));
+    }
+    return text;
+}
+
 #scope_export
 
 // A check is used again only when no file of the program changed.
@@ -423,6 +433,39 @@ END;
             "_ = i.Left;",
             "_ = e.Left;",
             "_ = o.X + pair.First.X + same(o).X + create(Other).X + n.X + pick(1).X;",
+        ] {
+            if !Strings.contains(t, want)  print("missing '%' in:\n%\n", want, t);
+            expect(Strings.contains(t, want));
+        }
+
+        // The calls in other templates without an instance give the type parameters.
+        chained := #string END
+Inner :: struct { X: s64; }
+Other :: struct { X: s64; }
+leaf :: (n: $N, list: [] $E, o: $O, rest: ..s64) { v: N; v.X = 1; w := N.{ X = 2 }; _ = n.X + list[0].X + o.X + w.X; leaf(o, list, n); }
+both :: (b: $B) { _ = b.X; }
+over :: (a: $A) { _ = a.X; }
+over :: (a: $A, n: s64) { _ = a.X + n; }
+lone :: (l: $L) { _ = l.X; }
+used :: (u: $U) { #if U == s64 { _ = u.X; } }
+mid :: (m: $M, p: *$P) { list: [] Inner; leaf(m, list, p.*); both(m); both(p.*); over(m); over(p.*, 1); used(m); }
+top :: (t: $T) { i: Inner; o: Other; mid(i, *o); local :: (q: $Q) { _ = q.X; } local(i); }
+main :: () { i: Inner; i.X = 1; used(true); }
+END;
+        fixtureFile("/ws/chained.sm", chained);
+        fixtureOpen(*f, "/ws/chained.sm", chained);
+        expectNoErrors(*f, "/ws/chained.sm");
+        line, col = fixturePos(chained, "i.X = 1", 2);
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/chained.sm", line, col, ",\"newName\":\"Left\""), "result");
+        t = fixtureApply(r, "/ws/chained.sm", chained);
+        for want: string.[
+            "v: N; v.Left = 1; w := N.{ Left = 2 }; _ = n.Left + list[0].Left + o.X + w.Left;",
+            "both :: (b: $B) { _ = b.Left; }",
+            "over :: (a: $A) { _ = a.Left; }",
+            "over :: (a: $A, n: s64) { _ = a.X + n; }",
+            "lone :: (l: $L) { _ = l.X; }",
+            "{ _ = u.X; }",
+            "{ _ = q.Left; }",
         ] {
             if !Strings.contains(t, want)  print("missing '%' in:\n%\n", want, t);
             expect(Strings.contains(t, want));
@@ -802,6 +845,7 @@ END);
             .{ "g[1] = /* n */ 3;",               "GridOps.operator []=(*g, 1, /* n */ 3);" },
             .{ "g[1] += 3;",                      "GridOps.operator []=(*g, 1, GridOps.operator [](g, 1) + 3);" },
             .{ "h.Item[h.At] *= n - g[0];",       "GridOps.operator []=(*h.Item, h.At, GridOps.operator [](h.Item, h.At) * (n - GridOps.operator [](g, 0)));" },
+            .{ "g[/* a */ 1 /* b */] += 3;",      "GridOps.operator []=(*g, /* a */ 1, /* b */ GridOps.operator [](g, 1) + 3);" },
             .{ "g[1] <<= 3;",                     "GridOps.operator []=(*g, 1, GridOps.operator [](g, 1) << 3);" },
             .{ "g = same(g); n = same(n);",       "g = same(g); n = same(n);" },
             .{ "g = more(g); g = more(1 + g);",   "g = more(g); g = more(GridOps.operator +(g, 1));" },
@@ -817,10 +861,28 @@ END);
             want := tprint("Grid :: #import \"Grid\";\nGridOps :: #import \"GridOps\";\n%%%", gridHead, gridNew, tprint(gridWant, r.New));
             expectAction(*f, MAIN, old, "#import \"GridOps", "Convert to 'GridOps :: #import'", want);
         }
-        // A call that would run two times or in another order, and a template whose instances use different operators.
-        for code: string.[ "g = at() + next();", "pick().Item += 1;", "g[at()] += 1;", "g = more(g); n = more(n);" ] {
-            text := tprint("Grid :: #import \"Grid\";\n#import \"GridOps\";\n%%at :: () -> s64 { return 1; }\nheld: Grid.Holder;\npick :: () -> *Grid.Holder { return *held; }\n%", gridHead, gridOld, tprint(gridMain, code));
-            expectNoAction(*f, MAIN, text, "#import \"GridOps", "Convert to 'GridOps :: #import'");
+        // A call that would run two times or in another order: the procedure gets its own bare import.
+        gridTail := "at :: () -> s64 { return 1; }\nheld: Grid.Holder;\npick :: () -> *Grid.Holder { return *held; }\n";
+        for code: string.[ "g = at() + next();", "pick().Item += 1;", "g[at()] += 1;" ] {
+            body := tprint(gridMain, code);
+            old  := tprint("Grid :: #import \"Grid\";\n#import \"GridOps\";\n%%%%", gridHead, gridOld, gridTail, body);
+            want := tprint("Grid :: #import \"Grid\";\nGridOps :: #import \"GridOps\";\n%%%%", gridHead, gridNew, gridTail, Strings.replaceAll(body, "main :: () {", "main :: () { #import \"GridOps\";", TEMP));
+            expectAction(*f, MAIN, old, "#import \"GridOps", "Convert to 'GridOps :: #import'", want);
+        }
+        // A template whose instances use different operators.
+        mixedHead := "Grid :: #import \"Grid\";\n";
+        mixedOld  := "more :: (a: $T) -> T {\n    b := 1 + a;\n    return b;\n}\nmain :: () { g: Grid.Grid; g = more(g) + 1; _ = more(2); }\n";
+        mixedNew  := "more :: (a: $T) -> T {\n    #import \"GridOps\";\n    b := 1 + a;\n    return b;\n}\nmain :: () { g: Grid.Grid; g = GridOps.operator +(more(g), 1); _ = more(2); }\n";
+        expectAction(*f, MAIN, tprint("%#import \"GridOps\";\n%", mixedHead, mixedOld), "#import \"GridOps", "Convert to 'GridOps :: #import'", tprint("%GridOps :: #import \"GridOps\";\n%", mixedHead, mixedNew));
+        // An import in the body would hide a parameter or an operator of the file, or is not visible in a macro.
+        fixtureFile("/ws/modules/GridMore.sm", "#import \"Grid\";\nSTEP :: 1;\noperator + :: (g: Grid, n: s64) -> Grid #symmetric { r := g; r.Cells[0] += n; return r; }\n");
+        for decls: string.[
+            "add :: (STEP: s64) -> Grid.Grid { return at() + next() + STEP; }\n",
+            "operator + :: (g: Grid.Grid, h: Grid.Grid) -> Grid.Grid { _ = h; return g; }\nadd :: () -> Grid.Grid { return (at() + next()) + next(); }\n",
+            "add :: () -> Grid.Grid #expand { return at() + next(); }\nuse :: () -> Grid.Grid { return add(); }\n",
+        ] {
+            code := tprint("Grid :: #import \"Grid\";\n#import \"GridMore\";\nnext :: () -> Grid.Grid { return .{}; }\nat :: () -> s64 { return STEP; }\n%main :: () { }\n", decls);
+            expectNoAction(*f, MAIN, code, "#import \"GridMore", "Convert to 'GridMore :: #import'");
             expectNoErrors(*f, MAIN);
         }
 
@@ -853,8 +915,58 @@ END);
         a = fixtureAction(*f, MAIN, text, "addAll ::", "Move to a new file 'add_all.sm'", true);
         expect(a != null);
         expectEq(fixtureNewFile(a, "/ws/add_all.sm"), "addAll :: (a: s64) -> s64 { return countAll(a) + Tls.LIMIT; }\n\n#scope_file\n\n#import \"Tools\";\nTls :: #import \"Tools\";\n");
-        // The new file cannot see a name that only this file has.
-        expectNoAction(*f, MAIN, "addAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll(); }\n#scope_file\nHIDDEN :: 1;\n", "addAll ::", "Move to a new file 'add_all.sm'", true);
+        // The declarations that only this file has move too.
+        Extract :: struct { Old: string; Title: string; New: string; File: string; }
+        extracts := Extract.[
+            .{
+                "addAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll(); }\n\n#scope_file\n\n// Hidden.\nHIDDEN :: 1;\n",
+                "Move to a new file 'add_all.sm'",
+                "#load \"add_all.sm\";\nmain :: () { _ = addAll(); }\n",
+                "addAll :: () -> s64 { return HIDDEN; }\n\n#scope_file\n\n// Hidden.\nHIDDEN :: 1;\n",
+            },
+            // Through another declaration, with an import and with a declaration that stays.
+            .{
+                "addAll :: () -> s64 { return first(); }\nmain :: () { _ = addAll() + STAYS; }\n#scope_file\n#import \"Tools\";\nfirst :: () -> s64 { return countAll(second()); }\nSTAYS :: 1;\nsecond :: () -> s64 { return 2; }\n",
+                "Move to a new file 'add_all.sm'",
+                "#load \"add_all.sm\";\nmain :: () { _ = addAll() + STAYS; }\n#scope_file\n#import \"Tools\";\nSTAYS :: 1;\n",
+                "addAll :: () -> s64 { return first(); }\n\n#scope_file\n\n#import \"Tools\";\n\nfirst :: () -> s64 { return countAll(second()); }\n\nsecond :: () -> s64 { return 2; }\n",
+            },
+            // This file uses the declaration and the type of its result too.
+            .{
+                "addAll :: () -> s64 { return pair().A + ONLY; }\nmain :: () { _ = addAll() + pair().A; }\n#scope_file\nPair :: struct { A: s64; }\npair :: () -> Pair { return .{ 1 }; }\nONLY :: 1;\n",
+                "Move to a new file 'add_all.sm' and export 'Pair', 'pair'",
+                "#load \"add_all.sm\";\nmain :: () { _ = addAll() + pair().A; }\n",
+                "addAll :: () -> s64 { return pair().A + ONLY; }\n\nPair :: struct { A: s64; }\n\npair :: () -> Pair { return .{ 1 }; }\n\n#scope_file\n\nONLY :: 1;\n",
+            },
+            // A selected declaration of only this file, and an operator.
+            .{
+                "main :: () { _ = addAll(.{ 1 }); }\n#scope_file\nN :: struct { A: s64; }\noperator + :: (a: N, b: N) -> N { return .{ a.A + b.A }; }\naddAll :: (n: N) -> s64 { return (n + n).A; }\n",
+                "Move to a new file 'add_all.sm' and export 'addAll'",
+                "#load \"add_all.sm\";\nmain :: () { _ = addAll(.{ 1 }); }\n",
+                "addAll :: (n: N) -> s64 { return (n + n).A; }\n\n#scope_file\n\nN :: struct { A: s64; }\n\noperator + :: (a: N, b: N) -> N { return .{ a.A + b.A }; }\n",
+            },
+        ];
+        for x: extracts {
+            fixtureOpen(*f, MAIN, x.Old);
+            expectNoErrors(*f, MAIN);
+            a = fixtureAction(*f, MAIN, x.Old, "addAll :: (", x.Title, true);
+            if a == null  print("no action '%'\n", x.Title);
+            expect(a != null);
+            if a == null  continue;
+            file := fixtureNewFile(a, "/ws/add_all.sm");
+            got  := fixtureDocument(a, MAIN, x.Old);
+            if got != x.New || file != x.File  print("'%' gives:\n%\nand the file:\n%\n", x.Title, got, file);
+            expect(got == x.New && file == x.File);
+            fixtureFile("/ws/add_all.sm", file);
+            fixtureOpen(*f, MAIN, got);
+            expectNoErrors(*f, MAIN);
+            expectEq(LspFS.remove("/ws/add_all.sm"), .None);
+        }
+        // Another file of the module has its own meaning for a name that the move would export.
+        fixtureFile("/ws/other.sm", "other :: () -> s64 { return HIDDEN; }\n#scope_file\nHIDDEN :: 2;\n");
+        text = "#load \"other.sm\";\naddAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll() + HIDDEN + other(); }\n#scope_file\nHIDDEN :: 1;\n";
+        expectNoAction(*f, MAIN, text, "addAll ::", "Move to a new file 'add_all.sm' and export 'HIDDEN'", true);
+        expectNoErrors(*f, MAIN);
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
