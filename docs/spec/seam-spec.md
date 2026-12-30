@@ -351,6 +351,8 @@ User-defined types (`struct`, `union`, `enum`, `#type,distinct`) can overload op
 - `operator ==` automatically provides `!=`.
 - `#symmetric` matches both `(A, B)` and `(B, A)`.
 - `=`, `&&`, and `||` cannot be overloaded.
+- Lookup: the operators in scope and the exported operators of the modules that declare the operand types form one overload set. Operators work with a named import.
+- Module name: `a N.+ b`, `a N.+= b` and `N.-a` use only the exported operators of the module `N`. They select one of two operators with the same parameter types, which are ambiguous without a module name. In the condition of an `if` or `for`, `a N.* b` needs parentheses.
 
 ### Generics and `#modify`
 
@@ -698,7 +700,8 @@ DeclTail      ::= "::" ExprList { Note }
                 | ":" Type [ "=" ExprList | ":" ExprList ]
                   { BitsDirective | FlagDirective | Note } ;
 
-AssignTail    ::= AssignOp ExprList ;
+AssignTail    ::= [ OpPrefix ] AssignOp ExprList ;
+OpPrefix      ::= Ident { "." Ident } "." ;
 AssignOp      ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
                 | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 
@@ -774,11 +777,12 @@ RangeExpr     ::= OrElseExpr [ ( "..<" | "..=" ) OrElseExpr ] ;
 OrElseExpr    ::= LogicalOrExpr { "or_else" LogicalOrExpr } ;
 LogicalOrExpr ::= LogicalAndExpr { "||" LogicalAndExpr } ;
 LogicalAndExpr ::= CompareExpr { "&&" CompareExpr } ;
-CompareExpr   ::= AddExpr { ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) AddExpr } ;
-AddExpr       ::= MulExpr { ( "+" | "-" | "|" | "^" ) MulExpr } ;
-MulExpr       ::= UnaryExpr { ( "*" | "/" | "%" | "&" | "<<" | ">>" ) UnaryExpr } ;
+CompareExpr   ::= AddExpr { [ OpPrefix ] ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) AddExpr } ;
+AddExpr       ::= MulExpr { [ OpPrefix ] ( "+" | "-" | "|" | "^" ) MulExpr } ;
+MulExpr       ::= UnaryExpr { [ OpPrefix ] ( "*" | "/" | "%" | "&" | "<<" | ">>" ) UnaryExpr } ;
 
 UnaryExpr     ::= ( "-" | "!" | "~" | "*" | "xx" | "`" ) UnaryExpr
+                | OpPrefix ( "-" | "~" ) UnaryExpr
                 | "cast" "(" Type ")" UnaryExpr
                 | "#force_inline" UnaryExpr
                 | "#tail" UnaryExpr

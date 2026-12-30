@@ -219,10 +219,11 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 
 - LSP `rename` and `references`: a field in a template without an instance is found from the declared types. A field of a value with a type parameter or the result of a call is not found.
 - LSP: one edit checks the full program again. A file of the compiler takes about 1.8 s in a debug build (Phase 5, latency).
-- LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module. A named import does not give operators.
+- LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module on types of another module.
+- Operators with a module name: the subscript operators do not accept one, and the operators of the own module have no name for it.
 - LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
 - `modules/Heap` uses a loop in place of `Bits.leadingZeros`: the compiler loads `Heap`, and the latest release does not have the intrinsic. Change it after the next release. Then also remove the `#compiles(SANITIZE_ADDRESS)` tests in `modules/Prelude/Memory`.
-- Array constants: `*CONST[i]` and `CONST.Data` are errors. A pointer to the data needs a slice variable.
 - `-sanitize address`: in a release build, LLVM can remove a wrong access to a local variable before the check sees it. The debug build finds it. `Heap` blocks from `#import "Heap"` and arena blocks have no checks.
 - LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
+- `#insert #run f(#code a)` with a local `a` compiles. As a call argument it can read a copy of `a` without a value, also in v0.4.5 (`print("%", #insert #run same(#code a))`). A `#code` cannot use locals (design document, "Locals"), so it must be an error.
