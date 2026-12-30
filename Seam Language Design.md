@@ -1335,7 +1335,7 @@ Identifiers in a quasi-quote resolve where the `#code` is written, unless backti
 | Position | In a procedure body the statements go into the current scope. At file scope the code can contain only what file scope allows. In an expression the code must be one expression |
 | `#unquote(x)` | A `Code` or a `*CodeNode` splices its tree. An integer, float, `bool` or `string` value becomes a literal. A `Type` becomes the type. `#unquote(..list)` with a `[] Code` splices each element into a list of statements, arguments or enum members. In a declaration name or after `.`, the `Code` must be one identifier. `#unquote` outside `#code` is an error |
 | Hygiene | A name without backtick in inserted `Code` resolves first among the declarations of the same insertion, then in the scope of its `#code`. A declaration without backtick is visible only to the code of the same insertion. A backticked name resolves, and a backticked declaration is declared, at the insertion site |
-| Locals | A `#code` cannot use the local variables of the procedure around it (no closures). Use `#unquote` to splice their values |
+| Locals | A `#code` cannot use the local variables of the procedure around it (no closures). Use `#unquote` to splice their values, or a backticked name for a variable at the insertion site. The code of a macro argument can use the local variables at the call |
 | Strings | `#insert "string"` has no hygiene: all names resolve at the insertion site |
 
 ```
