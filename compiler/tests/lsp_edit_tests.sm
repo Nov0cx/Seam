@@ -432,7 +432,7 @@ END;
             "_ = pair.Second.Item.Left + box.Next.Next.Item.Left + alias.List[1].Left + call().Left + part(1).Left + nested().In.Left + move(box).Item.Left;",
             "_ = i.Left;",
             "_ = e.Left;",
-            "_ = o.X + pair.First.X + same(o).X + create(Other).X + n.X + pick(1).X;",
+            "_ = o.X + pair.First.X + same(o).X + create(Other).X + n.X + pick(1).Left;",
         ] {
             if !Strings.contains(t, want)  print("missing '%' in:\n%\n", want, t);
             expect(Strings.contains(t, want));
@@ -469,6 +469,82 @@ END;
         ] {
             if !Strings.contains(t, want)  print("missing '%' in:\n%\n", want, t);
             expect(Strings.contains(t, want));
+        }
+
+        // Calls that fit more than one overload, and templates without a call that gives a type.
+        guessed := #string END
+Point :: struct { X: s64; Y: s64; }
+Size :: struct { X: s64; W: s64; }
+Holder :: struct { using P: Point; Tag: s64; }
+Text :: struct { Data: *u8; Count: s64; }
+// The arguments decide: a literal, a struct, a pointer.
+byType :: (a: $A, n: s64) { _ = a.X; _ = n; }
+byType :: (a: $A, s: string) { _ = a.X + s.Count; }
+known :: (a: Point) { _ = a.X; }
+known :: (a: $A) { _ = a.X; }
+pointer :: (a: $A, p: Point) { _ = a.X + p.X; }
+pointer :: (a: $A, p: *Point) { _ = a.X + p.X; }
+// Both fit.
+either :: (a: $A, b: $B) { _ = a.X; _ = b; }
+either :: (a: $A, b: [] $B) { _ = a.X; _ = b; }
+// The fields that the code uses: one struct, one also through a 'using' field, more than one, a slice.
+single :: (a: $A) { b := a; _ = b.X + b.Y; }
+through :: ($T: Type, list: [] T) { _ = list[0].X + T.{ Y = 1 }.X; }
+more :: (a: $A) { _ = a.X; }
+slice :: (a: $A) { _ = a.Count; }
+calls :: (a: $A) { inner(a); _ = a.Y; }
+inner :: (a: $A) { _ = a.X; }
+caller :: (t: $T, unknown: $U, p: Point, s: Size) {
+    byType(p, 1); byType(s, "a"); known(p); pointer(s, p); pointer(p, *p); either(p, unknown); _ = t;
+}
+main :: () { p: Point; p.X = 1; }
+END;
+        fixtureFile("/ws/guessed.sm", guessed);
+        fixtureOpen(*f, "/ws/guessed.sm", guessed);
+        expectNoErrors(*f, "/ws/guessed.sm");
+        line, col = fixturePos(guessed, "p.X = 1", 2);
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/guessed.sm", line, col, ",\"newName\":\"Left\""), "result");
+        t = fixtureApply(r, "/ws/guessed.sm", guessed);
+        for want: string.[
+            "byType :: (a: $A, n: s64) { _ = a.Left;",
+            "byType :: (a: $A, s: string) { _ = a.X + s.Count; }",
+            "known :: (a: Point) { _ = a.Left; }",
+            "known :: (a: $A) { _ = a.X; }",
+            "pointer :: (a: $A, p: Point) { _ = a.X + p.Left; }",
+            "pointer :: (a: $A, p: *Point) { _ = a.Left + p.Left; }",
+            "either :: (a: $A, b: $B) { _ = a.Left;",
+            "either :: (a: $A, b: [] $B) { _ = a.Left;",
+            "single :: (a: $A) { b := a; _ = b.Left + b.Y; }",
+            "{ _ = list[0].Left + T.{ Y = 1 }.Left; }",
+            "more :: (a: $A) { _ = a.X; }",
+            "inner :: (a: $A) { _ = a.Left; }",
+        ] {
+            if !Strings.contains(t, want)  print("missing '%' in:\n%\n", want, t);
+            expect(Strings.contains(t, want));
+        }
+        line, col = fixturePos(guessed, "Count: s64");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/guessed.sm", line, col, ",\"newName\":\"Length\""), "result");
+        expect(Strings.contains(fixtureApply(r, "/ws/guessed.sm", guessed), "slice :: (a: $A) { _ = a.Count; }"));
+
+        // The C symbol of a procedure stays.
+        symbols := "LIBC :: #system_library \"libc\";\nabs :: (n: s32) -> s32 #foreign LIBC;\ngiven :: (n: s32) -> s32 #foreign LIBC \"labs\";\nout :: () #c_call #export { }\nmain :: () { _ = abs(1) + given(1); }\n";
+        fixtureFile("/ws/symbols.sm", symbols);
+        fixtureOpen(*f, "/ws/symbols.sm", symbols);
+        expectNoErrors(*f, "/ws/symbols.sm");
+        Symbol :: struct { Name: string; Want: string; }
+        for c: Symbol.[
+            .{ "abs ::", "size :: (n: s32) -> s32 #foreign LIBC \"abs\";" },
+            .{ "given ::", "size :: (n: s32) -> s32 #foreign LIBC \"labs\";" },
+            .{ "out ::", "size :: () #c_call #export \"out\" { }" },
+        ] {
+            fixtureOpen(*f, "/ws/symbols.sm", symbols);
+            line, col = fixturePos(symbols, c.Name);
+            r = JSON.get(fixtureAsk(*f, "rename", "/ws/symbols.sm", line, col, ",\"newName\":\"size\""), "result");
+            t = fixtureApply(r, "/ws/symbols.sm", symbols);
+            if !Strings.contains(t, c.Want)  print("missing '%' in:\n%\n", c.Want, t);
+            expect(Strings.contains(t, c.Want));
+            fixtureOpen(*f, "/ws/symbols.sm", t);
+            expectNoErrors(*f, "/ws/symbols.sm");
         }
 
         // An enum member.
@@ -883,14 +959,19 @@ END);
         mixedOld = "at :: () -> s64 { return 1; }\nnext :: () -> Grid.Grid { return .{}; }\nSUM :: #run (at() + next());\nmain :: () { _ = SUM; }\n";
         mixedNew = "at :: () -> s64 { return 1; }\nnext :: () -> Grid.Grid { return .{}; }\nSUM :: #run (GridOps.operator +(n = at(), g = next()));\nmain :: () { _ = SUM; }\n";
         expectAction(*f, MAIN, tprint("%#import \"GridOps\";\n%", mixedHead, mixedOld), "#import \"GridOps", "Convert to 'GridOps :: #import'", tprint("%GridOps :: #import \"GridOps\";\n%", mixedHead, mixedNew));
-        // An import in the body would hide a parameter or an operator of the file.
+        // An import in the body would hide a parameter or an operator of the file, so the bare import stays.
         fixtureFile("/ws/modules/GridMore.sm", "#import \"Grid\";\nSTEP :: 1;\noperator + :: (g: Grid, n: s64) -> Grid #symmetric { r := g; r.Cells[0] += n; return r; }\n");
         for decls: string.[
             "add :: (a: $T, STEP: s64) -> T { _ = STEP; return a + 1; }\nuse :: () { _ = add(next(), 1); _ = add(2, 1); }\n",
             "operator + :: (g: Grid.Grid, h: Grid.Grid) -> Grid.Grid { _ = h; return g; }\nadd :: (a: $T) -> T { _ = next() + next(); return a + 1; }\nuse :: () { _ = add(next()); _ = add(2); }\n",
         ] {
-            code := tprint("Grid :: #import \"Grid\";\n#import \"GridMore\";\nnext :: () -> Grid.Grid { return .{}; }\nat :: () -> s64 { return STEP; }\n%main :: () { }\n", decls);
-            expectNoAction(*f, MAIN, code, "#import \"GridMore", "Convert to 'GridMore :: #import'");
+            code := "Grid :: #import \"Grid\";\n%#import \"GridMore\";\nnext :: () -> Grid.Grid { return .{}; }\nat :: () -> s64 { return %; }\n%main :: () { }\n";
+            old  := tprint(code, "", "STEP", decls);
+            expectNoAction(*f, MAIN, old, "#import \"GridMore", "Convert to 'GridMore :: #import'");
+            KEEP :: "Convert to 'GridMore :: #import' and keep '#import' for the operators";
+            expectAction(*f, MAIN, old, "#import \"GridMore", KEEP, tprint(code, "GridMore :: #import \"GridMore\";\n", "GridMore.STEP", decls));
+            // A named import without a use has no effect.
+            expectNoAction(*f, MAIN, tprint(code, "", "1", decls), "#import \"GridMore", KEEP);
             expectNoErrors(*f, MAIN);
         }
 
@@ -977,10 +1058,70 @@ END);
             expectNoErrors(*f, MAIN);
             expectEq(LspFS.remove("/ws/add_all.sm"), .None);
         }
-        // Another file of the module has its own meaning for a name that the move would export.
-        fixtureFile("/ws/other.sm", "other :: () -> s64 { return HIDDEN; }\n#scope_file\nHIDDEN :: 2;\n");
-        text = "#load \"other.sm\";\naddAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll() + HIDDEN + other(); }\n#scope_file\nHIDDEN :: 1;\n";
-        expectNoAction(*f, MAIN, text, "addAll ::", "Move to a new file 'add_all.sm' and export 'HIDDEN'", true);
+        // The arguments of an import that moves, and of one that stays.
+        fixtureFile("/ws/modules/Sized.sm", "#module_parameters(N := 1);\nsized :: () -> s64 { return N; }\n");
+        text = "addAll :: () -> s64 { return S.sized(); }\nmain :: () { _ = addAll() + S.sized(); }\n#scope_file\nN :: 4;\nS :: #import \"Sized\"(N = N);\n";
+        fixtureOpen(*f, MAIN, text);
+        expectNoErrors(*f, MAIN);
+        a = fixtureAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'N'", true);
+        expect(a != null);
+        if a != null {
+            fixtureFile("/ws/add_all.sm", fixtureNewFile(a, "/ws/add_all.sm"));
+            fixtureOpen(*f, MAIN, fixtureDocument(a, MAIN, text));
+            expectNoErrors(*f, MAIN);
+            expectEq(LspFS.remove("/ws/add_all.sm"), .None);
+        }
+
+        // Another file of the module has its own meaning for a name that the move exports: the name changes.
+        other := "Point :: struct { X: s64; }\noperator + :: (a: Point, b: Point) -> Point { return .{ a.X + b.X }; }\nother :: () -> s64 { return HIDDEN + hide(1) + Hide.{ 1 }.B; }\n#scope_file\nHIDDEN :: 2;\nhide :: (n: s64) -> s64 { return n; }\nHide :: struct { B: s64; }\noperator - :: (a: Point, b: Point) -> Point { return .{ a.X - b.X }; }\nuse :: () { p: Point; _ = p - p; }\n#run use();\n";
+        fixtureFile("/ws/other.sm", other);
+        clashes := Extract.[
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { return HIDDEN + hide(Hide.{ 1 }).A; }\nmain :: () { _ = addAll() + HIDDEN + other(); h := hide(.{ A = 2 }); { HIDDEN := h.A; _ = HIDDEN; } }\n#scope_file\nHIDDEN :: 1;\nHide :: struct { A: s64; }\nhide :: (h: Hide) -> Hide { return h; }\n",
+                "Move to a new file 'add_all.sm' and export 'HIDDEN' as 'ADD_ALL_HIDDEN', 'Hide' as 'AddAllHide', 'hide' as 'addAllHide'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { _ = addAll() + ADD_ALL_HIDDEN + other(); h := addAllHide(.{ A = 2 }); { HIDDEN := h.A; _ = HIDDEN; } }\n",
+                "addAll :: () -> s64 { return ADD_ALL_HIDDEN + addAllHide(AddAllHide.{ 1 }).A; }\n\nADD_ALL_HIDDEN :: 1;\nAddAllHide :: struct { A: s64; }\n\naddAllHide :: (h: AddAllHide) -> AddAllHide { return h; }\n",
+            },
+            // The free name has a meaning too.
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { return HIDDEN; }\nmain :: () { ADD_ALL_HIDDEN := 1; _ = addAll() + HIDDEN + other() + ADD_ALL_HIDDEN; }\n#scope_file\nHIDDEN :: 1;\n",
+                "Move to a new file 'add_all.sm' and export 'HIDDEN' as 'ADD_ALL_HIDDEN2'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { ADD_ALL_HIDDEN := 1; _ = addAll() + ADD_ALL_HIDDEN2 + other() + ADD_ALL_HIDDEN; }\n",
+                "addAll :: () -> s64 { return ADD_ALL_HIDDEN2; }\n\nADD_ALL_HIDDEN2 :: 1;\n",
+            },
+        ];
+        for x: clashes {
+            fixtureOpen(*f, MAIN, x.Old);
+            expectNoErrors(*f, MAIN);
+            a = fixtureAction(*f, MAIN, x.Old, "addAll :: (", x.Title, true);
+            if a == null  print("no action '%'\n", x.Title);
+            expect(a != null);
+            if a == null  continue;
+            file := fixtureNewFile(a, "/ws/add_all.sm");
+            got  := fixtureDocument(a, MAIN, x.Old);
+            if got != x.New || file != x.File  print("'%' gives:\n%\nand the file:\n%\n", x.Title, got, file);
+            expect(got == x.New && file == x.File);
+            fixtureFile("/ws/add_all.sm", file);
+            fixtureOpen(*f, MAIN, got);
+            expectNoErrors(*f, MAIN);
+            expectEq(LspFS.remove("/ws/add_all.sm"), .None);
+        }
+        // An operator keeps its name: it joins the others when no operands fit both.
+        opHead := "#load \"other.sm\";\naddAll :: () -> s64 { v: V; return (v % v).X; }\nmain :: () { v: V; _ = addAll() + (v % v).X + other(); }\nV :: struct { X: s64; }\n#scope_file\noperator % :: (a: V, b: V) -> V { return .{ a.X + b.X }; }\n";
+        text = Strings.replaceAll(opHead, "%", "+", TEMP);
+        fixtureOpen(*f, MAIN, text);
+        expectNoErrors(*f, MAIN);
+        a = fixtureAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'operator +'", true);
+        expect(a != null);
+        if a != null {
+            fixtureFile("/ws/add_all.sm", fixtureNewFile(a, "/ws/add_all.sm"));
+            fixtureOpen(*f, MAIN, fixtureDocument(a, MAIN, text));
+            expectNoErrors(*f, MAIN);
+            expectEq(LspFS.remove("/ws/add_all.sm"), .None);
+        }
+        // The other file has an operator for the same operands.
+        text = "#load \"other.sm\";\naddAll :: () -> s64 { v: Point; return (v - v).X; }\nmain :: () { v: Point; _ = addAll() + (v - v).X + other(); }\n#scope_file\noperator - :: (a: Point, b: Point) -> Point { return .{ a.X * b.X }; }\n";
+        expectNoAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'operator -'", true);
         expectNoErrors(*f, MAIN);
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
