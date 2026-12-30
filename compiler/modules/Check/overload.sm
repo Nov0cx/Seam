@@ -880,21 +880,22 @@ addOperators :: (c: *Checker, list: *[..] *Entity, e: *Entity, name: string, ops
 }
 
 // Adds the operators that an expression can call. False when the check waits for a name.
-visibleOperators :: (c: *Checker, list: *[..] *Entity, name: string, ops: [] Operand) -> bool {
-    res := lookup(c, c.Scope, name);
+visibleOperators :: (c: *Checker, list: *[..] *Entity, name: string, n: *Ast.Node, ops: [] Operand) -> bool {
+    res, scope := lookupAt(c, n, name);
     if c.OpenProducers > 0 && !c.FinalPass && !c.ProducersBlocked && (res.Entity == null || res.Entity.Owner == null) {
-        yieldName(c, c.Scope, name);
+        yieldName(c, scope, name);
         return false;
     }
     addOperators(c, list, ifx res.Ambiguous then null else res.Entity, name, ops);
     return true;
 }
 
-// Resolves 'name' (an operator declaration) for the argument nodes.
-tryOperator :: (c: *Checker, name: string, span: Source.Span, args: [] *Ast.Node, ops: [] Operand, trySwapped := false) -> *Ast.Call, Operand, bool, bool {
+// Resolves 'name' (an operator declaration) for the argument nodes of the operator n.
+tryOperator :: (c: *Checker, name: string, n: *Ast.Node, args: [] *Ast.Node, ops: [] Operand, trySwapped := false) -> *Ast.Call, Operand, bool, bool {
     found: [..] *Entity;
     found.Allocator = TEMP;
-    if !visibleOperators(c, *found, name, ops)  return null, .{}, false, false;
+    span := n.Span;
+    if !visibleOperators(c, *found, name, n, ops)  return null, .{}, false, false;
     if found.Count == 0  return null, .{}, false, false;
 
     members, rok := resolveOverloads(c, found);
@@ -951,7 +952,7 @@ checkBinaryOperator :: (c: *Checker, v: *Ast.Binary, x: Operand, y: Operand) -> 
         if xOp.Mode == .Var && Types.isNoCopy(xOp.Type)  xOp.Mode = .Value;
         if yOp.Mode == .Var && Types.isNoCopy(yOp.Type)  yOp.Mode = .Value;
     }
-    call, res, swapped, ok := tryOperator(c, name, v.Span, .[ v.Left, v.Right ], .[ xOp, yOp ], trySwapped = true);
+    call, res, swapped, ok := tryOperator(c, name, *v.Base, .[ v.Left, v.Right ], .[ xOp, yOp ], trySwapped = true);
     if c.Yielded  return invalidOp(), true;
     if !ok  return .{}, false;
     if res.Mode == .Invalid  return invalidOp(), true;
@@ -965,7 +966,7 @@ checkBinaryOperator :: (c: *Checker, v: *Ast.Binary, x: Operand, y: Operand) -> 
 checkUnaryOperator :: (c: *Checker, v: *Ast.Unary, x: Operand) -> Operand, bool {
     name := operatorName(v.Op);
     if name.Count == 0 || !isOperatorOperand(x) || !isUserType(x.Type)  return .{}, false;
-    call, res, _, ok := tryOperator(c, name, v.Span, .[ v.Expr ], .[ x ]);
+    call, res, _, ok := tryOperator(c, name, *v.Base, .[ v.Expr ], .[ x ]);
     if c.Yielded  return invalidOp(), true;
     if !ok  return .{}, false;
     if res.Mode == .Invalid  return invalidOp(), true;
@@ -979,7 +980,7 @@ checkIndexOperator :: (c: *Checker, v: *Ast.Index, x: Operand, idx: Operand, wan
     for step: 0..<2 {
         useAddr := (step == 0) == wantAddr;
         if !useAddr {
-            call, res, _, ok := tryOperator(c, "operator[]", v.Span, .[ v.Expr, v.Index ], .[ x, idx ]);
+            call, res, _, ok := tryOperator(c, "operator[]", *v.Base, .[ v.Expr, v.Index ], .[ x, idx ]);
             if c.Yielded  return invalidOp(), true;
             if ok {
                 if res.Mode == .Invalid  return invalidOp(), true;
@@ -991,7 +992,7 @@ checkIndexOperator :: (c: *Checker, v: *Ast.Index, x: Operand, idx: Operand, wan
         if x.Mode != .Var  continue;
         added := !HM.contains(c.ArgCache, v.Expr);
         if added  HM.set(c.ArgCache, v.Expr, x);
-        call, res, _, ok := tryOperator(c, "operator*[]", v.Span, .[ syntheticAddr(c, v.Expr), v.Index ], .[ addrOperand(x.Type), idx ]);
+        call, res, _, ok := tryOperator(c, "operator*[]", *v.Base, .[ syntheticAddr(c, v.Expr), v.Index ], .[ addrOperand(x.Type), idx ]);
         if added  HM.remove(c.ArgCache, v.Expr);
         if c.Yielded  return invalidOp(), true;
         if ok {
@@ -1011,7 +1012,7 @@ checkIndexWrite :: (c: *Checker, idx: *Ast.Index, r: *Ast.Node) -> bool {
         b := cast(*Ast.Binary) idx.Index;
         if b.Op == .DotDotLt || b.Op == .DotDot  return false;
     }
-    scoped := lookup(c, c.Scope, "operator[]=").Entity;
+    scoped, _ := lookupAt(c, *idx.Base, "operator[]=");
 
     x := checkExpr(c, idx.Expr, null);
     if c.Yielded || x.Mode == .Invalid  return true;
@@ -1019,7 +1020,7 @@ checkIndexWrite :: (c: *Checker, idx: *Ast.Index, r: *Ast.Node) -> bool {
     if x.Mode != .Var || !isUserType(x.Type)  return false;
     found: [..] *Entity;
     found.Allocator = TEMP;
-    addOperators(c, *found, scoped, "operator[]=", .[ x ]);
+    addOperators(c, *found, scoped.Entity, "operator[]=", .[ x ]);
     if found.Count == 0  return false;
 
     iOp := checkExpr(c, idx.Index, null);
@@ -1031,7 +1032,7 @@ checkIndexWrite :: (c: *Checker, idx: *Ast.Index, r: *Ast.Node) -> bool {
         y = checkExpr(c, r, null);
         if c.Yielded || y.Mode == .Invalid  return true;
     }
-    call, res, _, ok := tryOperator(c, "operator[]=", idx.Span, .[ syntheticAddr(c, idx.Expr), idx.Index, r ], .[ addrOperand(x.Type), iOp, y ]);
+    call, res, _, ok := tryOperator(c, "operator[]=", *idx.Base, .[ syntheticAddr(c, idx.Expr), idx.Index, r ], .[ addrOperand(x.Type), iOp, y ]);
     if c.Yielded  return true;
     if !ok  return false;
     if res.Mode != .Invalid {
@@ -1060,14 +1061,14 @@ checkOpAssignOperator :: (c: *Checker, a: *Ast.Assign, l: *Ast.Node, r: *Ast.Nod
     if added  HM.set(c.ArgCache, l, x);
     defer if added  HM.remove(c.ArgCache, l);
 
-    cCall, cRes, _, cOk := tryOperator(c, operatorName(a.Op), a.Span, .[ syntheticAddr(c, l), r ], .[ addrOperand(x.Type), y ]);
+    cCall, cRes, _, cOk := tryOperator(c, operatorName(a.Op), *a.Base, .[ syntheticAddr(c, l), r ], .[ addrOperand(x.Type), y ]);
     if cOk || c.Yielded {
         if cRes.Mode != .Invalid && !c.Yielded {
             HM.set(c.Out.AssignOps, a, AssignOp.{ Kind = .Compound, Call = cCall });
         }
         return true;
     }
-    call, res, _, ok := tryOperator(c, operatorName(bin), a.Span, .[ l, r ], .[ x, y ], trySwapped = true);
+    call, res, _, ok := tryOperator(c, operatorName(bin), *a.Base, .[ l, r ], .[ x, y ], trySwapped = true);
     if c.Yielded  return true;
     if !ok  return false;
     if res.Mode == .Invalid  return true;
@@ -1094,6 +1095,8 @@ checkIndexUpdate :: (c: *Checker, a: *Ast.Assign, idx: *Ast.Index, r: *Ast.Node,
     valNode.Op    = bin;
     valNode.Left  = l;
     valNode.Right = r;
+    copyCallSite(cast(*void) c, *a.Base, *valNode.Base);
+    if c.Yielded  return true;
 
     added := !HM.contains(c.ArgCache, l);
     if added  HM.set(c.ArgCache, l, x);
@@ -1105,7 +1108,7 @@ checkIndexUpdate :: (c: *Checker, a: *Ast.Assign, idx: *Ast.Index, r: *Ast.Node,
     defer HM.remove(c.ArgCache, idx.Expr);
 
     ops  := [] Operand.[ addrOperand(base.Type), invalidOp(), nv ];
-    call, res, _, ok := tryOperator(c, "operator[]=", idx.Span, .[ syntheticAddr(c, idx.Expr), idx.Index, *valNode.Base ], ops);
+    call, res, _, ok := tryOperator(c, "operator[]=", *idx.Base, .[ syntheticAddr(c, idx.Expr), idx.Index, *valNode.Base ], ops);
     if c.Yielded  return true;
     if !ok {
         checkError(c, a.Span, "cannot assign to the element: % has no matching 'operator []='", typeName(base.Type));

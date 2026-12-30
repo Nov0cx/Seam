@@ -75,8 +75,55 @@ CallSite :: struct {
 }
 
 isCallSiteNode :: (n: *Ast.Node) -> bool {
-    if n.Kind == .Directive  return (cast(*Ast.Directive) n).Name == "insert";
-    return n.Kind == .Call || n.Kind == .For;
+    if n.Kind == .Directive {
+        name := (cast(*Ast.Directive) n).Name;
+        return name == "insert" || name == "import";
+    }
+    if n.Kind == .Unary {
+        op := (cast(*Ast.Unary) n).Op;
+        return op == .Minus || op == .Tilde;
+    }
+    return n.Kind == .Call || n.Kind == .Binary || n.Kind == .Index || n.Kind == .Assign || n.Kind == .For;
+}
+
+// Looks up the declarations of an operator or 'forExpansion' for the node n, with the hygiene of its code.
+// Also gives the scope that can still get the name.
+lookupAt :: (c: *Checker, n: *Ast.Node, name: string) -> LookupResult, *Scope {
+    if HM.count(c.CallSites) > 0 {
+        site, ok := HM.get(c.CallSites, n);
+        if ok {
+            h := Hygiene.{ Key = tprint("%`%", name, site.Mark), Home = site.Home, Code = site.Code, OuterMark = site.OuterMark, Insert = site.Insert };
+            if isMacroSite(site)  h.MacroMark = site.Mark;
+            res, scope, _ := lookupHygienic(c, c.Scope, c.Expansion, name, h, isSyntax = true);
+            return res, scope;
+        }
+    }
+    return lookup(c, c.Scope, name), c.Scope;
+}
+
+// True for code of a macro body that is not in inserted code.
+isMacroSite :: (site: CallSite) -> bool {
+    return site.InMacro && site.OuterMark == 0;
+}
+
+// Finds a name in the bare imports of the body of the expansion mark, from scope from outward.
+lookupMacroImports :: (c: *Checker, from: *Scope, mark: s64, name: string) -> LookupResult {
+    sc := from;
+    for sc != null {
+        lv: LevelLookup;
+        for mi: sc.MacroImports {
+            if mi.Mark != mark  continue;
+            e, ok := HM.get(mi.Tracker.Target.ExportScope.Entities, name);
+            if !ok  continue;
+            levelAdd(c, *lv, e, own = false);
+            markTrackerUsed(c, mi.Tracker);
+        }
+        if lv.Ambiguous      return .{ Ambiguous = true };
+        if lv.Set != null    return .{ Entity = lv.Set };
+        if lv.First != null  return .{ Entity = lv.First };
+        sc = sc.Parent;
+    }
+    return .{};
 }
 
 // The call site of the call n, or false when its code has no hygiene. A call without a site in an
