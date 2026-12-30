@@ -1,4 +1,4 @@
-// JSON module: host names, exact numbers and patterns with backtracking in JSON Schema.
+// JSON module: host names, mail addresses, exact numbers, patterns with backtracking and encoded content in JSON Schema.
 #import "Core";
 JSON :: #import "JSON";
 
@@ -7,7 +7,7 @@ check :: (schema: string, values: [] string, version := JSON.SchemaVersion.Draft
     source, err := JSON.parse(schema);
     assert(err.Kind == .None, err.Message);
     defer JSON.freeDocument(*source);
-    set := JSON.createSchemas(.{ Version = version, AssertFormats = true });
+    set := JSON.createSchemas(.{ Version = version, AssertFormats = true, AssertContent = true });
     defer JSON.freeSchemas(set);
     compiled, schemaErr := JSON.compileSchema(set, *source.Root);
     print("%:", schema);
@@ -71,6 +71,36 @@ testPatterns :: () {
     check("{\"format\":\"regex\"}", .["'(?<=a)b'", "'(a)\\\\1'", "'a++'", "'(?>a)'", "'(a)\\\\2'"]);
 }
 
+testMail :: () {
+    print("-- mail addresses\n");
+    // C1 controls are correct in the local part, but not in the domain. C0 controls and DEL are not correct.
+    MAIL :: "{\"format\":\"idn-email\"}";
+    check(MAIL, .["'\\u0085@a.com'", "'\\u0080b.\\u009f@a.com'", "'\"\\u0085\"@a.com'", "'a@\\u0085.com'", "'\\u007f@a.com'", "'\\u001f@a.com'", "'δοκ@례.kr'"]);
+    check("{\"format\":\"email\"}", .["'\\u0085@a.com'", "'a@a.com'"]);
+}
+
+testContent :: () {
+    print("-- content\n");
+    JSON_TEXT :: "{\"contentMediaType\":\"application/json\"}";
+    check(JSON_TEXT, .["'{\"a\": [1]}'", "'{:}'", "''", "'1 2'", "'1\\0'", "100"], version = .Draft7);
+    check("{\"contentMediaType\":\"Application/LD+JSON; charset=utf-8\"}", .["'[]'", "'['"], version = .Draft7);
+    check("{\"contentMediaType\":\"text/html\"}", .["'{:}'"], version = .Draft7);
+    // Padding, line ends, letters after the padding, the URL alphabet.
+    BASE64 :: "{\"contentEncoding\":\"BASE64\"}";
+    check(BASE64, .["''", "'QQ=='", "'QUI='", "'QUJD'", "'QUJD\\r\\nQQ=='", "100"], version = .Draft7);
+    check(BASE64, .["'Q'", "'QQ'", "'QQ='", "'Q==='", "'===='", "'QQ==QUJD'", "'QU%D'", "'QU-_'", "'QU D'"], version = .Draft7);
+    // {"a":1}, {:}, a text that is not base64, UTF-16 with a BOM, bad UTF-8.
+    BOTH :: "{\"contentMediaType\":\"application/json\",\"contentEncoding\":\"base64\"}";
+    check(BOTH, .["'eyJhIjoxfQ=='", "'ezp9Cg=='", "'{}'", "'//5bAF0A'", "'Iv8i'"], version = .Draft7);
+    // An encoding that is not known hides the content; 8bit does not.
+    check("{\"contentMediaType\":\"application/json\",\"contentEncoding\":\"x\"}", .["'{:}'"], version = .Draft7);
+    check("{\"contentMediaType\":\"application/json\",\"contentEncoding\":\"8bit\"}", .["'{:}'"], version = .Draft7);
+    // Only draft 7 allows the assertion.
+    check(BOTH, .["'{:}'"], version = .Draft6);
+    check(BOTH, .["'{:}'"], version = .Draft2019);
+    check(BOTH, .["'{:}'"]);
+}
+
 main :: () {
     track: TrackingAllocator;
     trackingInit(*track, HEAP);
@@ -80,6 +110,8 @@ main :: () {
         testHostnames();
         testNumbers();
         testPatterns();
+        testMail();
+        testContent();
     }
     print("leaks %\n", track.Count);
 }
@@ -112,5 +144,20 @@ main :: () {
 {"pattern":"a*+"}: InvalidRegex ECMA-262 has no atomic groups and no possessive quantifiers
 {"pattern":"(?>a)"}: InvalidRegex ECMA-262 has no atomic groups and no possessive quantifiers
 {"format":"regex"}: yes yes no no no
+-- mail addresses
+{"format":"idn-email"}: yes yes yes no no no yes
+{"format":"email"}: no yes
+-- content
+{"contentMediaType":"application/json"}: yes no no no no yes
+{"contentMediaType":"Application/LD+JSON; charset=utf-8"}: yes no
+{"contentMediaType":"text/html"}: yes
+{"contentEncoding":"BASE64"}: yes yes yes yes yes yes
+{"contentEncoding":"BASE64"}: no no no no no no no no no
+{"contentMediaType":"application/json","contentEncoding":"base64"}: yes no no yes no
+{"contentMediaType":"application/json","contentEncoding":"x"}: yes
+{"contentMediaType":"application/json","contentEncoding":"8bit"}: no
+{"contentMediaType":"application/json","contentEncoding":"base64"}: yes
+{"contentMediaType":"application/json","contentEncoding":"base64"}: yes
+{"contentMediaType":"application/json","contentEncoding":"base64"}: yes
 leaks 0
 */

@@ -13,9 +13,10 @@
 //
 // The trees of the schemas must stay as long as the set. Schemas are not read from files or from the network:
 // add each one that a $ref names, also the metaschemas. "$schema" selects the version. "format" is only a
-// remark, as the standard says, unless SchemaOptions.AssertFormats is set. Numbers are compared exactly, also those
-// that fit in no 64-bit integer (number.sm). A set belongs to one thread, also in validate, because the regular
-// expressions have a cache.
+// remark, as the standard says, unless SchemaOptions.AssertFormats is set. SchemaOptions.AssertContent does the same
+// for "contentEncoding" and "contentMediaType" of draft 7: it checks base64 and JSON, and other names are only a
+// remark. Numbers are compared exactly, also those that fit in no 64-bit integer (number.sm). A set belongs to
+// one thread, also in validate, because the regular expressions have a cache.
 //
 // A "pattern" can have lookahead, lookbehind and back references. The time of a search with them can be exponential,
 // so it has a limit of steps. A value that needs more steps, or more than DEPTH_MAX levels of schemas, is not valid.
@@ -30,6 +31,7 @@ SchemaVersion :: enum u8 {
 SchemaOptions :: struct {
     Version:       SchemaVersion = .Draft2020;  // of a schema without "$schema"
     AssertFormats: bool;
+    AssertContent: bool;  // only for schemas of draft 7; later versions do not allow it
 }
 
 ValidationError :: struct {
@@ -96,6 +98,8 @@ Schema :: struct {
     Format:      SchemaFormat;
     FormatRegex: *Regex.Regex;
     FormatName:  string;
+    Base64:      bool;      // "contentEncoding" is an assertion
+    JSONContent: bool;      // "contentMediaType" is an assertion
     DynamicName: string;
     HasDynamic:  bool;      // Dynamic is a reference that the dynamic scope can change
 
@@ -430,6 +434,7 @@ compileNode :: (set: *SchemaSet, v: *Value, path := "") -> *Schema {
     node.DependentSchemas = dependencies;
 
     if r.Formats  selectFormat(set, node);
+    if set.Options.AssertContent && r.Version == .Draft7  selectContent(node);
     if !r.Asserts  return node;
     node.DependentRequired = names;
     type := get(v, "type");
@@ -808,6 +813,7 @@ validateString :: (x: *Validator, node: *Schema, s: string, at: *Step) -> bool {
     }
     if node.Pattern != null && !matchPattern(x, node, "pattern", node.Pattern, s, at)  ok = report(x, node, "pattern", at, "the string does not match \"pattern\"");
     if node.Format != .None && !checkFormat(node, s)                                    ok = report(x, node, "format", at, "the string does not have the format of \"format\"");
+    if (node.Base64 || node.JSONContent) && !checkContent(x, node, s, at)               ok = false;
     return ok;
 }
 
@@ -948,11 +954,11 @@ selectFormat :: (set: *SchemaSet, node: *Schema) {
             node.Format = .IDNHostname;
         case "email", "idn-email";
             node.Format = .Email;
-            // "idn-email" allows each character that is not ASCII.
+            // "idn-email" allows each character that is not ASCII in the local part (RFC 6531, 3.3), also C1 controls.
             atom := ATOM;
             label := LABEL;
             if name[0] == #char "i" {
-                atom = "(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]|[^\\x00-\\x9F])+";
+                atom = "(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]|[^\\x00-\\x7F])+";
                 label = "(?:[A-Za-z0-9]|[^\\x00-\\x9F\\p{M}])(?:(?:[A-Za-z0-9-]|[^\\x00-\\x9F])*(?:[A-Za-z0-9]|[^\\x00-\\x9F]))?";
             }
             node.FormatRegex = regexOf(set, format, aprint(set.Allocator, "^(?:%(?:\\.%)*|\"(?:[^\"\\\\\\x00-\\x1F]|\\\\[ -~])*\")@(?:%(?:\\.%)*|\\[(\\d[\\d.]*)\\]|\\[[Ii][Pp][Vv]6:([0-9A-Fa-f:.]+)\\])$", atom, atom, label, label));
@@ -1007,6 +1013,71 @@ checkFormat :: (node: *Schema, s: string) -> bool {
         case;
     }
     return true;
+}
+
+selectContent :: (node: *Schema) {
+    encoding := get(node.Source, "contentEncoding");
+    plain := true;
+    if isString(encoding) {
+        name := encoding.String;
+        node.Base64 = Str.equalsIgnoreCase(name, "base64");
+        plain = Str.equalsIgnoreCase(name, "7bit") || Str.equalsIgnoreCase(name, "8bit") || Str.equalsIgnoreCase(name, "binary");
+    }
+    media := get(node.Source, "contentMediaType");
+    // The content of an encoding that is not known cannot be read.
+    if !isString(media) || (!plain && !node.Base64)  return;
+    type, _, _ := Str.cut(media.String, ";");
+    type = Str.trimSpace(type);
+    node.JSONContent = Str.equalsIgnoreCase(type, "application/json") || (type.Count > 5 && Str.equalsIgnoreCase(type[type.Count - 5..<type.Count], "+json"));
+}
+
+// #cold: not a part of the frame of validateNode, which is recursive. A Parser is large.
+checkContent :: (x: *Validator, node: *Schema, s: string, at: *Step) -> bool #cold {
+    text := s;
+    if node.Base64 {
+        decoded, ok := decodeBase64(s, x.Scratch);
+        if !ok  return report(x, node, "contentEncoding", at, "the string is not base64");
+        if !node.JSONContent  return true;
+        // Only bytes can be UTF-16.
+        utf8, err := toUTF8(decoded, allocator = x.Scratch);
+        if err.Kind != .None  return report(x, node, "contentMediaType", at, "the content is not JSON");
+        text = utf8;
+    }
+    // The parser is not recursive, so the depth needs no limit.
+    for events(text, .{ MaxDepth = text.Count }) {
+        if it.Kind == .Error  return report(x, node, "contentMediaType", at, "the content is not JSON");
+    }
+    return true;
+}
+
+// Base64 of RFC 2045, with padding. Line ends are allowed, other characters that are not in the alphabet are errors.
+decodeBase64 :: (s: string, allocator: Allocator) -> data: string, ok: bool {
+    out := newArray(s.Count / 4 * 3 + 3, u8, allocator);
+    n: s64 = 0;
+    letters: s64 = 0;
+    padding: s64 = 0;
+    bits: u32 = 0;
+    for i: 0..<s.Count {
+        c := s[i];
+        value: u8;
+        if Str.isUpper(c)            value = c - 65;
+        else if Str.isLower(c)       value = c - 71;
+        else if Str.isDigit(c)       value = c + 4;
+        else if c == #char "+"       value = 62;
+        else if c == #char "/"       value = 63;
+        else if c == #char "=" { padding += 1; continue; }
+        else if c == 13 || c == 10   continue;
+        else                         return "", false;
+        if padding > 0  return "", false;
+        bits = ((bits & 0xFFFF) << 6) | cast(u32) value;
+        letters += 1;
+        rest := letters % 4;  // after the first letter of a group there is no full byte
+        if rest == 1  continue;
+        shift := cast(u32) ((4 - rest) % 4 * 2);
+        out[n] = cast(u8) ((bits >> shift) & 0xFF);
+        n += 1;
+    }
+    return cast(string) out[0..<n], padding <= 2 && (letters + padding) % 4 == 0;
 }
 
 // #cold: not a part of the frame of validateNode, which is recursive. A Regex is large.
