@@ -92,9 +92,9 @@ Phase 6 and the standard modules run on the LLVM backend first. Stage E adds the
 - [ ] `Model` (`modules/Model`): OBJ/MTL (with free-form curves/surfaces), glTF 2.0/GLB (with Draco and `KHR_animation_pointer`), FBX 6.0 to 7.7, OBJ/glTF/GLB writers, MikkTSpace tangents
   - [ ] glTF: AVIF image decoding (needs an AV1 still-image decoder in `Image`; deferred)
   - [ ] FBX: versions before 6.0, geometry caches, NURBS curves and surfaces, lines, subdivision surfaces, dual quaternion skins, constraints, layered textures, animation of cameras, lights, visibility and materials
-- [ ] Format parsers:
+- [x] Format parsers:
   - [x] `JSON` (`modules/JSON`: RFC 8259, JSON5, JSON Lines, streaming, Pointer/Patch/Merge Patch, canonical form, struct mapping, JSONPath, JSON Schema with Unicode 16 IDNA), `INI` (`modules/INI`), `XML` (`modules/XML`: XML 1.0 + Namespaces)
-  - [ ] `JSON` Schema: `contentMediaType` and `contentEncoding` of draft 7 as assertions, C1 control characters in `idn-email`
+  - [x] `JSON` Schema: `contentMediaType` and `contentEncoding` of draft 7 as assertions (`SchemaOptions.AssertContent`: base64 and JSON), C1 control characters in `idn-email`
 - [x] `Font` (`modules/Font`) and `tools/ttf2smf`: `.smf` binary format, shaping, optional HarfBuzz bridge, analytic and SDF rasterizer, `AtlasPacker`
 - [ ] Graphics API bindings:
   - [x] `Vulkan` (`modules/Vulkan`), `OpenGL` (`modules/OpenGL`), `DirectX` (`modules/DirectX`)
