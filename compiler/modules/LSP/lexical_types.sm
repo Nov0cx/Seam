@@ -1,0 +1,164 @@
+// Finds the fields of expressions by syntax, for code that the checker does not check: a template without
+// an instance (Apache 2.0 license, see LICENSE).
+
+// The syntax of a type and the file that has it. Node is null when the type is not known.
+LexicalType :: struct {
+    Lf:   *Check.LspFile;
+    Node: *Ast.Node;
+}
+
+MAX_LEXICAL_DEPTH :: 32;
+
+// The declaration of the field name of a value of type t, or null.
+lexicalField :: (f: *SiteFinder, t: LexicalType, name: string, depth := 0) -> *Ast.Decl, *Ast.Ident, *Check.LspFile {
+    if depth > MAX_LEXICAL_DEPTH  return null, null, null;
+    st, lf := lexicalStruct(f, t);
+    if st == null  return null, null, null;
+    for m: st.Members {
+        n := m;
+        isUsing := n != null && n.Kind == .Using;
+        if isUsing  n = (cast(*Ast.Using) n).Stmt;
+        if n == null || n.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) n;
+        if !d.IsConstant {
+            for nm: d.Names {
+                if nm.Kind == .Ident && (cast(*Ast.Ident) nm).Name == name  return d, cast(*Ast.Ident) nm, lf;
+            }
+        }
+        if !isUsing  continue;
+        inner, id, innerLf := lexicalField(f, .{ lf, d.Type }, name, depth + 1);
+        if inner != null  return inner, id, innerLf;
+    }
+    return null, null, null;
+}
+
+// The key of the field f.Name of a value of type t, or an empty key.
+lexicalFieldKey :: (f: *SiteFinder, t: LexicalType) -> SymbolKey {
+    d, id, lf := lexicalField(f, t, f.Name);
+    if d == null  return .{};
+    return .{ Path = pathOf(f, lf.File), Lo = id.Span.Lo };
+}
+
+// The type that the declarations give to the expression n.
+lexicalTypeOf :: (f: *SiteFinder, lf: *Check.LspFile, n: *Ast.Node, depth := 0) -> LexicalType {
+    if n == null || lf == null || depth > MAX_LEXICAL_DEPTH  return .{};
+    if n.Kind == {
+        case .Paren;
+            return lexicalTypeOf(f, lf, (cast(*Ast.Paren) n).Expr, depth + 1);
+        case .Unary;
+            u := cast(*Ast.Unary) n;
+            // The address of a value: a field is found through the pointer too.
+            return ifx u.Op == .Star then lexicalTypeOf(f, lf, u.Expr, depth + 1) else LexicalType.{};
+        case .Deref;
+            t := lexicalTypeOf(f, lf, (cast(*Ast.Deref) n).Expr, depth + 1);
+            if t.Node != null && t.Node.Kind == .Unary && (cast(*Ast.Unary) t.Node).Op == .Star  t.Node = (cast(*Ast.Unary) t.Node).Expr;
+            return t;
+        case .Index;
+            t := lexicalTypeOf(f, lf, (cast(*Ast.Index) n).Expr, depth + 1);
+            if t.Node == null || t.Node.Kind != .ArrayType  return .{};
+            return .{ t.Lf, (cast(*Ast.ArrayType) t.Node).Elem };
+        case .Cast;
+            return .{ lf, (cast(*Ast.Cast) n).Type };
+        case .CompoundLit;
+            lit := cast(*Ast.CompoundLit) n;
+            return ifx lit.IsArray then LexicalType.{} else LexicalType.{ lf, lit.Type };
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            if sel.Field == null || sel.Field.Kind != .Ident  return .{};
+            name := (cast(*Ast.Ident) sel.Field).Name;
+            mod  := lexicalModule(lf, sel.Expr);
+            if mod != null {
+                e, ok := HM.get(mod.ExportScope.Entities, name);
+                return ifx ok then variableType(f, e, depth + 1) else LexicalType.{};
+            }
+            d, _, owner := lexicalField(f, lexicalTypeOf(f, lf, sel.Expr, depth + 1), name);
+            return ifx d != null then LexicalType.{ owner, d.Type } else LexicalType.{};
+        case .Ident;
+            id    := cast(*Ast.Ident) n;
+            local := lexicalLocal(lf, id.Span.Lo, id.Name);
+            if local == null  return variableType(f, lookupInFile(lf, id.Name), depth + 1);
+            for < c: findNodeChain(lf.Root, local.Span.Lo, TEMP) {
+                if c.Kind == .Field && (cast(*Ast.Field) c).Name == local {
+                    field := cast(*Ast.Field) c;
+                    if field.Type != null  return .{ lf, field.Type };
+                    return lexicalTypeOf(f, lf, field.DefaultValue, depth + 1);
+                }
+                if c.Kind == .Decl  return declaredType(f, lf, cast(*Ast.Decl) c, local, depth + 1);
+            }
+            return .{};
+        case;
+            return .{};
+    }
+}
+
+#scope_file
+
+declaredType :: (f: *SiteFinder, lf: *Check.LspFile, d: *Ast.Decl, name: *Ast.Ident, depth: s64) -> LexicalType {
+    if d.Type != null  return .{ lf, d.Type };
+    if d.IsConstant || d.Names.Count != d.Values.Count  return .{};
+    for nm, i: d.Names  if nm == *name.Base  return lexicalTypeOf(f, lf, d.Values[i], depth);
+    return .{};
+}
+
+variableType :: (f: *SiteFinder, e: *Check.Entity, depth: s64) -> LexicalType {
+    if e == null || e.Kind != .Var || e.Decl == null || e.File == null  return .{};
+    lf := lspFileAt(f.Checked, e.File.Path);
+    if lf == null  return .{};
+    for nm: e.Decl.Names {
+        if nm.Kind == .Ident && (cast(*Ast.Ident) nm).Name == e.Name  return declaredType(f, lf, e.Decl, cast(*Ast.Ident) nm, depth);
+    }
+    return .{};
+}
+
+// The module that the name n stands for, or null.
+lexicalModule :: (lf: *Check.LspFile, n: *Ast.Node) -> *Check.Module {
+    if n == null || n.Kind != .Ident  return null;
+    id := cast(*Ast.Ident) n;
+    if lexicalLocal(lf, id.Span.Lo, id.Name) != null  return null;
+    e := lookupInFile(lf, id.Name);
+    if e == null || e.Kind != .Module || e.Mod == null || e.Mod.ExportScope == null  return null;
+    return e.Mod;
+}
+
+// The struct that t names, also through pointers, aliases and the arguments of a polymorphic struct.
+lexicalStruct :: (f: *SiteFinder, t: LexicalType) -> *Ast.StructType, *Check.LspFile {
+    lf := t.Lf;
+    n  := t.Node;
+    for 0..<MAX_LEXICAL_DEPTH {
+        if n == null || lf == null  return null, null;
+        e: *Check.Entity;
+        if n.Kind == {
+            case .StructType;
+                return cast(*Ast.StructType) n, lf;
+            case .Paren;
+                n = (cast(*Ast.Paren) n).Expr;
+                continue;
+            case .Unary;
+                if (cast(*Ast.Unary) n).Op != .Star  return null, null;
+                n = (cast(*Ast.Unary) n).Expr;
+                continue;
+            case .Call;
+                n = (cast(*Ast.Call) n).Expr;
+                continue;
+            case .Directive;
+                if (cast(*Ast.Directive) n).Name != "type"  return null, null;
+                n = (cast(*Ast.Directive) n).Operand;
+                continue;
+            case .Ident;
+                id := cast(*Ast.Ident) n;
+                if lexicalLocal(lf, id.Span.Lo, id.Name) != null  return null, null;
+                e = lookupInFile(lf, id.Name);
+            case .Selector;
+                sel := cast(*Ast.Selector) n;
+                mod := lexicalModule(lf, sel.Expr);
+                if mod == null || sel.Field == null || sel.Field.Kind != .Ident  return null, null;
+                e, _ = HM.get(mod.ExportScope.Entities, (cast(*Ast.Ident) sel.Field).Name);
+            case;
+                return null, null;
+        }
+        if e == null || e.File == null || (e.Kind != .Type && e.Kind != .PolyStruct)  return null, null;
+        n  = declaredValue(e);
+        lf = lspFileAt(f.Checked, e.File.Path);
+    }
+    return null, null;
+}

@@ -248,6 +248,32 @@ END;
         expect(Strings.contains(t, "Other.{ X = 2 }"));
         expect(Strings.contains(t, "o.X = twice(p.Left)"));
 
+        // The fields in a template without an instance.
+        unused := #string END
+Inner :: struct { X: s64; }
+Outer :: struct { using Base: Inner; List: [4] Inner; Next: *Outer; }
+Other :: struct { X: s64; }
+Boxed :: struct ($T: Type) { Item: T; X: s64; }
+global: Outer;
+never :: (a: $T, p: *Outer, o: Other, b: Boxed(T)) {
+    local := Inner.{ X = 1 };
+    p.X = p.Next.List[2].X + (*local).X + global.Base.X;
+    _ = o.X + a.X + b.X;
+}
+main :: () { i: Inner; i.X = 1; }
+END;
+        fixtureFile("/ws/unused.sm", unused);
+        fixtureOpen(*f, "/ws/unused.sm", unused);
+        line, col = fixturePos(unused, "i.X", 2);
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/unused.sm", line, col, ",\"newName\":\"Left\""), "result");
+        t = fixtureApply(r, "/ws/unused.sm", unused);
+        expect(Strings.contains(t, "Inner :: struct { Left: s64; }"));
+        expect(Strings.contains(t, "Inner.{ Left = 1 }"));
+        expect(Strings.contains(t, "p.Left = p.Next.List[2].Left + (*local).Left + global.Base.Left;"));
+        expect(Strings.contains(t, "_ = o.X + a.X + b.X;"));
+        expect(Strings.contains(t, "Boxed :: struct ($T: Type) { Item: T; X: s64; }"));
+        expect(Strings.contains(t, "i.Left = 1"));
+
         // An enum member.
         line, col = fixturePos(main, "case .Red", 6);
         r = JSON.get(fixtureAsk(*f, "rename", "/ws/main.sm", line, col, ",\"newName\":\"Crimson\""), "result");
@@ -581,6 +607,12 @@ lspImportActions :: () @test {
         a = fixtureAction(*f, MAIN, text, "addAll :: (a: s64) -> s64 { return countAll(a); }\nMORE", "Move to a new file 'add_all.sm'", true);
         expect(a != null);
         expectEq(fixtureNewFile(a, "/ws/add_all.sm"), "// Adds.\naddAll :: (a: s64) -> s64 { return countAll(a); }\nMORE :: 2;\n");
+        // The new file gets the imports that only this file has.
+        text = "addAll :: (a: s64) -> s64 { return countAll(a) + Tls.LIMIT; }\nmain :: () { _ = addAll(1); }\n#scope_file\n#import \"Tools\";\nE :: #import \"Extra\";\nTls :: #import \"Tools\";\n";
+        fixtureOpen(*f, MAIN, text);
+        a = fixtureAction(*f, MAIN, text, "addAll ::", "Move to a new file 'add_all.sm'", true);
+        expect(a != null);
+        expectEq(fixtureNewFile(a, "/ws/add_all.sm"), "addAll :: (a: s64) -> s64 { return countAll(a) + Tls.LIMIT; }\n\n#scope_file\n\n#import \"Tools\";\nTls :: #import \"Tools\";\n");
         // The new file cannot see a name that only this file has.
         expectNoAction(*f, MAIN, "addAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll(); }\n#scope_file\nHIDDEN :: 1;\n", "addAll ::", "Move to a new file 'add_all.sm'", true);
     }

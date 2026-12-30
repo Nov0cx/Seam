@@ -36,6 +36,7 @@ OpenSite :: struct {
     File:     *Source.SourceFile;
     Ident:    *Ast.Ident;
     Selector: *Ast.Selector;
+    Literal:  *Ast.CompoundLit; // Ident is the name of a field in it
     Write:    bool;
     Decl:     bool;
 }
@@ -101,7 +102,9 @@ collectSites :: (checked: *Check.CheckedFile, name: string) -> SiteFinder {
         if HM.contains(f.Solved, positionKey(*f, site.File, site.Ident.Span.Lo))  continue;
         lf := lspFileOf(checked, site.File);
         if lf == null  continue;
-        if site.Selector != null {
+        if site.Literal != null {
+            addSite(*f, site.File, site.Ident.Span, lexicalFieldKey(*f, .{ lf, site.Literal.Type }), true, false, false);
+        } else if site.Selector != null {
             addSite(*f, site.File, site.Ident.Span, lexicalSelectorKey(*f, lf, site.Selector), site.Write, false, false);
         } else {
             key := lexicalKey(*f, lf, site.Ident.Span.Lo, name);
@@ -427,11 +430,12 @@ declaredPoly :: (n: *Ast.Node, name: string) -> *Ast.Ident {
 }
 
 lexicalSelectorKey :: (f: *SiteFinder, lf: *Check.LspFile, sel: *Ast.Selector) -> SymbolKey {
-    if sel.Expr == null || sel.Expr.Kind != .Ident  return .{};
+    if sel.Expr == null  return .{};
+    if sel.Expr.Kind != .Ident  return lexicalFieldKey(f, lexicalTypeOf(f, lf, sel.Expr));
     base := cast(*Ast.Ident) sel.Expr;
     e, ok := HM.get(f.Checked.Uses, base);
     if !ok || e == null {
-        if lexicalLocal(lf, base.Span.Lo, base.Name) != null  return .{};
+        if lexicalLocal(lf, base.Span.Lo, base.Name) != null  return lexicalFieldKey(f, lexicalTypeOf(f, lf, sel.Expr));
         e = lookupInFile(lf, base.Name);
     }
     if e == null  return .{};
@@ -440,7 +444,7 @@ lexicalSelectorKey :: (f: *SiteFinder, lf: *Check.LspFile, sel: *Ast.Selector) -
         return ifx has then entityKey(f, me) else SymbolKey.{};
     }
     if e.Kind == .Type  return enumKey(f, e.Type);
-    return .{};
+    return lexicalFieldKey(f, lexicalTypeOf(f, lf, sel.Expr));
 }
 
 addSite :: (f: *SiteFinder, file: *Source.SourceFile, span: Source.Span, key: SymbolKey, write: bool, decl: bool, bare: bool) {
@@ -585,7 +589,8 @@ walkSites :: (f: *SiteFinder, inFile: *Source.SourceFile, n: *Ast.Node, write: b
                 id := argumentName(f, el);
                 if id != null {
                     steps, ok := HM.get(f.Checked.CompoundPaths, cast(*Ast.FieldValue) el);
-                    if ok  addSite(f, file, id.Span, stepsKey(f, cl.ExprType, steps), true, false, false);
+                    if ok                    addSite(f, file, id.Span, stepsKey(f, cl.ExprType, steps), true, false, false);
+                    else if cl.Type != null  addOpenSite(f, .{ File = file, Ident = id, Literal = cl });
                 }
                 walkSites(f, file, argumentValue(el), false);
             }

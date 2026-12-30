@@ -426,6 +426,8 @@ addExtractToFile :: (ac: *ActionContext) {
     first: *Ast.Node;
     last:  *Ast.Node;
     name := "";
+    imports: [..] *Ast.Node;
+    imports.Allocator = TEMP;
     for st: ac.Lf.Root.Stmts {
         if st == null || st.Span.Hi <= ac.Range.Lo || st.Span.Lo >= ac.Range.Hi  continue;
         dir, _ := importOf(st);
@@ -437,11 +439,17 @@ addExtractToFile :: (ac: *ActionContext) {
             if !ok || e == null || e.IsFilePrivate  return;
             if name.Count == 0  name = (cast(*Ast.Ident) nm).Name;
         }
-        if usesFileScope(ac, st)  return;
+        if !collectFileImports(ac, st, *imports)  return;
         if first == null  first = st;
         last = st;
     }
     if first == null  return;
+
+    // The names and operators that the instances of the templates use.
+    for info: ac.Checked.Procs {
+        if info.Template == null || info.Lit == null || info.File != ac.File || info.Lit.Span.Lo < first.Span.Lo || info.Lit.Span.Hi > last.Span.Hi  continue;
+        if !collectFileImports(ac, *info.Lit.Base, *imports)  return;
+    }
 
     lo := lineStart(ac.Text, cast(s64) first.Span.Lo);
     for lo > 0 {
@@ -456,6 +464,15 @@ addExtractToFile :: (ac: *ActionContext) {
     after := Strings.trimSpace(ac.Text[end..<hi]);
     if after.Count > 0 && !Strings.startsWith(after, "//")  return;
     moved := ac.Text[lo..<hi];
+    if imports.Count > 0 {
+        b: StringBuilder;
+        builderInit(*b, moved.Count + 128, TEMP);
+        builderAppend(*b, moved);
+        if !Strings.endsWith(moved, "\n")  builderAppend(*b, "\n");
+        builderAppend(*b, "\n#scope_file\n\n");
+        for st: imports  formatToBuilder(*b, "%\n", ac.Text[st.Span.Lo..<statementEnd(ac.Text, st.Span)]);
+        moved = builderTakeString(*b);
+    }
     if hi < ac.Text.Count && ac.Text[hi] == #char "\n"  hi += 1;
 
     stem := snakeCase(name);
@@ -479,25 +496,52 @@ addExtractToFile :: (ac: *ActionContext) {
     }
 }
 
-// True when the code has a name that only this file declares or imports.
-usesFileScope :: (ac: *ActionContext, n: *Ast.Node) -> bool {
+// Adds the imports of only this file that the code uses. False when it has another name that only this
+// file declares.
+collectFileImports :: (ac: *ActionContext, n: *Ast.Node, imports: *[..] *Ast.Node) -> bool {
+    scope := ac.Lf.Scope;
+    if scope == null  return true;
+    call := operatorCallOf(ac.Checked, n);
+    if call != null {
+        e := calleeEntity(ac.Checked, call);
+        if e != null && e.Module != null && importsModule(scope.Imports, e.Module) && !addFileImport(ac, imports, e.Module, "")  return false;
+    }
     if n.Kind == .Ident {
-        name  := (cast(*Ast.Ident) n).Name;
-        scope := ac.Lf.Scope;
-        if scope == null || lexicalLocal(ac.Lf, n.Span.Lo, name) != null  return false;
-        if HM.contains(scope.Entities, name)  return true;
-        if ac.Lf.Module != null && ac.Lf.Module.ExportScope != null && HM.contains(ac.Lf.Module.ExportScope.Entities, name)  return false;
-        for m: scope.Imports  if HM.contains(m.ExportScope.Entities, name)  return true;
-        return false;
+        name := (cast(*Ast.Ident) n).Name;
+        if lexicalLocal(ac.Lf, n.Span.Lo, name) != null  return true;
+        e, found := HM.get(scope.Entities, name);
+        if found  return e.Kind == .Module && addFileImport(ac, imports, null, name);
+        if ac.Lf.Module != null && ac.Lf.Module.ExportScope != null && HM.contains(ac.Lf.Module.ExportScope.Entities, name)  return true;
+        for m: scope.Imports  if HM.contains(m.ExportScope.Entities, name)  return addFileImport(ac, imports, m, "");
+        return true;
     }
     if n.Kind == .Selector {
         sel := cast(*Ast.Selector) n;
-        return sel.Expr != null && usesFileScope(ac, sel.Expr);
+        return sel.Expr == null || collectFileImports(ac, sel.Expr, imports);
     }
     children: [..] *Ast.Node;
     children.Allocator = TEMP;
     childNodes(n, *children);
-    for c: children  if usesFileScope(ac, c)  return true;
+    for c: children  if !collectFileImports(ac, c, imports)  return false;
+    return true;
+}
+
+// Adds the top-level import of the file with the name, or the bare import of the module mod. False when
+// there is none.
+addFileImport :: (ac: *ActionContext, imports: *[..] *Ast.Node, mod: *Check.Module, name: string) -> bool {
+    for st: ac.Lf.Root.Stmts {
+        d, id := importOf(st);
+        if d == null || d.Name != "import"  continue;
+        if id != null {
+            if id.Name != name  continue;
+        } else {
+            target, ok := HM.get(ac.Checked.Lsp.ImportTargets, d);
+            if mod == null || !ok || target.Module != mod  continue;
+        }
+        for imports.*  if it == st  return true;
+        arrayAdd(imports, st);
+        return true;
+    }
     return false;
 }
 
