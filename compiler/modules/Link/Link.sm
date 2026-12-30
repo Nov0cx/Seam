@@ -43,7 +43,14 @@ Library :: Target.Library;
 link :: (objectPath: string, outputPath: string, libraries: [] Library, opts: Options, allocator: Allocator) -> string {
     result: string;
     withTempMark {
+        #if OS == .Windows {
+            aside := ifx opts.Kind == .StaticLibrary then "" else moveRunningOutput(outputPath);
+        }
         result = linkTemp(objectPath, outputPath, libraries, opts, allocator);
+        #if OS == .Windows {
+            // A failed link leaves the program that was there.
+            if result.Count > 0 && aside.Count > 0  moveFile(aside, outputPath);
+        }
     }
     return result;
 }
@@ -242,6 +249,34 @@ moveFile :: (from: string, to: string) -> bool {
         return MoveFileW(utf8ToWideTemp(from), utf8ToWideTemp(to)) != 0;
     } else {
         return cRename(tempCString(from), tempCString(to)) == 0;
+    }
+}
+
+#if OS == .Windows {
+    MAX_RUNNING_OUTPUTS :: 16;
+
+    // Windows does not let the linker write an executable or a DLL that a process runs, such as the
+    // compiler of a language server, but it can be renamed. Moves such an output to a free name next
+    // to it and returns that name, or "" when the linker can write the output. Also removes the
+    // files of earlier links that no process runs any more.
+    moveRunningOutput :: (outputPath: string) -> string {
+        for i: 0..<MAX_RUNNING_OUTPUTS  OSFS.remove(runningOutputName(outputPath, i));
+        found, isDirectory := OSFS.exists(outputPath);
+        if !found || isDirectory  return "";
+        f, err := OSFS.open(outputPath, .Write, TEMP);
+        if err == .None {
+            OSFS.close(f);
+            return "";
+        }
+        for i: 0..<MAX_RUNNING_OUTPUTS {
+            name := runningOutputName(outputPath, i);
+            if moveFile(outputPath, name)  return name;
+        }
+        return "";
+    }
+
+    runningOutputName :: (outputPath: string, i: s64) -> string {
+        return aprint(TEMP, "%.running-%", outputPath, i);
     }
 }
 
