@@ -526,6 +526,45 @@ END;
         r = JSON.get(fixtureAsk(*f, "rename", "/ws/guessed.sm", line, col, ",\"newName\":\"Length\""), "result");
         expect(Strings.contains(fixtureApply(r, "/ws/guessed.sm", guessed), "slice :: (a: $A) { _ = a.Count; }"));
 
+        // More than one struct has the fields: references give each, a rename asks the user.
+        some := #string END
+Point :: struct { X: s64; Y: s64; }
+Size :: struct { X: s64; W: s64; }
+Text :: struct { Data: *u8; Count: s64; }
+more :: (a: $A) { b := a; _ = b.X; inner(b, 1); direct(a); direct(Size.{ X = 1 }); }
+inner :: (a: $A, n: $N) { _ = a.X; _ = n; }
+direct :: (a: $A) { _ = a.X; }
+main :: () { p: Point; p.X = 1; s: Size; s.X = 2; }
+END;
+        fixtureFile("/ws/some.sm", some);
+        fixtureOpen(*f, "/ws/some.sm", some);
+        expectNoErrors(*f, "/ws/some.sm");
+        Count :: struct { At: string; Skip: s64; References: s64; }
+        for c: Count.[
+            .{ "p.X", 2, 4 },    // the declaration, more, inner
+            .{ "s.X", 2, 6 },    // also direct, and the literal in more
+            .{ "b.X", 2, 8 },    // the two fields
+        ] {
+            line, col = fixturePos(some, c.At, c.Skip);
+            r = JSON.get(fixtureAsk(*f, "references", "/ws/some.sm", line, col, ",\"context\":{\"includeDeclaration\":true}"), "result");
+            expectEq(r.Items.Count, c.References);
+        }
+        line, col = fixturePos(some, "b.X", 2);
+        expect(Strings.contains(fixtureError(fixtureAsk(*f, "rename", "/ws/some.sm", line, col, ",\"newName\":\"Left\"")), "more than one struct"));
+        line, col = fixturePos(some, "p.X", 2);
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/some.sm", line, col, ",\"newName\":\"Left\""), "result");
+        t = fixtureApply(r, "/ws/some.sm", some);
+        expect(Strings.contains(t, "p.Left = 1") && Strings.contains(t, "_ = b.X;") && Strings.contains(t, "{ _ = a.X; _ = n; }"));
+        f.Server.CanConfirmEdits = true;
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/some.sm", line, col, ",\"newName\":\"Left\""), "result");
+        f.Server.CanConfirmEdits = false;
+        expect(JSON.getBool(JSON.get(JSON.get(r, "changeAnnotations"), "possible"), "needsConfirmation"));
+        edits  := JSON.get(JSON.get(r, "documentChanges").Items.Data, "edits");
+        asked  := 0;
+        for * e: edits.Items  if JSON.getString(e, "annotationId", "") == "possible"  asked += 1;
+        expectEq(edits.Items.Count, cast(s64) 4);
+        expectEq(asked, 2);
+
         // The C symbol of a procedure stays.
         symbols := "LIBC :: #system_library \"libc\";\nabs :: (n: s32) -> s32 #foreign LIBC;\ngiven :: (n: s32) -> s32 #foreign LIBC \"labs\";\nout :: () #c_call #export { }\nmain :: () { _ = abs(1) + given(1); }\n";
         fixtureFile("/ws/symbols.sm", symbols);
@@ -1119,9 +1158,74 @@ END);
             expectNoErrors(*f, MAIN);
             expectEq(LspFS.remove("/ws/add_all.sm"), .None);
         }
-        // The other file has an operator for the same operands.
-        text = "#load \"other.sm\";\naddAll :: () -> s64 { v: Point; return (v - v).X; }\nmain :: () { v: Point; _ = addAll() + (v - v).X + other(); }\n#scope_file\noperator - :: (a: Point, b: Point) -> Point { return .{ a.X * b.X }; }\n";
-        expectNoAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'operator -'", true);
+        // Another file has an operator or 'forExpansion' for the same operands, or a name that a string uses.
+        fixtureFile("/ws/other.sm", Strings.replaceAll(other, "#run use();", "forExpansion :: (p: *Point, body: Code, flags: ForFlags) #expand { `it := p.X; `itIndex := 0; #insert body; }\noperator * :: (a: Point, n: s64) -> Point { return .{ a.X * n }; }\n#scope_export\ncode :: () -> string { return \"_ = hide(\\\"a\\\");\"; }\n", TEMP));
+        keeps := Extract.[
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { v: Point; return (v - v).X; }\nmain :: () { v: Point; _ = addAll() + (v - v).X + other(); }\n#scope_file\noperator - :: (a: Point, b: Point) -> Point { return .{ a.X * b.X }; }\n",
+                "Move to a new file 'add_all.sm' and export 'operator -' as 'addAllOperatorSub'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { v: Point; _ = addAll() + (v - v).X + other(); }\n#scope_file\noperator - :: (a: Point, b: Point) -> Point { return addAllOperatorSub(a, b); }\n",
+                "addAll :: () -> s64 { v: Point; return (v - v).X; }\n\naddAllOperatorSub :: operator -;\n\n#scope_file\n\noperator - :: (a: Point, b: Point) -> Point { return .{ a.X * b.X }; }\n",
+            },
+            // Two overloads, one without a result, and a private type in the parameters.
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { v: Point; v -= v; return (v - v).X + (v - N.{ 1 }).X; }\nmain :: () { v: Point; v -= v; _ = addAll() + (v - v).X + other(); }\n#scope_file\nN :: struct { A: s64; }\noperator - :: (a: Point, b: Point) -> Point { return .{ a.X * b.X }; }\noperator - :: (a: Point, n: N) -> Point { return .{ a.X * n.A }; }\noperator -= :: (a: *Point, b: Point) { a.X = b.X; }\n",
+                "Move to a new file 'add_all.sm' and export 'N', 'operator -' as 'addAllOperatorSub', 'operator -='",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { v: Point; v -= v; _ = addAll() + (v - v).X + other(); }\n#scope_file\noperator - :: (a: Point, b: Point) -> Point { return addAllOperatorSub(a, b); }\noperator - :: (a: Point, n: N) -> Point { return addAllOperatorSub(a, n); }\n",
+                "",
+            },
+            // In a '#if', with '#symmetric'.
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { v: Point; return (2 * v).X; }\nmain :: () { v: Point; _ = addAll() + (v * 2).X + other(); }\n#scope_file\n#if OS == .Windows {\n    operator * :: (a: Point, n: s64) -> Point #symmetric { return .{ a.X + n }; }\n} else {\n    operator * :: (a: Point, n: s64) -> Point #symmetric { return .{ a.X - n }; }\n}\n",
+                "",
+                "",
+                "",
+            },
+            .{
+                "#load \"other.sm\";\naddAll :: () { v: Point; for v { _ = it; } }\nmain :: () { v: Point; addAll(); for v { _ = it; } _ = other(); }\n#scope_file\nforExpansion :: (p: *Point, body: Code, flags: ForFlags) #expand { `it := p.X; `itIndex := 1; #insert body; }\n",
+                "Move to a new file 'add_all.sm' and export 'forExpansion' as 'addAllForExpansion'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { v: Point; addAll(); for v { _ = it; } _ = other(); }\n#scope_file\nforExpansion :: addAllForExpansion;\n",
+                "addAll :: () { v: Point; for v { _ = it; } }\n\naddAllForExpansion :: forExpansion;\n\n#scope_file\n\nforExpansion :: (p: *Point, body: Code, flags: ForFlags) #expand { `it := p.X; `itIndex := 1; #insert body; }\n",
+            },
+            // A string that is inserted here, and one that a procedure makes in the new file.
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll() + other(); #insert \"_ = HIDDEN;\"; }\n#scope_file\nHIDDEN :: 1;\n",
+                "Move to a new file 'add_all.sm' and export 'HIDDEN' as 'ADD_ALL_HIDDEN'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { _ = addAll() + other(); #insert \"_ = HIDDEN;\"; }\n#scope_file\nHIDDEN :: ADD_ALL_HIDDEN;\n",
+                "addAll :: () -> s64 { return ADD_ALL_HIDDEN; }\n\nADD_ALL_HIDDEN :: 1;\n",
+            },
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { #insert #run code(); return hide(1); }\nmain :: () { _ = addAll() + hide(2) + other(); }\n#scope_file\nhide :: (n: s64) -> s64 { return n; }\nhide :: (s: string) -> s64 { return s.Count; }\n",
+                "Move to a new file 'add_all.sm' and export 'hide' as 'addAllHide'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { _ = addAll() + addAllHide(2) + other(); }\n",
+                "addAll :: () -> s64 { #insert #run code(); return addAllHide(1); }\n\naddAllHide :: (n: s64) -> s64 { return n; }\n\naddAllHide :: (s: string) -> s64 { return s.Count; }\n\n#scope_file\n\nhide :: addAllHide;\n",
+            },
+        ];
+        for x: keeps {
+            fixtureOpen(*f, MAIN, x.Old);
+            expectNoErrors(*f, MAIN);
+            title := ifx x.Title.Count > 0 then x.Title else "Move to a new file 'add_all.sm' and export 'operator *' as 'addAllOperatorMul'";
+            a = fixtureAction(*f, MAIN, x.Old, "addAll :: (", title, true);
+            if a == null  print("no action '%'\n", title);
+            expect(a != null);
+            if a == null  continue;
+            file := fixtureNewFile(a, "/ws/add_all.sm");
+            got  := fixtureDocument(a, MAIN, x.Old);
+            if (x.New.Count > 0 && got != x.New) || (x.File.Count > 0 && file != x.File)  print("'%' gives:\n%\nand the file:\n%\n", title, got, file);
+            expect(x.New.Count == 0 || got == x.New);
+            expect(x.File.Count == 0 || file == x.File);
+            fixtureFile("/ws/add_all.sm", file);
+            fixtureOpen(*f, MAIN, got);
+            expectNoErrors(*f, MAIN);
+            expectEq(LspFS.remove("/ws/add_all.sm"), .None);
+        }
+        // A template without a call inserts the string.
+        text = "addAll :: () -> s64 { return HIDDEN; }\nnever :: (a: $T) { #insert \"_ = HIDDEN;\"; _ = a; }\nmain :: () { _ = addAll(); }\n#scope_file\nHIDDEN :: 1;\n";
+        fixtureOpen(*f, MAIN, text);
+        expect(fixtureAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'HIDDEN'", true) != null);
+        // A variable has no alias.
+        text = "#load \"other.sm\";\naddAll :: () -> s64 { return hide; }\nmain :: () { _ = addAll() + other(); #insert \"hide = 2;\"; }\n#scope_file\nhide := 1;\n";
+        expectNoAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'hide' as 'addAllHide'", true);
         expectNoErrors(*f, MAIN);
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
