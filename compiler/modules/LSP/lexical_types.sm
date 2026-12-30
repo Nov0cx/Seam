@@ -3,9 +3,10 @@
 
 // The syntax of a type and the file that has it. Node is null when the type is not known.
 LexicalType :: struct {
-    Lf:   *Check.LspFile;
-    Node: *Ast.Node;
-    Env:  *TypeBinding; // the type parameters that Node can name
+    Lf:    *Check.LspFile;
+    Node:  *Ast.Node;
+    Env:   *TypeBinding; // the type parameters that Node can name
+    Param: *Ast.Ident;  // Node is null: the type parameter without a known type that the type is
 }
 
 TypeBinding :: struct {
@@ -84,8 +85,10 @@ lexicalTypeOf :: (f: *SiteFinder, lf: *Check.LspFile, n: *Ast.Node, depth := 0) 
     }
 }
 
-// The types that the calls of the template around offset give to its type parameters, one list for each
-// call. Empty for a template with an instance: the checker finds its names.
+// The types of the type parameters of the template around offset, one list for each call. Calls that can select
+// another overload count when no other call gives a type. A type parameter without a type from a call gets the
+// struct that has all the fields that the template uses. Empty for a template with an instance: the checker
+// finds its names.
 assumedTypes :: (f: *SiteFinder, lf: *Check.LspFile, offset: u32) -> [] *TypeBinding {
     none: [] *TypeBinding;
     chain := findNodeChain(lf.Root, offset, TEMP);
@@ -103,8 +106,9 @@ assumedTypes :: (f: *SiteFinder, lf: *Check.LspFile, offset: u32) -> [] *TypeBin
     if d.Names.Count != 1 || d.Names[0].Kind != .Ident  return none;
     name := cast(*Ast.Ident) d.Names[0];
     e, _ := HM.get(f.Checked.Defs, name);
-    found: [..] *TypeBinding;
-    found.Allocator = TEMP;
+    found, possible: [..] *TypeBinding;
+    found.Allocator    = TEMP;
+    possible.Allocator = TEMP;
     calls: [..] *Ast.Call;
     calls.Allocator = TEMP;
     saved := f.Assumed;
@@ -113,18 +117,22 @@ assumedTypes :: (f: *SiteFinder, lf: *Check.LspFile, offset: u32) -> [] *TypeBin
         calls.Count = 0;
         callsByName(*from.Root.Base, name.Name, *calls);
         for call: calls {
-            if !callsTemplate(from, call, name, e)  continue;
             callers := assumedTypes(f, from, call.Span.Lo);
             for i: 0..<ifx callers.Count > 0 then callers.Count else 1 {
-                if found.Count >= MAX_ASSUMED  break;
                 outer := ifx callers.Count > 0 then callers[i] else null;
                 env   := outer;
                 f.Assumed = outer;
+                fit := templateFit(f, from, call, name, e);
+                if fit == .No  continue;
                 bindArguments(f, from, call, lit.Type, *env, 0);
-                if env != outer  arrayAdd(*found, env);
+                list := ifx fit == .Exact then *found else *possible;
+                if list.*.Count < MAX_ASSUMED && givesType(f, env, outer)  arrayAdd(list, env);
             }
         }
     }
+    if found.Count == 0  found = possible;
+    f.Assumed = null;
+    inferTypes(f, lf, lit, *found);
     f.Assumed = saved;
     HM.set(f.Calls, lit, found);
     return found;
@@ -158,27 +166,186 @@ calleeName :: (call: *Ast.Call) -> *Ast.Ident {
     return ifx n != null && n.Kind == .Ident then cast(*Ast.Ident) n else null;
 }
 
-// True when call can only call the template that name declares. e is its top-level entity.
-callsTemplate :: (lf: *Check.LspFile, call: *Ast.Call, name: *Ast.Ident, e: *Check.Entity) -> bool {
+// True when a binding of env before outer has a known type.
+givesType :: (f: *SiteFinder, env: *TypeBinding, outer: *TypeBinding) -> bool {
+    b := env;
+    for b != outer {
+        if namedType(f, b.Type).Node != null  return true;
+        b = b.Next;
+    }
+    return false;
+}
+
+Fit :: enum u8 {
+    No;
+    Maybe;
+    Exact;
+}
+
+// If call calls the template that name declares. e is its top-level entity. Maybe when another overload takes
+// the arguments too.
+templateFit :: (f: *SiteFinder, lf: *Check.LspFile, call: *Ast.Call, name: *Ast.Ident, e: *Check.Entity) -> Fit {
     if call.Expr.Kind == .Ident {
         local := lexicalLocal(lf, call.Expr.Span.Lo, name.Name);
-        if local != null  return local == name;
+        if local != null  return ifx local == name then Fit.Exact else Fit.No;
     }
-    if e == null  return false;
+    if e == null  return .No;
     found := lexicalEntity(lf, call.Expr);
-    if found == e  return true;
-    if found == null || found.Kind != .OverloadSet  return false;
+    if found == e  return .Exact;
+    if found == null || found.Kind != .OverloadSet  return .No;
     isMember := false;
+    result   := Fit.Exact;
     for o: found.Overloads {
+        fit := argumentsFit(f, lf, call, o);
         if o == e {
+            if fit == .No  return .No;
             isMember = true;
-            continue;
+        } else if fit == .Exact {
+            // A procedure without type parameters comes before a template.
+            return .No;
+        } else if fit == .Maybe {
+            result = .Maybe;
         }
-        v := declaredValue(o);
-        if v == null || v.Kind != .ProcLit  return false;
-        if takesArguments((cast(*Ast.ProcLit) v).Type.Params, call)  return false;
     }
-    return isMember;
+    return ifx isMember then result else Fit.No;
+}
+
+// If the arguments of call fit the parameters of o. Exact when each type is the same.
+argumentsFit :: (f: *SiteFinder, lf: *Check.LspFile, call: *Ast.Call, o: *Check.Entity) -> Fit {
+    pt := procedureType(f, o);
+    if pt.Node == null  return .Maybe;
+    params := (cast(*Ast.ProcType) pt.Node).Params;
+    if !takesArguments(params, call)  return .No;
+    result := ifx call.Trailing == null then Fit.Exact else Fit.Maybe;
+    for a, i: call.Args {
+        p   := calledParam(params, a, i);
+        fit := ifx p == null || a.Kind == .Spread then Fit.Maybe else argumentFit(f, lf, callArgument(a), .{ pt.Lf, p.Type, null });
+        if fit == .No     return .No;
+        if fit == .Maybe  result = .Maybe;
+    }
+    return result;
+}
+
+// If the argument n fits a parameter of the type param. Maybe when a type is not known or can convert.
+argumentFit :: (f: *SiteFinder, lf: *Check.LspFile, n: *Ast.Node, param: LexicalType) -> Fit {
+    if param.Node == null || hasPoly(param.Node) || param.Node.Kind == .VariadicType  return .Maybe;
+    want := namedType(f, param);
+    if want.Node == null {
+        e := lexicalEntity(param.Lf, param.Node);
+        if e == null || e.File != null || e.Kind != .Type || e.Type == null  return .Maybe;
+        kind := e.Type.Kind;
+        if kind != .Bool && kind != .Int && kind != .Float && kind != .String  return .Maybe;
+        if n.Kind == .BasicLit  return ifx ((cast(*Ast.BasicLit) n).TokKind == .String) == (kind == .String) then Fit.Maybe else Fit.No;
+        return ifx lexicalStruct(f, lexicalTypeOf(f, lf, n)).Node != null then Fit.No else Fit.Maybe;
+    }
+    isPointer := isPointerNode(want.Node);
+    target    := lexicalStruct(f, want);
+    if target.Node == null  return .Maybe;
+    if n.Kind == .BasicLit  return .No;
+    type := namedType(f, lexicalTypeOf(f, lf, n));
+    arg  := lexicalStruct(f, type);
+    if arg.Node == null  return .Maybe;
+    // The type of '*x' has no pointer in lexicalTypeOf.
+    if isPointer != (isPointerNode(n) || isPointerNode(type.Node))  return .No;
+    if arg.Node == target.Node  return ifx (cast(*Ast.StructType) arg.Node).PolyParams.Count == 0 then Fit.Exact else Fit.Maybe;
+    for m: (cast(*Ast.StructType) arg.Node).Members  if m != null && m.Kind == .Using  return .Maybe;
+    return .No;
+}
+
+// A field that a template uses of a value whose type is the type parameter Param.
+FieldUse :: struct {
+    Param: *Ast.Ident;
+    Name:  string;
+}
+
+// Adds a type for each type parameter of lit that no list has: the struct with all its fields. No type when
+// structs with different declarations of the fields have them.
+inferTypes :: (f: *SiteFinder, lf: *Check.LspFile, lit: *Ast.ProcLit, lists: *[..] *TypeBinding) {
+    uses: [..] FieldUse;
+    uses.Allocator = TEMP;
+    if lit.Body != null  collectFieldUses(f, lf, *lit.Body.Base, *uses);
+    for u, i: uses {
+        isFirst := true;
+        for j: 0..<i  if uses[j].Param == u.Param  isFirst = false;
+        if !isFirst || declaredParam(lit.Type, u.Param.Name) != u.Param  continue;
+        known := false;
+        for env: lists.* {
+            b := bindingOf(f, env, u.Param);
+            if b != null && namedType(f, b.Type).Node != null  known = true;
+        }
+        if known  continue;
+        type := structWithFields(f, uses, u.Param);
+        if type.Node == null  continue;
+        if lists.*.Count == 0  arrayAdd(lists, null);
+        for * env: lists.*  bindType(env, u.Param, type);
+    }
+}
+
+collectFieldUses :: (f: *SiteFinder, lf: *Check.LspFile, n: *Ast.Node, out: *[..] FieldUse) {
+    if n.Kind == .Selector {
+        sel := cast(*Ast.Selector) n;
+        if sel.Expr != null && sel.Field != null && sel.Field.Kind == .Ident {
+            t := lexicalStruct(f, lexicalTypeOf(f, lf, sel.Expr));
+            if t.Param != null  arrayAdd(out, FieldUse.{ t.Param, (cast(*Ast.Ident) sel.Field).Name });
+        }
+    } else if n.Kind == .CompoundLit && (cast(*Ast.CompoundLit) n).Type != null {
+        cl := cast(*Ast.CompoundLit) n;
+        t  := lexicalStruct(f, .{ lf, cl.Type, null });
+        for el: cl.Elems {
+            if t.Param == null || el == null || el.Kind != .FieldValue  continue;
+            name := (cast(*Ast.FieldValue) el).Name;
+            if name != null && name.Kind == .Ident  arrayAdd(out, FieldUse.{ t.Param, (cast(*Ast.Ident) name).Name });
+        }
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  collectFieldUses(f, lf, c, out);
+}
+
+// The struct of the program that has all the fields that uses has for param.
+structWithFields :: (f: *SiteFinder, uses: [] FieldUse, param: *Ast.Ident) -> LexicalType {
+    // Slices and strings have these too.
+    isStruct := false;
+    for u: uses  if u.Param == param && u.Name != "Count" && u.Name != "Data" && u.Name != "Allocated" && u.Name != "Allocator"  isStruct = true;
+    if !isStruct  return .{};
+
+    first: LexicalType;
+    structs: [..] *Ast.Node;
+    structs.Allocator = TEMP;
+    for * lf: f.Checked.Lsp.Files {
+        if lf.File == null || lf.Root == null  continue;
+        structs.Count = 0;
+        collectStructs(*lf.Root.Base, *structs);
+        for s: structs {
+            type := LexicalType.{ Lf = lf, Node = s };
+            fits := true;
+            same := true;
+            for u: uses {
+                if u.Param != param  continue;
+                _, id, _ := lexicalField(f, type, u.Name);
+                if id == null {
+                    fits = false;
+                    break;
+                }
+                if first.Node == null  continue;
+                _, other, _ := lexicalField(f, first, u.Name);
+                if other != id  same = false;
+            }
+            if !fits  continue;
+            if !same  return .{};
+            if first.Node == null  first = type;
+        }
+    }
+    return first;
+}
+
+collectStructs :: (n: *Ast.Node, out: *[..] *Ast.Node) {
+    if n.Kind == .StructType  arrayAdd(out, n);
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  collectStructs(c, out);
 }
 
 // True when the number and the names of the arguments fit the parameters.
@@ -296,6 +463,15 @@ localConstant :: (lf: *Check.LspFile, name: *Ast.Ident) -> *Ast.Node {
     return null;
 }
 
+// True for the declaration of a type parameter: '$T' in a type or as the name of a parameter.
+isTypeParam :: (lf: *Check.LspFile, name: *Ast.Ident) -> bool {
+    for < c: findNodeChain(lf.Root, name.Span.Lo, TEMP) {
+        if c.Kind == .Poly   return (cast(*Ast.Poly) c).Name == name;
+        if c.Kind == .Field  return (cast(*Ast.Field) c).Name == name && (cast(*Ast.Field) c).IsPoly;
+    }
+    return false;
+}
+
 // Replaces the names of aliases and type parameters by the types that they stand for.
 namedType :: (f: *SiteFinder, type: LexicalType) -> LexicalType {
     t := type;
@@ -312,7 +488,7 @@ namedType :: (f: *SiteFinder, type: LexicalType) -> LexicalType {
         if t.Node.Kind == .Poly {
             name := (cast(*Ast.Poly) t.Node).Name;
             b    := ifx name != null then bindingOf(f, t.Env, name) else null;
-            if b == null  return t;
+            if b == null  return .{ Param = name };
             t = b.Type;
             continue;
         }
@@ -326,6 +502,7 @@ namedType :: (f: *SiteFinder, type: LexicalType) -> LexicalType {
                     t = b.Type;
                     continue;
                 }
+                if isTypeParam(t.Lf, local)  return .{ Param = local };
                 t.Node = localConstant(t.Lf, local);
                 continue;
             }
@@ -406,6 +583,7 @@ callType :: (f: *SiteFinder, lf: *Check.LspFile, call: *Ast.Call, index: s64, de
         if pt.Node == null  return .{};
         params := (cast(*Ast.ProcType) pt.Node).Params;
         if call.Args.Count > 0 && calledParam(params, call.Args[call.Args.Count - 1], call.Args.Count - 1) == null  continue;
+        if argumentsFit(f, lf, call, o) == .No  continue;
         t := resultType(f, lf, call, pt, index, depth);
         s := lexicalStruct(f, t);
         if s.Node == null || (known != null && known != s.Node)  return .{};
