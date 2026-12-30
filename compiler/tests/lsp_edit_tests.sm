@@ -835,6 +835,8 @@ END);
             .{ "g = h.At + g;",                   "g = GridOps.operator +(g, h.At);" },
             .{ "g = next() + 2;",                 "g = GridOps.operator +(next(), 2);" },
             .{ "g = 2 + next();",                 "g = GridOps.operator +(next(), 2);" },
+            .{ "g = at() + next();",              "g = GridOps.operator +(n = at(), g = next());" },
+            .{ "g[2] = at(); g = g[2] + next();", "GridOps.operator []=(*g, 2, at()); g = GridOps.operator +(n = GridOps.operator [](g, 2), g = next());" },
             .{ "g = (1 + g) + 2;",                "g = GridOps.operator +((GridOps.operator +(g, 1)), 2);" },
             .{ "g = g + /* two */ 2;",            "g = GridOps.operator +(g, /* two */ 2);" },
             .{ "g = g /* a /* b */ */ + 2;",      "g = GridOps.operator +(g, /* a /* b */ */ 2);" },
@@ -851,7 +853,7 @@ END);
             .{ "g = more(g); g = more(1 + g);",   "g = more(g); g = more(GridOps.operator +(g, 1));" },
             .{ "bump(*g); bump(*g);",             "bump(*g); bump(*g);" },
         ];
-        gridHead := "same :: (a: $T) -> T { return a; }\nnext :: () -> Grid.Grid { return .{}; }\n";
+        gridHead := "at :: () -> s64 { return 1; }\nsame :: (a: $T) -> T { return a; }\nnext :: () -> Grid.Grid { return .{}; }\n";
         gridOld  := "more :: (a: $T) -> T { b := 1 + a; b += 1; return b + 1; }\nbump :: (g: *Grid.Grid) #expand { g.* = g.* + 1; n := g.*[0]; g.*[n] = 2; }\n";
         gridNew  := "more :: (a: $T) -> T { b := GridOps.operator +(a, 1); b = GridOps.operator +(b, 1); return GridOps.operator +(b, 1); }\nbump :: (g: *Grid.Grid) #expand { g.* = GridOps.operator +(g.*, 1); n := GridOps.operator [](g.*, 0); GridOps.operator []=(*g.*, n, 2); }\n";
         gridMain := "main :: () { g: Grid.Grid; h: Grid.Holder; n := 0; g = g + n; g = more(g); bump(*g); _ = h; _ = next(); _ = same(n); % }\n";
@@ -862,8 +864,8 @@ END);
             expectAction(*f, MAIN, old, "#import \"GridOps", "Convert to 'GridOps :: #import'", want);
         }
         // A call that would run two times or in another order: the procedure gets its own bare import.
-        gridTail := "at :: () -> s64 { return 1; }\nheld: Grid.Holder;\npick :: () -> *Grid.Holder { return *held; }\n";
-        for code: string.[ "g = at() + next();", "pick().Item += 1;", "g[at()] += 1;" ] {
+        gridTail := "held: Grid.Holder;\npick :: () -> *Grid.Holder { return *held; }\n";
+        for code: string.[ "pick().Item += 1;", "g[at()] += 1;" ] {
             body := tprint(gridMain, code);
             old  := tprint("Grid :: #import \"Grid\";\n#import \"GridOps\";\n%%%%", gridHead, gridOld, gridTail, body);
             want := tprint("Grid :: #import \"Grid\";\nGridOps :: #import \"GridOps\";\n%%%%", gridHead, gridNew, gridTail, Strings.replaceAll(body, "main :: () {", "main :: () { #import \"GridOps\";", TEMP));
@@ -874,12 +876,18 @@ END);
         mixedOld  := "more :: (a: $T) -> T {\n    b := 1 + a;\n    return b;\n}\nmain :: () { g: Grid.Grid; g = more(g) + 1; _ = more(2); }\n";
         mixedNew  := "more :: (a: $T) -> T {\n    #import \"GridOps\";\n    b := 1 + a;\n    return b;\n}\nmain :: () { g: Grid.Grid; g = GridOps.operator +(more(g), 1); _ = more(2); }\n";
         expectAction(*f, MAIN, tprint("%#import \"GridOps\";\n%", mixedHead, mixedOld), "#import \"GridOps", "Convert to 'GridOps :: #import'", tprint("%GridOps :: #import \"GridOps\";\n%", mixedHead, mixedNew));
-        // An import in the body would hide a parameter or an operator of the file, or is not visible in a macro.
+        // The same in a macro, and an operator at file scope.
+        mixedOld = "plus :: (a: *$T) #expand { a.* = 1 + a.*; }\nmain :: () { g: Grid.Grid; n := 1; plus(*g); plus(*n); }\n";
+        mixedNew = "plus :: (a: *$T) #expand { #import \"GridOps\"; a.* = 1 + a.*; }\nmain :: () { g: Grid.Grid; n := 1; plus(*g); plus(*n); }\n";
+        expectAction(*f, MAIN, tprint("%#import \"GridOps\";\n%", mixedHead, mixedOld), "#import \"GridOps", "Convert to 'GridOps :: #import'", tprint("%GridOps :: #import \"GridOps\";\n%", mixedHead, mixedNew));
+        mixedOld = "at :: () -> s64 { return 1; }\nnext :: () -> Grid.Grid { return .{}; }\nSUM :: #run (at() + next());\nmain :: () { _ = SUM; }\n";
+        mixedNew = "at :: () -> s64 { return 1; }\nnext :: () -> Grid.Grid { return .{}; }\nSUM :: #run (GridOps.operator +(n = at(), g = next()));\nmain :: () { _ = SUM; }\n";
+        expectAction(*f, MAIN, tprint("%#import \"GridOps\";\n%", mixedHead, mixedOld), "#import \"GridOps", "Convert to 'GridOps :: #import'", tprint("%GridOps :: #import \"GridOps\";\n%", mixedHead, mixedNew));
+        // An import in the body would hide a parameter or an operator of the file.
         fixtureFile("/ws/modules/GridMore.sm", "#import \"Grid\";\nSTEP :: 1;\noperator + :: (g: Grid, n: s64) -> Grid #symmetric { r := g; r.Cells[0] += n; return r; }\n");
         for decls: string.[
-            "add :: (STEP: s64) -> Grid.Grid { return at() + next() + STEP; }\n",
-            "operator + :: (g: Grid.Grid, h: Grid.Grid) -> Grid.Grid { _ = h; return g; }\nadd :: () -> Grid.Grid { return (at() + next()) + next(); }\n",
-            "add :: () -> Grid.Grid #expand { return at() + next(); }\nuse :: () -> Grid.Grid { return add(); }\n",
+            "add :: (a: $T, STEP: s64) -> T { _ = STEP; return a + 1; }\nuse :: () { _ = add(next(), 1); _ = add(2, 1); }\n",
+            "operator + :: (g: Grid.Grid, h: Grid.Grid) -> Grid.Grid { _ = h; return g; }\nadd :: (a: $T) -> T { _ = next() + next(); return a + 1; }\nuse :: () { _ = add(next()); _ = add(2); }\n",
         ] {
             code := tprint("Grid :: #import \"Grid\";\n#import \"GridMore\";\nnext :: () -> Grid.Grid { return .{}; }\nat :: () -> s64 { return STEP; }\n%main :: () { }\n", decls);
             expectNoAction(*f, MAIN, code, "#import \"GridMore", "Convert to 'GridMore :: #import'");
@@ -937,6 +945,13 @@ END);
                 "Move to a new file 'add_all.sm' and export 'Pair', 'pair'",
                 "#load \"add_all.sm\";\nmain :: () { _ = addAll() + pair().A; }\n",
                 "addAll :: () -> s64 { return pair().A + ONLY; }\n\nPair :: struct { A: s64; }\n\npair :: () -> Pair { return .{ 1 }; }\n\n#scope_file\n\nONLY :: 1;\n",
+            },
+            // A '#if' moves as one statement.
+            .{
+                "addAll :: () -> s64 { return LINE + KEPT; }\nmain :: () { _ = addAll() + KEPT; }\n#scope_file\n#if OS == .Windows {\n    LINE :: 1;\n} else {\n    LINE :: 2;\n}\n#if true { KEPT :: 3; }\n",
+                "Move to a new file 'add_all.sm' and export 'KEPT'",
+                "#load \"add_all.sm\";\nmain :: () { _ = addAll() + KEPT; }\n",
+                "addAll :: () -> s64 { return LINE + KEPT; }\n\n#if true { KEPT :: 3; }\n\n#scope_file\n\n#if OS == .Windows {\n    LINE :: 1;\n} else {\n    LINE :: 2;\n}\n",
             },
             // A selected declaration of only this file, and an operator.
             .{
