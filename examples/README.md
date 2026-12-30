@@ -150,6 +150,7 @@ seam build examples/10_build/Build.sm - test
 | `strings.sm` | The Strings module |
 | `utf8.sm` | UTF-8 code points |
 | `hash_map.sm` | The HashMap module |
+| `bits.sm` | The Bits module: bit counts of integers |
 | `math.sm` | Vectors, matrices, quaternions |
 | `solver.sm` | The Solver module: dense and sparse linear solvers, eigenvalues and nonlinear least squares |
 | `shader.sm` | The Shader module: vertex, fragment and compute shaders in Seam, emitted as SPIR-V, HLSL and GLSL |

@@ -1115,6 +1115,18 @@ main :: () {
 | Numbers | The module gives no numbers. The OS code of each module declares the numbers it uses as constants |
 
 ## SIMD
+## Bit counts
+
+The `Bits` module declares three `#intrinsic` procedures for each integer type. They work in `#run` and at runtime.
+
+```
+leadingZeros  :: (x: $T) -> s64 #intrinsic;
+trailingZeros :: (x: $T) -> s64 #intrinsic;
+popCount      :: (x: $T) -> s64 #intrinsic;
+```
+
+`leadingZeros` and `trailingZeros` of 0 give the width of `T` in bits. A signed value counts the bits of its two's complement. An untyped constant has the type `s64`.
+
 
 Seam provides portable SIMD vector types in the language, a portable `Simd` standard module, and architecture-specific intrinsic modules gated by `#if ARCH` and CPU feature checks.
 
@@ -1199,7 +1211,7 @@ Any Seam code can run at compile time, and its results can become data, declarat
 | `#modify` | Run code on polymorph parameters |
 | `#compile_time` | Procs that may only run inside the compiler |
 | `#compiler` | `#compile_time` procs that the compiler implements; only in the `Compiler` module |
-| `#intrinsic` | Procs without a body that the compiler implements as instructions; only in `Thread` (atomics), `Math` (`intrinsicSqrt`, `intrinsicFloor`, `intrinsicCeil`, `intrinsicTrunc`, `intrinsicRound`, `intrinsicFabs`, `intrinsicFma`), `Syscall` (`syscall`), `Simd` and target SIMD modules (`SimdX86`) |
+| `#intrinsic` | Procs without a body that the compiler implements as instructions; only in `Thread` (atomics), `Math` (`intrinsicSqrt`, `intrinsicFloor`, `intrinsicCeil`, `intrinsicTrunc`, `intrinsicRound`, `intrinsicFabs`, `intrinsicFma`), `Bits` (`leadingZeros`, `trailingZeros`, `popCount`), `Syscall` (`syscall`), `Simd` and target SIMD modules (`SimdX86`) |
 | `#compiles(expr)` | True if `expr` typechecks; for tests and `#assert` |
 | `#caller_location` | Source location of the caller; used for errors that point at the user's code |
 | `#caller_scope` | Parameter type on an `#expand` macro that exposes a caller's lexical scope as `c.name` |
@@ -1954,7 +1966,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `tempCString` | In the `Memory` module, because it needs temp storage |
 | Build metaprogram | Jai style: `Compiler` module with workspaces, build options, `addBuildFile` / `addBuildString` and an intercepted message loop; an intercepted workspace compiles only inside `compilerWaitForMessage`; the default workspace writes its output unless `setBuildOptionsDc(.{DoOutput = false})`; compile-time arguments after a lone `-`; `.Typechecked` gives name, kind, `Type`, location and notes, and for a polymorphic procedure its instance parameters |
 | `#compiler` | Body-less `#compile_time` procedures implemented by the compiler; only in the `Compiler` module; not a procedure value |
-| `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread`, `Math`, `Syscall`, `Simd` and target SIMD modules; the declared names select the intrinsic; not a procedure value |
+| `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread`, `Math`, `Bits`, `Syscall`, `Simd` and target SIMD modules; the declared names select the intrinsic; not a procedure value |
 | `syscall` | `#intrinsic` of the `Syscall` module: number and 0 to 6 integer, enum or pointer arguments as `s64`, result `s64`; Linux x86-64 only (compile error on other targets); an error in `#run` (decided 2026-12-13) |
 | Target constants | Built-in `OS` (`OperatingSystem`), `ARCH` (`Architecture`: `X86_64`, `ARM64`) and `CPU_FEATURES` (`CpuFeature` flags from `-cpu`/`-features`) (updated 2026-12-22) |
 | Atomics | `#intrinsic` procedures of the `Thread` module (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |

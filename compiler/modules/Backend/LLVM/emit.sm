@@ -797,6 +797,8 @@ emitInstr :: (e: *Emitter, instr: LIR.Instr) -> ValueRef {
             else                      emitMathIntrinsic(e, instr);
         case .Syscall;
             emitSyscall(e, instr);
+        case .LeadingZeros, .TrailingZeros, .PopCount;
+            emitBitCount(e, instr);
         case .VecCmp, .VecSplat, .VecExtract, .VecInsert, .VecShuffle, .VecSelect, .VecReduce,
              .VecAny, .VecAll, .VecExtractMask, .VecMinS, .VecMinU, .VecMinF, .VecMaxS, .VecMaxU,
              .VecMaxF, .VecAbsS, .VecAddSatS, .VecAddSatU, .VecSubSatS, .VecSubSatU,
@@ -1061,6 +1063,19 @@ emitSyscall :: (e: *Emitter, instr: LIR.Instr) {
 
 emitMathIntrinsic :: (e: *Emitter, instr: LIR.Instr) {
     slot  := cast(s64) instr.Op - cast(s64) LIR.Op.MathSqrt;
+emitBitCount :: (e: *Emitter, instr: LIR.Instr) {
+    t      := ty(e, instr.Type);
+    prefix := "llvm.ctpop.i";
+    if instr.Op == .LeadingZeros        prefix = "llvm.ctlz.i";
+    else if instr.Op == .TrailingZeros  prefix = "llvm.cttz.i";
+    // The second argument of ctlz and cttz is false: the result for 0 is the width.
+    params := TypeRef.[ t, e.TI1 ];
+    args   := ValueRef.[ value(e, instr.Args[0], instr.Type), constNull(e.TI1) ];
+    count: u32 = ifx instr.Op == .PopCount then 1 else 2;
+    fn, fnT := getOrDeclareIntrinsic(e, tprint("%%", prefix, instr.Type.Bits), t, params[0..<cast(s64) count]);
+    setReg(e, instr, buildCall2(e.B, fnT, fn, *args[0], count, rname(e, instr.Dst)));
+}
+
     isF64 := instr.Type.Bits == 64;
     key   := slot * 2 + ifx isF64 then cast(s64) 1 else cast(s64) 0;
     ft    := ifx isF64 then e.TF64 else e.TF32;

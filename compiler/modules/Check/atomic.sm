@@ -1,4 +1,4 @@
-// Atomic, Math and Syscall #intrinsic procedures (Apache 2.0 license, see LICENSE).
+// Atomic, Math, Bits and Syscall #intrinsic procedures (Apache 2.0 license, see LICENSE).
 
 AtomicCall :: struct {
     Type:      *Types.Type;
@@ -12,6 +12,10 @@ isAtomicBuiltin :: (b: Builtin) -> bool {
 
 isMathBuiltin :: (b: Builtin) -> bool {
     return b >= .MathSqrt && b <= .MathFma;
+}
+
+isBitBuiltin :: (b: Builtin) -> bool {
+    return b >= .LeadingZeros && b <= .PopCount;
 }
 
 atomicBuiltinName :: (b: Builtin) -> string {
@@ -84,10 +88,17 @@ lookupMathBuiltin :: (name: string) -> Builtin {
     return .None;
 }
 
+lookupBitBuiltin :: (name: string) -> Builtin {
+    if name == "leadingZeros"   return .LeadingZeros;
+    if name == "trailingZeros"  return .TrailingZeros;
+    if name == "popCount"       return .PopCount;
+    return .None;
+}
+
 resolveIntrinsicProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType) {
     dir := findProcDirective(pt, "intrinsic");
-    if e.Module == null || (e.Module.Name != "Thread" && e.Module.Name != "Math" && e.Module.Name != "Syscall" && e.Module.Name != "Simd" && e.Module.Name != "SimdX86") {
-        checkError(c, dir.Span, "'#intrinsic' is only allowed in the Thread, Math, Syscall, Simd and SimdX86 modules");
+    if e.Module == null || (e.Module.Name != "Thread" && e.Module.Name != "Math" && e.Module.Name != "Bits" && e.Module.Name != "Syscall" && e.Module.Name != "Simd" && e.Module.Name != "SimdX86") {
+        checkError(c, dir.Span, "'#intrinsic' is only allowed in the Thread, Math, Bits, Syscall, Simd and SimdX86 modules");
         return;
     }
     if e.Module.Name == "Simd" || e.Module.Name == "SimdX86" {
@@ -105,6 +116,7 @@ resolveIntrinsicProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType) {
     b := Builtin.None;
     if e.Module.Name == "Thread"     b = lookupAtomicBuiltin(e.Name);
     else if e.Module.Name == "Math"  b = lookupMathBuiltin(e.Name);
+    else if e.Module.Name == "Bits"  b = lookupBitBuiltin(e.Name);
     else if e.Name == "syscall"      b = .Syscall;
     if b == .None {
         checkError(c, e.Span, "the compiler has no intrinsic '%'", e.Name);
@@ -272,6 +284,22 @@ checkMathIntrinsic :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
         if !convert(c, *args[i], resType, call.Args[i])  return invalidOp();
     }
     return .{ Mode = .Value, Type = resType };
+}
+
+checkBitIntrinsic :: (c: *Checker, call: *Ast.Call, b: Builtin) -> Operand {
+    name := ifx b == .LeadingZeros then "leadingZeros" else (ifx b == .TrailingZeros then "trailingZeros" else "popCount");
+    if call.Args.Count != 1 {
+        checkError(c, call.Span, "'%' expects 1 argument, got %", name, call.Args.Count);
+        return invalidOp();
+    }
+    op := checkExpr(c, call.Args[0], null);
+    if c.Yielded || !useAsValue(c, *op, call.Args[0]) || isBad(op)  return invalidOp();
+    if !Types.isInteger(op.Type) {
+        checkError(c, call.Args[0].Span, "'%' expects an integer argument, got %", name, typeName(op.Type));
+        return invalidOp();
+    }
+    if Types.isUntyped(op.Type) && !convert(c, *op, Types.tS64, call.Args[0])  return invalidOp();
+    return .{ Mode = .Value, Type = Types.tS64 };
 }
 
 SYSCALL_MAX_ARGS :: 6;
