@@ -217,9 +217,9 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 
 ## Gaps
 
-- LSP `rename` and `references`: a field in a template without an instance is found from the declared types. A field of a value with a type parameter or the result of a call is not found.
-- LSP: one edit checks the full program again. A file of the compiler takes about 1.8 s in a debug build (Phase 5, latency).
-- LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module on types of another module.
-- LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
+- LSP `rename` and `references`: in a template without an instance, a field of a value whose type is a type parameter of that template is not found. The declarations do not give its type.
+- LSP: one check for each group of waiting edits, on all threads, but of the full program. An edit of `compiler/main.sm` takes about 1.25 s in a debug build and 0.25 s in a release build (Phase 5, latency).
+- LSP: conversion of a bare `#import` to a named one is not offered when an operator that needs the import is in a template, uses `#symmetric` with swapped operands, has a comment between its operands, or is an `a[i] op= v` with `operator []=` or an `a.b op= v` without `operator op=`.
+- LSP: `#insert` and `#expand` previews open as a file (`window/showDocument`). A client without that request gets a message.
 - LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
