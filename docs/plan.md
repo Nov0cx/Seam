@@ -217,7 +217,6 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 
 ## Gaps
 
-- LSP `rename` and `references`: a field of a value whose type is a type parameter is not found when the program has no call of the template, or only calls that can select more than one overload.
-- LSP: conversion of a bare `#import` to a named one is not offered when a procedure must keep an operator (a call by name would call a procedure two times, or the instances of a template do not use the same operator) and a bare import in it would hide a parameter or another operator.
-- LSP: "Move to a new file" is not offered when a `#scope_file` declaration that both files use has a name that the module or a file that imports it already uses.
+- LSP `rename` and `references`: a field of a value whose type is a type parameter is not found when no call gives the type and more than one struct has the fields that the template uses.
+- LSP: "Move to a new file" is not offered when a `#scope_file` operator or `forExpansion` that both files use can take the same operands as one that another file sees, or when a string for `#insert` contains the name of a declaration that needs a new name.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
