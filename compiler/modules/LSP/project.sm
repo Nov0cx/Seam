@@ -12,13 +12,17 @@ ProjectRoot :: struct {
 }
 
 AnalysisSnapshot :: struct {
-    EntryPath:  string;
-    RootArena:  Arena;
-    RootFile:   *Source.SourceFile;
-    RootAst:    *Ast.File;
-    Diags:      Diag.Diagnostics;
-    Checked:    *Check.CheckedFile;
-    Allocator:  Allocator;
+    Project:         ProjectRoot;
+    Files:           FileQueries;
+    ForCursor:       bool; // the check of a text with CURSOR_NAME
+    AllowForeignRun: bool; // as in Config at the time of the check
+    MaxRunSteps:     s64;
+    RootArena:       Arena;
+    RootFile:        *Source.SourceFile;
+    RootAst:         *Ast.File;
+    Diags:           Diag.Diagnostics;
+    Checked:         *Check.CheckedFile;
+    Allocator:       Allocator;
 }
 
 destroySnapshot :: (snap: *AnalysisSnapshot) {
@@ -126,33 +130,52 @@ destroyProjectRoot :: (pr: *ProjectRoot, allocator: Allocator) {
     arrayFree(*pr.ModulePaths);
 }
 
-// Runs Check + Comptime (with safe #run policy) for docPath and updates s.Snapshot.
+cloneProjectRoot :: (pr: *ProjectRoot, allocator: Allocator) -> ProjectRoot {
+    out := ProjectRoot.{
+        EntryPath     = Strings.clone(pr.EntryPath, allocator),
+        SyntheticText = Strings.clone(pr.SyntheticText, allocator),
+        ExpandSmi     = pr.ExpandSmi,
+        ProgramDir    = Strings.clone(pr.ProgramDir, allocator),
+    };
+    out.ModulePaths.Allocator = allocator;
+    for p: pr.ModulePaths  arrayAdd(*out.ModulePaths, Strings.clone(p, allocator));
+    return out;
+}
+
+// Makes the check of the program of docPath s.Snapshot.
 analyzeDocument :: (s: *Server, docPath: string) -> *AnalysisSnapshot {
-    snap := buildSnapshot(s, docPath);
-    if snap == null  return null;
-    if s.Snapshot != null  destroySnapshot(s.Snapshot);
-    s.Snapshot = snap;
+    snap := acquireSnapshot(s, docPath);
+    if snap != null  s.Snapshot = snap;
     return snap;
 }
 
-// Runs Check + Comptime (with safe #run policy) for docPath. The caller destroys the snapshot.
+// Checks the program of docPath without the cache. The caller destroys the snapshot.
 buildSnapshot :: (s: *Server, docPath: string) -> *AnalysisSnapshot {
     if isPreview(s, docPath)  return null;
     withTempMark {
         pr := resolveProject(s, docPath, TEMP);
-        fs := overlayFsHooks(*s.Store);
+        return checkProject(s, *pr);
+    }
+}
 
+// Runs Check + Comptime (with safe #run policy) for a program.
+checkProject :: (s: *Server, pr: *ProjectRoot) -> *AnalysisSnapshot {
+    withTempMark {
         snap := new(AnalysisSnapshot, s.Allocator);
         zeroBytes(cast(*u8) snap, sizeOf(AnalysisSnapshot));
         snap.Allocator = s.Allocator;
         arenaInit(*snap.RootArena, 16 * KiB, s.Allocator);
         rootAlloc := arenaAllocator(*snap.RootArena);
-        snap.EntryPath = Strings.clone(pr.EntryPath, rootAlloc);
+        snap.AllowForeignRun = s.Config.AllowForeignRun;
+        snap.MaxRunSteps     = s.Config.MaxRunSteps;
+        snap.Project         = cloneProjectRoot(pr, rootAlloc);
+        fileQueriesInit(*snap.Files, overlayFsHooks(*s.Store), rootAlloc);
+        fs := recordingFsHooks(*snap.Files);
         Diag.init(*snap.Diags, s.Allocator);
 
         // Load or synthesize root source file.
         if pr.SyntheticText.Count > 0 {
-            snap.RootFile = Source.makeFile(snap.EntryPath, Strings.clone(pr.SyntheticText, rootAlloc), rootAlloc);
+            snap.RootFile = Source.makeFile(snap.Project.EntryPath, Strings.clone(pr.SyntheticText, rootAlloc), rootAlloc);
         } else {
             loaded, ok := Check.fsLoadSource(fs, pr.EntryPath, rootAlloc);
             if !ok {
@@ -193,6 +216,8 @@ buildSnapshot :: (s: *Server, docPath: string) -> *AnalysisSnapshot {
         sess := Check.beginWithHooks(fs, snap.RootFile, snap.RootAst, *snap.Diags, s.Allocator, opts);
         for Check.step(sess) != .Done {}
         snap.Checked = Check.finish(sess);
+        // The recorder dies with the snapshot.
+        s.Comptime.FS = overlayFsHooks(*s.Store);
         return snap;
     }
 }

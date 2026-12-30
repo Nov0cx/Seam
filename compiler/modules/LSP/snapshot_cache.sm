@@ -1,0 +1,189 @@
+// Reuse of finished checks (Apache 2.0 license, see LICENSE).
+//
+// A snapshot keeps each file query of its check and a hash of the answer. The server uses the snapshot
+// again when the queries still give the same answers: after a save, when the user goes back to another
+// program, and when a completion has the same text around the word at the cursor.
+
+// The current program, its check with CURSOR_NAME and another program. A check of a large program needs
+// more than 100 MiB.
+MAX_SNAPSHOTS :: 3;
+
+FileQueryKind :: enum u8 {
+    Exists;
+    Read;
+    List;
+}
+
+FileQuery :: struct {
+    Kind:   FileQueryKind;
+    Path:   string;
+    Answer: u64;
+}
+
+// The file queries of one check, in the order of the first use.
+FileQueries :: struct {
+    Base:      Check.FsHooks;
+    List:      [..] FileQuery;
+    Seen:      [3] *HM.Map(string, bool); // by FileQueryKind: the paths in List
+    Reads:     *HM.Map(string, u64);      // the answers of .Read by canonical path
+    Allocator: Allocator;
+}
+
+fileQueriesInit :: (q: *FileQueries, base: Check.FsHooks, allocator: Allocator) {
+    q.Base           = base;
+    q.Allocator      = allocator;
+    q.List.Allocator = allocator;
+    for * m: q.Seen  m.* = HM.create(string, bool, 64, allocator);
+    q.Reads = HM.create(string, u64, 64, allocator);
+}
+
+// Hooks that ask q.Base and record the answers in q.
+recordingFsHooks :: (q: *FileQueries) -> Check.FsHooks {
+    existsFn :: (data: *void, path: string) -> bool, bool {
+        q := cast(*FileQueries) data;
+        found, isDirectory := Check.fsExists(q.Base, path);
+        record(q, .Exists, path, existsAnswer(found, isDirectory));
+        return found, isDirectory;
+    }
+
+    readFn :: (data: *void, path: string, allocator: Allocator) -> [] u8, bool {
+        q := cast(*FileQueries) data;
+        bytes, ok := Check.fsReadEntireFile(q.Base, path, allocator);
+        if !HM.contains(q.Seen[cast(s64) FileQueryKind.Read], path)  record(q, .Read, path, readAnswer(cast(string) bytes, ok));
+        return bytes, ok;
+    }
+
+    listFn :: (data: *void, path: string, allocator: Allocator) -> [] Check.FsDirEntry, bool {
+        q := cast(*FileQueries) data;
+        entries, ok := Check.fsListDirectory(q.Base, path, allocator);
+        record(q, .List, path, listAnswer(entries, ok));
+        return entries, ok;
+    }
+
+    return .{
+        Data           = cast(*void) q,
+        Exists         = existsFn,
+        ReadEntireFile = readFn,
+        ListDirectory  = listFn,
+    };
+}
+
+// The check of the program of docPath, from the cache when no file of it changed. The server owns the
+// snapshot. It lives at least until the next call with the same forCursor.
+acquireSnapshot :: (s: *Server, docPath: string, forCursor := false) -> *AnalysisSnapshot {
+    if isPreview(s, docPath)  return null;
+    withTempMark {
+        pr := resolveProject(s, docPath, TEMP);
+        at := -1;
+        for snap, i: s.Snapshots  if snap.ForCursor == forCursor && isSameProject(snap, *pr)  at = i;
+        if at >= 0 && isCurrent(s, s.Snapshots[at]) {
+            snap := s.Snapshots[at];
+            removeAt(s, at);
+            arrayAdd(*s.Snapshots, snap);
+            return snap;
+        }
+
+        snap := checkProject(s, *pr);
+        if snap == null  return null;
+        snap.ForCursor = forCursor;
+        if at < 0 && s.Snapshots.Count >= MAX_SNAPSHOTS {
+            // The first one is the oldest.
+            for old, i: s.Snapshots {
+                if old == s.Snapshot  continue;
+                at = i;
+                break;
+            }
+        }
+        if at >= 0 {
+            old := s.Snapshots[at];
+            removeAt(s, at);
+            if old == s.Snapshot  s.Snapshot = null;
+            destroySnapshot(old);
+        }
+        arrayAdd(*s.Snapshots, snap);
+        return snap;
+    }
+}
+
+destroySnapshots :: (s: *Server) {
+    for snap: s.Snapshots  destroySnapshot(snap);
+    arrayFree(*s.Snapshots);
+    s.Snapshot = null;
+}
+
+#scope_file
+
+record :: (q: *FileQueries, kind: FileQueryKind, path: string, answer: u64) {
+    seen := q.Seen[cast(s64) kind];
+    if HM.contains(seen, path)  return;
+    kept := Strings.clone(path, q.Allocator);
+    HM.set(seen, kept, true);
+    arrayAdd(*q.List, FileQuery.{ kind, kept, answer });
+    if kind == .Read  HM.set(q.Reads, Check.canonicalPath(kept, q.Allocator), answer);
+}
+
+existsAnswer :: (found: bool, isDirectory: bool) -> u64 {
+    return ifx !found then 0 else ifx isDirectory then 2 else 1;
+}
+
+readAnswer :: (text: string, ok: bool) -> u64 {
+    return ifx ok then Comptime.inputHash(text) else 0;
+}
+
+listAnswer :: (entries: [] Check.FsDirEntry, ok: bool) -> u64 {
+    if !ok  return 0;
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, 1024, TEMP);
+        for e: entries {
+            builderAppend(*b, e.Name);
+            builderAppendByte(*b, ifx e.IsDirectory then cast(u8) 1 else cast(u8) 0);
+        }
+        return Comptime.inputHash(builderStringView(*b));
+    }
+}
+
+isSameProject :: (snap: *AnalysisSnapshot, pr: *ProjectRoot) -> bool {
+    a := *snap.Project;
+    if a.EntryPath != pr.EntryPath || a.SyntheticText != pr.SyntheticText || a.ExpandSmi != pr.ExpandSmi || a.ProgramDir != pr.ProgramDir  return false;
+    if a.ModulePaths.Count != pr.ModulePaths.Count  return false;
+    for p, i: a.ModulePaths  if p != pr.ModulePaths[i]  return false;
+    return true;
+}
+
+isCurrent :: (s: *Server, snap: *AnalysisSnapshot) -> bool {
+    // A #run with #foreign calls can read what the server does not see.
+    if snap.AllowForeignRun || s.Config.AllowForeignRun || snap.MaxRunSteps != s.Config.MaxRunSteps  return false;
+    // The open documents change most and need no file access.
+    slot: s64 = 0;
+    for true {
+        canon, docPtr, ok := HM.nextEntry(s.Store.Docs, *slot);
+        if !ok  break;
+        answer, wasRead := HM.get(snap.Files.Reads, canon);
+        if wasRead && answer != readAnswer(docPtr.*.Text, true)  return false;
+    }
+    fs := overlayFsHooks(*s.Store);
+    for q: snap.Files.List {
+        withTempMark {
+            answer: u64;
+            if q.Kind == {
+                case .Exists;
+                    found, isDirectory := Check.fsExists(fs, q.Path);
+                    answer = existsAnswer(found, isDirectory);
+                case .Read;
+                    bytes, ok := Check.fsReadEntireFile(fs, q.Path, TEMP);
+                    answer = readAnswer(cast(string) bytes, ok);
+                case .List;
+                    entries, ok := Check.fsListDirectory(fs, q.Path, TEMP);
+                    answer = listAnswer(entries, ok);
+            }
+            if answer != q.Answer  return false;
+        }
+    }
+    return true;
+}
+
+removeAt :: (s: *Server, at: s64) {
+    for i: at..<(s.Snapshots.Count - 1)  s.Snapshots[i] = s.Snapshots[i + 1];
+    _ = arrayPop(*s.Snapshots);
+}
