@@ -61,6 +61,21 @@ handleRename :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
     }
 }
 
+// The '#foreign' or '#export' of the procedure whose name is at offset, when the name is also the C symbol.
+cSymbolDirective :: (lf: *Check.LspFile, offset: u32) -> *Ast.Directive {
+    for < n: findNodeChain(lf.Root, offset, TEMP) {
+        if n.Kind != .Decl  continue;
+        d := cast(*Ast.Decl) n;
+        if d.Names.Count != 1 || d.Values.Count != 1 || !spanContains(d.Names[0].Span, offset)  return null;
+        v  := d.Values[0];
+        pt := ifx v.Kind == .ProcType then cast(*Ast.ProcType) v else ifx v.Kind == .ProcLit then (cast(*Ast.ProcLit) v).Type else null;
+        if pt == null  return null;
+        for dir: pt.Directives  if (dir.Name == "foreign" || dir.Name == "export") && dir.Operand == null  return dir;
+        return null;
+    }
+    return null;
+}
+
 #scope_file
 
 SKIPPED_DIRECTORIES :: string.[ "build", "vendor", "node_modules" ];
@@ -112,6 +127,11 @@ addRenameEdits :: (s: *Server, snap: *AnalysisSnapshot, sites: *SiteFinder, key:
         err := collisionAt(sites, site, newName);
         if err.Count > 0  return err;
         addEdit(we, s, site.File, site.Span, newName);
+        lf := lspFileOf(sites.Checked, site.File);
+        if !site.Decl || lf == null  continue;
+        // The C symbol stays.
+        dir := cSymbolDirective(lf, site.Span.Lo);
+        if dir != null  addEdit(we, s, site.File, .{ dir.Span.Hi, dir.Span.Hi }, tprint(" \"%\"", sites.Name));
     }
     return "";
 }
