@@ -557,7 +557,7 @@ print("% of % files, 100\%\n", done, total);
 - `OS`: target operating system, of built-in type `OperatingSystem :: enum { Windows; Linux; MacOS; }`.
 - `ARCH`: target CPU architecture, of built-in type `Architecture :: enum { X86_64; ARM64; }`.
 - `CPU_FEATURES`: baseline target CPU features set by the build flags (`-cpu`, `-features`), of built-in type `CpuFeature :: enum_flags u64 { SSE2; SSE4_1; AVX; AVX2; FMA; NEON; }`.
-- `SANITIZE_ADDRESS`: `true` in a build with `-sanitize address`, of type `bool`. `HEAP` then gives blocks of the C heap, which the address sanitizer checks.
+- `SANITIZE_ADDRESS`: `true` in a build with `-sanitize address`, of type `bool`. `HEAP` and the `Heap` module then give blocks of the C heap, which the address sanitizer checks. The arenas poison their bytes that are in no block.
 
 Code selects platform or target code with `#if OS == .Windows`, `#if ARCH == .X86_64` and `#if (CPU_FEATURES & .AVX2) != 0`.
 
@@ -1338,7 +1338,7 @@ Identifiers in a quasi-quote resolve where the `#code` is written, unless backti
 | Position | In a procedure body the statements go into the current scope. At file scope the code can contain only what file scope allows. In an expression the code must be one expression |
 | `#unquote(x)` | A `Code` or a `*CodeNode` splices its tree. An integer, float, `bool` or `string` value becomes a literal. A `Type` becomes the type. `#unquote(..list)` with a `[] Code` splices each element into a list of statements, arguments or enum members. In a declaration name or after `.`, the `Code` must be one identifier. `#unquote` outside `#code` is an error |
 | Hygiene | A name without backtick in inserted `Code` resolves first among the declarations of the same insertion, then in the scope of its `#code`. A declaration without backtick is visible only to the code of the same insertion. A backticked name resolves, and a backticked declaration is declared, at the insertion site |
-| Locals | A `#code` cannot use the local variables of the procedure around it (no closures). Use `#unquote` to splice their values, or a backticked name for a variable at the insertion site. The code of a macro argument can use the local variables at the call |
+| Locals | A `#code` cannot use the local variables of the procedure or macro around it, or the implicit `it` and `itIndex` of a `for` around it or around the `#insert` (no closures). Use `#unquote` to splice their values, or a backticked name for a variable at the insertion site. The code of a macro argument can use the local variables at the call |
 | Strings | `#insert "string"` has no hygiene: all names resolve at the insertion site |
 
 ```
@@ -1991,7 +1991,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | `#intrinsic` | Body-less procedures that the compiler implements as instructions; only in the `Thread`, `Math`, `Bits`, `Syscall`, `Simd` and target SIMD modules; the declared names select the intrinsic; not a procedure value |
 | `syscall` | `#intrinsic` of the `Syscall` module: number and 0 to 6 integer, enum or pointer arguments as `s64`, result `s64`; Linux x86-64 only (compile error on other targets); an error in `#run` (decided 2026-12-13) |
 | Target constants | Built-in `OS` (`OperatingSystem`), `ARCH` (`Architecture`: `X86_64`, `ARM64`) and `CPU_FEATURES` (`CpuFeature` flags from `-cpu`/`-features`) (updated 2026-12-22) |
-| Address sanitizer | `-sanitize address` on Windows and Linux: the LLVM pass and the runtime of clang. The built-in constant `SANITIZE_ADDRESS` moves `HEAP` to the C heap (decided 2026-12-30) |
+| Address sanitizer | `-sanitize address` on Windows and Linux: the LLVM pass and the runtime of clang. The built-in constant `SANITIZE_ADDRESS` moves `HEAP` and the `Heap` module to the C heap, and the arenas poison their free bytes. In a release build the checks are added before the optimizer, so it cannot remove a wrong access (decided 2026-12-30) |
 | `Bits` module | `leadingZeros`, `trailingZeros` and `popCount` as `#intrinsic`; the zero counts of 0 are the width of the type (decided 2026-12-30) |
 | Atomics | `#intrinsic` procedures of the `Thread` module (`atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchange[Weak]`, `atomicAdd` / `Sub` / `And` / `Or` / `Xor` / `Nand` / `Min` / `Max`, `atomicIncrementWrap` / `DecrementWrap`, `atomicFence`, `atomicSignalFence`, `cpuRelax`); RMW procedures return the old value |
 | Memory order | `MemoryOrder` of the `Thread` module (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`); constant arguments only; default `.SeqCst` |

@@ -221,7 +221,6 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - LSP: one edit checks the full program again. A file of the compiler takes about 1.8 s in a debug build (Phase 5, latency).
 - LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module on types of another module.
 - LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
-- `-sanitize address`: in a release build, LLVM can remove a wrong access to a local variable before the check sees it. The debug build finds it. `Heap` blocks from `#import "Heap"` and arena blocks have no checks.
 - LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
-- `#code` in the body of a macro or in a `for` body can use a local variable of that macro or the implicit `it`: the lookup finds it at the insertion site, with the correct value. By the design ("Locals") it must be an error.
+- A backticked name in inserted `Code` does not find a local variable of the macro that has the `#insert`; it finds the names at the call. By the design ("Hygiene") it must resolve at the `#insert`.
