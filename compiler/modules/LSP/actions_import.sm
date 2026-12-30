@@ -162,9 +162,10 @@ addRemoveUnused :: (ac: *ActionContext) {
     }
 }
 
-ImportUse :: struct {
-    File: *Source.SourceFile;
-    Id:   *Ast.Ident;
+// A change that a named import needs.
+ImportEdit :: struct {
+    Span: Source.Span;
+    Text: string;
 }
 
 ImportUses :: struct {
@@ -173,14 +174,16 @@ ImportUses :: struct {
     File:        *Source.SourceFile;
     Lf:          *Check.LspFile;
     Seen:        *HM.Map(u32, bool);
-    Out:         [..] ImportUse;
-    HasOperator: bool; // an operator of target that only a bare import gives
+    Alias:       string;           // the name of the new import
+    Edits:       [..] ImportEdit;  // the text of an earlier edit at the same offset comes first
+    HasOperator: bool; // an operator of target that cannot be called by its name
 }
 
-// The names without a qualifier that come from target in one file, also in templates and macros.
-collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *Check.LspFile) -> ImportUses {
-    iu := ImportUses.{ Checked = checked, Target = target, File = lf.File, Lf = lf, Seen = HM.create(u32, bool, 32, TEMP) };
-    iu.Out.Allocator = TEMP;
+// The changes for the names without a qualifier and the operators that come from target in one file, also in
+// templates and macros.
+collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *Check.LspFile, alias: string) -> ImportUses {
+    iu := ImportUses.{ Checked = checked, Target = target, File = lf.File, Lf = lf, Alias = alias, Seen = HM.create(u32, bool, 32, TEMP) };
+    iu.Edits.Allocator = TEMP;
     walkImportUses(*iu, *lf.Root.Base, false);
     for info: checked.Procs {
         if info.Template != null && info.Lit != null && info.File == lf.File  walkImportUses(*iu, *info.Lit.Base, true);
@@ -192,8 +195,13 @@ walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
     call := operatorCallOf(iu.Checked, n);
     if call != null {
         e := calleeEntity(iu.Checked, call);
-        if e != null && e.Module == iu.Target && !operandGives(iu, call)  iu.HasOperator = true;
+        if e != null && e.Module == iu.Target && !operandGives(iu, call) {
+            // Another instance of a template can use another operator.
+            if clone || !callByName(iu, n, call, e.Name)  iu.HasOperator = true;
+            return;
+        }
     }
+    if n.Kind == .Assign && !clone && writeByName(iu, cast(*Ast.Assign) n)  return;
     if n.Kind == .Ident {
         id := cast(*Ast.Ident) n;
         if HM.contains(iu.Seen, id.Span.Lo)  return;
@@ -203,7 +211,7 @@ walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
         }
         if e == null || !exports(iu.Target, e)  return;
         HM.set(iu.Seen, id.Span.Lo, true);
-        arrayAdd(*iu.Out, ImportUse.{ iu.File, id });
+        useEdit(iu, id.Span.Lo, id.Span.Lo, tprint("%.", iu.Alias));
         return;
     }
     children: [..] *Ast.Node;
@@ -221,6 +229,113 @@ walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
     if n.Kind == .ImplicitSelector || n.Kind == .EnumType  return;
     childNodes(n, *children);
     for c: children  walkImportUses(iu, c, clone);
+}
+
+useEdit :: (iu: *ImportUses, lo: u32, hi: u32, text: string) {
+    arrayAdd(*iu.Edits, ImportEdit.{ .{ lo, hi }, text });
+}
+
+// Replaces the operator n by a call of 'Alias.operator +'. False when that can change the program.
+callByName :: (iu: *ImportUses, n: *Ast.Node, call: *Ast.Call, name: string) -> bool {
+    callee := tprint("%.operator %(", iu.Alias, name["operator".Count..<name.Count]);
+    if n.Kind == {
+        case .Unary;
+            u := cast(*Ast.Unary) n;
+            useEdit(iu, u.Span.Lo, u.Expr.Span.Lo, callee);
+            walkImportUses(iu, u.Expr, false);
+            useEdit(iu, u.Expr.Span.Hi, u.Expr.Span.Hi, ")");
+            return true;
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            op, _ := HM.get(iu.Checked.OperatorCalls, n);
+            if op.Swapped || !onlyOperator(iu, b.Left, b.Right)  return false;
+            useEdit(iu, b.Left.Span.Lo, b.Left.Span.Lo, ifx op.Negate then tprint("!%", callee) else callee);
+            walkImportUses(iu, b.Left, false);
+            useEdit(iu, b.Left.Span.Hi, b.Right.Span.Lo, ", ");
+            walkImportUses(iu, b.Right, false);
+            useEdit(iu, b.Right.Span.Hi, b.Right.Span.Hi, ")");
+            return true;
+        case .Index;
+            ix := cast(*Ast.Index) n;
+            op, isRead := HM.get(iu.Checked.OperatorCalls, n);
+            if !isRead || !onlyOperator(iu, ix.Expr, ix.Index)  return false;
+            indexArguments(iu, ix, ifx op.Deref then tprint("%*", callee) else callee);
+            useEdit(iu, ix.Index.Span.Hi, ix.Span.Hi, ifx op.Deref then ").*" else ")");
+            return true;
+        case .Assign;
+            a := cast(*Ast.Assign) n;
+            op, isAssign := HM.get(iu.Checked.AssignOps, a);
+            if !isAssign || a.Lhs.Count != 1 || a.Rhs.Count != 1  return false;
+            l := a.Lhs[0];
+            r := a.Rhs[0];
+            if !onlyOperator(iu, l, r)  return false;
+            if op.Kind == .Compound {
+                useEdit(iu, l.Span.Lo, l.Span.Lo, tprint("%*", callee));
+                walkImportUses(iu, l, false);
+                useEdit(iu, l.Span.Hi, r.Span.Lo, ", ");
+            } else if op.Kind == .BinaryFallback && l.Kind == .Ident && call.Args[0] == l {
+                before := iu.Edits.Count;
+                walkImportUses(iu, l, false);
+                left := ifx iu.Edits.Count > before then tprint("%.", iu.Alias) else "";
+                useEdit(iu, l.Span.Hi, r.Span.Lo, tprint(" = %%%, ", callee, left, textOf(iu.File, l)));
+            } else {
+                return false;
+            }
+            walkImportUses(iu, r, false);
+            useEdit(iu, r.Span.Hi, r.Span.Hi, ")");
+            return true;
+        case;
+            return false;
+    }
+}
+
+// Replaces 'a[i] = v' by a call when its 'operator []=' comes from target. False when a is another assignment.
+writeByName :: (iu: *ImportUses, a: *Ast.Assign) -> bool {
+    if a.Lhs.Count != 1 || a.Rhs.Count != 1 || a.Lhs[0].Kind != .Index  return false;
+    ix := cast(*Ast.Index) a.Lhs[0];
+    r  := a.Rhs[0];
+    call, isWrite := HM.get(iu.Checked.IndexWrites, ix);
+    if !isWrite  return false;
+    e := calleeEntity(iu.Checked, call);
+    if e == null || e.Module != iu.Target || operandGives(iu, call) || !onlyOperator(iu, ix.Expr, ix.Index) || !onlyOperator(iu, ix.Index, r)  return false;
+    indexArguments(iu, ix, tprint("%.operator []=(*", iu.Alias));
+    useEdit(iu, ix.Index.Span.Hi, r.Span.Lo, ", ");
+    walkImportUses(iu, r, false);
+    useEdit(iu, r.Span.Hi, r.Span.Hi, ")");
+    return true;
+}
+
+indexArguments :: (iu: *ImportUses, ix: *Ast.Index, callee: string) {
+    useEdit(iu, ix.Expr.Span.Lo, ix.Expr.Span.Lo, callee);
+    walkImportUses(iu, ix.Expr, false);
+    useEdit(iu, ix.Expr.Span.Hi, ix.Index.Span.Lo, ", ");
+    walkImportUses(iu, ix.Index, false);
+}
+
+// True when the text between two operands has no comment.
+onlyOperator :: (iu: *ImportUses, left: *Ast.Node, right: *Ast.Node) -> bool {
+    gap := iu.File.Text[left.Span.Hi..<right.Span.Lo];
+    return !Strings.contains(gap, "//") && !Strings.contains(gap, "/*");
+}
+
+// The edits in the order of the text, with one edit for each offset.
+mergedEdits :: (list: [] ImportEdit) -> [] ImportEdit {
+    sorted: [..] ImportEdit;
+    sorted.Allocator = TEMP;
+    for e: list {
+        at := sorted.Count;
+        for at > 0 && sorted[at - 1].Span.Lo > e.Span.Lo  at -= 1;
+        if at > 0 && sorted[at - 1].Span.Lo == e.Span.Lo {
+            last := *sorted[at - 1];
+            last.Text = tprint("%%", last.Text, e.Text);
+            if e.Span.Hi > last.Span.Hi  last.Span.Hi = e.Span.Hi;
+            continue;
+        }
+        arrayAdd(*sorted, e);
+        for < i: at..<(sorted.Count - 1)  sorted[i + 1] = sorted[i];
+        sorted[at] = e;
+    }
+    return sorted;
 }
 
 // True when the type of an operand comes from target. The operators of its module need no import.
@@ -290,12 +405,10 @@ addConvertImport :: (ac: *ActionContext) {
         for lf: filesOfImport(ac, isPrivate) {
             if lookupInFile(lf, alias) != null  return;
             if lf.File != ac.File && importsModule(lf.Scope.Imports, target)  continue;
-            uses := collectImportUses(ac.Checked, target, lf);
+            uses := collectImportUses(ac.Checked, target, lf, alias);
             if uses.HasOperator  return;
-            for use: uses.Out {
-                if lexicalLocal(lf, use.Id.Span.Lo, alias) != null  return;
-                addEdit(*a.Edit, ac.S, lf.File, .{ use.Id.Span.Lo, use.Id.Span.Lo }, tprint("%.", alias));
-            }
+            for e: uses.Edits    if lexicalLocal(lf, e.Span.Lo, alias) != null  return;
+            for e: mergedEdits(uses.Edits)  addEdit(*a.Edit, ac.S, lf.File, e.Span, e.Text);
         }
         editFile(ac, *a, .{ st.Span.Lo, st.Span.Lo }, tprint("% :: ", alias));
         arrayAdd(*ac.Out, a);
