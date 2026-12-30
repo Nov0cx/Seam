@@ -553,7 +553,8 @@ buildAndRun :: (opts: Options, m: *IR.Module, clang: string, exePath: string, ca
     return "", r.ExitCode, Strings.replaceAll(r.Output, "\r\n", "\n", allocator);
 }
 
-runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string) -> bool {
+// sanitized: only the check and the builds with the address sanitizer.
+runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveClang: bool, clang: string, tmpDir: string, sanitized := false) -> bool {
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
@@ -583,6 +584,8 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
     if llvmOnly && !haveClang  return true;
     // '// suite: linux': a program for Linux hosts, for example with system calls.
     if OS != .Linux && hasSuiteMarker(file.Text, "linux")  return true;
+    // SANITIZE_ADDRESS has a different value in the two kinds of builds, so each kind has its own check.
+    if asan && !sanitized && haveClang && !runOneProgram(res, opts, path, idx, haveClang, clang, tmpDir, sanitized = true)  return false;
 
     // A C file next to the program becomes a static library that '#library' finds, and with
     // '// suite: dynamic-library' also a dynamic library for #foreign calls in #run.
@@ -610,7 +613,7 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
         Out            = *runOut,
         FullPath       = opts.FullPath,
         Pool           = innerPoolOf(opts),
-        SanitizeAddress = asan || asanError,
+        SanitizeAddress = sanitized || asanError,
     }, a);
     defer Workspace.destroy(*h);
     m: IR.Module;
@@ -659,7 +662,7 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
     }
     if !haveClang  return true;
 
-    if asan || asanError {
+    if sanitized || asanError {
         for release: bool.[ false, true ] {
             if release && opts.NoRelease  continue;
             kind := ifx release then "asan-release" else "asan-debug";
@@ -677,7 +680,7 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
                 return false;
             }
         }
-        if asanError  return true;
+        return true;
     }
 
     for release: bool.[ false, true ] {

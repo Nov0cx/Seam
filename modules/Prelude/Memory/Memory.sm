@@ -165,6 +165,11 @@ platformHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *v
     return null;
 }
 
+// In the runtime of the address sanitizer.
+SANITIZER_LIBC :: #system_library "libc";
+__asan_poison_memory_region   :: (memory: *void, size: u64) #foreign SANITIZER_LIBC;
+__asan_unpoison_memory_region :: (memory: *void, size: u64) #foreign SANITIZER_LIBC;
+
 #if OS == .Windows {
     #load "windows.sm";
 } else {
@@ -186,6 +191,18 @@ copyMemory :: (to: *void, from: *void, size: s64) {
     } else {
         for < i: 0..<size  d[i] = s[i];
     }
+}
+
+// With the address sanitizer, a use of poisoned bytes is an error. An arena poisons its bytes that are in
+// no block, and puts SANITIZER_GAP bytes before each block that its Allocator gives.
+SANITIZER_GAP :: 16;
+
+poisonMemory :: (memory: *void, size: s64) {
+    #if SANITIZE_ADDRESS { if size > 0  __asan_poison_memory_region(memory, cast(u64) size); }
+}
+
+unpoisonMemory :: (memory: *void, size: s64) {
+    #if SANITIZE_ADDRESS { if size > 0  __asan_unpoison_memory_region(memory, cast(u64) size); }
 }
 
 // x rounded up to a multiple of alignment, a power of two.
@@ -235,15 +252,22 @@ arenaRewind :: (a: *Arena, mark: ArenaMark) {
     c    := ifx mark.Chunk != null then mark.Chunk else a.First;
     used := ifx mark.Chunk != null then mark.Used else 0;
     if c == null  return;
-    zeroMemory(arenaChunkData(c) + used, c.Used - used);
+    clearArenaBytes(arenaChunkData(c) + used, c.Used - used);
     c.Used = used;
     next := c.Next;
     for next != null {
-        zeroMemory(arenaChunkData(next), next.Used);
+        clearArenaBytes(arenaChunkData(next), next.Used);
         next.Used = 0;
         next = next.Next;
     }
     a.Current = c;
+}
+
+// Zeroes size freed bytes of an arena.
+clearArenaBytes :: (memory: *void, size: s64) {
+    #if SANITIZE_ADDRESS { unpoisonMemory(memory, size); }
+    zeroMemory(memory, size);
+    #if SANITIZE_ADDRESS { poisonMemory(memory, size); }
 }
 
 arenaReset :: (a: *Arena) {
@@ -255,6 +279,7 @@ arenaFree :: (a: *Arena) {
     c := a.First;
     for c != null {
         next := c.Next;
+        #if SANITIZE_ADDRESS { unpoisonMemory(arenaChunkData(c), c.Size); }
         free(c, ARENA_CHUNK_HEADER + c.Size, a.Backing);
         c = next;
     }
@@ -266,7 +291,7 @@ arenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, al
     a := cast(*Arena) data;
     if mode == {
         case .Allocate;
-            return arenaPush(a, size, alignment);
+            return arenaPushBlock(a, size, alignment);
         case .Resize;
             if #unlikely size < 0  return null;
             // The last block grows or shrinks in place when its chunk has the space.
@@ -274,12 +299,13 @@ arenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, al
             if oldMemory != null && c != null && cast(*u8) oldMemory + oldSize == arenaChunkData(c) + c.Used {
                 start := c.Used - oldSize;
                 if size <= c.Size - start {
-                    if size < oldSize  zeroMemory(cast(*u8) oldMemory + size, oldSize - size);
+                    if size < oldSize  clearArenaBytes(cast(*u8) oldMemory + size, oldSize - size);
+                    #if SANITIZE_ADDRESS { unpoisonMemory(oldMemory, size); }
                     c.Used = start + size;
                     return oldMemory;
                 }
             }
-            p := arenaPush(a, size, alignment);
+            p := arenaPushBlock(a, size, alignment);
             if p != null && oldMemory != null  copyMemory(p, oldMemory, ifx oldSize < size then oldSize else size);
             return p;
         case .FreeAll;
@@ -299,6 +325,15 @@ arenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, al
     return null;
 }
 
+// arenaPush for the Allocator of the arena.
+arenaPushBlock :: (a: *Arena, size: s64, alignment: s64) -> *void #force_inline {
+    #if SANITIZE_ADDRESS {
+        c := a.Current;
+        if c != null && c.Size - c.Used >= SANITIZER_GAP  c.Used += SANITIZER_GAP;
+    }
+    return arenaPush(a, size, alignment);
+}
+
 // size zeroed bytes at alignment. A new chunk when the current one is full. Null when the size is
 // negative or the backing allocator has no memory.
 arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
@@ -310,6 +345,7 @@ arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
         start := cast(s64) (alignForward(base + cast(u64) c.Used, align) - base);
         if size <= c.Size - start {
             c.Used = start + size;
+            #if SANITIZE_ADDRESS { unpoisonMemory(arenaChunkData(c) + start, size); }
             return arenaChunkData(c) + start;
         }
         if c.Next == null  break;
@@ -323,6 +359,7 @@ arenaPush :: (a: *Arena, size: s64, alignment: s64) -> *void {
     chunk := cast(*ArenaChunk) alloc(want, 16, a.Backing);
     if #unlikely chunk == null  return null;
     chunk.Size = want - ARENA_CHUNK_HEADER;
+    #if SANITIZE_ADDRESS { poisonMemory(arenaChunkData(chunk), chunk.Size); }
     if c != null  c.Next = chunk;
     else          a.First = chunk;
     a.Current = chunk;
@@ -355,6 +392,7 @@ virtualArenaInit :: (va: *VirtualArena, reserve: s64 = 64 * GiB, commitStep: s64
 }
 
 virtualArenaRelease :: (va: *VirtualArena) {
+    #if SANITIZE_ADDRESS { unpoisonMemory(va.Base, va.Committed); }
     if va.Base != null  OSMem.release(va.Base, cast(u64) va.Reserved);
     va.Base = null;
     va.Reserved = 0;
@@ -376,10 +414,18 @@ virtualArenaPush :: (va: *VirtualArena, size: s64, alignment: s64) -> *void {
         committed := cast(s64) alignForward(cast(u64) end, cast(u64) va.CommitStep);
         if committed > va.Reserved  committed = va.Reserved;
         if #unlikely !OSMem.commit(va.Base + va.Committed, cast(u64) (committed - va.Committed))  return null;
+        #if SANITIZE_ADDRESS { poisonMemory(va.Base + va.Committed, committed - va.Committed); }
         va.Committed = committed;
     }
     va.Used = end;
+    #if SANITIZE_ADDRESS { unpoisonMemory(va.Base + start, size); }
     return va.Base + start;
+}
+
+// virtualArenaPush for the Allocator of the arena.
+virtualArenaPushBlock :: (va: *VirtualArena, size: s64, alignment: s64) -> *void #force_inline {
+    #if SANITIZE_ADDRESS { if va.Reserved - va.Used >= SANITIZER_GAP  va.Used += SANITIZER_GAP; }
+    return virtualArenaPush(va, size, alignment);
 }
 
 // Frees everything after the position to. The freed bytes are zero again; the memory after one
@@ -389,8 +435,9 @@ virtualArenaRewind :: (va: *VirtualArena, to: s64) {
     keep := cast(s64) alignForward(cast(u64) to, cast(u64) va.CommitStep) + va.CommitStep;
     if keep > va.Committed  keep = va.Committed;
     zeroEnd := ifx va.Used < keep then va.Used else keep;
-    zeroMemory(va.Base + to, zeroEnd - to);
+    clearArenaBytes(va.Base + to, zeroEnd - to);
     if keep < va.Committed {
+        #if SANITIZE_ADDRESS { unpoisonMemory(va.Base + keep, va.Committed - keep); }
         OSMem.decommit(va.Base + keep, cast(u64) (va.Committed - keep));
         va.Committed = keep;
     }
@@ -401,7 +448,7 @@ virtualArenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *v
     va := cast(*VirtualArena) data;
     if mode == {
         case .Allocate;
-            return virtualArenaPush(va, size, alignment);
+            return virtualArenaPushBlock(va, size, alignment);
         case .Resize;
             if #unlikely size < 0  return null;
             // The last block grows or shrinks in place, so addresses stay stable.
@@ -416,7 +463,7 @@ virtualArenaProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *v
                 va.Used = start + oldSize;
                 return null;
             }
-            p := virtualArenaPush(va, size, alignment);
+            p := virtualArenaPushBlock(va, size, alignment);
             if p != null && oldMemory != null  copyMemory(p, oldMemory, ifx oldSize < size then oldSize else size);
             return p;
         case .FreeAll;

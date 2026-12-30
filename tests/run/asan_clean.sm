@@ -1,7 +1,36 @@
-// The address sanitizer gives no report for allocations, resizes and large alignments.
+// The address sanitizer gives no report for allocations, resizes, large alignments, the Heap
+// module and arenas.
 // suite: asan
 
 #import "Core";
+#import "Heap";
+
+// Blocks of each size and alignment, a resize in place and with a move, a mark and a rewind.
+useAllocator :: (a: Allocator) -> s64 {
+    sum: s64;
+    for 0..<3 {
+        for i: 1..<200 {
+            block := (cast(*u8) alloc(i, 1 << cast(u64) (i % 7), a))[0..<i];
+            for * block { sum += cast(s64) it.*; it.* = 255; }
+        }
+        list: [..] u8;
+        list.Allocator = a;
+        for 0..<5000  arrayAdd(*list, 1);
+        last := cast(*u8) resize(list.Data, list.Allocated, 13, 1, a);
+        last[12] += 1;
+        last = cast(*u8) resize(last, 13, 300_000, 1, a);
+        sum += cast(s64) (last[12] + last[13] + last[299_999]);
+        if caps(a) & .MarkRewind != 0 {
+            mark  := a.Proc(.Mark, 0, 0, null, 0, a.Data);
+            after := cast(*u8) alloc(700_000, 1, a);
+            after[699_999] = 1;
+            a.Proc(.Rewind, 0, 0, mark, 0, a.Data);
+            sum += cast(s64) last[12];
+            a.Proc(.FreeAll, 0, 0, null, 0, a.Data);
+        }
+    }
+    return sum;
+}
 
 main :: () {
     list: [..] s64;
@@ -17,9 +46,28 @@ main :: () {
     print("% % % %\n", sum, block[99], block[4999], aligned);
     free(block);
     print("%\n", tprint("temp %", 5));
+
+    arena, inTemp: Arena;
+    arenaInit(*arena, 4 * KiB);
+    arenaInit(*inTemp, 4 * KiB, TEMP);
+    virtual: VirtualArena;
+    virtualArenaInit(*virtual, 64 * MiB);
+    print("% %\n", useAllocator(arenaAllocator(*arena)), useAllocator(arenaAllocator(*inTemp)));
+    arenaFree(*inTemp);
+    print("% %\n", useAllocator(virtualArenaAllocator(*virtual)), useAllocator(TEMP));
+    arenaFree(*arena);
+    virtualArenaRelease(*virtual);
+
+    native := cast(*u8) alloc(100, 64, HEAP_NATIVE);
+    native = cast(*u8) resize(native, 100, 200_000, 64, HEAP_NATIVE);
+    print("%\n", native[199_999]);
+    free(native, 200_000, HEAP_NATIVE);
 }
 
 /* expected
 499500 7 0 true
 temp 5
+12 12
+12 12
+0
 */

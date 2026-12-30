@@ -30,6 +30,8 @@
 //
 // HEAP of the Memory module is an instance of this module that belongs to the prelude. An import gives
 // a separate instance: HEAP_NATIVE, heapCollect and heapStatistics do not use the pages of HEAP.
+//
+// In a build with the address sanitizer the blocks come from HEAP_PLATFORM, which the sanitizer checks.
 
 #module_parameters(
     CHECKS         := false,  // stop the program on a wrong free or resize
@@ -57,6 +59,7 @@ nativeHeapProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *voi
 // A new zeroed block. alignment is a power of two below HEAP_SEGMENT_SIZE. Null when the OS gives no
 // memory or the alignment is too large.
 heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
+    #if SANITIZE_ADDRESS  return platformHeapProc(.Allocate, size, 0, null, alignment, null);
     heap := currentHeap;
     if #likely cast(u64) size <= FAST_MAX && alignment <= HEAP_MIN_ALIGN && heap != null && atomicLoad(*heap.RemotePages, .Relaxed) == null {
         page := heap.Pages[FAST_CLASS[(size + 15) >> 4]];
@@ -87,6 +90,10 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
 // Gives a block back. On the thread of its heap it goes to its page; else to the ThreadFree list of
 // its page.
 heapFreeBlock :: (memory: *void) {
+    #if SANITIZE_ADDRESS {
+        platformHeapProc(.Free, 0, 0, memory, 0, null);
+        return;
+    }
     #if CHECKS { checkPointer(memory); }
     segment := segmentOf(memory);
     heap := segment.Heap;
@@ -103,6 +110,7 @@ heapFreeBlock :: (memory: *void) {
 // The block stays in place when its page block or the reserved range of its large segment has the
 // space. The new bytes are zero.
 heapResizeBlock :: (memory: *void, oldSize: s64, size: s64, alignment: s64) -> *void {
+    #if SANITIZE_ADDRESS  return platformHeapProc(.Resize, size, oldSize, memory, alignment, null);
     #if CHECKS { checkResize(memory); }
     if #unlikely size < 0  return null;
     segment := segmentOf(memory);
