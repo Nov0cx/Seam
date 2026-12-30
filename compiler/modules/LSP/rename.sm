@@ -15,7 +15,7 @@ handlePrepareRename :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
         offset := positionToOffset(lf.File, pos, s.Encoding);
         name, span := identAt(lf.File.Text, offset);
         sites := collectSites(snap.Checked, name);
-        err := renameTargetError(s, *sites, keyAt(*sites, lf.File, offset));
+        err := renameTargetError(s, *sites, lf.File, offset);
         if err.Count > 0 {
             sendError(s, idVal, ERR_REQUEST_FAILED, err);
         } else {
@@ -90,7 +90,7 @@ renameSymbol :: (s: *Server, snap: *AnalysisSnapshot, lf: *Check.LspFile, offset
 
     sites := collectSites(snap.Checked, name);
     key   := keyAt(*sites, lf.File, offset);
-    err   := renameTargetError(s, *sites, key);
+    err   := renameTargetError(s, *sites, lf.File, offset);
     if err.Count > 0     return err;
     if name == newName   return "";
     key.Path   = Strings.clone(key.Path, TEMP);
@@ -123,10 +123,12 @@ addRenameEdits :: (s: *Server, snap: *AnalysisSnapshot, sites: *SiteFinder, key:
     }
     for site: sites.Sites {
         if !sameKey(site.Key, key)  continue;
+        // The code can use another struct, so the user decides.
+        if site.Guess && (!s.CanConfirmEdits || !isEditable(s, sites.Checked, site.File))  continue;
         if !isEditable(s, sites.Checked, site.File)  return tprint("'%' is used in '%', which is outside of the workspace", sites.Name, site.File.Path);
         err := collisionAt(sites, site, newName);
         if err.Count > 0  return err;
-        addEdit(we, s, site.File, site.Span, newName);
+        addEdit(we, s, site.File, site.Span, newName, site.Guess);
         lf := lspFileOf(sites.Checked, site.File);
         if !site.Decl || lf == null  continue;
         // The C symbol stays.
@@ -136,8 +138,13 @@ addRenameEdits :: (s: *Server, snap: *AnalysisSnapshot, sites: *SiteFinder, key:
     return "";
 }
 
-renameTargetError :: (s: *Server, sites: *SiteFinder, key: SymbolKey) -> string {
+renameTargetError :: (s: *Server, sites: *SiteFinder, file: *Source.SourceFile, offset: u32) -> string {
+    key := keyAt(sites, file, offset);
     if !hasKey(key)  return "there is no name that can be renamed here";
+    path := pathOf(sites, file);
+    for site: sites.Sites {
+        if site.Guess && site.Path == path && spanContains(site.Span, offset)  return tprint("more than one struct has the field '%' that this can be; rename it at its declaration", sites.Name);
+    }
     hasDecl := false;
     for site: sites.Sites {
         if !site.Decl || !sameKey(site.Key, key)  continue;

@@ -3,6 +3,7 @@
 TextEdit :: struct {
     Range:   LspRange;
     NewText: string;
+    Confirm: bool; // the client asks the user before it makes the change
 }
 
 FileEdits :: struct {
@@ -36,7 +37,7 @@ uriOfPath :: (s: *Server, path: string) -> string {
 
 // Adds a change once: the same range of a file changes one time.
 // The new lines get the line ends of the file.
-addEdit :: (we: *WorkspaceEdit, s: *Server, file: *Source.SourceFile, span: Source.Span, text: string) {
+addEdit :: (we: *WorkspaceEdit, s: *Server, file: *Source.SourceFile, span: Source.Span, text: string, confirm := false) {
     newText := text;
     if Strings.contains(text, "\n") && Strings.contains(file.Text, "\r\n") {
         newText = Strings.replaceAll(Strings.replaceAll(text, "\r\n", "\n", TEMP), "\n", "\r\n", TEMP);
@@ -50,10 +51,12 @@ addEdit :: (we: *WorkspaceEdit, s: *Server, file: *Source.SourceFile, span: Sour
         entry.Edits.Allocator = TEMP;
     }
     range := spanToRange(file, span, s.Encoding);
-    for e: entry.Edits {
-        if samePos(e.Range.Start, range.Start) && samePos(e.Range.End, range.End) && e.NewText == newText  return;
+    for * e: entry.Edits {
+        if !samePos(e.Range.Start, range.Start) || !samePos(e.Range.End, range.End) || e.NewText != newText  continue;
+        e.Confirm = e.Confirm && confirm;
+        return;
     }
-    arrayAdd(*entry.Edits, TextEdit.{ Range = range, NewText = newText });
+    arrayAdd(*entry.Edits, TextEdit.{ Range = range, NewText = newText, Confirm = confirm });
 }
 
 addNewFile :: (we: *WorkspaceEdit, path: string, text: string) {
@@ -96,13 +99,18 @@ writeTextEditJson :: (w: *JSON.Writer, e: TextEdit) {
     JSON.writeObjectStart(w);
     JSON.writeKey(w, "range");   writeRangeJson(w, e.Range);
     JSON.writeKey(w, "newText"); JSON.writeString(w, e.NewText);
+    if e.Confirm {
+        JSON.writeKey(w, "annotationId"); JSON.writeString(w, CONFIRM_ID);
+    }
     JSON.writeObjectEnd(w);
 }
 
-// New files need 'documentChanges'; edits alone use 'changes', which every client has.
+// New files and edits to confirm need 'documentChanges'; other edits alone use 'changes', which every client has.
 writeWorkspaceEdit :: (w: *JSON.Writer, we: *WorkspaceEdit) {
+    confirm := false;
+    for f: we.Files  for e: f.Edits  if e.Confirm  confirm = true;
     JSON.writeObjectStart(w);
-    if we.NewFiles.Count == 0 {
+    if we.NewFiles.Count == 0 && !confirm {
         JSON.writeKey(w, "changes");
         JSON.writeObjectStart(w);
         for f: we.Files {
@@ -128,10 +136,23 @@ writeWorkspaceEdit :: (w: *JSON.Writer, we: *WorkspaceEdit) {
     }
     for f: we.Files  writeDocumentEdits(w, f.Uri, f.Edits);
     JSON.writeArrayEnd(w);
+    if confirm {
+        JSON.writeKey(w, "changeAnnotations");
+        JSON.writeObjectStart(w);
+        JSON.writeKey(w, CONFIRM_ID);
+        JSON.writeObjectStart(w);
+        JSON.writeKey(w, "label");             JSON.writeString(w, "Fields in templates that can be of another struct");
+        JSON.writeKey(w, "needsConfirmation"); JSON.writeBool(w, true);
+        JSON.writeObjectEnd(w);
+        JSON.writeObjectEnd(w);
+    }
     JSON.writeObjectEnd(w);
 }
 
 #scope_file
+
+// The id of the annotation of the edits to confirm.
+CONFIRM_ID :: "possible";
 
 writeDocumentEdits :: (w: *JSON.Writer, uri: string, edits: [] TextEdit) {
     JSON.writeObjectStart(w);

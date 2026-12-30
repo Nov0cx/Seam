@@ -16,6 +16,7 @@ RefSite :: struct {
     Write: bool;
     Decl:  bool;
     Bare:  bool; // found by scope lookup: not after a '.', and not the name of a field or an argument
+    Guess: bool; // one of the fields that the name in a template can mean
 }
 
 SiteFinder :: struct {
@@ -30,6 +31,7 @@ SiteFinder :: struct {
     Stack:   [..] *Ast.Node;
     Depth:   s64; // procedures, structs and enums around the node
     Clone:   bool; // the walk is in a cloned body; its nodes without a use are not open sites
+    Guessed: bool; // a type that was looked up comes from a Guessed binding
     Assumed: *TypeBinding; // the type parameters of the template around an open site, from one of its calls
     Calls:   *HM.Map(*Ast.ProcLit, [] *TypeBinding); // the values of Assumed for each template
 }
@@ -111,9 +113,19 @@ collectSites :: (checked: *Check.CheckedFile, name: string) -> SiteFinder {
                 addSite(*f, site.File, site.Ident.Span, key, site.Write, false, false);
                 continue;
             }
-            for env: assumedTypes(*f, lf, site.Ident.Span.Lo) {
-                f.Assumed = env;
-                addSite(*f, site.File, site.Ident.Span, openFieldKey(*f, lf, site), site.Write, false, false);
+            envs := assumedTypes(*f, lf, site.Ident.Span.Lo);
+            // A guess counts only when no call gives the field.
+            isKnown := false;
+            for guess: bool.[ false, true ] {
+                if guess && isKnown  break;
+                for env: envs {
+                    f.Assumed = env;
+                    f.Guessed = false;
+                    fieldKey := openFieldKey(*f, lf, site);
+                    if !hasKey(fieldKey) || f.Guessed != guess  continue;
+                    isKnown = true;
+                    addSite(*f, site.File, site.Ident.Span, fieldKey, site.Write, false, false, guess);
+                }
             }
             f.Assumed = null;
         } else {
@@ -131,6 +143,20 @@ keyAt :: (f: *SiteFinder, file: *Source.SourceFile, offset: u32) -> SymbolKey {
         if s.Path == path && spanContains(s.Span, offset)  return s.Key;
     }
     return .{};
+}
+
+// All the keys of the site at offset. More than one for a field in a template.
+keysAt :: (f: *SiteFinder, file: *Source.SourceFile, offset: u32) -> [] SymbolKey {
+    keys: [..] SymbolKey;
+    keys.Allocator = TEMP;
+    path := pathOf(f, file);
+    for s: f.Sites  if s.Path == path && spanContains(s.Span, offset)  arrayAdd(*keys, s.Key);
+    return keys;
+}
+
+hasSameKey :: (keys: [] SymbolKey, key: SymbolKey) -> bool {
+    for keys  if sameKey(it, key)  return true;
+    return false;
 }
 
 // The identifier around offset in text.
@@ -462,7 +488,7 @@ lexicalSelectorKey :: (f: *SiteFinder, lf: *Check.LspFile, sel: *Ast.Selector) -
     return lexicalFieldKey(f, lexicalTypeOf(f, lf, sel.Expr));
 }
 
-addSite :: (f: *SiteFinder, file: *Source.SourceFile, span: Source.Span, key: SymbolKey, write: bool, decl: bool, bare: bool) {
+addSite :: (f: *SiteFinder, file: *Source.SourceFile, span: Source.Span, key: SymbolKey, write: bool, decl: bool, bare: bool, guess := false) {
     if !hasKey(key) || file == null  return;
     at := span;
     if cast(s64) at.Lo < file.Text.Count && file.Text[at.Lo] == #char "`"  at.Lo += 1;
@@ -473,7 +499,7 @@ addSite :: (f: *SiteFinder, file: *Source.SourceFile, span: Source.Span, key: Sy
     id := tprint("%|%|%|%", pos, key.Path, key.Lo, key.Global);
     if HM.contains(f.Seen, id)  return;
     HM.set(f.Seen, id, true);
-    arrayAdd(*f.Sites, RefSite.{ File = file, Path = pathOf(f, file), Span = at, Key = key, Write = write, Decl = decl, Bare = bare });
+    arrayAdd(*f.Sites, RefSite.{ File = file, Path = pathOf(f, file), Span = at, Key = key, Write = write, Decl = decl, Bare = bare, Guess = guess });
 }
 
 addOpenSite :: (f: *SiteFinder, site: OpenSite) {
