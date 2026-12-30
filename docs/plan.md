@@ -218,8 +218,8 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 ## Gaps
 
 - LSP `rename` and `references`: in a template without an instance, a field of a value whose type is a type parameter of that template is not found. The declarations do not give its type.
-- LSP: one check for each group of waiting edits, on all threads, but of the full program. An edit of `compiler/main.sm` takes about 1.25 s in a debug build and 0.25 s in a release build (Phase 5, latency).
-- LSP: conversion of a bare `#import` to a named one is not offered when an operator that needs the import is in a template, uses `#symmetric` with swapped operands, has a comment between its operands, or is an `a[i] op= v` with `operator []=` or an `a.b op= v` without `operator op=`.
+- LSP: an edit checks the full program again, on all threads. An edit of `compiler/main.sm` takes about 0.23 s in a release build. The check is about 75% of that, so a cache of parsed files does not help; only a check of the changed declarations does (Phase 5, latency). Finished checks are used again when no file changed: a save, a change to another program and more letters of a completed word take about 0.03 s.
+- LSP: conversion of a bare `#import` to a named one is not offered when a call by name would call a procedure two times or change the order of two calls (`f() * v` with `#symmetric`, `a[f()] op= v`), when the instances of a template do not use the same operator, or for an `a[i] op= v` with a comment in the brackets.
 - LSP: `#insert` and `#expand` previews open as a file (`window/showDocument`). A client without that request gets a message.
 - LSP: "Move to a new file" is not offered for code that uses declarations of `#scope_file`.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
