@@ -444,7 +444,7 @@ if err  reportFatal("bad header");   // unlikely branch, no hint needed
 | `identical_operands` | Identical pure operands on both sides of a non-constant binary operator (skips float `==` and `!=`) |
 | `duplicate_branch` | Repeated pure condition in an `if` / `else if` chain, or identical pure branches in `ifx` |
 | `precedence` | Unparenthesized `+` or `-` mixed with `<<`, `>>`, `&`, `\|` or `^` |
-| `unreachable` | Statement after `return`, `break`, `continue` or an exhaustive terminating `if` / `switch` |
+| `unreachable` | Statement after `return`, `break`, `continue` or an exhaustive terminating `if` / `switch`. Code after an `#if` is unreachable only when each branch ends the flow |
 | `unsigned_compare` | Unsigned integer compared with `0` (`< 0`, `>= 0`, `<= 0` and reversed forms); skipped in generic instantiations |
 | `constant_condition` | Runtime `if` with a constant `bool` condition (suggests `#if`); skipped in generic instantiations and `for true` |
 | `unused_var` | Local variable that is never read, or assigned and never read (excludes `_` and implicit `it` / `itIndex`) |
