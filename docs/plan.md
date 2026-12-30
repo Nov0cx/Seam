@@ -138,13 +138,13 @@ Long term (after stage E, toward replacing LLVM as the only backend):
 - [ ] LSP server (`seam lsp`, `compiler/modules/LSP/`):
   - [x] Phase 1: JSON-RPC 2.0 over stdio, document store, overlay `FileSystem`, `ForLSP` check mode, safe `#run` policy, `publishDiagnostics`
   - [x] Phase 2: `hover`, `definition`, `typeDefinition`, `implementation`, `references`, `documentHighlight`, `documentSymbol`, `workspace/symbol`
-  - [ ] Phase 3 (completions, hints, tokens and rename): scope-aware `completion`, `signatureHelp`, `inlayHint`, `semanticTokens/full`, cross-file `rename` and `prepareRename` (including `.smi`/`.sm` impls)
-  - [ ] Phase 4 (code actions and Seam refactorings):
-    - [ ] `#import`: add missing or aliased import, convert bare/aliased, remove unused, organize `#import`/`#load`
-    - [ ] `#load`: add `#load` for sibling `.sm` symbols, create missing file, extract declarations to a new `#load` file
-    - [ ] `#signature`: expand/collapse single or file-wide `#signature`
-    - [ ] Interfaces: create new impl or `#forward` wrapper, implement missing required members, override `#default` or implement `#optional` procs
-    - [ ] Quick-fixes: missing `if #complete` / switch cases, wrap `#no_copy` with `move(...)`, populate struct literal fields, unused variables, preview `#insert`/`#expand`/`#forward` expansion
+  - [x] Phase 3 (completions, hints, tokens and rename): scope-aware `completion`, `signatureHelp`, `inlayHint`, `semanticTokens/full`, cross-file `rename` and `prepareRename` (including `.smi`/`.sm` impls)
+  - [x] Phase 4 (code actions and Seam refactorings):
+    - [x] `#import`: add missing or aliased import, convert bare/aliased, remove unused, organize `#import`/`#load`
+    - [x] `#load`: add `#load` for sibling `.sm` symbols, create missing file, extract declarations to a new `#load` file
+    - [x] `#signature`: expand/collapse single or file-wide `#signature`
+    - [x] Interfaces: create new impl or `#forward` wrapper, implement missing required members, override `#default` or implement `#optional` procs
+    - [x] Quick-fixes: missing `if #complete` / switch cases, wrap `#no_copy` with `move(...)`, populate struct literal fields, unused variables, preview `#insert`/`#expand`/`#forward` expansion
   - [ ] Phase 5 (recovery, speed and editors): parser error recovery (`;`, `}`, top-level `::`), re-check latency tuning, VS Code extension and Neovim/Helix/Zed setup docs
 - [ ] Debugger support (including RAD plugin)
 - [ ] Documentation generator in Seam (`html` and `pdf` from Markdown, with Seam syntax highlighting and checked examples; `tools/spec` is a first form)
@@ -213,3 +213,12 @@ Targets: Linux ARM64, macOS ARM64, macOS x64 and Windows ARM64. LLVM covers them
 ## Open questions
 
 Language questions are in `Seam Language Design.md` ("Open"). All stage F questions are decided; only the final language name and file extensions remain open.
+
+## Gaps
+
+- LSP `rename` and `references`: a field that only a template without an instance uses is not found, because its type is not known.
+- LSP: one edit checks the full program again. A file of the compiler takes about 1.8 s in a debug build (Phase 5, latency).
+- LSP: conversion of a bare `#import` to a named one is not offered when the file uses an operator of the module. A named import does not give operators.
+- LSP: "Move to a new file" is not offered for code that uses names of `#scope_file` or imports that only the file has.
+- LSP: `#insert` and `#expand` previews use the message window of the client. An editor extension can show them in a document (Phase 5).
+- Tests: `tests/run/fs_os.sm` fails in WSL when the repository is on a Windows drive (`/mnt/d`): appends of two threads are lost there. It passes on ext4. On Windows it fails when the path of the repository is longer than about 90 characters.
