@@ -200,6 +200,40 @@ fixtureNewFile :: (a: *JSON.Value, path: string) -> string {
 
 #scope_export
 
+// Changes that wait in the input get one check, a request gets the changed text, with one thread and with more.
+lspQueuedChanges :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        for jobs: s64.[ 1, 4 ] {
+            input: StringBuilder;
+            builderInit(*input, 1024);
+            defer builderFree(*input);
+            LSP.appendFramed(*input, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}");
+            LSP.appendFramed(*input, "{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/q.sm\",\"version\":1,\"text\":\"main :: () { }\\n\"}}}");
+            change :: (b: *StringBuilder, version: s64, text: string) {
+                LSP.appendFramed(b, tprint("{\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/q.sm\",\"version\":%},\"contentChanges\":[{\"text\":\"%\"}]}}", version, text));
+            }
+            change(*input, 2, "main :: () { first(); }");
+            change(*input, 3, "main :: () { second(); }");
+            change(*input, 4, "other :: () { }\\nmain :: () { third(); }");
+            LSP.appendFramed(*input, "{\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/q.sm\"},\"position\":{\"line\":0,\"character\":0}}}");
+            change(*input, 5, "main :: () { fourth(); }");
+            change(*input, 6, "main :: () { fifth(); }");
+
+            mt: LSP.MemoryTransport;
+            LSP.memoryTransportInit(*mt, builderStringView(*input));
+            defer LSP.memoryTransportDestroy(*mt);
+            _ = LSP.runWithTransport(LspFS, LSP.memoryTransportHooks(*mt), .{ NoMemoryModule = true, Jobs = jobs });
+            out := builderStringView(*mt.Output);
+            expect(!Strings.contains(out, "'first'") && !Strings.contains(out, "'second'") && !Strings.contains(out, "'fourth'"));
+            expect(Strings.contains(out, "'third'") && Strings.contains(out, "'fifth'"));
+            expect(Strings.contains(out, "\"other\""));
+        }
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
 lspRename :: () @test {
     tracker: TrackingAllocator;
     trackingInit(*tracker);
@@ -273,6 +307,54 @@ END;
         expect(Strings.contains(t, "_ = o.X + a.X + b.X;"));
         expect(Strings.contains(t, "Boxed :: struct ($T: Type) { Item: T; X: s64; }"));
         expect(Strings.contains(t, "i.Left = 1"));
+
+        // Type parameters and the results of calls, also in a template without an instance.
+        calls := #string END
+Inner :: struct { X: s64; }
+Other :: struct { X: s64; }
+Boxed :: struct ($T: Type) { Item: T; List: [] T; Next: *Boxed(T); }
+Pair :: struct ($A: Type, $B: Type) { First: A; Second: Boxed(B); }
+Alias :: Boxed(Inner);
+make :: () -> Inner { return .{ 1 }; }
+both :: () -> Other, *Inner, bool { return .{ 1 }, null, true; }
+same :: (value: $T) -> T { return value; }
+first :: (list: [] $T) -> *T { return *list[0]; }
+unbox :: (b: *Boxed($T)) -> T { return b.Item; }
+create :: ($T: Type) -> *T { return null; }
+pick :: (a: s64) -> Inner { return .{ a }; }
+pick :: (a: string) -> Other { _ = a; return .{ 1 }; }
+part :: (a: s64) -> Inner { return .{ a }; }
+part :: (a: string) -> Inner { _ = a; return .{ 1 }; }
+never :: (n: $N, box: Boxed(Inner), pair: Pair(Other, Inner), alias: *Alias, call: () -> Inner) {
+    Local :: struct { In: Inner; }
+    nested :: () -> Local { return .{}; }
+    _ = make().X + same(box).Item.X + same(box.Item).X + first(box.List).X + unbox(*box).X + create(Inner).X;
+    _ = pair.Second.Item.X + box.Next.Next.Item.X + alias.List[1].X + call().X + part(1).X + nested().In.X + move(box).Item.X;
+    o, i, _ := both();
+    _ = i.X;
+    for e: box.List  _ = e.X;
+    _ = o.X + pair.First.X + same(o).X + create(Other).X + n.X + pick(1).X;
+}
+main :: () { i: Inner; i.X = 1; }
+END;
+        fixtureFile("/ws/calls.sm", calls);
+        fixtureOpen(*f, "/ws/calls.sm", calls);
+        expectNoErrors(*f, "/ws/calls.sm");
+        line, col = fixturePos(calls, "i.X = 1", 2);
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/calls.sm", line, col, ",\"newName\":\"Left\""), "result");
+        t = fixtureApply(r, "/ws/calls.sm", calls);
+        for want: string.[
+            "Inner :: struct { Left: s64; }",
+            "Other :: struct { X: s64; }",
+            "_ = make().Left + same(box).Item.Left + same(box.Item).Left + first(box.List).Left + unbox(*box).Left + create(Inner).Left;",
+            "_ = pair.Second.Item.Left + box.Next.Next.Item.Left + alias.List[1].Left + call().Left + part(1).Left + nested().In.Left + move(box).Item.Left;",
+            "_ = i.Left;",
+            "_ = e.Left;",
+            "_ = o.X + pair.First.X + same(o).X + create(Other).X + n.X + pick(1).X;",
+        ] {
+            if !Strings.contains(t, want)  print("missing '%' in:\n%\n", want, t);
+            expect(Strings.contains(t, want));
+        }
 
         // An enum member.
         line, col = fixturePos(main, "case .Red", 6);
@@ -584,7 +666,50 @@ lspImportActions :: () @test {
         // The type of an operand gives the operators of its module. Other operators need the bare import.
         expectAction(*f, MAIN, "#import \"Vec\";\nmain :: () { v := V.{ 1 }; v = v + v; }\n", "#import", "Convert to 'Vec :: #import'", "Vec :: #import \"Vec\";\nmain :: () { v := Vec.V.{ 1 }; v = v + v; }\n");
         expectAction(*f, MAIN, "#import \"Vec\";\nmain :: () { v := V.{ 1 }; v += v; }\n", "#import", "Convert to 'Vec :: #import'", "Vec :: #import \"Vec\";\nmain :: () { v := Vec.V.{ 1 }; v += v; }\n");
-        expectNoAction(*f, MAIN, "Vec :: #import \"Vec\";\n#import \"VecMore\";\nmain :: () { v := Vec.V.{ 1 }; v = v - v; }\n", "#import \"VecMore", "Convert to 'VecMore :: #import'");
+        fixtureFile("/ws/modules/VecOps.sm", #string END
+#import "Vec";
+ONE :: 1;
+Pair :: struct { A: V; }
+make :: () -> V { return .{ 1 }; }
+operator -  :: (a: V, b: V) -> V { return .{ a.X - b.X }; }
+operator -  :: (a: V) -> V { return .{ -a.X }; }
+operator *  :: (a: V, n: s64) -> V #symmetric { return .{ a.X * n }; }
+operator == :: (a: V, b: V) -> bool { return a.X == b.X; }
+operator *= :: (a: *V, n: s64) { a.X *= n; }
+operator [] :: (a: V, i: s64) -> s64 { return a.X + i; }
+operator []= :: (a: *V, i: s64, n: s64) { a.X = i + n; }
+END);
+        opsBare := #string END
+Vec :: #import "Vec";
+#import "VecOps";
+main :: () {
+    v := make();
+    w := v - make() - -v;
+    w -= v;
+    w *= ONE + 1;
+    v[ONE] = w[2] * 3;
+    if v != w && !(v == w)  v = (v - w) * ONE;
+    v = v + w;
+}
+END;
+        opsNamed := #string END
+Vec :: #import "Vec";
+VecOps :: #import "VecOps";
+main :: () {
+    v := VecOps.make();
+    w := VecOps.operator -(VecOps.operator -(v, VecOps.make()), VecOps.operator -(v));
+    w = VecOps.operator -(w, v);
+    VecOps.operator *=(*w, VecOps.ONE + 1);
+    VecOps.operator []=(*v, VecOps.ONE, VecOps.operator [](w, 2) * 3);
+    if !VecOps.operator ==(v, w) && !(VecOps.operator ==(v, w))  v = VecOps.operator *((VecOps.operator -(v, w)), VecOps.ONE);
+    v = v + w;
+}
+END;
+        expectAction(*f, MAIN, opsBare, "#import \"VecOps", "Convert to 'VecOps :: #import'", opsNamed);
+        // The order of the operands, a comment, and an operator that another instance can replace.
+        for code: string.[ "v = 2 * v;", "v = v - /* w */ v;", "v = less(v);" ] {
+            expectNoAction(*f, MAIN, tprint("Vec :: #import \"Vec\";\n#import \"VecOps\";\nless :: (a: $T) -> T { return a - a; }\nmain :: () { v := Vec.V.{ 1 }; % }\n", code), "#import \"VecOps", "Convert to 'VecOps :: #import'");
+        }
 
         // Unused imports and order.
         expectAction(*f, MAIN, "#import \"Tools\";\nmain :: () { }\n", "#import", "Remove the unused #import", "main :: () { }\n");
@@ -764,6 +889,25 @@ lspFixActions :: () @test {
             lspSend(*f.Server, tprint("{\"id\":7,\"method\":\"workspace/executeCommand\",\"params\":%}", command));
             out := builderStringView(*f.Out.Output);
             expect(Strings.contains(out, "41") && Strings.contains(out, "window/showMessage") && Strings.contains(out, "\"id\":7"));
+        }
+        // A client with window/showDocument opens a file. The server does not check that file.
+        f.Server.CanShowDocument   = true;
+        f.Server.Config.PreviewDir = "/cache/preview";
+        if a != null {
+            a = fixtureAction(*f, MAIN, text, "bump(*n)", "Show the expansion");
+            command := JSON.toString(JSON.get(a, "command"), .{}, TEMP);
+            builderReset(*f.Out.Output);
+            lspSend(*f.Server, tprint("{\"id\":8,\"method\":\"workspace/executeCommand\",\"params\":%}", command));
+            out := builderStringView(*f.Out.Output);
+            expect(Strings.contains(out, "window/showDocument") && Strings.contains(out, "file:///cache/preview/a_sm_5.sm") && !Strings.contains(out, "window/showMessage"));
+            data, err := LspFS.readEntireFile("/cache/preview/a_sm_5.sm", TEMP);
+            expectEq(err, .None);
+            shown := cast(string) data;
+            expect(Strings.startsWith(shown, "// The expansion at /ws/a.sm:5\n") && Strings.contains(shown, "41"));
+            builderReset(*f.Out.Output);
+            lspSend(*f.Server, "{\"id\":\"seam.showDocument\",\"result\":{\"success\":true}}");
+            fixtureOpen(*f, "/cache/preview/a_sm_5.sm", shown);
+            expect(!Strings.contains(builderStringView(*f.Out.Output), "error") && !Strings.contains(builderStringView(*f.Out.Output), "a_sm_5"));
         }
         expect(fixtureAction(*f, MAIN, text, "#insert", "Show the expansion") != null);
         expect(fixtureAction(*f, MAIN, text, "main", "Show the expansion") == null);
