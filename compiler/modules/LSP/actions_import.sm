@@ -58,6 +58,26 @@ topStatementAt :: (lf: *Check.LspFile, offset: u32) -> *Ast.Node {
     return null;
 }
 
+importsModule :: (list: [..] *Check.Module, m: *Check.Module) -> bool {
+    for list  if it == m  return true;
+    return false;
+}
+
+// The call of a user-defined operator that the node stands for, or null.
+operatorCallOf :: (checked: *Check.CheckedFile, n: *Ast.Node) -> *Ast.Call {
+    op, isOperator := HM.get(checked.OperatorCalls, n);
+    if isOperator  return op.Call;
+    if n.Kind == .Assign {
+        assign, isAssign := HM.get(checked.AssignOps, cast(*Ast.Assign) n);
+        if isAssign  return assign.Call;
+    }
+    if n.Kind == .Index {
+        write, isWrite := HM.get(checked.IndexWrites, cast(*Ast.Index) n);
+        if isWrite  return write;
+    }
+    return null;
+}
+
 #scope_file
 
 MAX_IMPL_ACTIONS :: 8;
@@ -191,7 +211,7 @@ OperatorSite :: struct {
 OperatorUse :: enum u8 {
     Keep;    // no operator of the target, or the operand types give it
     ByName;
-    Blocked; // the instances of a template do not use the same operator
+    Blocked; // the instances of a template do not use the same operator, so it keeps its syntax
 }
 
 ImportUses :: struct {
@@ -204,6 +224,8 @@ ImportUses :: struct {
     Done:    *HM.Map(u64, bool);         // the operators with an edit, by siteKey
     Alias:   string;           // the name of the new import
     Edits:   [..] ImportEdit;  // they do not overlap
+    Clones:  [..] *Ast.Node;   // the instances of templates and the expansions of macros of File
+    Bodies:  [..] *Ast.Block;  // the procedures that keep the operator syntax and get their own bare import
     Blocked: bool;             // a use of target cannot get a name
 }
 
@@ -214,12 +236,12 @@ collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *C
     iu.Seen  = HM.create(u32, bool, 32, TEMP);
     iu.Sites = HM.create(u64, OperatorSite, 32, TEMP);
     iu.Done  = HM.create(u64, bool, 32, TEMP);
-    iu.Edits.Allocator = TEMP;
+    iu.Edits.Allocator  = TEMP;
+    iu.Clones.Allocator = TEMP;
+    iu.Bodies.Allocator = TEMP;
 
-    clones: [..] *Ast.Node;
-    clones.Allocator = TEMP;
     for info: checked.Procs {
-        if info.Template != null && info.Lit != null && info.File == lf.File && !info.IsMacro  arrayAdd(*clones, *info.Lit.Base);
+        if info.Template != null && info.Lit != null && info.File == lf.File && !info.IsMacro  arrayAdd(*iu.Clones, *info.Lit.Base);
     }
     slot: s64 = 0;
     for true {
@@ -227,12 +249,20 @@ collectImportUses :: (checked: *Check.CheckedFile, target: *Check.Module, lf: *C
         if !ok  break;
         exp := expPtr.*;
         if exp == null || exp.Info == null || exp.Info.File != lf.File  continue;
-        for n: exp.Body  if n != null  arrayAdd(*clones, n);
+        for n: exp.Body  if n != null  arrayAdd(*iu.Clones, n);
     }
-    for n: clones  noteOperators(*iu, n);
-    // An edit of an operator in a template has the edits of its operands, so the instances come first.
-    for n: clones  walkImportUses(*iu, n, true);
-    walkImportUses(*iu, *lf.Root.Base, false);
+    for n: iu.Clones  noteOperators(*iu, n);
+    // Each new body removes the edits in it, so the walk starts again.
+    for true {
+        bodies := iu.Bodies.Count;
+        iu.Edits.Count = 0;
+        HM.clear(iu.Seen);
+        HM.clear(iu.Done);
+        // An edit of an operator in a template has the edits of its operands, so the instances come first.
+        for n: iu.Clones  walkImportUses(*iu, n, true);
+        walkImportUses(*iu, *lf.Root.Base, false);
+        if iu.Blocked || iu.Bodies.Count == bodies  break;
+    }
     return iu;
 }
 
@@ -310,7 +340,86 @@ useOfSite :: (iu: *ImportUses, key: u64, call: *Ast.Call, clone: bool) -> Operat
     return ifx site.Mixed || site.Uses != site.Nodes then .Blocked else .ByName;
 }
 
+isInside :: (n: *Ast.Node, outer: *Ast.Block) -> bool {
+    return n.Span.Lo >= outer.Span.Lo && n.Span.Hi <= outer.Span.Hi;
+}
+
+// Keeps the syntax of the operator n: its procedure gets a bare import.
+keepOperator :: (iu: *ImportUses, n: *Ast.Node) {
+    body: *Ast.Block;
+    for < c: findNodeChain(iu.Lf.Root, n.Span.Lo, TEMP) {
+        if c.Kind != .ProcLit  continue;
+        lit := cast(*Ast.ProcLit) c;
+        // The names in a macro do not see an import in its body.
+        if hasExpand(lit) {
+            body = null;
+            break;
+        }
+        if body == null && lit.Body != null && isInside(n, lit.Body)  body = lit.Body;
+    }
+    if body == null || !canImportIn(iu, *body.Base, body) {
+        iu.Blocked = true;
+        return;
+    }
+    for c: iu.Clones {
+        if !operatorsStay(iu, c, body) {
+            iu.Blocked = true;
+            return;
+        }
+    }
+    arrayAdd(*iu.Bodies, body);
+}
+
+// False when an import of the target in body gives another meaning to a name or an operator in n.
+canImportIn :: (iu: *ImportUses, n: *Ast.Node, body: *Ast.Block) -> bool {
+    if !operatorStays(iu, n)  return false;
+    if n.Kind == {
+        case .Ident;
+            id := cast(*Ast.Ident) n;
+            if !HM.contains(iu.Target.ExportScope.Entities, id.Name)  return true;
+            if id.Backtick  return false;
+            local := lexicalLocal(iu.Lf, id.Span.Lo, id.Name);
+            if local != null  return isInside(*local.Base, body);
+            e, known := HM.get(iu.Checked.Uses, id);
+            if !known  e = lookupInFile(iu.Lf, id.Name);
+            return e == null || exports(iu.Target, e) || HM.contains(iu.Checked.Defs, id);
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            return sel.Expr == null || canImportIn(iu, sel.Expr, body);
+        case .FieldValue;
+            value := (cast(*Ast.FieldValue) n).Value;
+            return value == null || canImportIn(iu, value, body);
+        case .ImplicitSelector, .EnumType;
+            return true;
+        case;
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if !canImportIn(iu, c, body)  return false;
+    return true;
+}
+
+operatorsStay :: (iu: *ImportUses, n: *Ast.Node, body: *Ast.Block) -> bool {
+    if isInside(n, body) && !operatorStays(iu, n)  return false;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if !operatorsStay(iu, c, body)  return false;
+    return true;
+}
+
+// False for an operator of another module that an operator of the target in an inner scope hides.
+operatorStays :: (iu: *ImportUses, n: *Ast.Node) -> bool {
+    call := operatorCallOf(iu.Checked, n);
+    if call == null  return true;
+    e := calleeEntity(iu.Checked, call);
+    if e == null || e.Module == iu.Target || !HM.contains(iu.Target.ExportScope.Entities, Check.scopeKey(e))  return true;
+    return operandGives(iu, call, e.Module);
+}
+
 walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
+    for b: iu.Bodies  if isInside(n, b)  return;
     if isOperatorNode(n) || n.Kind == .Assign {
         if HM.contains(iu.Done, siteKey(n))  return;
         if n.Kind == .Assign {
@@ -321,7 +430,7 @@ walkImportUses :: (iu: *ImportUses, n: *Ast.Node, clone: bool) {
             if use != .Keep {
                 text := "";
                 if use == .ByName  text = operatorByName(iu, n, op, clone);
-                if text.Count == 0  iu.Blocked = true;
+                if text.Count == 0  keepOperator(iu, n);
                 else                replaceUse(iu, n, operatorSpan(n), text);
                 return;
             }
@@ -459,7 +568,7 @@ assignByName :: (iu: *ImportUses, a: *Ast.Assign, clone: bool) -> bool {
     if use != .Blocked && readUse != .Blocked && binaryUse != .Blocked {
         text = assignText(iu, a, call, form, use, read, readUse, binary, binaryUse, clone);
     }
-    if text.Count == 0  iu.Blocked = true;
+    if text.Count == 0  keepOperator(iu, n);
     else                replaceUse(iu, n, .{ l.Span.Lo, r.Span.Hi }, text);
     return true;
 }
@@ -494,7 +603,6 @@ assignText :: (iu: *ImportUses, a: *Ast.Assign, call: *Ast.Call, form: AssignFor
 
     // The operand and the index are in the new text two times.
     if !isPure(iu, ix.Expr, clone) || !isPure(iu, ix.Index, clone) || (binary.Swapped && !isConstant(iu, r))  return "";
-    if indexGap.Count > 0 || commentsIn(iu, ix.Index.Span.Hi, ix.Span.Hi).Count > 0  return "";
     left    := editedText(iu, ix.Expr, clone);
     index   := editedText(iu, ix.Index, clone);
     right   := editedText(iu, r, clone);
@@ -509,8 +617,9 @@ assignText :: (iu: *ImportUses, a: *Ast.Assign, call: *Ast.Call, form: AssignFor
         if !isOperand(r)  right = tprint("(%)", right);
         result = tprint("% % %%", old, op, gap, right);
     }
-    if use == .ByName  return tprint("%*%, %, %)", calleeText(iu, call), left, index, result);
-    return tprint("% = %", element, result);
+    indexTail := commentsIn(iu, ix.Index.Span.Hi, ix.Span.Hi);
+    if use == .ByName  return tprint("%*%, %%, %%)", calleeText(iu, call), left, indexGap, index, indexTail, result);
+    return tprint("%[%%] = %%", left, indexGap, index, indexTail, result);
 }
 
 // The operator 'op' of 'a op= v'.
@@ -599,28 +708,17 @@ commentsIn :: (iu: *ImportUses, lo: u32, hi: u32) -> string {
 
 // True when the type of an operand comes from target. The operators of its module need no import.
 operandGives :: (iu: *ImportUses, call: *Ast.Call) -> bool {
+    return operandGives(iu, call, iu.Target);
+}
+
+operandGives :: (iu: *ImportUses, call: *Ast.Call, from: *Check.Module) -> bool {
     for a: call.Args {
         n := a;
         if n.Kind == .Unary && (cast(*Ast.Unary) n).Op == .Star  n = (cast(*Ast.Unary) n).Expr;
         mod, ok := HM.get(iu.Checked.Lsp.TypeModules, n.ExprType);
-        if ok && (mod == iu.Target || mod.Instance == iu.Target)  return true;
+        if ok && (mod == from || mod.Instance == from)  return true;
     }
     return false;
-}
-
-// The call of a user-defined operator that the node stands for, or null.
-operatorCallOf :: (checked: *Check.CheckedFile, n: *Ast.Node) -> *Ast.Call {
-    op, isOperator := HM.get(checked.OperatorCalls, n);
-    if isOperator  return op.Call;
-    if n.Kind == .Assign {
-        assign, isAssign := HM.get(checked.AssignOps, cast(*Ast.Assign) n);
-        if isAssign  return assign.Call;
-    }
-    if n.Kind == .Index {
-        write, isWrite := HM.get(checked.IndexWrites, cast(*Ast.Index) n);
-        if isWrite  return write;
-    }
-    return null;
 }
 
 exports :: (mod: *Check.Module, e: *Check.Entity) -> bool {
@@ -643,11 +741,6 @@ filesOfImport :: (ac: *ActionContext, isPrivate: bool) -> [] *Check.LspFile {
     return files;
 }
 
-importsModule :: (list: [..] *Check.Module, m: *Check.Module) -> bool {
-    for list  if it == m  return true;
-    return false;
-}
-
 addConvertImport :: (ac: *ActionContext) {
     st := topStatementAt(ac.Lf, ac.Range.Lo);
     d, name := importOf(st);
@@ -668,6 +761,14 @@ addConvertImport :: (ac: *ActionContext) {
             if uses.Blocked  return;
             for e: uses.Edits    if lexicalLocal(lf, e.Span.Lo, alias) != null  return;
             for e: uses.Edits    addEdit(*a.Edit, ac.S, lf.File, e.Span, e.Text);
+            // The arguments of the import can be names of only this file.
+            if uses.Bodies.Count > 0 && lf.File != ac.File && d.HasArgs  return;
+            line := ac.Text[st.Span.Lo..<statementEnd(ac.Text, st.Span)];
+            for b: uses.Bodies {
+                isOuter := true;
+                for o: uses.Bodies  if o != b && isInside(*b.Base, o)  isOuter = false;
+                if isOuter  addBodyLine(ac, *a, lf.File, b, line);
+            }
         }
         editFile(ac, *a, .{ st.Span.Lo, st.Span.Lo }, tprint("% :: ", alias));
         arrayAdd(*ac.Out, a);
@@ -694,6 +795,14 @@ addConvertImport :: (ac: *ActionContext) {
     }
     editFile(ac, *a, .{ st.Span.Lo, d.Span.Lo }, "");
     arrayAdd(*ac.Out, a);
+}
+
+// Adds a line at the start of the body of a procedure.
+addBodyLine :: (ac: *ActionContext, a: *CodeAction, file: *Source.SourceFile, body: *Ast.Block, line: string) {
+    at    := body.Span.Lo + 1;
+    first := body.Stmts[0].Span.Lo;
+    lead  := ifx Strings.contains(file.Text[at..<first], "\n") then tprint("\n%", indentAt(file.Text, cast(s64) first)) else " ";
+    addEdit(*a.Edit, ac.S, file, .{ at, at }, tprint("%%", lead, line));
 }
 
 // False when the file already has another meaning for a name that target exports.
@@ -803,138 +912,3 @@ writeLines :: (lines: [] ImportLine) -> string {
     return builderTakeString(*b);
 }
 
-// Moves the selected top-level declarations to a new file that this file loads.
-addExtractToFile :: (ac: *ActionContext) {
-    if ac.Range.Hi <= ac.Range.Lo || !Strings.endsWith(ac.File.Path, ".sm")  return;
-    first: *Ast.Node;
-    last:  *Ast.Node;
-    name := "";
-    imports: [..] *Ast.Node;
-    imports.Allocator = TEMP;
-    for st: ac.Lf.Root.Stmts {
-        if st == null || st.Span.Hi <= ac.Range.Lo || st.Span.Lo >= ac.Range.Hi  continue;
-        dir, _ := importOf(st);
-        if st.Kind != .Decl || dir != null  return;
-        d := cast(*Ast.Decl) st;
-        for nm: d.Names {
-            if nm.Kind != .Ident  return;
-            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
-            if !ok || e == null || e.IsFilePrivate  return;
-            if name.Count == 0  name = (cast(*Ast.Ident) nm).Name;
-        }
-        if !collectFileImports(ac, st, *imports)  return;
-        if first == null  first = st;
-        last = st;
-    }
-    if first == null  return;
-
-    // The names and operators that the instances of the templates use.
-    for info: ac.Checked.Procs {
-        if info.Template == null || info.Lit == null || info.File != ac.File || info.Lit.Span.Lo < first.Span.Lo || info.Lit.Span.Hi > last.Span.Hi  continue;
-        if !collectFileImports(ac, *info.Lit.Base, *imports)  return;
-    }
-
-    lo := lineStart(ac.Text, cast(s64) first.Span.Lo);
-    for lo > 0 {
-        above := lineStart(ac.Text, lo - 1);
-        if !Strings.startsWith(Strings.trimSpace(ac.Text[above..<lo]), "//")  break;
-        lo = above;
-    }
-    // The first comment of a file describes the file.
-    if lo == 0 && first.Span.Lo > 0  lo = lineStart(ac.Text, cast(s64) first.Span.Lo);
-    end   := statementEnd(ac.Text, last.Span);
-    hi    := lineAfter(ac.Text, end);
-    after := Strings.trimSpace(ac.Text[end..<hi]);
-    if after.Count > 0 && !Strings.startsWith(after, "//")  return;
-    moved := ac.Text[lo..<hi];
-    if imports.Count > 0 {
-        b: StringBuilder;
-        builderInit(*b, moved.Count + 128, TEMP);
-        builderAppend(*b, moved);
-        if !Strings.endsWith(moved, "\n")  builderAppend(*b, "\n");
-        builderAppend(*b, "\n#scope_file\n\n");
-        for st: imports  formatToBuilder(*b, "%\n", ac.Text[st.Span.Lo..<statementEnd(ac.Text, st.Span)]);
-        moved = builderTakeString(*b);
-    }
-    if hi < ac.Text.Count && ac.Text[hi] == #char "\n"  hi += 1;
-
-    stem := snakeCase(name);
-    dir  := Check.dirOf(ac.File.Path);
-    file := tprint("%.sm", stem);
-    n := 2;
-    for true {
-        exists, _ := Check.fsExists(ac.Fs, Check.joinPath(dir, file, TEMP));
-        if !exists  break;
-        file = tprint("%_%.sm", stem, n);
-        n += 1;
-    }
-    a := addAction(ac, tprint("Move to a new file '%'", file), "refactor.extract");
-    addNewFile(*a.Edit, Check.joinPath(dir, file, TEMP), moved);
-    at := importOffset(ac.Text);
-    if at >= lo && at <= hi {
-        editFile(ac, a, .{ cast(u32) lo, cast(u32) hi }, tprint("#load \"%\";\n", file));
-    } else {
-        insertAt(ac, a, at, tprint("#load \"%\";\n", file));
-        editFile(ac, a, .{ cast(u32) lo, cast(u32) hi }, "");
-    }
-}
-
-// Adds the imports of only this file that the code uses. False when it has another name that only this
-// file declares.
-collectFileImports :: (ac: *ActionContext, n: *Ast.Node, imports: *[..] *Ast.Node) -> bool {
-    scope := ac.Lf.Scope;
-    if scope == null  return true;
-    call := operatorCallOf(ac.Checked, n);
-    if call != null {
-        e := calleeEntity(ac.Checked, call);
-        if e != null && e.Module != null && importsModule(scope.Imports, e.Module) && !addFileImport(ac, imports, e.Module, "")  return false;
-    }
-    if n.Kind == .Ident {
-        name := (cast(*Ast.Ident) n).Name;
-        if lexicalLocal(ac.Lf, n.Span.Lo, name) != null  return true;
-        e, found := HM.get(scope.Entities, name);
-        if found  return e.Kind == .Module && addFileImport(ac, imports, null, name);
-        if ac.Lf.Module != null && ac.Lf.Module.ExportScope != null && HM.contains(ac.Lf.Module.ExportScope.Entities, name)  return true;
-        for m: scope.Imports  if HM.contains(m.ExportScope.Entities, name)  return addFileImport(ac, imports, m, "");
-        return true;
-    }
-    if n.Kind == .Selector {
-        sel := cast(*Ast.Selector) n;
-        return sel.Expr == null || collectFileImports(ac, sel.Expr, imports);
-    }
-    children: [..] *Ast.Node;
-    children.Allocator = TEMP;
-    childNodes(n, *children);
-    for c: children  if !collectFileImports(ac, c, imports)  return false;
-    return true;
-}
-
-// Adds the top-level import of the file with the name, or the bare import of the module mod. False when
-// there is none.
-addFileImport :: (ac: *ActionContext, imports: *[..] *Ast.Node, mod: *Check.Module, name: string) -> bool {
-    for st: ac.Lf.Root.Stmts {
-        d, id := importOf(st);
-        if d == null || d.Name != "import"  continue;
-        if id != null {
-            if id.Name != name  continue;
-        } else {
-            target, ok := HM.get(ac.Checked.Lsp.ImportTargets, d);
-            if mod == null || !ok || target.Module != mod  continue;
-        }
-        for imports.*  if it == st  return true;
-        arrayAdd(imports, st);
-        return true;
-    }
-    return false;
-}
-
-snakeCase :: (name: string) -> string {
-    b: StringBuilder;
-    builderInit(*b, name.Count + 8, TEMP);
-    for c, i: cast([] u8) name {
-        isWordStart := Strings.isUpper(c) && i > 0 && (Strings.isLower(name[i - 1]) || (i + 1 < name.Count && Strings.isLower(name[i + 1]) && name[i - 1] != #char "_"));
-        if isWordStart  builderAppend(*b, "_");
-        builderAppendByte(*b, Strings.toLower(c));
-    }
-    return builderTakeString(*b);
-}

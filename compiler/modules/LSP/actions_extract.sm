@@ -1,0 +1,388 @@
+// Code action that moves declarations to a new file (Apache 2.0 license, see LICENSE).
+
+// A top-level statement of the file and what it uses that only this file has.
+FileStmt :: struct {
+    Node:      *Ast.Node;
+    Names:     *HM.Map(string, bool); // the file-private declarations, by scope key
+    Imports:   [..] *Ast.Node;
+    Unknown:   bool; // it uses an import that is not a top-level statement
+    Selected:  bool;
+    IsPrivate: bool;
+    Moves:     bool;
+    Exports:   bool; // file-private, and the statements that stay use it too
+}
+
+// Moves the selected top-level declarations to a new file that this file loads. The file-private
+// declarations that they use move too.
+addExtractToFile :: (ac: *ActionContext) {
+    if ac.Range.Hi <= ac.Range.Lo || !Strings.endsWith(ac.File.Path, ".sm")  return;
+    name  := "";
+    first := -1;
+    last  := -1;
+    for st, i: ac.Lf.Root.Stmts {
+        if st == null || st.Span.Hi <= ac.Range.Lo || st.Span.Lo >= ac.Range.Hi  continue;
+        dir, _ := importOf(st);
+        if st.Kind != .Decl || dir != null  return;
+        for nm: (cast(*Ast.Decl) st).Names {
+            if nm.Kind != .Ident  return;
+            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
+            if !ok || e == null  return;
+            if name.Count == 0  name = (cast(*Ast.Ident) nm).Name;
+        }
+        if first < 0  first = i;
+        last = i;
+    }
+    if first < 0  return;
+
+    stmts := fileStmts(ac);
+    for i: first..=last {
+        stmts[i].Selected = true;
+        stmts[i].Moves    = true;
+    }
+    if !movePrivate(ac, stmts)  return;
+    exported := exportedByMove(ac, stmts);
+    for e: exported  if !canExport(ac, e)  return;
+
+    // The selected declarations stay together. The others follow in their order.
+    public, private: StringBuilder;
+    builderInit(*public, 512, TEMP);
+    builderInit(*private, 512, TEMP);
+    imports: [..] *Ast.Node;
+    imports.Allocator = TEMP;
+    removed: [..] Source.Span;
+    removed.Allocator = TEMP;
+    for step: 0..<2 {
+        for s, i: stmts {
+            if !s.Moves || s.Selected != (step == 0)  continue;
+            if s.Unknown  return;
+            for st: s.Imports {
+                known := false;
+                for imports  if it == st  known = true;
+                if !known  arrayAdd(*imports, st);
+            }
+            if s.Selected && i != first  continue;
+            span, ok := declLines(ac.Text, s.Node, ifx s.Selected then stmts[last].Node else s.Node);
+            if !ok  return;
+            appendDecl(ifx s.IsPrivate && !s.Exports then *private else *public, ac.Text[span.Lo..<span.Hi]);
+            if cast(s64) span.Hi < ac.Text.Count && ac.Text[span.Hi] == #char "\n"  span.Hi += 1;
+            arrayAdd(*removed, span);
+        }
+    }
+    moved := builderStringView(*public);
+    hidden := builderStringView(*private);
+    if imports.Count > 0 || hidden.Count > 0 {
+        b: StringBuilder;
+        builderInit(*b, moved.Count + hidden.Count + 128, TEMP);
+        if moved.Count > 0  formatToBuilder(*b, "%%\n", moved, ifx Strings.endsWith(moved, "\n") then "" else "\n");
+        builderAppend(*b, "#scope_file\n\n");
+        for st: imports  formatToBuilder(*b, "%\n", ac.Text[st.Span.Lo..<statementEnd(ac.Text, st.Span)]);
+        if imports.Count > 0 && hidden.Count > 0  builderAppend(*b, "\n");
+        builderAppend(*b, hidden);
+        moved = builderTakeString(*b);
+    }
+
+    stem := snakeCase(name);
+    dir  := Check.dirOf(ac.File.Path);
+    file := tprint("%.sm", stem);
+    n := 2;
+    for true {
+        exists, _ := Check.fsExists(ac.Fs, Check.joinPath(dir, file, TEMP));
+        if !exists  break;
+        file = tprint("%_%.sm", stem, n);
+        n += 1;
+    }
+    title := tprint("Move to a new file '%'", file);
+    if exported.Count > MAX_TITLE_NAMES {
+        title = tprint("% and export % names", title, exported.Count);
+    } else {
+        for e, i: exported  title = tprint("%% '%'", title, ifx i == 0 then " and export" else ",", e);
+    }
+    a := addAction(ac, title, "refactor.extract");
+    addNewFile(*a.Edit, Check.joinPath(dir, file, TEMP), moved);
+    load := tprint("#load \"%\";\n", file);
+    at   := importOffset(ac.Text);
+    used := false;
+    for r: removed {
+        inside := !used && at >= cast(s64) r.Lo && at <= cast(s64) r.Hi;
+        if inside  used = true;
+        editFile(ac, a, r, ifx inside then load else "");
+    }
+    if !used  insertAt(ac, a, at, load);
+    for s, i: stmts {
+        if isEmptyScope(stmts, i)  editFile(ac, a, scopeLines(ac.Text, s.Node, removed), "");
+    }
+}
+
+#scope_file
+
+MAX_TITLE_NAMES :: 3;
+
+fileStmts :: (ac: *ActionContext) -> [] FileStmt {
+    stmts := newArray(ac.Lf.Root.Stmts.Count, FileStmt, TEMP);
+    for n, i: ac.Lf.Root.Stmts {
+        s := *stmts[i];
+        s.Node  = n;
+        s.Names = HM.create(string, bool, 8, TEMP);
+        s.Imports.Allocator = TEMP;
+        if n == null  continue;
+        dir, _ := importOf(n);
+        if dir != null  continue;
+        collectFileUses(ac, n, s);
+        if n.Kind != .Decl  continue;
+        for nm: (cast(*Ast.Decl) n).Names {
+            if nm.Kind != .Ident  continue;
+            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
+            if ok && e != null && e.IsFilePrivate  s.IsPrivate = true;
+        }
+    }
+    // The names and operators that the instances of the templates use.
+    for info: ac.Checked.Procs {
+        if info.Template == null || info.Lit == null || info.File != ac.File  continue;
+        for * s: stmts {
+            if s.Node != null && info.Lit.Span.Lo >= s.Node.Span.Lo && info.Lit.Span.Hi <= s.Node.Span.Hi  collectFileUses(ac, *info.Lit.Base, s);
+        }
+    }
+    return stmts;
+}
+
+// Adds the imports and the declarations of only this file that the code uses.
+collectFileUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
+    scope := ac.Lf.Scope;
+    if scope == null  return;
+    call := operatorCallOf(ac.Checked, n);
+    if call != null {
+        e := calleeEntity(ac.Checked, call);
+        if e != null && e.IsFilePrivate && e.File == ac.File {
+            HM.set(s.Names, Check.scopeKey(e), true);
+        } else if e != null && e.Module != null && importsModule(scope.Imports, e.Module) {
+            addFileImport(ac, s, e.Module, "");
+        }
+    }
+    if n.Kind == .For && HM.contains(scope.Entities, "forExpansion")  HM.set(s.Names, "forExpansion", true);
+    if n.Kind == .Ident {
+        name := (cast(*Ast.Ident) n).Name;
+        if lexicalLocal(ac.Lf, n.Span.Lo, name) != null  return;
+        e, found := HM.get(scope.Entities, name);
+        if found {
+            if e.Kind == .Module  addFileImport(ac, s, null, name);
+            else                  HM.set(s.Names, name, true);
+            return;
+        }
+        if ac.Lf.Module != null && ac.Lf.Module.ExportScope != null && HM.contains(ac.Lf.Module.ExportScope.Entities, name)  return;
+        for m: scope.Imports {
+            if !HM.contains(m.ExportScope.Entities, name)  continue;
+            addFileImport(ac, s, m, "");
+            return;
+        }
+        return;
+    }
+    if n.Kind == .Selector {
+        sel := cast(*Ast.Selector) n;
+        if sel.Expr != null  collectFileUses(ac, sel.Expr, s);
+        return;
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  collectFileUses(ac, c, s);
+}
+
+// Adds the top-level import of the file with the name, or the bare import of the module mod.
+addFileImport :: (ac: *ActionContext, s: *FileStmt, mod: *Check.Module, name: string) {
+    for st: ac.Lf.Root.Stmts {
+        d, id := importOf(st);
+        if d == null || d.Name != "import"  continue;
+        if id != null {
+            if id.Name != name  continue;
+        } else {
+            target, ok := HM.get(ac.Checked.Lsp.ImportTargets, d);
+            if mod == null || !ok || target.Module != mod  continue;
+        }
+        for s.Imports  if it == st  return;
+        arrayAdd(*s.Imports, st);
+        return;
+    }
+    s.Unknown = true;
+}
+
+// The statements that declare the file-private name. False when one is not a top-level declaration.
+declaringStmts :: (ac: *ActionContext, stmts: [] FileStmt, key: string, out: *[..] *FileStmt) -> bool {
+    e, ok := HM.get(ac.Lf.Scope.Entities, key);
+    if !ok  return false;
+    add :: (stmts: [] FileStmt, e: *Check.Entity, out: *[..] *FileStmt) -> bool {
+        for * s: stmts {
+            if s.Node == null || e.Decl == null || s.Node != *e.Decl.Base  continue;
+            arrayAdd(out, s);
+            return true;
+        }
+        return false;
+    }
+    if e.Kind != .OverloadSet  return add(stmts, e, out);
+    for o: e.Overloads  if o.IsFilePrivate && !add(stmts, o, out)  return false;
+    return true;
+}
+
+// Marks the file-private declarations that the moved code uses, and those that the other code uses too.
+movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
+    decls: [..] *FileStmt;
+    decls.Allocator = TEMP;
+    changed := true;
+    for changed {
+        changed = false;
+        for * s: stmts {
+            if !s.Moves  continue;
+            slot: s64 = 0;
+            for true {
+                key, _, ok := HM.nextEntry(s.Names, *slot);
+                if !ok  break;
+                decls.Count = 0;
+                if !declaringStmts(ac, stmts, key, *decls)  return false;
+                for d: decls {
+                    if d.Moves  continue;
+                    d.Moves = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for * s: stmts {
+        if s.Moves  continue;
+        slot: s64 = 0;
+        for true {
+            key, _, ok := HM.nextEntry(s.Names, *slot);
+            if !ok  break;
+            decls.Count = 0;
+            _ = declaringStmts(ac, stmts, key, *decls);
+            for d: decls  if d.Moves  d.Exports = true;
+        }
+    }
+
+    // The selected declarations are one text. An exported procedure cannot return a file-private type.
+    changed = true;
+    for changed {
+        changed = false;
+        together := false;
+        for s: stmts  if s.Selected && s.Exports  together = true;
+        for * s: stmts {
+            if s.Selected && together && !s.Exports {
+                s.Exports = true;
+                changed   = true;
+            }
+            if !s.Exports  continue;
+            for v: (cast(*Ast.Decl) s.Node).Values {
+                if v == null || v.Kind != .ProcLit  continue;
+                results := FileStmt.{ Names = HM.create(string, bool, 8, TEMP) };
+                results.Imports.Allocator = TEMP;
+                for r: (cast(*Ast.ProcLit) v).Type.Results  collectFileUses(ac, *r.Base, *results);
+                slot: s64 = 0;
+                for true {
+                    key, _, ok := HM.nextEntry(results.Names, *slot);
+                    if !ok  break;
+                    decls.Count = 0;
+                    if !declaringStmts(ac, stmts, key, *decls)  return false;
+                    for d: decls {
+                        if d.Exports  continue;
+                        d.Exports = true;
+                        changed   = true;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+exportedByMove :: (ac: *ActionContext, stmts: [] FileStmt) -> [] string {
+    names: [..] string;
+    names.Allocator = TEMP;
+    for s: stmts {
+        if !s.Exports  continue;
+        for nm: (cast(*Ast.Decl) s.Node).Names {
+            e, ok := HM.get(ac.Checked.Defs, cast(*Ast.Ident) nm);
+            if !ok || e == null || e.Name == "_"  continue;
+            known := false;
+            for names  if it == Check.scopeKey(e)  known = true;
+            if !known  arrayAdd(*names, Check.scopeKey(e));
+        }
+    }
+    return names;
+}
+
+// False when the name has a meaning in the module or in another file that would see it.
+canExport :: (ac: *ActionContext, key: string) -> bool {
+    mod := ac.Lf.Module;
+    if mod == null || mod.ExportScope == null || HM.contains(mod.ExportScope.Entities, key)  return false;
+    for * lf: ac.Checked.Lsp.Files {
+        if lf.File == null || lf.File == ac.File || lf.Scope == null || lf.Module == null  continue;
+        sees := lf.Module == mod || importsModule(lf.Scope.Imports, mod);
+        if !sees && lf.Module.ExportScope != null  sees = importsModule(lf.Module.ExportScope.Imports, mod);
+        if sees && lookupInFile(lf, key) != null  return false;
+    }
+    return true;
+}
+
+// The lines of the statements first to last with the comment above them. False when other code is on them.
+declLines :: (text: string, first: *Ast.Node, last: *Ast.Node) -> Source.Span, bool {
+    start := lineStart(text, cast(s64) first.Span.Lo);
+    lo    := start;
+    for lo > 0 {
+        above := lineStart(text, lo - 1);
+        if !Strings.startsWith(Strings.trimSpace(text[above..<lo]), "//")  break;
+        lo = above;
+    }
+    // The first comment of a file describes the file.
+    if lo == 0  lo = start;
+    end   := statementEnd(text, last.Span);
+    hi    := lineAfter(text, end);
+    after := Strings.trimSpace(text[end..<hi]);
+    ok    := Strings.trimSpace(text[start..<first.Span.Lo]).Count == 0 && (after.Count == 0 || Strings.startsWith(after, "//"));
+    return .{ cast(u32) lo, cast(u32) hi }, ok;
+}
+
+// Adds a declaration, with an empty line around one that has more than one line.
+appendDecl :: (b: *StringBuilder, text: string) {
+    old := builderStringView(b);
+    if old.Count > 0 {
+        isLong := Strings.countOf(Strings.trimSpace(text), "\n") > 0 || Strings.endsWith(Strings.trimSpace(old), "}");
+        if !Strings.endsWith(old, "\n")  builderAppend(b, "\n");
+        if isLong  builderAppend(b, "\n");
+    }
+    builderAppend(b, text);
+}
+
+// True for a '#scope_file' that has only moved declarations.
+isEmptyScope :: (stmts: [] FileStmt, index: s64) -> bool {
+    isScope :: (n: *Ast.Node, name: string) -> bool {
+        return n != null && n.Kind == .Directive && (cast(*Ast.Directive) n).Name == name;
+    }
+    if !isScope(stmts[index].Node, "scope_file")  return false;
+    count := 0;
+    for i: (index + 1)..<stmts.Count {
+        if isScope(stmts[i].Node, "scope_export") || isScope(stmts[i].Node, "scope_file")  break;
+        if !stmts[i].Moves  return false;
+        count += 1;
+    }
+    return count > 0;
+}
+
+// The line of a '#scope_file' and the empty line after it, or before it when the rest of the file is removed.
+scopeLines :: (text: string, n: *Ast.Node, removed: [] Source.Span) -> Source.Span {
+    lo := lineStart(text, cast(s64) n.Span.Lo);
+    hi := lineAfter(text, cast(s64) n.Span.Hi);
+    if hi < text.Count && text[hi] == #char "\n"  hi += 1;
+    isLast := false;
+    for r: removed  if cast(s64) r.Hi == text.Count  isLast = true;
+    if isLast && lo > 1 && text[lo - 1] == #char "\n" && text[lo - 2] == #char "\n"  lo -= 1;
+    return .{ cast(u32) lo, cast(u32) hi };
+}
+
+snakeCase :: (name: string) -> string {
+    b: StringBuilder;
+    builderInit(*b, name.Count + 8, TEMP);
+    for c, i: cast([] u8) name {
+        isWordStart := Strings.isUpper(c) && i > 0 && (Strings.isLower(name[i - 1]) || (i + 1 < name.Count && Strings.isLower(name[i + 1]) && name[i - 1] != #char "_"));
+        if isWordStart  builderAppend(*b, "_");
+        builderAppendByte(*b, Strings.toLower(c));
+    }
+    return builderTakeString(*b);
+}
