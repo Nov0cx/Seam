@@ -1,0 +1,135 @@
+// Procedures and lists of types as compile-time parameters.
+#import "Core";
+Str :: #import "Strings";
+
+double :: (x: s64) -> s64 { return x * 2; }
+triple :: (x: s64) -> s64 { return x * 3; }
+
+scale :: (x: s64) -> s64 { return x * 10; }
+scale :: (x: f32) -> f32 { return x * 0.5; }
+
+same :: (x: $T) -> T { return x; }
+
+apply   :: ($f: (s64) -> s64, x: s64) -> s64 { return f(x); }
+twice   :: ($f: (s64) -> s64, x: s64) -> s64 { return apply(f, apply(f, x)); }
+infer   :: ($f: (x: $T) -> T, x: T) -> T { return f(x); }
+untyped :: ($f := double, x: s64) -> s64 { return f(x); }
+default :: ($f: (s64) -> s64 = triple, x: s64 = 5) -> s64 { return f(x); }
+asValue :: ($f: (s64) -> s64) -> (s64) -> s64 { return f; }
+
+
+Mapper :: struct ($F: (s64) -> s64) { X: s64; }
+run :: (m: Mapper($F)) -> s64 { return F(m.X); }
+
+// The use in an ECS: a wrapper with one signature around each system.
+World  :: struct { Total: s64; }
+
+
+system :: ($f: (world: *World, item: *$T)) -> (world: *World, data: *void) {
+    return callSystem(f, T);
+}
+callSystem :: ($f: (world: *World, item: *$T), $U: Type) -> (world: *World, data: *void) {
+    Wrap :: (world: *World, data: *void) { f(world, cast(*U) data); };
+    return Wrap;
+}
+
+Position :: struct { X: s64; Y: s64; }
+Name     :: struct { Text: string; }
+
+move :: (world: *World, p: *Position) { p.*.X += 1; world.*.Total += p.*.X; }
+
+ALL :: Type.[Position, Name, u8];
+
+total :: ($types: [] Type) -> s64 {
+    sum: s64 = 0;
+    #insert #run sumCode(types.Count);
+    return sum;
+}
+sumCode :: (count: s64) -> string {
+    b: StringBuilder;
+    for i: 0..<count  formatToBuilder(*b, "sum += sizeOf(types[%]);\n", i);
+    return builderTakeString(*b);
+}
+
+names :: ($types: [] Type) { for t: types  print("% ", t); print("(%)\n", types.Count); }
+forward :: ($types: [] Type) -> s64 { return total(types); }
+Registry :: struct ($Types: [] Type) { Sizes: [Types.Count] s64; First: Types[0]; }
+
+checked :: ($f: (s64) -> s64, $T: Type, x: T) -> T
+#modify { if T == u8  T = s64; return f(2) == 4, "f must double"; }
+{ return x; }
+
+matches :: ($f: (s: string, part: string) -> bool, s: string) -> bool { return f(s, "a"); }
+down    :: ($f: (s64) -> s64, n: s64) -> s64 {
+    if n == 0  return 0;
+    return f(n) + down(f, n - 1);
+}
+
+// Each instance has its own procedure literal.
+Op    :: struct { Call: (s64) -> s64; }
+addOf :: ($T: Type) -> Op {
+    return .{ (x: s64) -> s64 { return apply((y: s64) -> s64 { return y + sizeOf(T); }, x); } };
+}
+
+main :: () {
+    print("% % %\n", apply(double, 1), apply(triple, 1), twice(triple, 2));
+    print("% %\n", apply(scale, 1), apply(#procedure_of_call same(1), 7));
+    print("% %\n", infer(double, 4), untyped(double, 6));
+    print("% %\n", default(), default(double));
+    print("%\n", apply((x: s64) -> s64 { return x - 1; }, 10));
+    print("% %\n", asValue(double) == double, asValue(double)(4));
+
+    m := Mapper(double).{ 21 };
+    print("%\n", run(m));
+    print("% %\n", Mapper(double) == Mapper(double), Mapper(double) == Mapper(triple));
+
+    world: World;
+    p := Position.{ 4, 0 };
+    s := system(move);
+    s(*world, *p);
+    s(*world, *p);
+    print("% %\n", world.Total, p.X);
+
+    print("% % %\n", total(.[s64, u8]), total(ALL), forward(ALL));
+    names(ALL);
+    names(.[]);
+    r: Registry(.[u16, s64]);
+    r.First = 9;
+    print("% % %\n", r.Sizes.Count, r.First, sizeOf(Registry(.[u16, s64])));
+    print("% %\n", Registry(.[u16]) == Registry(.[u16]), Registry(.[u16]) == Registry(.[u8]));
+    wide := checked(double, u8, 1);
+    #if #compiles(wide + cast(s64) 1)  print("widened %\n", wide);
+    print("% %\n", #compiles(checked(triple, u8, 1)), #run apply(double, 8));
+
+    nested :: (x: s64) -> s64 { return x + 100; }
+    print("% %\n", matches(Str.startsWith, "abc"), matches(Str.endsWith, "abc"));
+    print("% %\n", apply(nested, 1), down(nested, 3));
+    print("% %\n", addOf(u8).Call(1), addOf(s64).Call(1));
+
+    x: ALL[2] = 200;
+    i := 1;
+    print("% % %\n", x, ALL[0] == Position, ALL[i] == Name);
+}
+
+/* expected
+2 3 18
+10 7
+8 12
+15 10
+9
+true 8
+42
+true false
+11 6
+9 33 33
+Position Name u8 (3)
+(0)
+2 9 24
+true false
+widened 1
+false 16
+true false
+101 306
+2 9
+200 true true
+*/
