@@ -56,6 +56,7 @@ ERR_INTERNAL_ERROR     :: cast(s64) -32603;
 ERR_SERVER_NOT_INIT    :: cast(s64) -32002;
 ERR_REQUEST_CANCELLED  :: cast(s64) -32800;
 ERR_REQUEST_FAILED     :: cast(s64) -32803;
+ERR_CONTENT_MODIFIED   :: cast(s64) -32801;
 
 Config :: struct {
     ModulePaths:     [] string;
@@ -85,6 +86,9 @@ Server :: struct #no_copy {
     CanCreateFiles:  bool; // the client accepts new files in a workspace edit
     CanConfirmEdits: bool; // the client can ask the user before an edit of a workspace edit
     CanShowDocument: bool; // the client has window/showDocument
+    CanAsk:          bool; // the client has window/showMessageRequest
+    Rename:          PendingRename;
+    RenameCount:     s64;  // the renames that asked the user
     Initialized:     bool;
     ShutdownCalled:  bool;
     Exited:          bool;
@@ -119,6 +123,7 @@ initWithHooks :: (baseFS: Check.FsHooks, s: *Server, io: Transport, cfg := Confi
 destroy :: (s: *Server) {
     destroySnapshots(s);
     clearChanged(s);
+    clearRename(s);
     destroyModuleIndex(s);
     Comptime.destroy(*s.Comptime);
     storeDestroy(*s.Store);
@@ -199,7 +204,10 @@ handleMessage :: (s: *Server, payload: string) {
     paramsVal := JSON.get(*doc.Root, "params");
 
     // The answer to a request of the server.
-    if methodVal == null && (JSON.get(*doc.Root, "result") != null || JSON.get(*doc.Root, "error") != null)  return;
+    if methodVal == null && (JSON.get(*doc.Root, "result") != null || JSON.get(*doc.Root, "error") != null) {
+        handleRenameAnswer(s, idVal, JSON.get(*doc.Root, "result"));
+        return;
+    }
 
     if methodVal == null || methodVal.Kind != .String {
         if idVal != null  sendError(s, idVal, ERR_INVALID_REQUEST, "missing method");
@@ -230,6 +238,11 @@ handleMessage :: (s: *Server, payload: string) {
             cid := JSON.get(paramsVal, "id");
             if cid != null && cid.Kind != .Null {
                 k := idToKey(cid, s.Allocator);
+                if s.Rename.Id.Count > 0 && k == s.Rename.Id {
+                    free(cast(*void) k.Data, k.Count, s.Allocator);
+                    failRename(s, ERR_REQUEST_CANCELLED, "request cancelled");
+                    return;
+                }
                 if !HM.contains(s.CancelledIds, k) {
                     HM.set(s.CancelledIds, k, true);
                 } else {
@@ -252,6 +265,7 @@ handleMessage :: (s: *Server, payload: string) {
 
     if method == "shutdown" {
         s.ShutdownCalled = true;
+        failRename(s, ERR_REQUEST_CANCELLED, "server is shutting down");
         sendNullResult(s, idVal);
         return;
     }
@@ -443,6 +457,13 @@ sendError :: (s: *Server, idVal: *JSON.Value, code: s64, message: string) {
     }
 }
 
+idToKey :: (idVal: *JSON.Value, allocator: Allocator) -> string {
+    if idVal == null  return Strings.clone("", allocator);
+    if idVal.Kind == .Integer  return aprint(allocator, "i:%", idVal.Number.Integer);
+    if idVal.Kind == .String   return aprint(allocator, "s:%", idVal.String);
+    return Strings.clone("", allocator);
+}
+
 extractTextDocPos :: (params: *JSON.Value) -> uri: string, pos: LspPos, ok: bool {
     if params == null || params.Kind != .Object  return "", .{}, false;
     td := JSON.get(params, "textDocument");
@@ -519,6 +540,8 @@ handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
             window := JSON.get(caps, "window");
             show   := ifx window != null && window.Kind == .Object then JSON.get(window, "showDocument") else null;
             s.CanShowDocument = show != null && show.Kind == .Object && JSON.getBool(show, "support");
+            ask    := ifx window != null && window.Kind == .Object then JSON.get(window, "showMessage") else null;
+            s.CanAsk = ask != null && ask.Kind == .Object;
         }
 
         // Opt-in initializationOptions for safe #run policy.
@@ -632,6 +655,7 @@ handleDidOpen :: (s: *Server, params: *JSON.Value) {
     ver  := JSON.getS64(td, "version", 0);
     if uri.Count == 0  return;
 
+    failRename(s, ERR_CONTENT_MODIFIED, "a document changed");
     flushChanges(s);
     doc := storeOpen(*s.Store, uri, text, ver);
     analyzeDocument(s, doc.Path);
@@ -647,6 +671,7 @@ handleDidChange :: (s: *Server, params: *JSON.Value) {
     cc  := JSON.get(params, "contentChanges");
     if uri.Count == 0 || cc == null || cc.Kind != .Array  return;
 
+    failRename(s, ERR_CONTENT_MODIFIED, "a document changed");
     withTempMark {
         changes: [..] TextChange;
         changes.Allocator = TEMP;
@@ -747,13 +772,6 @@ writeIdJson :: (w: *JSON.Writer, idVal: *JSON.Value) {
     } else {
         JSON.writeNull(w);
     }
-}
-
-idToKey :: (idVal: *JSON.Value, allocator: Allocator) -> string {
-    if idVal == null  return Strings.clone("", allocator);
-    if idVal.Kind == .Integer  return aprint(allocator, "i:%", idVal.Number.Integer);
-    if idVal.Kind == .String   return aprint(allocator, "s:%", idVal.String);
-    return Strings.clone("", allocator);
 }
 
 removeCancelledId :: (s: *Server, key: string) {

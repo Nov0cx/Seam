@@ -1,5 +1,16 @@
 // LSP textDocument/prepareRename and textDocument/rename (Apache 2.0 license, see LICENSE).
 
+// A rename that waits for the answer of the user. Id is empty when there is none.
+PendingRename :: struct {
+    Id:       string; // the key of the id of the request
+    IsNumber: bool;
+    Number:   s64;    // the id of the request, or Text
+    Text:     string;
+    Asked:    string; // the id of the question
+    All:      string; // the result with the edits to confirm
+    Sure:     string; // the result without them
+}
+
 handlePrepareRename :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
     uri, pos, ok := extractTextDocPos(params);
     if !ok {
@@ -50,15 +61,43 @@ handleRename :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
         err := renameSymbol(s, snap, lf, offset, newName, *we);
         if err.Count > 0 {
             sendError(s, idVal, ERR_REQUEST_FAILED, err);
+        } else if confirmCount(*we) == 0 || s.CanConfirmEdits {
+            sendRawResult(s, idVal, editJson(*we));
         } else {
-            b: StringBuilder;
-            builderInit(*b, 512, TEMP);
-            w: JSON.Writer;
-            JSON.writerInit(*w, *b);
-            writeWorkspaceEdit(*w, *we);
-            sendRawResult(s, idVal, builderStringView(*b));
+            sure := withoutConfirm(*we, false);
+            if s.CanAsk {
+                all := withoutConfirm(*we, true);
+                name, _ := identAt(lf.File.Text, offset);
+                askRename(s, idVal, name, confirmCount(*we), editJson(*all), editJson(*sure));
+            } else {
+                sendRawResult(s, idVal, editJson(*sure));
+            }
         }
     }
+}
+
+// The answer of the user to the question of a rename. Without a choice only the known uses change.
+handleRenameAnswer :: (s: *Server, idVal: *JSON.Value, result: *JSON.Value) {
+    if s.Rename.Id.Count == 0 || idVal == null || idVal.Kind != .String || idVal.String != s.Rename.Asked  return;
+    all := result != null && result.Kind == .Object && JSON.getString(result, "title", "") == RENAME_ALL;
+    id  := pendingId(s);
+    sendRawResult(s, *id, ifx all then s.Rename.All else s.Rename.Sure);
+    clearRename(s);
+}
+
+// Answers the rename that waits for the user with an error.
+failRename :: (s: *Server, code: s64, message: string) {
+    if s.Rename.Id.Count == 0  return;
+    id := pendingId(s);
+    sendError(s, *id, code, message);
+    clearRename(s);
+}
+
+clearRename :: (s: *Server) {
+    for t: string.[ s.Rename.Id, s.Rename.Text, s.Rename.Asked, s.Rename.All, s.Rename.Sure ] {
+        if t.Data != null  free(cast(*void) t.Data, t.Count, s.Allocator);
+    }
+    s.Rename = .{};
 }
 
 // The '#foreign' or '#export' of the procedure whose name is at offset, when the name is also the C symbol.
@@ -77,6 +116,60 @@ cSymbolDirective :: (lf: *Check.LspFile, offset: u32) -> *Ast.Directive {
 }
 
 #scope_file
+
+RENAME_ALL  :: "Rename all";
+RENAME_SURE :: "Only the known uses";
+
+editJson :: (we: *WorkspaceEdit) -> string {
+    b: StringBuilder;
+    builderInit(*b, 512, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    writeWorkspaceEdit(*w, we);
+    return builderStringView(*b);
+}
+
+pendingId :: (s: *Server) -> JSON.Value {
+    if s.Rename.IsNumber  return JSON.makeValue(s.Rename.Number);
+    return JSON.makeValue(s.Rename.Text);
+}
+
+// Asks the user if the uses in templates change too. The rename gets its result after the answer.
+askRename :: (s: *Server, idVal: *JSON.Value, name: string, count: s64, all: string, sure: string) {
+    failRename(s, ERR_REQUEST_CANCELLED, "another rename started");
+    s.RenameCount += 1;
+    s.Rename.Id       = idToKey(idVal, s.Allocator);
+    s.Rename.IsNumber = idVal.Kind == .Integer;
+    if s.Rename.IsNumber  s.Rename.Number = idVal.Number.Integer;
+    else                  s.Rename.Text   = Strings.clone(idVal.String, s.Allocator);
+    s.Rename.Asked = aprint(s.Allocator, "seam.rename.%", s.RenameCount);
+    s.Rename.All   = Strings.clone(all, s.Allocator);
+    s.Rename.Sure  = Strings.clone(sure, s.Allocator);
+
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "jsonrpc"); JSON.writeString(*w, "2.0");
+    JSON.writeKey(*w, "id");      JSON.writeString(*w, s.Rename.Asked);
+    JSON.writeKey(*w, "method");  JSON.writeString(*w, "window/showMessageRequest");
+    JSON.writeKey(*w, "params");
+    JSON.writeObjectStart(*w);
+    JSON.writeKey(*w, "type");    JSON.writeS64(*w, 3); // Info
+    JSON.writeKey(*w, "message"); JSON.writeString(*w, tprint("Uses of '%' in templates that can be a field of another struct: %. Rename them too?", name, count));
+    JSON.writeKey(*w, "actions");
+    JSON.writeArrayStart(*w);
+    for t: string.[ RENAME_ALL, RENAME_SURE ] {
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, "title"); JSON.writeString(*w, t);
+        JSON.writeObjectEnd(*w);
+    }
+    JSON.writeArrayEnd(*w);
+    JSON.writeObjectEnd(*w);
+    JSON.writeObjectEnd(*w);
+    writeMessage(s.IO, builderStringView(*b));
+}
 
 SKIPPED_DIRECTORIES :: string.[ "build", "vendor", "node_modules" ];
 
@@ -124,7 +217,7 @@ addRenameEdits :: (s: *Server, snap: *AnalysisSnapshot, sites: *SiteFinder, key:
     for site: sites.Sites {
         if !sameKey(site.Key, key)  continue;
         // The code can use another struct, so the user decides.
-        if site.Guess && (!s.CanConfirmEdits || !isEditable(s, sites.Checked, site.File))  continue;
+        if site.Guess && !isEditable(s, sites.Checked, site.File)  continue;
         if !isEditable(s, sites.Checked, site.File)  return tprint("'%' is used in '%', which is outside of the workspace", sites.Name, site.File.Path);
         err := collisionAt(sites, site, newName);
         if err.Count > 0  return err;
