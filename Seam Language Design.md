@@ -830,7 +830,7 @@ sizes :: ($types: [] Type) -> [types.Count] s64 { ... }
 
 - The argument of `$f: (A) -> B` is a procedure constant: a declared procedure, a module member, a procedure literal, an overload that the type selects, or `#procedure_of_call`. A procedure variable, `null`, a polymorphic procedure and an `#expand` procedure are compile errors.
 - There is one instance for each procedure. In the body, `f` is the procedure, so `f(x)` is a direct call.
-- The argument of `$types: [] Type` is a constant list: a literal `.[A, B]` or a constant with one. A `#run` result is not accepted. Two lists are equal when they have the same types in the same order.
+- The argument of `$types: [] Type` is a constant list: a literal `.[A, B]`, a `#run` with the result type `[] Type` or `[N] Type`, or a constant with one of these. A null `Type` in the list is a compile error. Two lists are equal when they have the same types in the same order.
 - In a constant list of types, `types.Count` is a constant and `types[N]` with a constant `N` is a type: `x: types[0]`. An index out of range is a compile error.
 
 **`#modify` rules**
