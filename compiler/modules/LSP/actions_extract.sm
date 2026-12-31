@@ -11,7 +11,8 @@ FileStmt :: struct {
     IsPrivate: bool;
     Moves:     bool;
     Exports:   bool; // file-private, and the statements that stay use it too
-    Forwards:  bool; // the same for operators or 'forExpansion' that cannot be exported: each file has its own
+    Forwards:  bool; // the same for operators or 'forExpansion' that cannot be exported: each file has its own.
+                     // A '#if' with other declarations also has Exports
 }
 
 // Moves the selected top-level declarations to a new file that this file loads. The file-private
@@ -43,18 +44,27 @@ addExtractToFile :: (ac: *ActionContext) {
         stmts[i].Moves    = true;
     }
     if !movePrivate(ac, stmts)  return;
-    exported := exportedByMove(ac, stmts);
+    exported: [] string;
     renames: [..] NameChange;
     renames.Allocator = TEMP;
     edits: [..] SpanEdit;
     edits.Allocator = TEMP;
-    for e: exported {
-        if canExport(ac, e) || canJoin(ac, e)  continue;
-        free := freeName(ac, name, e);
-        if free.Count == 0  return;
-        change := NameChange.{ Old = e, New = free };
-        if !hasFixedName(e) && !addRenames(ac, stmts, *change, *edits)  return;
-        arrayAdd(*renames, change);
+    for true {
+        exported = exportedByMove(ac, stmts);
+        renames.Count = 0;
+        edits.Count   = 0;
+        for e: exported {
+            if canExport(ac, e) || canJoin(ac, e)  continue;
+            free := freeName(ac, name, e);
+            if free.Count == 0  return;
+            // One alias has all the overloads of 'forExpansion'.
+            change := NameChange.{ Old = e, New = free, OldAlias = e == "forExpansion" };
+            if !hasFixedName(e) && !addRenames(ac, stmts, *change, *edits)  return;
+            arrayAdd(*renames, change);
+        }
+        changed, ok := exportConditions(ac, stmts, renames);
+        if !ok  return;
+        if !changed  break;
     }
     splits := false;
     for s: stmts  if s.Selected && s.Forwards  splits = true;
@@ -82,7 +92,13 @@ addExtractToFile :: (ac: *ActionContext) {
             if !inFirst {
                 span, ok := declLines(ac.Text, s.Node, ifx s.Selected && !splits then stmts[last].Node else s.Node);
                 if !ok  return;
-                appendDecl(ifx s.IsPrivate && !s.Exports then *private else *public, replaceIn(ac.Text, span, edits));
+                if s.Exports && s.Forwards {
+                    // Only the operators and 'forExpansion' that cannot be exported stay file-private.
+                    appendDecl(*public, pickDecls(ac, span, s.Node, pickForwarded(ac, s, false), "", edits));
+                    appendDecl(*private, pickDecls(ac, .{ s.Node.Span.Lo, span.Hi }, s.Node, pickForwarded(ac, s, true), "", edits));
+                } else {
+                    appendDecl(ifx s.IsPrivate && !s.Exports then *private else *public, replaceIn(ac.Text, span, edits));
+                }
                 if cast(s64) span.Hi < ac.Text.Count && ac.Text[span.Hi] == #char "\n"  span.Hi += 1;
                 arrayAdd(*removed, Removed.{ span, "" });
             }
@@ -94,17 +110,15 @@ addExtractToFile :: (ac: *ActionContext) {
             }
             for * c: renames {
                 if c.IsAliased || (!c.OldAlias && !c.NewAlias) || !declares(ac, s, c.Old)  continue;
-                // The other branch of a '#if' does not have to declare the name.
-                if s.Node.Kind != .Decl  return;
                 c.IsAliased = true;
-                alias := tprint("% :: %;\n", c.Old, c.New);
+                alias := aliasText(ac, stmts, c.Old, tprint("% :: %;", c.Old, c.New), edits);
                 if c.OldAlias  rest.Text = tprint("%%", rest.Text, alias);
                 if c.NewAlias  builderAppend(*aliases, alias);
             }
         }
     }
     for c: renames {
-        if hasFixedName(c.Old)  appendDecl(*public, tprint("% :: %;\n", c.New, Check.displayName(c.Old)));
+        if hasFixedName(c.Old)  appendDecl(*public, aliasText(ac, stmts, c.Old, tprint("% :: %;", c.New, Check.displayName(c.Old)), edits));
     }
     if builderStringView(*aliases).Count > 0  appendDecl(*private, builderStringView(*aliases));
     moved := builderStringView(*public);
@@ -419,15 +433,10 @@ movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
     }
     for * s: stmts {
         if !s.Exports  continue;
-        count := 0;
-        for d: s.Decls {
-            key := fixedNameOf(d);
-            if key.Count > 0 && !canExport(ac, key) && !canJoin(ac, key)  count += 1;
-        }
+        count := pickForwarded(ac, s, true).Count;
         if count == 0  continue;
-        if count != s.Decls.Count  return false;
         s.Forwards = true;
-        s.Exports  = false;
+        s.Exports  = count != s.Decls.Count;
         // This file declares them again, so it needs the names outside of their bodies.
         head := FileStmt.{ Names = HM.create(string, bool, 8, TEMP) };
         head.Imports.Allocator = TEMP;
@@ -441,9 +450,15 @@ movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
             for d: decls  if !d.Forwards  d.Exports = true;
         }
     }
+    return exportTogether(ac, stmts);
+}
 
-    // The selected declarations are one text. An exported procedure cannot return a file-private type.
-    changed = true;
+// Exports what the exported declarations need: the selected declarations are one text, and an exported
+// procedure cannot return a file-private type.
+exportTogether :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
+    decls: [..] *FileStmt;
+    decls.Allocator = TEMP;
+    changed := true;
     for changed {
         changed = false;
         together := false;
@@ -477,6 +492,46 @@ movePrivate :: (ac: *ActionContext, stmts: [] FileStmt) -> bool {
         }
     }
     return true;
+}
+
+// Exports the names in the condition of each '#if' that the file gets again around an alias.
+exportConditions :: (ac: *ActionContext, stmts: [] FileStmt, renames: [] NameChange) -> changed: bool, ok: bool {
+    decls: [..] *FileStmt;
+    decls.Allocator = TEMP;
+    changed := false;
+    for c: renames {
+        owner := ifx c.OldAlias then conditionalOwner(stmts, c.Old) else null;
+        if owner == null  continue;
+        uses := FileStmt.{ Names = HM.create(string, bool, 8, TEMP) };
+        uses.Imports.Allocator = TEMP;
+        collectConditionUses(ac, owner.Node, *uses);
+        slot: s64 = 0;
+        for true {
+            key, _, ok := HM.nextEntry(uses.Names, *slot);
+            if !ok  break;
+            decls.Count = 0;
+            if !declaringStmts(ac, stmts, key, *decls)  return false, false;
+            for d: decls {
+                if !d.Moves || d.Exports || d.Forwards  continue;
+                d.Exports = true;
+                changed   = true;
+            }
+        }
+    }
+    return changed, !changed || exportTogether(ac, stmts);
+}
+
+// Adds the uses in the conditions of a '#if'.
+collectConditionUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
+    if n == null  return;
+    if n.Kind == .Block {
+        for st: (cast(*Ast.Block) n).Stmts  collectConditionUses(ac, st, s);
+    } else if n.Kind == .If {
+        i := cast(*Ast.If) n;
+        if i.Cond != null  collectFileUses(ac, i.Cond, s);
+        collectConditionUses(ac, i.Body, s);
+        collectConditionUses(ac, i.ElseStmt, s);
+    }
 }
 
 exportedByMove :: (ac: *ActionContext, stmts: [] FileStmt) -> [] string {
@@ -552,6 +607,123 @@ fixedNameOf :: (d: *Ast.Decl) -> string {
     return ifx hasFixedName(name) then name else "";
 }
 
+// The operators and 'forExpansion' of s that cannot be exported, or the other declarations.
+pickForwarded :: (ac: *ActionContext, s: *FileStmt, forwarded: bool) -> [] *Ast.Decl {
+    list: [..] *Ast.Decl;
+    list.Allocator = TEMP;
+    for d: s.Decls {
+        key := fixedNameOf(d);
+        if (key.Count > 0 && !canExport(ac, key) && !canJoin(ac, key)) == forwarded  arrayAdd(*list, d);
+    }
+    return list;
+}
+
+// The text of span, which has the declaration or '#if' n, with only the declarations in keep. Each of them
+// becomes line when line is not empty.
+pickDecls :: (ac: *ActionContext, span: Source.Span, n: *Ast.Node, keep: [] *Ast.Decl, line: string, edits: [] SpanEdit) -> string {
+    changes: [..] SpanEdit;
+    changes.Allocator = TEMP;
+    addPick(ac.Text, n, keep, line, *changes);
+    return replaceWith(ac.Text, span, *changes, edits);
+}
+
+addPick :: (text: string, n: *Ast.Node, keep: [] *Ast.Decl, line: string, out: *[..] SpanEdit) {
+    if n.Kind == .Decl {
+        if line.Count > 0  arrayAdd(out, SpanEdit.{ .{ n.Span.Lo, cast(u32) statementEnd(text, n.Span) }, line });
+    } else if n.Kind == .Block {
+        for st: (cast(*Ast.Block) n).Stmts {
+            if st == null  continue;
+            if hasPicked(st, keep) {
+                addPick(text, st, keep, line, out);
+                continue;
+            }
+            span, ok := declLines(text, st, st);
+            if !ok  span = .{ st.Span.Lo, cast(u32) statementEnd(text, st.Span) };
+            arrayAdd(out, SpanEdit.{ span, "" });
+        }
+    } else if n.Kind == .If {
+        i := cast(*Ast.If) n;
+        addPick(text, i.Body, keep, line, out);
+        if i.ElseStmt == null  return;
+        if hasPicked(i.ElseStmt, keep)  addPick(text, i.ElseStmt, keep, line, out);
+        else                            arrayAdd(out, SpanEdit.{ .{ i.Body.Span.Hi, i.ElseStmt.Span.Hi }, "" });
+    }
+}
+
+hasPicked :: (n: *Ast.Node, keep: [] *Ast.Decl) -> bool {
+    for d: keep  if d.Span.Lo >= n.Span.Lo && d.Span.Hi <= n.Span.Hi  return true;
+    return false;
+}
+
+// The text of span after changes, and after the edits that are not in one of them.
+replaceWith :: (text: string, span: Source.Span, changes: *[..] SpanEdit, edits: [] SpanEdit) -> string {
+    count := changes.*.Count;
+    for e: edits {
+        isInside := false;
+        for i: 0..<count  if e.Span.Lo >= changes.*[i].Span.Lo && e.Span.Hi <= changes.*[i].Span.Hi  isInside = true;
+        if !isInside  arrayAdd(changes, e);
+    }
+    return replaceIn(text, span, changes.*);
+}
+
+// True when d declares the name, also in a branch of a '#if' that is not active.
+declaresName :: (d: *Ast.Decl, name: string) -> bool {
+    for nm: d.Names  if nm.Kind == .Ident && (cast(*Ast.Ident) nm).Name == name  return true;
+    return false;
+}
+
+// True when each branch of the declaration or '#if' declares the name.
+alwaysDeclares :: (n: *Ast.Node, name: string) -> bool {
+    if n == null  return false;
+    if n.Kind == .Decl  return declaresName(cast(*Ast.Decl) n, name);
+    if n.Kind == .If    return alwaysDeclares((cast(*Ast.If) n).Body, name) && alwaysDeclares((cast(*Ast.If) n).ElseStmt, name);
+    if n.Kind == .Block {
+        for st: (cast(*Ast.Block) n).Stmts  if alwaysDeclares(st, name)  return true;
+    }
+    return false;
+}
+
+// The '#if' that declares the name in only some of its branches, or null when the name is always there or more
+// than one statement declares it.
+conditionalOwner :: (stmts: [] FileStmt, name: string) -> *FileStmt {
+    owner: *FileStmt;
+    for * s: stmts {
+        if !s.Moves  continue;
+        for d: s.Decls {
+            if !declaresName(d, name)  continue;
+            if owner != null && owner != s  return null;
+            owner = s;
+        }
+    }
+    return ifx owner == null || alwaysDeclares(owner.Node, name) then null else owner;
+}
+
+// The first declaration of the name in each block that has one.
+firstDecls :: (n: *Ast.Node, name: string, out: *[..] *Ast.Decl) {
+    if n == null  return;
+    if n.Kind == .Block {
+        for st: (cast(*Ast.Block) n).Stmts {
+            if st == null || st.Kind != .Decl || !declaresName(cast(*Ast.Decl) st, name)  continue;
+            arrayAdd(out, cast(*Ast.Decl) st);
+            return;
+        }
+        for st: (cast(*Ast.Block) n).Stmts  firstDecls(st, name, out);
+    } else if n.Kind == .If {
+        firstDecls((cast(*Ast.If) n).Body, name, out);
+        firstDecls((cast(*Ast.If) n).ElseStmt, name, out);
+    }
+}
+
+// The declaration line of an alias of the name, in the branches of the '#if' that declare the name.
+aliasText :: (ac: *ActionContext, stmts: [] FileStmt, name: string, line: string, edits: [] SpanEdit) -> string {
+    owner := conditionalOwner(stmts, name);
+    if owner == null  return tprint("%\n", line);
+    keep: [..] *Ast.Decl;
+    keep.Allocator = TEMP;
+    firstDecls(owner.Node, name, *keep);
+    return tprint("%\n", pickDecls(ac, owner.Node.Span, owner.Node, keep, line, edits));
+}
+
 // Adds the uses of the declaration or '#if' outside of the bodies of its procedures.
 collectHeadUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
     if n == null  return;
@@ -569,24 +741,20 @@ collectHeadUses :: (ac: *ActionContext, n: *Ast.Node, s: *FileStmt) {
     }
 }
 
-// The declarations of s for this file: an operator calls the exported name of the moved one, and 'forExpansion'
-// is an alias of it. False when a parameter cannot be an argument.
+// The operators of s for this file: each calls the exported name of the moved one. False when a parameter
+// cannot be an argument.
 forwardText :: (ac: *ActionContext, s: *FileStmt, renames: [] NameChange, edits: [] SpanEdit) -> string, bool {
     changes: [..] SpanEdit;
     changes.Allocator = TEMP;
-    for d: s.Decls {
+    keep: [..] *Ast.Decl;
+    keep.Allocator = TEMP;
+    for d: pickForwarded(ac, s, true) {
         key  := fixedNameOf(d);
+        if key == "forExpansion"  continue;
         name := "";
         for renames  if it.Old == key  name = it.New;
         e, _ := HM.get(ac.Checked.Defs, cast(*Ast.Ident) d.Names[0]);
         if name.Count == 0 || d.Values.Count != 1 || d.Values[0].Kind != .ProcLit  return "", false;
-        if key == "forExpansion" {
-            // One alias has all the overloads.
-            if s.Node.Kind != .Decl  return "", false;
-            first, _ := HM.get(ac.Lf.Scope.Entities, key);
-            if first.Kind == .OverloadSet && first.Overloads[0] != e  return "", true;
-            return tprint("% :: %;", key, name), true;
-        }
         lit := cast(*Ast.ProcLit) d.Values[0];
         if lit.Body == null  return "", false;
         b: StringBuilder;
@@ -599,15 +767,11 @@ forwardText :: (ac: *ActionContext, s: *FileStmt, renames: [] NameChange, edits:
         }
         builderAppend(*b, "); }");
         arrayAdd(*changes, SpanEdit.{ lit.Body.Span, builderTakeString(*b) });
+        arrayAdd(*keep, d);
     }
-    // The edits in the old bodies are not for this text.
-    bodies := changes.Count;
-    for e: edits {
-        inBody := false;
-        for i: 0..<bodies  if e.Span.Lo >= changes[i].Span.Lo && e.Span.Hi <= changes[i].Span.Hi  inBody = true;
-        if !inBody  arrayAdd(*changes, e);
-    }
-    return replaceIn(ac.Text, .{ s.Node.Span.Lo, cast(u32) statementEnd(ac.Text, s.Node.Span) }, changes), true;
+    if keep.Count == 0  return "", true;
+    addPick(ac.Text, s.Node, keep, "", *changes);
+    return replaceWith(ac.Text, .{ s.Node.Span.Lo, cast(u32) statementEnd(ac.Text, s.Node.Span) }, *changes, edits), true;
 }
 
 declares :: (ac: *ActionContext, s: *FileStmt, key: string) -> bool {
@@ -726,16 +890,32 @@ addRenames :: (ac: *ActionContext, stmts: [] FileStmt, change: *NameChange, edit
     if !ok  return false;
     sites  := collectSites(ac.Checked, key);
     wanted := entityKey(*sites, e);
+    literals: [..] *Ast.BasicLit;
+    literals.Allocator = TEMP;
     for site: sites.Sites {
         if !sameKey(site.Key, wanted) || site.File == ac.File  continue;
         at := insertOffset(ac, site.File.Path);
         if at < 0  return false;
-        addAlias(stmts, change, at);
+        // A variable has no alias, so the name changes in the string.
+        lit := ifx e.Kind == .Var then insertedLiteral(ac, at) else null;
+        if lit == null {
+            addAlias(stmts, change, at);
+            continue;
+        }
+        known := false;
+        for literals  if it == lit  known = true;
+        if known  continue;
+        if !renameInLiteral(ac, *sites, wanted, at, lit, change, edits)  return false;
+        arrayAdd(*literals, lit);
     }
     hasInsert := Strings.contains(ac.Text, "#insert");
     for t, i: lexText(ac.Text) {
         // The text of a string can be code that no instance inserts.
-        if hasInsert && t.Kind == .String && hasWord(t.Text, key)  addAlias(stmts, change, cast(s64) t.Lo);
+        if hasInsert && t.Kind == .String && hasWord(t.Text, key) {
+            isDone := false;
+            for literals  if it.Span.Lo == t.Lo  isDone = true;
+            if !isDone  addAlias(stmts, change, cast(s64) t.Lo);
+        }
         if t.Kind != .Ident || t.Text != key  continue;
         same, other: bool;
         for site: sites.Sites {
@@ -753,8 +933,56 @@ addRenames :: (ac: *ActionContext, stmts: [] FileStmt, change: *NameChange, edit
         }
         if same  arrayAdd(edits, SpanEdit.{ .{ t.Lo, t.Hi }, change.New });
     }
-    // A variable has no alias.
     return e.Kind != .Var || (!change.OldAlias && !change.NewAlias);
+}
+
+// The string of the '#insert' at offset, or null when it is not a literal.
+insertedLiteral :: (ac: *ActionContext, offset: s64) -> *Ast.BasicLit {
+    for < n: findNodeChain(ac.Lf.Root, cast(u32) offset, TEMP) {
+        if n.Kind != .Directive || cast(s64) n.Span.Lo != offset || (cast(*Ast.Directive) n).Name != "insert"  continue;
+        text := (cast(*Ast.Directive) n).Operand;
+        if text == null || text.Kind != .BasicLit || (cast(*Ast.BasicLit) text).TokKind != .String  return null;
+        return cast(*Ast.BasicLit) text;
+    }
+    return null;
+}
+
+// Adds the edits of the name in the string lit of the '#insert' at offset. False when the meaning of a use is
+// not known.
+renameInLiteral :: (ac: *ActionContext, sites: *SiteFinder, wanted: SymbolKey, offset: s64, lit: *Ast.BasicLit, change: *NameChange, edits: *[..] SpanEdit) -> bool {
+    code, ok := Check.unquoteString(lit.Text, TEMP);
+    if !ok  return false;
+    // The words of the string and of its source text have the same order.
+    inCode   := wordsOf(code, change.Old, false);
+    inSource := wordsOf(lit.Text, change.Old, true);
+    if inCode.Count != inSource.Count  return false;
+    tokens := lexText(code);
+    for lo, i: inCode {
+        same, other: bool;
+        for site: sites.Sites {
+            if site.File == ac.File || cast(s64) site.Span.Lo != lo  continue;
+            path := site.File.Path;
+            if insertOffset(ac, path) != offset || !Strings.endsWith(path, " #insert)") || Strings.countOf(path, "#insert)") != 1  continue;
+            if sameKey(site.Key, wanted)  same  = true;
+            else                          other = true;
+        }
+        if same == other {
+            isName := false;
+            for t: tokens  if t.Kind == .Ident && cast(s64) t.Lo == lo  isName = true;
+            // A member of another value, or a word in a comment.
+            if !same && (ifx isName then lo > 0 && code[lo - 1] == #char "." else !isInString(tokens, lo))  continue;
+            return false;
+        }
+        if !same  continue;
+        at := lit.Span.Lo + cast(u32) inSource[i];
+        arrayAdd(edits, SpanEdit.{ .{ at, at + cast(u32) change.Old.Count }, change.New });
+    }
+    return true;
+}
+
+isInString :: (tokens: [] Lexer.Token, offset: s64) -> bool {
+    for t: tokens  if t.Kind == .String && offset >= cast(s64) t.Lo && offset < cast(s64) t.Hi  return true;
+    return false;
 }
 
 // Keeps the old name in the file that gets the code at offset.
@@ -768,18 +996,25 @@ addAlias :: (stmts: [] FileStmt, change: *NameChange, offset: s64) {
 }
 
 hasWord :: (text: string, word: string) -> bool {
+    return wordsOf(text, word, true).Count > 0;
+}
+
+// The offsets of the word in text. With escapes the text is the source of a string.
+wordsOf :: (text: string, word: string, escapes: bool) -> [] s64 {
+    list: [..] s64;
+    list.Allocator = TEMP;
     at := 0;
     for true {
         i := Strings.indexOf(text[at..<text.Count], word);
-        if i < 0  return false;
+        if i < 0  break;
         lo := at + i;
         hi := lo + word.Count;
         // The letter before can be of an escape sequence: '\n' and the word.
-        starts := lo == 0 || !isIdentByte(text[lo - 1]) || (lo > 1 && text[lo - 2] == #char "\\");
-        if starts && (hi == text.Count || !isIdentByte(text[hi]))  return true;
-        at = hi;
+        starts := lo == 0 || !isIdentByte(text[lo - 1]) || (escapes && lo > 1 && text[lo - 2] == #char "\\");
+        if starts && (hi == text.Count || !isIdentByte(text[hi]))  arrayAdd(*list, lo);
+        at = lo + 1;
     }
-    return false;
+    return list;
 }
 
 // The lines of the statements first to last with the comment above them. False when other code is on them.
