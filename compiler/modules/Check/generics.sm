@@ -8,12 +8,23 @@ MAX_POLY_INST_DEPTH :: 64;
 MAX_RECURSIVE_INSTANCES :: 1024;
 
 // A concrete compile-time argument to a polymorphic struct or procedure:
-// a type (IsType == true), an interface instance (Mod != null) or a typed constant value.
+// a type (IsType == true), an interface instance (Mod != null), a procedure (Proc != null), a list of
+// types (IsTypeList == true) or a typed constant value.
 PolyArg :: struct {
-    IsType: bool;
-    Type:   *Types.Type;
-    Value:  Types.ConstValue;
-    Mod:    *Module;
+    IsType:      bool;
+    IsTypeList:  bool;
+    Type:        *Types.Type;
+    Value:       Types.ConstValue;
+    Mod:         *Module;
+    Proc:        *Ast.ProcLit;
+    ProcSymbol:  string; // of Proc, for the symbol name of the instance
+    ProcDisplay: string;
+    TypeList:    [] *Types.Type;
+}
+
+// True when Value has the value of the argument.
+isValueArg :: (a: PolyArg) -> bool {
+    return !a.IsType && a.Mod == null && a.Proc == null && !a.IsTypeList;
 }
 
 PolyStructParam :: struct {
@@ -96,7 +107,9 @@ hashPolyArgs :: (args: [] PolyArg) -> u64 {
         h = hashPolyMix(h, ifx a.IsType then 1 else 0);
         h = hashPolyMix(h, cast(u64) a.Type);
         h = hashPolyMix(h, cast(u64) a.Mod);
-        if !a.IsType && a.Mod == null {
+        h = hashPolyMix(h, cast(u64) a.Proc);
+        for t: a.TypeList  h = hashPolyMix(h, cast(u64) t);
+        if isValueArg(a) {
             h = hashPolyMix(h, cast(u64) a.Value.Kind);
             if a.Value.Kind == {
                 case .Int;
@@ -186,8 +199,9 @@ constValueEqual :: (a: Types.ConstValue, b: Types.ConstValue) -> bool {
 }
 
 polyArgEqual :: (a: PolyArg, b: PolyArg) -> bool {
-    if a.IsType != b.IsType || a.Type != b.Type || a.Mod != b.Mod  return false;
-    if a.IsType || a.Mod != null  return true;
+    if a.IsType != b.IsType || a.Type != b.Type || a.Mod != b.Mod || a.Proc != b.Proc || a.IsTypeList != b.IsTypeList  return false;
+    if a.IsTypeList  return sameTypeList(a.TypeList, b.TypeList);
+    if !isValueArg(a)  return true;
     return constValueEqual(a.Value, b.Value);
 }
 
@@ -285,6 +299,19 @@ manglePolyArg :: (b: *StringBuilder, arg: PolyArg) {
         sanitizeIdentChars(b, instanceDisplayName(arg.Mod));
         return;
     }
+    if arg.Proc != null {
+        builderAppend(b, "proc$");
+        sanitizeIdentChars(b, arg.ProcSymbol);
+        return;
+    }
+    if arg.IsTypeList {
+        formatToBuilder(b, "types%", arg.TypeList.Count);
+        for t: arg.TypeList {
+            builderAppendByte(b, 36);
+            mangleType(b, t);
+        }
+        return;
+    }
     if arg.Value.Kind == {
         case .Int;
             if Types.s128IsNeg(arg.Value.IntVal) {
@@ -322,6 +349,19 @@ displayPolyArg :: (b: *StringBuilder, arg: PolyArg) {
     }
     if arg.Mod != null {
         builderAppend(b, instanceDisplayName(arg.Mod));
+        return;
+    }
+    if arg.Proc != null {
+        builderAppend(b, arg.ProcDisplay);
+        return;
+    }
+    if arg.IsTypeList {
+        builderAppend(b, ".[");
+        for t, i: arg.TypeList {
+            if i > 0  builderAppend(b, ", ");
+            Types.write(b, t);
+        }
+        builderAppend(b, "]");
         return;
     }
     if arg.Value.Kind == {
@@ -653,6 +693,111 @@ isValidPolyValueType :: (t: *Types.Type) -> bool {
     return u.Kind == .Int || u.Kind == .Float || u.Kind == .Bool || u.Kind == .Enum || u.Kind == .String || u == Types.tType;
 }
 
+// The procedure constant that the checked expression n names, or null.
+constProcOf :: (c: *Checker, op: Operand, n: *Ast.Node) -> *Ast.ProcLit {
+    if op.Mode == .Const && op.Proc != null  return op.Proc.Lit;
+    u := unwrapParens(n);
+    if u.Kind == .Directive {
+        lit, _ := outGet(c.Out.ProcOfCall, c.Base.ProcOfCall, cast(*Ast.Directive) u);
+        return lit;
+    }
+    return resolveConstProcLit(c, u);
+}
+
+procPolyArg :: (c: *Checker, lit: *Ast.ProcLit, t: *Types.Type) -> PolyArg {
+    name, named := outGet(c.Out.ProcNames, c.Base.ProcNames, lit);
+    if !named  name = "lit";
+    arg := PolyArg.{ Type = t, Proc = lit, ProcSymbol = name, ProcDisplay = name };
+    info, ok := outGet(c.Out.Lits, c.Base.Lits, lit);
+    if !ok || info == null  return arg;
+    if info.Module != null && !info.Module.IsRoot && info.Module.Name.Count > 0 {
+        arg.ProcSymbol  = aprint(c.OutAlloc, "%.%", info.Module.Name, name);
+        arg.ProcDisplay = arg.ProcSymbol;
+    }
+    if info.InstanceName.Count > 0  arg.ProcSymbol  = info.InstanceName;
+    if info.DisplayName.Count > 0   arg.ProcDisplay = info.DisplayName;
+    return arg;
+}
+
+// The types in the checked expression n when it is a constant list of types.
+constTypeList :: (c: *Checker, n: *Ast.Node) -> [] *Types.Type, bool {
+    empty: [] *Types.Type;
+    u := unwrapParens(n);
+    if u == null  return empty, false;
+    if u.Kind == .Ident || u.Kind == .Selector {
+        e: *Entity;
+        if u.Kind == .Ident  e, _ = outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) u);
+        else                 e, _ = outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) u);
+        if e == null || e.Kind != .Const || !e.Aggregate || !isTypeListType(e.Type)  return empty, false;
+        if e.IsPolyArg  return e.TypeList, true;
+        src := aggregateSource(e);
+        return constTypeList(c, src.Decl.Values[src.Index]);
+    }
+    if u.Kind != .CompoundLit  return empty, false;
+    lit := cast(*Ast.CompoundLit) u;
+    lt  := ifx u.ExprType != null then Types.underlying(u.ExprType) else null;
+    if lt == null || !isTypeListType(lt) || (lt.Kind == .Array && lt.Len != lit.Elems.Count)  return empty, false;
+    list := newArray(lit.Elems.Count, *Types.Type, c.OutAlloc);
+    for elem, i: lit.Elems {
+        t, ok := outGet(c.Out.TypeValues, c.Base.TypeValues, elem);
+        if !ok  return empty, false;
+        list[i] = t;
+    }
+    return list, true;
+}
+
+// True for '[] Type' and '[N] Type'.
+isTypeListType :: (t: *Types.Type) -> bool {
+    if t == null  return false;
+    u := Types.underlying(t);
+    return (u.Kind == .Slice || u.Kind == .Array) && u.Elem == Types.tType;
+}
+
+PolyArgCheck :: enum u8 {
+    None; // not a procedure and not a list of types
+    Ok;
+    Failed;
+}
+
+// The argument of a compile-time parameter when it is a procedure or a list of types. want is the type of
+// the parameter, or null.
+checkProcOrTypeListArg :: (c: *Checker, op: *Operand, want: *Types.Type, n: *Ast.Node, name: string) -> PolyArg, PolyArgCheck {
+    wu := ifx want != null then Types.underlying(want) else null;
+    if wu != null && wu.Kind == .Proc {
+        if op.Mode == .Overloaded {
+            op.* = selectOverload(c, op.*, want, n);
+            if op.Mode == .Invalid  return .{}, .Failed;
+        }
+        if op.Mode == .Const && op.Type.Kind == .UntypedNull {
+            checkError(c, n.Span, "compile-time parameter '$%' needs a procedure, not null", name);
+            return .{}, .Failed;
+        }
+    }
+    if op.Mode != .Const && op.Mode != .Value  return .{}, .None;
+
+    if Types.underlying(op.Type).Kind == .Proc && (wu == null || wu.Kind == .Proc) {
+        lit := constProcOf(c, op.*, n);
+        if lit == null {
+            if op.Mode != .Const  return .{}, .None;
+            checkError(c, n.Span, "compile-time parameter '$%' needs a procedure, not null", name);
+            return .{}, .Failed;
+        }
+        if !useAsValue(c, op, n)  return .{}, .Failed;
+        if want != null && !convert(c, op, want, n)  return .{}, .Failed;
+        return procPolyArg(c, lit, op.Type), .Ok;
+    }
+
+    if isTypeListType(op.Type) {
+        target := ifx want != null then want else op.Type;
+        if Types.underlying(target).Kind != .Slice || !isTypeListType(target)  return .{}, .None;
+        list, ok := constTypeList(c, n);
+        if !ok  return .{}, .None;
+        if want != null && !convert(c, op, want, n)  return .{}, .Failed;
+        return .{ IsTypeList = true, Type = target, TypeList = list }, .Ok;
+    }
+    return .{}, .None;
+}
+
 evalPolyParamArg :: (c: *Checker, node: *Ast.Node, p: PolyStructParam) -> PolyArg, bool {
     if p.IsType {
         t := checkType(c, node);
@@ -662,13 +807,15 @@ evalPolyParamArg :: (c: *Checker, node: *Ast.Node, p: PolyStructParam) -> PolyAr
     if p.Type != null {
         op := checkExpr(c, node, p.Type);
         if c.Yielded || op.Mode == .Invalid  return .{}, false;
+        arg, res := checkProcOrTypeListArg(c, *op, p.Type, node, p.Name);
+        if res != .None  return arg, res == .Ok;
         if op.Mode != .Const {
             checkError(c, node.Span, "polymorphic argument for '%' must be a compile-time constant", p.Name);
             return .{}, false;
         }
         if !convert(c, *op, p.Type, node)  return .{}, false;
         if !isValidPolyValueType(op.Type) {
-            checkError(c, node.Span, "polymorphic parameter '%' cannot have type %; only scalar, enum, string and Type constants are allowed", p.Name, typeName(op.Type));
+            checkError(c, node.Span, "polymorphic parameter '%' cannot have type %; only scalar, enum, string, procedure, Type and [] Type constants are allowed", p.Name, typeName(op.Type));
             return .{}, false;
         }
         return .{ IsType = false, Type = op.Type, Value = op.Value }, true;
@@ -676,6 +823,8 @@ evalPolyParamArg :: (c: *Checker, node: *Ast.Node, p: PolyStructParam) -> PolyAr
     op := checkExpr(c, node, null);
     if c.Yielded || op.Mode == .Invalid  return .{}, false;
     if op.Mode == .Type  return .{ IsType = true, Type = op.Type }, true;
+    special, res := checkProcOrTypeListArg(c, *op, null, node, p.Name);
+    if res != .None  return special, res == .Ok;
     if op.Mode == .Const {
         if op.Type.Kind == .UntypedNull {
             checkError(c, node.Span, "'null' needs a type");
@@ -683,7 +832,7 @@ evalPolyParamArg :: (c: *Checker, node: *Ast.Node, p: PolyStructParam) -> PolyAr
         }
         finalize(c, *op, node);
         if !isValidPolyValueType(op.Type) {
-            checkError(c, node.Span, "polymorphic parameter '%' cannot have type %; only scalar, enum, string and Type constants are allowed", p.Name, typeName(op.Type));
+            checkError(c, node.Span, "polymorphic parameter '%' cannot have type %; only scalar, enum, string, procedure, Type and [] Type constants are allowed", p.Name, typeName(op.Type));
             return .{}, false;
         }
         return .{ IsType = false, Type = op.Type, Value = op.Value }, true;
@@ -707,11 +856,45 @@ bindPolyEntity :: (c: *Checker, scope: *Scope, name: string, span: Source.Span, 
         e.Kind = .Module;
         e.Mod  = arg.Mod;
         e.Type = Types.tVoid;
+    } else if arg.Proc != null {
+        e.Kind    = .Proc;
+        e.ProcLit = arg.Proc;
+    } else if arg.IsTypeList {
+        e.Kind      = .Const;
+        e.IsPolyArg = true;
+        e.Aggregate = true;
+        e.TypeList  = arg.TypeList;
+        e.Decl      = typeListDecl(c, name, span, arg);
     } else {
         e.Kind  = .Const;
         e.Value = arg.Value;
     }
     HM.set(scope.Entities, name, e);
+}
+
+// The declaration 'name :: .[A, B]' that gives the value of a list of types.
+typeListDecl :: (c: *Checker, name: string, span: Source.Span, arg: PolyArg) -> *Ast.Decl {
+    lit := Ast.newNode(Ast.CompoundLit, .CompoundLit, span, c.OutAlloc);
+    lit.IsArray = true;
+    lit.Elems   = newArray(arg.TypeList.Count, *Ast.Node, c.OutAlloc);
+    setNodeType(c, *lit.Base, arg.Type);
+    for t, i: arg.TypeList {
+        ref := Ast.newNode(Ast.TypeRef, .TypeRef, span, c.OutAlloc);
+        ref.TypePtr = t;
+        setNodeType(c, *ref.Base, Types.tType);
+        HM.set(c.Out.TypeValues, *ref.Base, t);
+        lit.Elems[i] = *ref.Base;
+    }
+    id := Ast.newNode(Ast.Ident, .Ident, span, c.OutAlloc);
+    id.Name = name;
+    d := Ast.newNode(Ast.Decl, .Decl, span, c.OutAlloc);
+    d.Names      = newArray(1, *Ast.Node, c.OutAlloc);
+    d.Names[0]   = *id.Base;
+    d.Values     = newArray(1, *Ast.Node, c.OutAlloc);
+    d.Values[0]  = *lit.Base;
+    d.HasValues  = true;
+    d.IsConstant = true;
+    return d;
 }
 
 isActiveType :: (c: *Checker, t: *Types.Type) -> bool {
@@ -1251,6 +1434,15 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
             if f.Type == null && op.Mode == .Type {
                 HM.set(bindings, f.Name.Name, PolyArg.{ IsType = true, Type = op.Type });
             } else {
+                special, res := checkProcOrTypeListArg(c, *op, paramConstT, argNode, f.Name.Name);
+                if res == .Failed  return invalidOp();
+                if res == .Ok {
+                    HM.set(bindings, f.Name.Name, special);
+                    if f.Type != null && astContainsPoly(f.Type) && !matchTypePattern(c, tmpl, f.Type, op.Type, bindings, argNode.Span, reportErr = true) {
+                        return invalidOp();
+                    }
+                    continue;
+                }
                 if op.Mode != .Const {
                     checkError(c, argNode.Span, "argument for compile-time parameter '$%' must be a constant", f.Name.Name);
                     return invalidOp();
@@ -1265,7 +1457,7 @@ checkPolyProcCall :: (c: *Checker, v: *Ast.Call, tmpl: *PolyProcTemplate) -> Ope
                     finalize(c, *op, argNode);
                 }
                 if !isValidPolyValueType(op.Type) {
-                    checkError(c, argNode.Span, "compile-time parameter '$%' cannot have type %; only scalar, enum, string and Type constants are allowed", f.Name.Name, typeName(op.Type));
+                    checkError(c, argNode.Span, "compile-time parameter '$%' cannot have type %; only scalar, enum, string, procedure, Type and [] Type constants are allowed", f.Name.Name, typeName(op.Type));
                     return invalidOp();
                 }
                 HM.set(bindings, f.Name.Name, PolyArg.{ IsType = false, Type = op.Type, Value = op.Value });

@@ -918,7 +918,13 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
     }
     if t.Kind == .Slice {
         if fieldName == "Data"  return .{ Mode = x.Mode, Type = Types.pointerTo(*c.Base.Table, t.Elem) };
-        if fieldName == "Count" return .{ Mode = x.Mode, Type = Types.tS64 };
+        if fieldName == "Count" {
+            if t.Elem == Types.tType {
+                list, isList := constTypeList(c, sel.Expr);
+                if isList  return .{ Mode = .Const, Type = Types.tS64, Value = Types.constS64(list.Count) };
+            }
+            return .{ Mode = x.Mode, Type = Types.tS64 };
+        }
         checkError(c, fieldIdent.Span, "slice has no field '%'", fieldName);
         return invalidOp();
     }
@@ -1088,6 +1094,19 @@ checkIndexInner :: (c: *Checker, idx: *Ast.Index, wantAddr: bool) -> Operand {
         return invalidOp();
     }
     if Types.isUntyped(iOp.Type)  finalize(c, *iOp, idx.Index);
+
+    // A constant index into a constant list of types gives a type.
+    if iOp.Mode == .Const && iOp.Value.Kind == .Int && isTypeListType(base.Type) {
+        list, isList := constTypeList(c, idx.Expr);
+        if isList {
+            v := Types.s128ToS64(iOp.Value.IntVal);
+            if v < 0 || v >= list.Count {
+                checkError(c, idx.Index.Span, "the index % is out of range 0..<%", v, list.Count);
+                return invalidOp();
+            }
+            return .{ Mode = .Type, Type = list[v] };
+        }
+    }
 
     u := Types.underlying(base.Type);
     if u.Kind == .Array || u.Kind == .Simd {
