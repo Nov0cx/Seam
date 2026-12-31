@@ -672,3 +672,36 @@ backendLanguageTraps :: () @test {
     runTrapCase(dir, "shift", "main :: () { x: u64 = 1; n: u64 = 64; _ = x << n; }\n", false, "runtime error: shift count");
     runTrapCase(dir, "slice", "main :: () { a := [3] s64.[1, 2, 3]; hi := 5; _ = a[0..<hi]; }\n", false, "runtime error: slice bounds");
 }
+
+jobsThreadLocalSource :: #string END
+#import "Core";
+
+Pair :: struct { A: s64; B: s64; }
+
+counter: s64 #thread_local = 10;
+pair: Pair #thread_local = .{ 7, 8 };
+
+bump :: (by: s64) -> s64 { counter += by; return counter; }
+swap :: () { pair = .{ pair.B, pair.A }; }
+
+main :: () {
+    if bump(5) != 15  exitProcess(2);
+    swap();
+    if pair.A != 8 || pair.B != 7  exitProcess(3);
+    if tprint("%", bump(1)) != "16"  exitProcess(4);
+}
+END;
+
+// The batches of a release build use the thread-local globals that batch 0 defines.
+jobsReleaseBatchesThreadLocal :: () @test {
+    suiteStdDirs[0] = "modules";
+    dir := jobsTestDirectory("release-tls");
+    defer Link.removeTree(dir);
+    jobsWrite(dir, "main.sm", jobsThreadLocalSource);
+    for jobs: s64.[ 1, 4, 8 ] {
+        parts, _ := jobsCacheBuild(dir, release = true, jobs = jobs);
+        expectEq(parts, jobs);
+        path := aprint(TEMP, "%/out/prog%", dir, ifx OS == .Windows then ".exe" else "");
+        expectEq(Link.runExecutable(path, .[]), cast(s32) 0);
+    }
+}
