@@ -223,3 +223,5 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - `seam update`: on Windows, the old compiler stays in `.seam-update/old/` until the next update, because Windows cannot remove a program that runs.
 - `seam update`: the SHA-256 comes from GitHub, as the archive does. Releases have no signature.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
+- Procedure pointers cannot be cast to or from `*void`. A call through the wrong type has no defined behavior yet.
+- A `$types: [] Type` argument cannot be the result of a `#run`.
