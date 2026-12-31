@@ -147,6 +147,7 @@ Long term (after stage E, toward replacing LLVM as the only backend):
     - [x] Interfaces: create new impl or `#forward` wrapper, implement missing required members, override `#default` or implement `#optional` procs
     - [x] Quick-fixes: missing `if #complete` / switch cases, wrap `#no_copy` with `move(...)`, populate struct literal fields, unused variables, preview `#insert`/`#expand`/`#forward` expansion
   - [ ] Phase 5 (recovery, speed and editors): parser error recovery (`;`, `}`, top-level `::`), re-check latency tuning, VS Code extension and Neovim/Helix/Zed setup docs
+- [x] `seam update` (`compiler/modules/Update`): download with `curl`, SHA-256 check, `tar`, replacement with restore on a failure; `-check`
 - [ ] Debugger support (including RAD plugin)
 - [ ] Documentation generator in Seam (`html` and `pdf` from Markdown, with Seam syntax highlighting and checked examples; `tools/spec` is a first form)
 - [ ] User documentation (`md`, `html`, `pdf`), tutorial (`html`), and agent reference (`md` / `llms.txt`)
@@ -219,4 +220,6 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 
 - LSP `rename`: when no call gives the type of a template value and more than one struct has the fields that the template uses, the client must ask the user (`changeAnnotationSupport`). A client without it gets no edit for these fields.
 - LSP: "Move to a new file" is not offered when a variable must get a new name and the string of an `#insert` uses it, or when a `#if` declares a name that a string uses, a `forExpansion`, or an operator with other declarations, and the name cannot be exported.
+- `seam update`: on Windows, the old compiler stays in `.seam-update/old/` until the next update, because Windows cannot remove a program that runs.
+- `seam update`: the SHA-256 comes from GitHub, as the archive does. Releases have no signature.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
