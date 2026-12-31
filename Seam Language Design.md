@@ -1859,6 +1859,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Compile speed | Long-term target of 1 million lines of code per second; not a requirement for any stage |
 | Build cache | Content hashes of the inputs: one object file for each source file of a large debug build, keyed by its Lowered IR; `#run` results without effects, keyed by their Seam IR and checked against their declared inputs. Check and lowering run on each build. Table in "Build cache" (decided 2026-12-16) |
 | Build cache removal | A hit sets the modification time of the entry; once per day a build removes the entries not used for 7 days; `seam clean-cache` removes the cache. `FileSystem` gives `DirEntry.ModificationTime` and `setModificationTime` (decided 2026-12-16) |
+| Compiler update | `seam update` replaces the files of an installed release with the latest release: the compiler, `modules/`, `examples/` and the license files. Other files in the directory stay. It uses `curl` and `tar` of the system and checks the SHA-256 that GitHub gives. `seam update -check` only prints the latest release. No other command looks for updates (decided 2026-12-31) |
 | Operator precedence | Odin levels; table in "Syntax and module system" |
 | Loops | `for` only, no `while`; `for cond` needs a `bool` |
 | Ranges | `a..<b` (end excluded) and `a..=b` (end included); the start is always included; no plain `a..b` |
