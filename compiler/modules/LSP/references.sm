@@ -342,10 +342,13 @@ lexicalKey :: (f: *SiteFinder, lf: *Check.LspFile, offset: u32, name: string) ->
 // The declaration of a local name, parameter or type parameter that is visible at offset, by syntax only.
 lexicalLocal :: (lf: *Check.LspFile, offset: u32, name: string) -> *Ast.Ident {
     chain := findNodeChain(lf.Root, offset, TEMP);
-    for < n: chain {
+    for < n, i: chain {
         id: *Ast.Ident;
         if n.Kind == {
-            case .Block;      id = declaredBefore((cast(*Ast.Block) n).Stmts, offset, name);
+            case .Block;
+                // Another branch of a top-level '#if' declares the same name.
+                if isFileLevel(chain[0..<i]) && isDeclaredByModule(lf, name)  continue;
+                id = declaredBefore((cast(*Ast.Block) n).Stmts, offset, name);
             case .CaseClause; id = declaredBefore((cast(*Ast.CaseClause) n).Body, offset, name);
             case .For;
                 for nm: (cast(*Ast.For) n).Names  if nm.Name == name  id = nm;
@@ -434,6 +437,22 @@ moduleParamKey :: (f: *SiteFinder, params: [] Check.ModuleParam) -> SymbolKey {
         if p.Name == f.Name && p.File != null  return .{ Path = pathOf(f, p.File), Lo = p.Span.Lo };
     }
     return .{};
+}
+
+// True when the nodes around a block are only top-level '#if' statements.
+isFileLevel :: (chain: [] *Ast.Node) -> bool {
+    hasIf := false;
+    for n: chain {
+        if n.Kind == .If && (cast(*Ast.If) n).IsStatic  hasIf = true;
+        else if n.Kind != .Block && n.Kind != .File     return false;
+    }
+    return hasIf;
+}
+
+isDeclaredByModule :: (lf: *Check.LspFile, name: string) -> bool {
+    if lf.Scope == null  return false;
+    if HM.contains(lf.Scope.Entities, name)  return true;
+    return lf.Module != null && lf.Module.ExportScope != null && HM.contains(lf.Module.ExportScope.Entities, name);
 }
 
 declaredBefore :: (stmts: [] *Ast.Node, offset: u32, name: string) -> *Ast.Ident {
