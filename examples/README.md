@@ -68,7 +68,7 @@ The files in a folder build on each other. Read the folders in order. A folder w
 
 | File | Shows |
 |---|---|
-| `polymorphic_procedures.sm` | `$T` parameters |
+| `polymorphic_procedures.sm` | `$T` parameters, procedures and lists of types as parameters |
 | `polymorphic_structs.sm` | Structs with type and value parameters |
 | `modify.sm` | `#modify`: check or change the type parameters of a call |
 
