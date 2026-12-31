@@ -565,6 +565,65 @@ END;
         expectEq(edits.Items.Count, cast(s64) 4);
         expectEq(asked, 2);
 
+        // A client that can only show a message with a choice. The rename waits for the answer.
+        f.Server.CanAsk = true;
+        defer f.Server.CanAsk = false;
+        ask :: (f: *LspFixture, line: s64, col: s64) -> string {
+            f.NextId += 1;
+            builderReset(*f.Out.Output);
+            lspSend(*f.Server, tprint("{\"id\":%,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/some.sm\"},\"position\":{\"line\":%,\"character\":%},\"newName\":\"Left\"}}", f.NextId, line, col));
+            out := builderStringView(*f.Out.Output);
+            expect(Strings.contains(out, "window/showMessageRequest") && !Strings.contains(out, "\"changes\""));
+            builderReset(*f.Out.Output);
+            return tprint("seam.rename.%", f.Server.RenameCount);
+        }
+        Answer :: struct { Result: string; All: bool; }
+        for c: Answer.[
+            .{ "\"result\":{\"title\":\"Rename all\"}", true },
+            .{ "\"result\":{\"title\":\"Only the known uses\"}", false },
+            .{ "\"result\":null", false },
+            .{ "\"error\":{\"code\":-32601,\"message\":\"\"}", false },
+        ] {
+            id := ask(*f, line, col);
+            // The answer to another request.
+            lspSend(*f.Server, "{\"id\":\"seam.showDocument\",\"result\":{\"success\":true}}");
+            expectEq(builderStringView(*f.Out.Output).Count, cast(s64) 0);
+            lspSend(*f.Server, tprint("{\"id\":\"%\",%}", id, c.Result));
+            lspFreeResponses(*f.Docs);
+            f.Docs = lspParseResponses(builderStringView(*f.Out.Output));
+            t = fixtureApply(JSON.get(lspFindById(f.Docs, f.NextId), "result"), "/ws/some.sm", some);
+            expect(Strings.contains(t, "p.Left = 1"));
+            expectEq(Strings.contains(t, "_ = b.Left;"), c.All);
+            expectEq(Strings.contains(t, "{ _ = a.Left; _ = n; }"), c.All);
+        }
+        // A cancelled rename, another one, and a change of the document.
+        _ = ask(*f, line, col);
+        lspSend(*f.Server, tprint("{\"method\":\"$/cancelRequest\",\"params\":{\"id\":%}}", f.NextId));
+        expect(Strings.contains(builderStringView(*f.Out.Output), "-32800"));
+        first := ask(*f, line, col);
+        f.NextId += 1;
+        lspSend(*f.Server, tprint("{\"id\":%,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file:///ws/some.sm\"},\"position\":{\"line\":%,\"character\":%},\"newName\":\"Left\"}}", f.NextId, line, col));
+        expect(Strings.contains(builderStringView(*f.Out.Output), "-32800"));
+        builderReset(*f.Out.Output);
+        lspSend(*f.Server, tprint("{\"id\":\"%\",\"result\":{\"title\":\"Rename all\"}}", first));
+        expectEq(builderStringView(*f.Out.Output).Count, cast(s64) 0);
+        fixtureOpen(*f, "/ws/some.sm", some);
+        expect(Strings.contains(builderStringView(*f.Out.Output), "-32801"));
+        // The server stops with a question that has no answer.
+        _ = ask(*f, line, col);
+
+        // Each branch of a top-level '#if' declares the name. A name of only the branch that is not active.
+        branches := "#if true {\n    ONE :: 1;\n} else {\n    ONE :: 2;\n    TWO :: ONE;\n}\nmain :: () { _ = ONE; }\n";
+        fixtureFile("/ws/branches.sm", branches);
+        fixtureOpen(*f, "/ws/branches.sm", branches);
+        expectNoErrors(*f, "/ws/branches.sm");
+        line, col = fixturePos(branches, "ONE; }");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/branches.sm", line, col, ",\"newName\":\"UNO\""), "result");
+        expectEq(fixtureApply(r, "/ws/branches.sm", branches), Strings.replaceAll(branches, "ONE", "UNO", TEMP));
+        line, col = fixturePos(branches, "TWO");
+        r = JSON.get(fixtureAsk(*f, "rename", "/ws/branches.sm", line, col, ",\"newName\":\"DOS\""), "result");
+        expectEq(fixtureApply(r, "/ws/branches.sm", branches), Strings.replaceAll(branches, "TWO", "DOS", TEMP));
+
         // The C symbol of a procedure stays.
         symbols := "LIBC :: #system_library \"libc\";\nabs :: (n: s32) -> s32 #foreign LIBC;\ngiven :: (n: s32) -> s32 #foreign LIBC \"labs\";\nout :: () #c_call #export { }\nmain :: () { _ = abs(1) + given(1); }\n";
         fixtureFile("/ws/symbols.sm", symbols);
@@ -1200,6 +1259,40 @@ END);
                 "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { _ = addAll() + addAllHide(2) + other(); }\n",
                 "addAll :: () -> s64 { #insert #run code(); return addAllHide(1); }\n\naddAllHide :: (n: s64) -> s64 { return n; }\n\naddAllHide :: (s: string) -> s64 { return s.Count; }\n\n#scope_file\n\nhide :: addAllHide;\n",
             },
+            // The string of an '#insert' uses a variable.
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { #insert \"hide += 1; { hide := 3; _ = hide; }\"; return hide; }\nmain :: () { _ = addAll() + other(); #insert \"_ = \\\"a\\\";\\nhide = 2;\"; n := #insert \"hide\"; _ = n; }\n#scope_file\nhide := 1;\n",
+                "Move to a new file 'add_all.sm' and export 'hide' as 'addAllHide'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { _ = addAll() + other(); #insert \"_ = \\\"a\\\";\\naddAllHide = 2;\"; n := #insert \"addAllHide\"; _ = n; }\n",
+                "addAll :: () -> s64 { #insert \"addAllHide += 1; { hide := 3; _ = hide; }\"; return addAllHide; }\n\naddAllHide := 1;\n",
+            },
+            // A '#if' declares a name that a string uses: in each branch, and in one branch with a condition of only this file.
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { return HIDDEN; }\nmain :: () { _ = addAll() + other(); #insert \"_ = HIDDEN;\"; }\n#scope_file\n#if OS == .Windows {\n    HIDDEN :: 1;\n} else {\n    HIDDEN :: 3;\n}\n",
+                "Move to a new file 'add_all.sm' and export 'HIDDEN' as 'ADD_ALL_HIDDEN'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { _ = addAll() + other(); #insert \"_ = HIDDEN;\"; }\n#scope_file\nHIDDEN :: ADD_ALL_HIDDEN;\n",
+                "addAll :: () -> s64 { return ADD_ALL_HIDDEN; }\n\n#if OS == .Windows {\n    ADD_ALL_HIDDEN :: 1;\n} else {\n    ADD_ALL_HIDDEN :: 3;\n}\n",
+            },
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { return HIDDEN + REST; }\nmain :: () { _ = addAll() + other(); #insert \"_ = HIDDEN;\"; }\n#scope_file\nFAST :: true;\n#if FAST {\n    // Hidden.\n    HIDDEN :: 1;\n    REST :: 2;\n} else {\n    REST :: 3;\n}\n",
+                "Move to a new file 'add_all.sm' and export 'FAST', 'HIDDEN' as 'ADD_ALL_HIDDEN', 'REST'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { _ = addAll() + other(); #insert \"_ = HIDDEN;\"; }\n#scope_file\n#if FAST {\n    // Hidden.\n    HIDDEN :: ADD_ALL_HIDDEN;\n}\n",
+                "addAll :: () -> s64 { return ADD_ALL_HIDDEN + REST; }\n\nFAST :: true;\n\n#if FAST {\n    // Hidden.\n    ADD_ALL_HIDDEN :: 1;\n    REST :: 2;\n} else {\n    REST :: 3;\n}\n",
+            },
+            // 'forExpansion' in a '#if'.
+            .{
+                "#load \"other.sm\";\naddAll :: () { v: Point; for v { _ = it; } }\nmain :: () { v: Point; addAll(); for v { _ = it; } _ = other(); }\n#scope_file\n#if true {\n    forExpansion :: (p: *Point, body: Code, flags: ForFlags) #expand { `it := p.X; `itIndex := 1; #insert body; }\n}\n",
+                "Move to a new file 'add_all.sm' and export 'forExpansion' as 'addAllForExpansion'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { v: Point; addAll(); for v { _ = it; } _ = other(); }\n#scope_file\n#if true {\n    forExpansion :: addAllForExpansion;\n}\n",
+                "addAll :: () { v: Point; for v { _ = it; } }\n\n#if true {\n    addAllForExpansion :: forExpansion;\n}\n\n#scope_file\n\n#if true {\n    forExpansion :: (p: *Point, body: Code, flags: ForFlags) #expand { `it := p.X; `itIndex := 1; #insert body; }\n}\n",
+            },
+            // An operator with other declarations in a '#if'.
+            .{
+                "#load \"other.sm\";\naddAll :: () -> s64 { v: Point; return (v - v).X + STEP; }\nmain :: () { v: Point; _ = addAll() + (v - v).X + STEP + other(); }\n#scope_file\n#if true {\n    STEP :: 4;\n    operator - :: (a: Point, b: Point) -> Point { return .{ a.X * b.X }; }\n} else {\n    STEP :: 5;\n}\n",
+                "Move to a new file 'add_all.sm' and export 'STEP', 'operator -' as 'addAllOperatorSub'",
+                "#load \"other.sm\";\n#load \"add_all.sm\";\nmain :: () { v: Point; _ = addAll() + (v - v).X + STEP + other(); }\n#scope_file\n#if true {\n    operator - :: (a: Point, b: Point) -> Point { return addAllOperatorSub(a, b); }\n}\n",
+                "addAll :: () -> s64 { v: Point; return (v - v).X + STEP; }\n\n#if true {\n    STEP :: 4;\n} else {\n    STEP :: 5;\n}\n\n#if true {\n    addAllOperatorSub :: operator -;\n}\n\n#scope_file\n\n#if true {\n    operator - :: (a: Point, b: Point) -> Point { return .{ a.X * b.X }; }\n}\n",
+            },
         ];
         for x: keeps {
             fixtureOpen(*f, MAIN, x.Old);
@@ -1223,8 +1316,8 @@ END);
         text = "addAll :: () -> s64 { return HIDDEN; }\nnever :: (a: $T) { #insert \"_ = HIDDEN;\"; _ = a; }\nmain :: () { _ = addAll(); }\n#scope_file\nHIDDEN :: 1;\n";
         fixtureOpen(*f, MAIN, text);
         expect(fixtureAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'HIDDEN'", true) != null);
-        // A variable has no alias.
-        text = "#load \"other.sm\";\naddAll :: () -> s64 { return hide; }\nmain :: () { _ = addAll() + other(); #insert \"hide = 2;\"; }\n#scope_file\nhide := 1;\n";
+        // A variable has no alias, and a procedure makes the string.
+        text = "#load \"other.sm\";\naddAll :: () -> s64 { return hide; }\nset :: () -> string { return \"hide = 2;\"; }\nmain :: () { _ = addAll() + other(); #insert #run set(); }\n#scope_file\nhide := 1;\n";
         expectNoAction(*f, MAIN, text, "addAll :: (", "Move to a new file 'add_all.sm' and export 'hide' as 'addAllHide'", true);
         expectNoErrors(*f, MAIN);
     }
