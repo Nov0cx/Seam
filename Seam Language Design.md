@@ -817,11 +817,27 @@ dot :: (a: $T, b: T) -> T
 { return a * b; }
 ```
 
+**Procedures and lists of types as parameters**
+
+```
+system :: ($run: (world: *World, item: *$T)) -> SystemProc {
+    wrap :: (world: *World, data: *void) { run(world, cast(*T) data); };
+    return wrap;
+}
+
+sizes :: ($types: [] Type) -> [types.Count] s64 { ... }
+```
+
+- The argument of `$f: (A) -> B` is a procedure constant: a declared procedure, a module member, a procedure literal, an overload that the type selects, or `#procedure_of_call`. A procedure variable, `null`, a polymorphic procedure and an `#expand` procedure are compile errors.
+- There is one instance for each procedure. In the body, `f` is the procedure, so `f(x)` is a direct call.
+- The argument of `$types: [] Type` is a constant list: a literal `.[A, B]` or a constant with one. A `#run` result is not accepted. Two lists are equal when they have the same types in the same order.
+- In a constant list of types, `types.Count` is a constant and `types[N]` with a constant `N` is a type: `x: types[0]`. An index out of range is a compile error.
+
 **`#modify` rules**
 
 - `#modify { ... }` goes after the result types of a polymorphic procedure. A procedure that is not polymorphic cannot have it.
 - The block runs in the interpreter after the polymorph parameters are inferred at a call, and before the instance is made. It follows the `#run` rules.
-- In the block, each polymorph name is a variable: `$T` is a `Type`, `$N: int` is an `int`. It starts with the inferred value. An instance parameter `$G: X` is the instance, not a variable.
+- In the block, each polymorph name is a variable: `$T` is a `Type`, `$N: int` is an `int`. It starts with the inferred value. An instance parameter `$G: X` is the instance, not a variable. A procedure and a `[] Type` are constants, not variables.
 - The block returns `bool` or `bool, string`. `false` rejects the call: a compile error at the call, with the message if there is one.
 - An assignment to a polymorph name rewrites it. The instance is made with the values at the end of the block, and two calls that give the same values share one instance. The arguments then convert to the rewritten parameter types as at any call.
 - In an overload set, a candidate that `#modify` rejects does not match. So two polymorphic procedures with the same parameter types can overload when one of them has `#modify`; a call that both accept is ambiguous. `#compiles` also runs `#modify`.
@@ -2025,7 +2041,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Runtime float-to-int cast out of range | Traps in debug builds and `#run`; saturates (clamps to target min/max, NaN to 0) in release builds. Constant casts out of range or from NaN are compile errors (decided 2026-12-27) |
 | Evaluation order | Operands of binary operators, calls, indexing and slicing are evaluated left to right (decided 2026-12-27) |
 | `#export_instance` and `Allocator` | Parameters of type `Allocator` with default `context.Allocator` are omitted from `#export_instance` / `#plugin` C entry points and receive the default context allocator on entry (decided 2026-12-27) |
-| Value polymorph (`$N: T`) types | Integers, floats, `bool`, enums, `enum_flags`, `string`, `Type` and `#type,distinct` of them; structs, arrays, pointers and procedures are compile errors (decided 2026-12-27) |
+| Value polymorph (`$N: T`) types | Integers, floats, `bool`, enums, `enum_flags`, `string`, `Type` and `#type,distinct` of them, procedure constants and constant `[] Type` lists; structs, other arrays and slices, and pointers are compile errors (decided 2026-12-27, procedures and `[] Type` 2026-12-31) |
 | Interface type naming (`Iface.Type`) | Instance-independent shared types and shared constants can be named through `#interface "X"` (`Gfx.Color`) (decided 2026-12-27) |
 | `seam expand` output | Human-readable diagnostic view, not guaranteed re-parseable Seam (decided 2026-12-27) |
 | Wide SIMD vectors in Seam ABI | Vectors up to 16 bytes pass in XMM registers; >16-byte vectors pass by reference (decided 2026-12-27) |
