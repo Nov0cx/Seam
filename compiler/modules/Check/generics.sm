@@ -728,10 +728,12 @@ constTypeList :: (c: *Checker, n: *Ast.Node) -> [] *Types.Type, bool {
         e: *Entity;
         if u.Kind == .Ident  e, _ = outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) u);
         else                 e, _ = outGet(c.Out.ModuleSelectors, c.Base.ModuleSelectors, cast(*Ast.Selector) u);
-        if e == null || e.Kind != .Const || !e.Aggregate || !isTypeListType(e.Type)  return empty, false;
-        if e.IsPolyArg  return e.TypeList, true;
-        src := aggregateSource(e);
-        return constTypeList(c, src.Decl.Values[src.Index]);
+        return entityTypeList(c, e);
+    }
+    if u.Kind == .Directive {
+        run := runDataOf(c.Out, u, c.Base);
+        if run == null  return empty, false;
+        return runTypeList(c, run);
     }
     if u.Kind != .CompoundLit  return empty, false;
     lit := cast(*Ast.CompoundLit) u;
@@ -744,6 +746,53 @@ constTypeList :: (c: *Checker, n: *Ast.Node) -> [] *Types.Type, bool {
         list[i] = t;
     }
     return list, true;
+}
+
+// The types in the constant e when it is a list of types.
+entityTypeList :: (c: *Checker, e: *Entity) -> [] *Types.Type, bool {
+    empty: [] *Types.Type;
+    if e == null || e.Kind != .Const || !isTypeListType(e.Type)  return empty, false;
+    if e.IsPolyArg  return e.TypeList, true;
+    if e.Run != null && e.Run.Data != null  return runTypeList(c, e.Run);
+    if !e.Aggregate  return empty, false;
+    src := aggregateSource(e);
+    return constTypeList(c, src.Decl.Values[src.Index]);
+}
+
+// The types in the data of a #run when its result is a list of types. A null Type is not in a list.
+runTypeList :: (c: *Checker, run: *RunInfo) -> [] *Types.Type, bool {
+    empty: [] *Types.Type;
+    if !isTypeListType(run.Result)  return empty, false;
+    root := *run.Data.Blocks[0];
+    u    := Types.underlying(run.Result);
+    if u.Kind == .Array  return blockTypeList(c, root, 0, u.Len);
+
+    count := (cast(*[] u8) root.Bytes.Data).*.Count;
+    if count == 0  return empty, true;
+    if root.Relocs.Count == 0  return empty, false;
+    r := root.Relocs[0];
+    if r.Kind == .Block  return blockTypeList(c, *run.Data.Blocks[r.Block], r.Addend, count);
+    if r.Kind != .Global  return empty, false;
+    // A view of a constant of the program.
+    list, ok := entityTypeList(c, r.Global);
+    first := r.Addend / Types.tType.Size;
+    if !ok || first + count > list.Count  return empty, false;
+    return list[first..<first + count], true;
+}
+
+// The count types at offset in the block b. The relocations are in the order of their offsets.
+blockTypeList :: (c: *Checker, b: *RunBlock, offset: s64, count: s64) -> [] *Types.Type, bool {
+    empty: [] *Types.Type;
+    list := newArray(count, *Types.Type, c.OutAlloc);
+    found: s64 = 0;
+    for r: b.Relocs {
+        if r.Offset < offset  continue;
+        if found == count  break;
+        if r.Kind != .TypeInfo || r.Offset != offset + found * Types.tType.Size  return empty, false;
+        list[found] = r.Type;
+        found += 1;
+    }
+    return list, found == count;
 }
 
 // True for '[] Type' and '[N] Type'.
@@ -791,7 +840,11 @@ checkProcOrTypeListArg :: (c: *Checker, op: *Operand, want: *Types.Type, n: *Ast
         target := ifx want != null then want else op.Type;
         if Types.underlying(target).Kind != .Slice || !isTypeListType(target)  return .{}, .None;
         list, ok := constTypeList(c, n);
-        if !ok  return .{}, .None;
+        if !ok {
+            if runDataOf(c.Out, n, c.Base) == null  return .{}, .None;
+            checkError(c, n.Span, "compile-time parameter '$%' needs a list without a null Type", name);
+            return .{}, .Failed;
+        }
         if want != null && !convert(c, op, want, n)  return .{}, .Failed;
         return .{ IsTypeList = true, Type = target, TypeList = list }, .Ok;
     }
