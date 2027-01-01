@@ -148,7 +148,10 @@ Long term (after stage E, toward replacing LLVM as the only backend):
     - [x] Quick-fixes: missing `if #complete` / switch cases, wrap `#no_copy` with `move(...)`, populate struct literal fields, unused variables, preview `#insert`/`#expand`/`#forward` expansion
   - [x] Call hierarchy, `foldingRange`, `selectionRange`, `documentLink`, `semanticTokens` range and delta, call snippets, `didChangeWatchedFiles`, tags of unused code, `workspace/symbol` for all files of the workspace
   - [x] Refactorings: extract a variable, extract a procedure, inline a variable
-  - [ ] Phase 5 (recovery, speed and editors): parser error recovery (`;`, `}`, top-level `::`), re-check latency tuning, VS Code extension and Neovim/Helix/Zed setup docs
+  - [ ] Phase 5 (recovery and speed): parser error recovery (`;`, `}`, top-level `::`), re-check latency tuning
+  - [ ] Editors: VS Code extension (client for `seam lsp`, grammar), then setup docs for Neovim, Helix and Zed
+  - [ ] `textDocument/formatting` and `rangeFormatting` with the formatter of `seam fmt` (needs the formatter)
+  - [ ] `codeLens`: run `main`, run a `@test` procedure, number of impls of an interface (needs the VS Code extension for the run commands)
 - [x] `seam update` (`compiler/modules/Update`): download with `curl`, SHA-256 check, `tar`, replacement with restore on a failure; `-check`
 - [ ] Debugger support (including RAD plugin)
 - [ ] Documentation generator in Seam (`html` and `pdf` from Markdown, with Seam syntax highlighting and checked examples; `tools/spec` is a first form)
