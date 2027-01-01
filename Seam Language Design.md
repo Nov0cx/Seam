@@ -308,16 +308,29 @@ An exported procedure cannot return a `#scope_file` named type (`struct`, `union
 | 5 | `==` `!=` `<` `<=` `>` `>=` |
 | 6 | `&&` |
 | 7 | `\|\|` |
-| 8 | `..<` `..=` (range) |
-| 9 (lowest) | `or_else` |
+| 8 | `or_else` |
+| 9 (lowest) | `..<` `..=` (range) |
 
 `ifx` and `#if ... then ... else` take everything to their right, so they have the lowest precedence.
 
 **Semicolons.** Statements end with `;`. A block `}` does not need a trailing `;`, except when it is part of a declaration or expression statement (such as `x := #run -> int { return 1; };`). Top-level `struct`, `union`, `enum`, `enum_flags` and procedure definitions do not need `;` after `}`.
 
-**Switch (`if x ==`).** Multi-way branching uses `if expr == { case a; ... case b, c; ... case; ... }`. Each `case` does not fall through; `case;` is the default branch. `if #complete expr == { ... }` checks at compile time that every member of an `enum` is covered (no default `case;` needed).
+**Switch (`if x ==`).** Multi-way branching uses `if expr == { case a; ... case b, c; ... case; ... }`. Each `case` does not fall through; `case;` is the default branch. `if #complete expr == { ... }` checks at compile time that every member of an `enum` is covered (no default `case;` needed). A value that no member has, for example from `cast(E) n`, stops the program in all builds. A constant cast to an `enum` without a member of that value is a compile error, and a `case` names the member: `case cast(E) 1;` is an error when a member has the value 1.
 
-**`using`, `#align` and `#pack`.** `using field: T;` in a struct promotes the fields of `field` into the enclosing struct (and allows implicit conversion to `T` or `*T` for parameters). `using expr;` in a block brings the fields of a struct value, or the members of an enum, into the local scope. `S :: struct #align(N) { ... }` sets the minimum alignment of a struct to `N` (a power of two). `S :: struct #pack { ... }` sets the maximum field alignment to 1 (no padding). `S :: struct #pack(N) { ... }` sets the maximum field alignment to `N` (a power of two). When both `#pack` and `#align(N)` appear, `#pack` limits each field alignment and `#align(N)` sets the minimum alignment of the struct.
+**`using`, `#align` and `#pack`.** `using field: T;` in a struct promotes the fields of `field` into the enclosing struct. It gives no implicit conversion to `T` or `*T`: write `x.field` or `*x.field`. `using expr;` in a block brings the fields of a struct value, or the members of an enum, into the local scope. `S :: struct #align(N) { ... }` sets the minimum alignment of a struct to `N` (a power of two). `S :: struct #pack { ... }` sets the maximum field alignment to 1 (no padding). `S :: struct #pack(N) { ... }` sets the maximum field alignment to `N` (a power of two). When both `#pack` and `#align(N)` appear, `#pack` limits each field alignment and `#align(N)` sets the minimum alignment of the struct.
+
+**Defaults of nested fields.** `Field.Name = value;` in a struct body sets the default of a field of the struct field `Field`, which is declared above it. The path can have more names (`Field.Inner.Name`). It starts with the name of the field, not with its type:
+
+```
+A :: struct { X: s32; }
+
+B :: struct {
+    Other: A;
+    Other.X = 5;
+}
+```
+
+The value must be a constant, as for each field default. An array or struct that a `#run` gives is a constant here, except when it has relative pointers. The other fields keep the defaults of their type. A field that has its own default (`Other: A = .{ X = 1 };`) cannot have such an assignment. A literal for the field (`B.{ Other = .{} }`) replaces these defaults.
 
 **Loops.** `for` is the only loop keyword. There is no `while`.
 
@@ -2056,6 +2069,19 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Variables in `.smi` files | Variable declarations (such as `y: s64;`) are a compile error in `.smi` interface files; interfaces declare only types, constants and procedures (decided 2026-12-27) |
 | `XML` `MaxEntityExpansions` | Default is 65536 expansions per document (decided 2026-12-27) |
 | Vectors in shaders | Shader code uses the vectors and matrices of `Math`; the `Shader` module has no vector types (decided 2026-12-29) |
+| Value without a member in a `#complete` switch | The switch stops the program in all builds, also an `ifx` switch that covers all members. A constant cast to an enum without a member of that value, and a cast of a member value in a `case`, are compile errors (decided 2027-01-01) |
+| Read through null | A fault of the hardware in all builds: LLVM procedures have `null_pointer_is_valid` (decided 2027-01-01) |
+| `using` field and conversion | `using field: T;` gives no implicit conversion to `T` or `*T` (decided 2027-01-01) |
+| Address of a `#pack` field | A compile error when the field can be below the alignment of its type; reads and writes of the field stay valid (decided 2027-01-01) |
+| `or_else` and ranges | `or_else` binds tighter than a range: `0..<f() or_else 3` is `0..<(f() or_else 3)` (decided 2027-01-01) |
+| `;` after `}` in a declaration | Required: `x := #run -> int { return 1; };` (decided 2027-01-01) |
+| `defer` in `#insert` | A `defer` in an inserted text belongs to the scope around the `#insert`, as its declarations. A `defer` in a `Code` value runs at the end of the code (decided 2027-01-01) |
+| `xx` and interface instances | `xx` does not convert between pointers to types of different instances; an explicit `cast` does (decided 2027-01-01) |
+| Invalid pointers in `#run` | A limit: a pointer that is not null and not valid can stop the compiler (decided 2027-01-01) |
+| `#procedure_name` in a polymorphic procedure | The plain name without the arguments: `poly`, not `poly(s64)` (decided 2027-01-01) |
+| Untyped floats and overloads | `Math.pow(10.0, -0.5)` selects the `f32` overload: `f32` is the default type (decided 2027-01-01) |
+| License of the runtime | zlib, because each program contains it (decided 2027-01-01) |
+| Defaults of nested fields | `Field.Name = value;` in a struct body, with the name of a field that is declared above it; the value is a constant or a `#run` result (decided 2027-01-01) |
 
 **Open**
 

@@ -176,7 +176,7 @@ Modules inside `modules/Prelude/` (`Memory`, `Rand`) are loaded automatically in
 
 A struct with no fields, `void`, and arrays of zero-size types have size 0 and alignment 1. A field of a zero-size type adds no bytes to its enclosing struct.
 
-Every variable without an explicit initializer is zero-initialized (including padding bytes). Struct field default values are applied after zeroing. Loop-local variables re-initialize on every iteration.
+Every variable without an explicit initializer is zero-initialized (including padding bytes). Struct field default values are applied after zeroing. `Field.Name = value;` in a struct body sets the default of a field of the struct field `Field` that is declared above it. Each default is a constant or the result of a `#run`. Loop-local variables re-initialize on every iteration.
 
 ### Strings
 
@@ -289,7 +289,7 @@ if value == {
 }
 ```
 
-`if #complete value == { ... }` requires every member of an enum to be covered by a `case`.
+`if #complete value == { ... }` requires every member of an enum to be covered by a `case`. A value that no member has stops the program.
 
 Compile-time conditional compilation uses `#if cond { ... } else { ... }`, allowed at file scope, inside structs, inside interfaces, and inside procedures. Untaken branches are not typechecked.
 
