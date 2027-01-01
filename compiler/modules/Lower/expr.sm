@@ -560,7 +560,7 @@ lowerSwitchIfx :: (l: *Lowerer, sw: *Ast.Switch, t: *Types.Type) -> IR.Value {
     }
     if defaultIndex < 0 {
         l.Block = defaultBlock;
-        emit(l, .{ Op = .Unreachable });
+        enumTrap(l, subj, subjT);
     }
     l.Block = done;
     return load(l, t, result);
@@ -666,7 +666,7 @@ lowerAddr :: (l: *Lowerer, n: *Ast.Node) -> IR.Value {
                 if needCheck  count = extract(l, Types.tS64, 1, x);
             }
             index := toS64(l, lowerExpr(l, v.Index), finalType(l, v.Index));
-            if base.Kind == .Array && index.Kind == .ConstInt  needCheck = false;
+            if base.Kind == .Array && index.Kind == .ConstInt && inRange(index, base.Len)  needCheck = false;
             if needCheck  emit(l, .{ Op = .BoundsCheck, Type = Types.tS64 }, index, count);
             return indexAddr(l, typeOf(l, n), data, index);
     }
@@ -878,9 +878,15 @@ toS64 :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> IR.Value {
     return emit(l, .{ Op = ifx u.Signed then IR.Op.Sext else IR.Op.Zext, Type = Types.tS64 }, v);
 }
 
+// True when the constant v is in 0..<count. A value that is not a constant in the source can lower to
+// one: the 'Count' of an array.
+inRange :: (v: IR.Value, count: s64) -> bool {
+    return Types.s128InRange(v.IntVal, Types.s128FromS64(0), Types.s128FromS64(count - 1));
+}
+
 // Checks the shift count and converts it to the type of the shifted value.
 shiftCount :: (l: *Lowerer, v: IR.Value, from: *Types.Type, to: *Types.Type) -> IR.Value {
-    if v.Kind == .ConstInt  return v;
+    if v.Kind == .ConstInt && inRange(v, to.Size * 8)  return v;
     emit(l, .{ Op = .ShiftCheck, Type = from, Index = to.Size * 8 }, v);
     if from.Size == to.Size  return v;
     return emit(l, .{ Op = ifx from.Size > to.Size then IR.Op.Trunc else IR.Op.Zext, Type = to }, v);
