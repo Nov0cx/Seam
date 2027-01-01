@@ -276,9 +276,21 @@ sync :: (p: *ParserState, stmtLo: u32) #cold {
     }
 }
 
-// A statement ends with ';' unless it ends with a block.
+// A definition of a procedure or a type ends with its block; each other declaration ends with ';'.
+endDecl :: (p: *ParserState, d: *Ast.Decl) {
+    if d.IsConstant && d.Values.Count == 1 && p.Prev.Kind == .CloseBrace {
+        kind := d.Values[0].Kind;
+        isSignature := kind == .Directive && (cast(*Ast.Directive) d.Values[0]).Name == "signature";
+        if kind == .ProcLit || kind == .StructType || kind == .EnumType || isSignature {
+            allow(p, .Semicolon);
+            return;
+        }
+    }
+    endStmt(p);
+}
+
 endStmt :: (p: *ParserState) {
-    if #likely allow(p, .Semicolon) || p.Prev.Kind == .CloseBrace  return;
+    if #likely allow(p, .Semicolon)  return;
     parseError(p, p.Tok, "expected ';' after the statement, found %", describe(p, p.Tok));
 }
 
@@ -476,7 +488,7 @@ parseOperatorDecl :: (p: *ParserState) -> *Ast.Node {
     names := newArray(1, *Ast.Node, p.Allocator);
     names[0] = *name.Base;
     decl := parseDecl(p, lo, names);
-    endStmt(p);
+    endDecl(p, decl);
     return *decl.Base;
 }
 
@@ -487,7 +499,7 @@ parseSimpleStmt :: (p: *ParserState) -> *Ast.Node {
 
     if at(p, .ColonColon) || at(p, .ColonEq) || at(p, .Colon) {
         decl := parseDecl(p, lo, lhs);
-        endStmt(p);
+        endDecl(p, decl);
         return *decl.Base;
     }
 
@@ -508,7 +520,8 @@ parseSimpleStmt :: (p: *ParserState) -> *Ast.Node {
     }
     n := newNode(p, Ast.ExprStmt, .ExprStmt, lo);
     n.Expr = lhs[0];
-    endStmt(p);
+    // A '#run { ... }' or a macro call with a block ends with the block.
+    if !allow(p, .Semicolon) && p.Prev.Kind != .CloseBrace  endStmt(p);
     return *n.Base;
 }
 
