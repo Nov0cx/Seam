@@ -146,6 +146,8 @@ Long term (after stage E, toward replacing LLVM as the only backend):
     - [x] `#signature`: expand/collapse single or file-wide `#signature`
     - [x] Interfaces: create new impl or `#forward` wrapper, implement missing required members, override `#default` or implement `#optional` procs
     - [x] Quick-fixes: missing `if #complete` / switch cases, wrap `#no_copy` with `move(...)`, populate struct literal fields, unused variables, preview `#insert`/`#expand`/`#forward` expansion
+  - [x] Call hierarchy, `foldingRange`, `selectionRange`, `documentLink`, `semanticTokens` range and delta, call snippets, `didChangeWatchedFiles`, tags of unused code, `workspace/symbol` for all files of the workspace
+  - [x] Refactorings: extract a variable, extract a procedure, inline a variable
   - [ ] Phase 5 (recovery, speed and editors): parser error recovery (`;`, `}`, top-level `::`), re-check latency tuning, VS Code extension and Neovim/Helix/Zed setup docs
 - [x] `seam update` (`compiler/modules/Update`): download with `curl`, SHA-256 check, `tar`, replacement with restore on a failure; `-check`
 - [ ] Debugger support (including RAD plugin)
@@ -218,6 +220,7 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 
 ## Gaps
 
+- LSP: "Extract to a procedure" is not offered in templates, macros and `#signature` procedures, for a selection with a `return` or a `break` of an outer loop, or when a type has no name in the file (a polymorphic struct from `x := f()`).
 - LSP: "Move to a new file" is not offered when a variable must get a new name and an `#insert` string that is not a literal at the `#insert` uses it (a variable has no alias), or when an operator that cannot be exported has a parameter without a name or of a `#no_copy` type.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
 - Procedure pointers cannot be cast to or from `*void`. A call through the wrong type has no defined behavior yet.
