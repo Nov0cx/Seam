@@ -1,0 +1,888 @@
+// Code actions that extract a variable or a procedure and that inline a variable (Apache 2.0 license, see LICENSE).
+
+addRefactorActions :: (ac: *ActionContext) {
+    range := trimSpan(ac.Text, ac.Range);
+    if range.Hi > range.Lo {
+        addExtractVariable(ac, range);
+        addExtractProcedure(ac, range);
+    } else {
+        addInlineVariable(ac, range.Lo);
+    }
+}
+
+#scope_file
+
+// How the code uses the variable at the start of an expression.
+Access :: enum u8 {
+    Value;
+    Change; // it gets a new value, or its address is used
+}
+
+// A variable from outside of the extracted code.
+OuterVar :: struct {
+    Entity:    *Check.Entity;
+    Name:      string;
+    ByPointer: bool;
+}
+
+// A use of a variable in the extracted code.
+VarUse :: struct {
+    Entity: *Check.Entity;
+    Ident:  *Ast.Ident;
+    Parent: *Ast.Node;
+}
+
+Extraction :: struct {
+    Ac:      *ActionContext;
+    Info:    *Check.ProcInfo;
+    Top:     *HM.Map(*Check.Entity, bool);
+    Range:   Source.Span;
+    Stack:   [..] *Ast.Node; // the nodes around the current one
+    Inputs:  [..] OuterVar;
+    Outputs: [..] *Check.Entity;
+    Pinned:  *HM.Map(*Check.Entity, bool); // the variables of the extracted code whose address it uses
+    Uses:    [..] VarUse;
+    Loops:   s64;  // the loops in the extracted code around the current node
+    Nested:  s64;  // the procedures in it
+    Failed:  bool;
+}
+
+// The index in chain of the innermost statement around chain[at] that is in a list of statements, or -1.
+statementIndex :: (chain: [] *Ast.Node, at: s64) -> s64 {
+    for < i: 0..<at {
+        for st: statementsOf(chain[i])  if st == chain[i + 1]  return i + 1;
+    }
+    return -1;
+}
+
+statementsOf :: (n: *Ast.Node) -> [] *Ast.Node {
+    if n.Kind == .Block       return (cast(*Ast.Block) n).Stmts;
+    if n.Kind == .CaseClause  return (cast(*Ast.CaseClause) n).Body;
+    none: [] *Ast.Node;
+    return none;
+}
+
+// The index in chain of the expression with the span, or -1. Names, types and the parts of a call that are no
+// value do not count.
+expressionIndex :: (ac: *ActionContext, chain: [] *Ast.Node, span: Source.Span) -> s64 {
+    for < i: 1..<chain.Count {
+        n := chain[i];
+        if n.Span.Lo != span.Lo || n.Span.Hi != span.Hi  continue;
+        if n.Kind == {
+            case .BasicLit, .Unary, .Binary, .Paren, .Call, .Index, .Selector, .Deref, .OrElse, .CompoundLit, .Cast, .Ifx, .ImplicitSelector;
+            case; continue;
+        }
+        if n.ExprType == null || HM.contains(ac.Checked.TypeValues, n)  continue;
+        if n.Kind == .Selector {
+            e, ok := HM.get(ac.Checked.ModuleSelectors, cast(*Ast.Selector) n);
+            if ok && e != null && e.Kind != .Var && e.Kind != .Const  continue;
+        }
+        t := valueType(ac.Checked, n);
+        if t.Kind == .Invalid || t.Kind == .Void || t.Kind == .Tuple || Types.isUntyped(t) || Types.isNoCopy(t)  continue;
+        // The whole statement is not a part of it.
+        if chain[i - 1].Kind == .ExprStmt  return -1;
+        return i;
+    }
+    return -1;
+}
+
+// The type of a variable with the value n.
+valueType :: (checked: *Check.CheckedFile, n: *Ast.Node) -> *Types.Type {
+    t := n.ExprType;
+    if Types.isUntyped(t) {
+        converted, ok := HM.get(checked.Converts, n);
+        if ok && converted != null && !converted.IsAny  return converted;
+    }
+    return Types.defaultType(t);
+}
+
+// True when a type from outside gives the value its type.
+needsType :: (checked: *Check.CheckedFile, n: *Ast.Node) -> bool {
+    if n.Kind == {
+        case .ImplicitSelector, .Ifx; return true;
+        case .CompoundLit;            return (cast(*Ast.CompoundLit) n).Type == null;
+        case .BasicLit;               return true;
+        case .Paren;                  return needsType(checked, (cast(*Ast.Paren) n).Expr);
+        case .Unary;
+            u := cast(*Ast.Unary) n;
+            return u.Op == .Xx || needsType(checked, u.Expr);
+        case .Binary;
+            b := cast(*Ast.Binary) n;
+            return b.Op == .Shl || b.Op == .Shr || HM.contains(checked.Values, n) || (needsType(checked, b.Left) && needsType(checked, b.Right));
+        case; return false;
+    }
+}
+
+isDefaultType :: (t: *Types.Type) -> bool {
+    return t == Types.tS64 || t == Types.tF32 || t == Types.tBool || t == Types.tString;
+}
+
+// True when the statement chain[from] always evaluates chain[to], one time, and as a value.
+isEvaluatedOnce :: (checked: *Check.CheckedFile, chain: [] *Ast.Node, from: s64, to: s64) -> bool {
+    for i: from..<to {
+        p := chain[i];
+        c := chain[i + 1];
+        if p.Kind == {
+            case .Binary;
+                op := (cast(*Ast.Binary) p).Op;
+                if (op == .AmpAmp || op == .PipePipe) && (cast(*Ast.Binary) p).Left != c  return false;
+            case .Ifx;    if (cast(*Ast.Ifx) p).Cond != c  return false;
+            case .OrElse; if (cast(*Ast.OrElse) p).Expr != c  return false;
+            case .If;     if (cast(*Ast.If) p).Cond != c || (cast(*Ast.If) p).IsStatic  return false;
+            case .Switch; if (cast(*Ast.Switch) p).Subject != c  return false;
+            case .For;
+                f := cast(*Ast.For) p;
+                info, ok := HM.get(checked.Fors, f);
+                if f.Iter != c || f.ByPointer || !ok || info.Kind == .Cond || info.Kind == .Expansion  return false;
+            case .Assign;
+                for l: (cast(*Ast.Assign) p).Lhs  if l == c  return false;
+            case .Decl;
+                d := cast(*Ast.Decl) p;
+                isValue := false;
+                for v: d.Values  if v == c  isValue = true;
+                if !isValue || d.IsConstant  return false;
+            case .Unary;       if (cast(*Ast.Unary) p).Op == .Star  return false;
+            case .FieldValue;  if (cast(*Ast.FieldValue) p).Name == c  return false;
+            case .PushContext; if (cast(*Ast.PushContext) p).Expr != c  return false;
+            case .Call;
+                call := cast(*Ast.Call) p;
+                if call.Trailing != null && *call.Trailing.Base == c                return false;
+                if call.Expr == c && c.ExprType != null && calleeEntity(checked, call) != null  return false;
+                // A macro can evaluate its argument at any place.
+                e := calleeEntity(checked, call);
+                if HM.contains(checked.Expansions, call) || (e != null && e.ProcLit != null && hasExpand(e.ProcLit))  return false;
+            case .ExprStmt, .Return, .Paren, .Spread, .Index, .Selector, .Deref, .OrBranch, .CompoundLit, .Cast;
+            case; return false;
+        }
+    }
+    return true;
+}
+
+// base, or base with a number, that no name of the file and no name that it sees has.
+unusedName :: (ac: *ActionContext, base: string) -> string {
+    tokens := lexText(ac.Text);
+    n := 1;
+    for true {
+        name := ifx n == 1 then base else tprint("%%", base, n);
+        isUsed := lookupInFile(ac.Lf, name) != null;
+        for t: tokens  if t.Text == name  isUsed = true;
+        if !isUsed  return name;
+        n += 1;
+    }
+    return base;
+}
+
+// The text that names t in the file, or "" when the file has no name for it.
+typeSource :: (ac: *ActionContext, t: *Types.Type) -> string {
+    if t == null  return "";
+    if t.Name.Count > 0 {
+        for c: cast([] u8) t.Name  if !isIdentByte(c)  return "";
+        e := lookupInFile(ac.Lf, t.Name);
+        if e != null && e.Kind == .Type && e.Type == t  return t.Name;
+        if t.File == null  return ifx e != null && e.File == null then t.Name else "";
+        if ac.Lf.Scope == null  return "";
+        name := qualifiedType(ac.Lf.Scope, t);
+        if name.Count > 0  return name;
+        mod := ac.Lf.Module;
+        return ifx mod != null && mod.ExportScope != null then qualifiedType(mod.ExportScope, t) else "";
+    }
+    if t.Kind == {
+        case .Pointer, .Slice, .DynamicArray, .Array;
+            elem := typeSource(ac, t.Elem);
+            if elem.Count == 0          return "";
+            if t.Kind == .Pointer       return tprint("*%", elem);
+            if t.Kind == .Slice         return tprint("[] %", elem);
+            if t.Kind == .DynamicArray  return tprint("[..] %", elem);
+            return tprint("[%] %", t.Len, elem);
+        case; return "";
+    }
+}
+
+// The name of t through a named import of the scope, or "".
+qualifiedType :: (scope: *Check.Scope, t: *Types.Type) -> string {
+    slot: s64 = 0;
+    for true {
+        name, ePtr, ok := HM.nextEntry(scope.Entities, *slot);
+        if !ok  break;
+        m := ePtr.*;
+        if m == null || m.Kind != .Module || m.Mod == null || m.Mod.ExportScope == null  continue;
+        e, found := HM.get(m.Mod.ExportScope.Entities, t.Name);
+        if found && e != null && e.Kind == .Type && e.Type == t  return tprint("%.%", name, t.Name);
+    }
+    return "";
+}
+
+// The type of a variable as text. The type in its declaration is correct only without local names.
+variableTypeText :: (ac: *ActionContext, e: *Check.Entity) -> string {
+    text := typeSource(ac, e.Type);
+    if text.Count > 0 || e.File != ac.File  return text;
+    type: *Ast.Node;
+    if e.Decl != null {
+        type = e.Decl.Type;
+    } else if e.Owner != null && e.Owner.Type != null {
+        for p: e.Owner.Type.Params  if p.Name != null && p.Name.Name == e.Name  type = p.Type;
+    }
+    if type == null || type.Kind == .VariadicType || hasLocalName(ac, type)  return "";
+    return textOf(ac.File, type);
+}
+
+hasLocalName :: (ac: *ActionContext, n: *Ast.Node) -> bool {
+    if n.Kind == .Poly  return true;
+    if n.Kind == .Ident && lexicalLocal(ac.Lf, n.Span.Lo, (cast(*Ast.Ident) n).Name) != null  return true;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if hasLocalName(ac, c)  return true;
+    return false;
+}
+
+addExtractVariable :: (ac: *ActionContext, range: Source.Span) {
+    chain := checkedChain(ac.Checked, ac.Lf, range.Lo);
+    at := expressionIndex(ac, chain, range);
+    if at < 0  return;
+    from := statementIndex(chain, at);
+    if from < 0 || !isEvaluatedOnce(ac.Checked, chain, from, at)  return;
+
+    n := chain[at];
+    t := valueType(ac.Checked, n);
+    type := "";
+    if needsType(ac.Checked, n) && (!isDefaultType(t) || n.Kind == .ImplicitSelector || n.Kind == .CompoundLit) {
+        type = typeSource(ac, t);
+        if type.Count == 0 || lexicalLocal(ac.Lf, range.Lo, type) != null  return;
+    }
+    base := "value";
+    if n.Kind == .Selector && (cast(*Ast.Selector) n).Field.Kind == .Ident {
+        field := (cast(*Ast.Ident) (cast(*Ast.Selector) n).Field).Name;
+        name  := tprint("%%", Strings.toLower(field[0..<1], TEMP), field[1..<field.Count]);
+        if Strings.isLower(name[0]) && field != Strings.toUpper(field, TEMP)  base = name;
+    }
+    name  := unusedName(ac, base);
+    value := ac.Text[range.Lo..<range.Hi];
+    line  := ifx type.Count > 0 then tprint("%: % = %;", name, type, value) else tprint("% := %;", name, value);
+    lo    := cast(s64) chain[from].Span.Lo;
+    own   := Strings.trimSpace(ac.Text[lineStart(ac.Text, lo)..<lo]).Count == 0;
+    a := addAction(ac, "Extract to a variable", "refactor.extract");
+    insertAt(ac, a, lo, ifx own then tprint("%\n%", line, indentAt(ac.Text, lo)) else tprint("% ", line));
+    editFile(ac, a, range, name);
+}
+
+// How the nodes around n use it. stack has them, the innermost at the end. Without types from the checker the
+// answer is Change when the code can change n.
+accessOf :: (checked: *Check.CheckedFile, stack: [] *Ast.Node, n: *Ast.Node, isAggregate: bool) -> Access {
+    cur := n;
+    for < p: stack {
+        t := ifx cur.ExprType != null then Types.underlying(cur.ExprType) else null;
+        isArray := t != null && t.Kind == .Array;
+        if p.Kind == {
+            case .Paren;
+                cur = p;
+                continue;
+            case .Selector;
+                if t == null                                                       return ifx isAggregate then Access.Change else .Value;
+                if t.Kind == .Pointer || t.Kind == .RelativePtr                    return .Value;
+                // 'Data' of an array is its address.
+                if isArray  return .Change;
+                cur = p;
+                continue;
+            case .Index;
+                ix := cast(*Ast.Index) p;
+                if ix.Expr != cur  return .Value;
+                if t == null       return ifx isAggregate then Access.Change else .Value;
+                isSlice := ix.Index == null || (ix.Index.Kind == .Binary && isRangeOp((cast(*Ast.Binary) ix.Index).Op));
+                if isArray && isSlice                   return .Change;
+                if t.Kind == .Struct || t.Kind == .Union  return .Change; // an operator can take the address
+                if !isArray                             return .Value;
+                cur = p;
+                continue;
+            case .Unary;
+                return ifx (cast(*Ast.Unary) p).Op == .Star then Access.Change else .Value;
+            case .Assign;
+                for l: (cast(*Ast.Assign) p).Lhs  if l == cur  return .Change;
+            case .For;
+                f := cast(*Ast.For) p;
+                if f.Iter == cur && (t == null || f.ByPointer || t.Kind == .Struct)  return .Change;
+            case .Call;
+                if HM.contains(checked.Expansions, cast(*Ast.Call) p)  return .Change;
+            case;
+        }
+        // The slice of an array has its address.
+        if isArray && HM.contains(checked.Converts, cur)  return .Change;
+        return .Value;
+    }
+    return .Value;
+}
+
+isRangeOp :: (op: Lexer.TokenKind) -> bool {
+    return op == .DotDotLt || op == .DotDotEq || op == .DotDot;
+}
+
+isAggregateType :: (type: *Types.Type) -> bool {
+    if type == null  return true;
+    t := Types.underlying(type);
+    return t.Kind == .Struct || t.Kind == .Union || t.Kind == .Array;
+}
+
+// The entity of a name, also when only copies of the code have it, and false when it is not known.
+entityOf :: (x: *Extraction, id: *Ast.Ident) -> *Check.Entity, bool {
+    e, ok := HM.get(x.Ac.Checked.Uses, id);
+    if ok && e != null  return e, true;
+    local := lexicalLocal(x.Ac.Lf, id.Span.Lo, id.Name);
+    if local == null  return null, (id.Name != "it" && id.Name != "itIndex") || x.Loops > 0;
+    e, ok = HM.get(x.Ac.Checked.Defs, local);
+    if ok && e != null  return e, true;
+    for p: x.Info.Params  if p != null && p.Name == id.Name  return p, true;
+    return null, contains(x.Range, local.Span);
+}
+
+contains :: (outer: Source.Span, inner: Source.Span) -> bool {
+    return inner.Lo >= outer.Lo && inner.Hi <= outer.Hi;
+}
+
+isInside :: (x: *Extraction, e: *Check.Entity) -> bool {
+    return e.File == x.Ac.File && contains(x.Range, e.Span);
+}
+
+// True for a name that is declared in the procedure.
+isLocal :: (x: *Extraction, e: *Check.Entity) -> bool {
+    return e.File == x.Ac.File && !HM.contains(x.Top, e) && contains(x.Info.Lit.Span, e.Span);
+}
+
+// Finds the names in the extracted code, and what cannot move to another procedure.
+collectUses :: (x: *Extraction, n: *Ast.Node) {
+    if n == null || x.Failed  return;
+    checked := x.Ac.Checked;
+    loops   := x.Loops;
+    nested  := x.Nested;
+    if n.Kind == {
+        case .Ident;
+            useName(x, cast(*Ast.Ident) n);
+            return;
+        case .Return;
+            if x.Nested == 0  x.Failed = true;
+        case .Branch;
+            if x.Loops == 0  x.Failed = true;
+        case .OrBranch;
+            isReturn := (cast(*Ast.OrBranch) n).BranchKind == .Return || (cast(*Ast.OrBranch) n).BranchKind == .OrReturn;
+            if ifx isReturn then x.Nested == 0 else x.Loops == 0  x.Failed = true;
+        case .Defer;
+            // In the other procedure it runs at the end of the extracted code.
+            if x.Nested == 0 && ((cast(*Ast.Defer) n).IsErr || x.Stack.Count == 0)  x.Failed = true;
+        case .Using, .BacktickStmt, .Bad;
+            x.Failed = true;
+        case .Directive;
+            name := (cast(*Ast.Directive) n).Name;
+            if name != "char" && name != "string" && name != "file" && name != "filepath"  x.Failed = true;
+        case .Call;
+            exp, ok := HM.get(checked.Expansions, cast(*Ast.Call) n);
+            if ok && exp != null {
+                for b: exp.Body  if hasBacktick(b)  x.Failed = true;
+            }
+        case .ProcLit;
+            x.Nested += 1;
+            x.Loops   = 0;
+        case .ImplicitSelector;
+            return;
+        case;
+    }
+    arrayAdd(*x.Stack, n);
+    if n.Kind == {
+        case .Selector;
+            collectUses(x, (cast(*Ast.Selector) n).Expr);
+        case .FieldValue;
+            collectUses(x, (cast(*Ast.FieldValue) n).Value);
+        case .Field;
+            collectUses(x, (cast(*Ast.Field) n).Type);
+            collectUses(x, (cast(*Ast.Field) n).DefaultValue);
+        case .For;
+            f := cast(*Ast.For) n;
+            collectUses(x, f.ReverseIf);
+            collectUses(x, f.Iter);
+            x.Loops += 1;
+            collectUses(x, f.Body);
+        case .StructType, .EnumType;
+            // The member names are no uses.
+        case;
+            children: [..] *Ast.Node;
+            children.Allocator = TEMP;
+            childNodes(n, *children);
+            for c: children  collectUses(x, c);
+    }
+    _ = arrayPop(*x.Stack);
+    x.Loops  = loops;
+    x.Nested = nested;
+}
+
+hasBacktick :: (n: *Ast.Node) -> bool {
+    if n == null  return false;
+    if n.Kind == .BacktickStmt  return true;
+    if n.Kind == .Ident         return (cast(*Ast.Ident) n).Backtick;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if hasBacktick(c)  return true;
+    return false;
+}
+
+useName :: (x: *Extraction, id: *Ast.Ident) {
+    if HM.contains(x.Ac.Checked.Defs, id)  return;
+    e, known := entityOf(x, id);
+    if !known || id.Backtick {
+        x.Failed = true;
+        return;
+    }
+    if e == null  return;
+    if e.Kind == .FieldAlias  e = e.UsingBase;
+    if e == null || !isLocal(x, e) || isInside(x, e)  return;
+    // A local constant, type, procedure or import is not visible in the other procedure. The fields of a
+    // 'using' have no name of their variable.
+    if e.Kind != .Var || e.Name != id.Name {
+        x.Failed = true;
+        return;
+    }
+    parent := ifx x.Stack.Count > 0 then x.Stack[x.Stack.Count - 1] else null;
+    arrayAdd(*x.Uses, VarUse.{ e, id, parent });
+    input: *OuterVar;
+    for * v: x.Inputs  if v.Entity == e  input = v;
+    if input == null {
+        arrayAdd(*x.Inputs, OuterVar.{ Entity = e, Name = e.Name });
+        input = *x.Inputs[x.Inputs.Count - 1];
+        input.ByPointer = Types.isNoCopy(e.Type) || Types.underlying(e.Type).Kind == .Array;
+    }
+    if accessOf(x.Ac.Checked, x.Stack, *id.Base, isAggregateType(e.Type)) == .Change  input.ByPointer = true;
+}
+
+// The other code of the procedure: a variable whose address it uses keeps its identity, and a variable of
+// the extracted code that it uses becomes a result.
+collectOutside :: (x: *Extraction, n: *Ast.Node) {
+    if n == null || x.Failed  return;
+    if n.Kind == .Ident {
+        id := cast(*Ast.Ident) n;
+        if HM.contains(x.Ac.Checked.Defs, id)  return;
+        // An unknown name after the code can only be 'it' of a loop.
+        e, _ := entityOf(x, id);
+        if e != null && e.Kind == .FieldAlias  e = e.UsingBase;
+        if e == null {
+            // Only copies of the code for a macro have the variable, so its type is not known.
+            local := lexicalLocal(x.Ac.Lf, id.Span.Lo, id.Name);
+            if local != null && contains(x.Range, local.Span) && !contains(x.Range, id.Span)  x.Failed = true;
+            return;
+        }
+        if contains(x.Range, id.Span) {
+            if isInside(x, e) && takesAddress(x.Stack, n, e)  HM.set(x.Pinned, e, true);
+            return;
+        }
+        if isInside(x, e) {
+            if e.Kind != .Var  x.Failed = true;
+            for o: x.Outputs  if o == e  return;
+            arrayAdd(*x.Outputs, e);
+            return;
+        }
+        for * v: x.Inputs {
+            if v.Entity == e && takesAddress(x.Stack, n, e)  v.ByPointer = true;
+        }
+        return;
+    }
+    if n.Kind == .ImplicitSelector  return;
+    arrayAdd(*x.Stack, n);
+    if n.Kind == .Selector {
+        collectOutside(x, (cast(*Ast.Selector) n).Expr);
+    } else if n.Kind == .FieldValue {
+        collectOutside(x, (cast(*Ast.FieldValue) n).Value);
+    } else {
+        children: [..] *Ast.Node;
+        children.Allocator = TEMP;
+        childNodes(n, *children);
+        for c: children  collectOutside(x, c);
+    }
+    _ = arrayPop(*x.Stack);
+}
+
+// True when the code can use the address of the variable: each change that is not an assignment.
+takesAddress :: (stack: [] *Ast.Node, n: *Ast.Node, e: *Check.Entity) -> bool {
+    if e.Type != null && Types.underlying(e.Type).Kind == .Array  return true;
+    cur := n;
+    for < p: stack {
+        if p.Kind == .Unary   return (cast(*Ast.Unary) p).Op == .Star;
+        if p.Kind == .Assign  return false;
+        if p.Kind == .For     return (cast(*Ast.For) p).Iter == cur;
+        if p.Kind == .Index && (cast(*Ast.Index) p).Expr != cur  return false;
+        if p.Kind != .Paren && p.Kind != .Selector && p.Kind != .Index  return false;
+        // The fields behind a pointer are not in the variable.
+        if cur.ExprType != null && Types.underlying(cur.ExprType).Kind == .Pointer  return false;
+        cur = p;
+    }
+    return false;
+}
+
+// The procedure around the range, with its index in chain, or null when its code cannot move.
+extractableProcedure :: (ac: *ActionContext, chain: [] *Ast.Node) -> *Check.ProcInfo, s64 {
+    lit: *Ast.ProcLit;
+    at := -1;
+    for n, i: chain {
+        if n.Kind == .Directive  return null, -1;
+        if n.Kind != .ProcLit    continue;
+        lit = cast(*Ast.ProcLit) n;
+        at  = i;
+        // Instances and expansions have copies of the code with other types.
+        info, ok := HM.get(ac.Checked.Lits, lit);
+        if !ok || info == null || info.Template != null || info.IsMacro || info.Type == null || info.Type.CCall  return null, -1;
+        for d: lit.Type.Directives {
+            if d.Name != "cold" && d.Name != "force_inline" && d.Name != "no_warnings" && d.Name != "export" && d.Name != "default" && d.Name != "optional"  return null, -1;
+        }
+    }
+    if lit == null  return null, -1;
+    info, _ := HM.get(ac.Checked.Lits, lit);
+    return info, at;
+}
+
+// Moves the selected statements, or the selected expression, to a new procedure after this declaration. A
+// variable that the code changes is passed by pointer. The new variables that the other code uses are results.
+addExtractProcedure :: (ac: *ActionContext, range: Source.Span) {
+    chain := findNodeChain(ac.Lf.Root, range.Lo, TEMP);
+    info, litAt := extractableProcedure(ac, chain);
+    if info == null  return;
+    text := ac.Text;
+
+    x := Extraction.{ Ac = ac, Info = info };
+    x.Stack.Allocator   = TEMP;
+    x.Inputs.Allocator  = TEMP;
+    x.Outputs.Allocator = TEMP;
+    x.Uses.Allocator    = TEMP;
+    x.Top = HM.create(*Check.Entity, bool, ac.Checked.Lsp.AllTopDecls.Count, TEMP);
+    for e: ac.Checked.Lsp.AllTopDecls  HM.set(x.Top, e, true);
+    x.Pinned = HM.create(*Check.Entity, bool, 8, TEMP);
+
+    // 1. The statements or the expression.
+    code: [..] *Ast.Node;
+    code.Allocator = TEMP;
+    for < i: litAt..<chain.Count {
+        stmts := statementsOf(chain[i]);
+        if stmts.Count == 0 || chain[i].Span.Hi < range.Hi  continue;
+        x.Range = range;
+        for st: stmts {
+            end := cast(u32) statementEnd(text, st.Span);
+            if end <= range.Lo || st.Span.Lo >= range.Hi  continue;
+            if st.Span.Lo < range.Lo || st.Span.Hi > range.Hi {
+                code.Count = 0;
+                break;
+            }
+            arrayAdd(*code, st);
+            if end > x.Range.Hi  x.Range.Hi = end;
+        }
+        break;
+    }
+    result: *Ast.Node;
+    if code.Count == 0 {
+        at := expressionIndex(ac, chain, range);
+        if at < 0 || accessOf(ac.Checked, chain[0..<at], chain[at], true) == .Change  return;
+        if chain[at - 1].Kind == .Call && (cast(*Ast.Call) chain[at - 1]).Expr == chain[at]  return;
+        x.Range = range;
+        result  = chain[at];
+        arrayAdd(*code, result);
+    }
+
+    // 2. What it uses.
+    for n: code  collectUses(*x, n);
+    x.Stack.Count = 0;
+    collectOutside(*x, *info.Lit.Body.Base);
+    if x.Failed  return;
+    for e: x.Outputs {
+        // The address in the other procedure is not the address of the result.
+        if HM.contains(x.Pinned, e) || Types.isNoCopy(e.Type) || e.File != ac.File  return;
+    }
+
+    // 3. The signature and the call.
+    name := unusedName(ac, "extracted");
+    params, args, results, names: StringBuilder;
+    builderInit(*params, 64, TEMP);
+    builderInit(*args, 64, TEMP);
+    builderInit(*results, 64, TEMP);
+    builderInit(*names, 64, TEMP);
+    for v, i: x.Inputs {
+        type := variableTypeText(ac, v.Entity);
+        if type.Count == 0  return;
+        star := ifx v.ByPointer then "*" else "";
+        formatToBuilder(*params, "%%: %%", ifx i > 0 then ", " else "", v.Name, star, type);
+        formatToBuilder(*args, "%%%", ifx i > 0 then ", " else "", star, v.Name);
+    }
+    for e, i: x.Outputs {
+        type := variableTypeText(ac, e);
+        if type.Count == 0  return;
+        formatToBuilder(*results, "%%", ifx i > 0 then ", " else "", type);
+        formatToBuilder(*names, "%%", ifx i > 0 then ", " else "", e.Name);
+    }
+    if result != null {
+        type := typeSource(ac, valueType(ac.Checked, result));
+        if type.Count == 0  return;
+        builderAppend(*results, type);
+    }
+    call := tprint("%(%)", name, builderStringView(*args));
+    if x.Outputs.Count > 0  call = tprint("% := %", builderStringView(*names), call);
+    if result == null       call = tprint("%;", call);
+
+    // 4. The new procedure after the top-level declaration.
+    decl: *Ast.Node;
+    for n: chain {
+        if n.Kind != .Decl  continue;
+        decl = n;
+        break;
+    }
+    if decl == null  return;
+    base := indentAt(text, cast(s64) decl.Span.Lo);
+    body := movedText(*x, tprint("%    ", base), result != null);
+    b: StringBuilder;
+    builderInit(*b, body.Count + 128, TEMP);
+    after := lineAfter(text, statementEnd(text, decl.Span));
+    if after > 0 && text[after - 1] != #char "\n"  builderAppend(*b, "\n");
+    formatToBuilder(*b, "\n%% :: (%)", base, name, builderStringView(*params));
+    if builderStringView(*results).Count > 0  formatToBuilder(*b, " -> %", builderStringView(*results));
+    builderAppend(*b, " {\n");
+    builderAppend(*b, body);
+    if x.Outputs.Count > 0  formatToBuilder(*b, "%    return %;\n", base, builderStringView(*names));
+    formatToBuilder(*b, "%}\n", base);
+
+    a := addAction(ac, "Extract to a procedure", "refactor.extract");
+    editFile(ac, a, x.Range, call);
+    insertAt(ac, a, after, builderStringView(*b));
+}
+
+// The extracted code with indent, and with 'x.*' for each variable that is passed by pointer.
+movedText :: (x: *Extraction, indent: string, isResult: bool) -> string {
+    text := x.Ac.Text;
+    edits: [..] SpanEdit;
+    edits.Allocator = TEMP;
+    for u: x.Uses {
+        byPointer := false;
+        for v: x.Inputs  if v.Entity == u.Entity  byPointer = v.ByPointer;
+        if !byPointer  continue;
+        t := Types.underlying(u.Entity.Type);
+        if u.Parent != null && u.Parent.Kind == .Unary && (cast(*Ast.Unary) u.Parent).Op == .Star {
+            arrayAdd(*edits, SpanEdit.{ u.Parent.Span, u.Ident.Name });
+        } else if u.Parent != null && u.Parent.Kind == .Selector && (t.Kind == .Struct || t.Kind == .Union) {
+            // '.' goes through the pointer.
+        } else {
+            arrayAdd(*edits, SpanEdit.{ u.Ident.Span, tprint("%.*", u.Ident.Name) });
+        }
+    }
+    // The start of each line that is not in a string.
+    strings := lexText(text);
+    first := lineStart(text, cast(s64) x.Range.Lo);
+    old   := indentAt(text, first).Count;
+    at    := lineAfter(text, cast(s64) x.Range.Lo);
+    for at < cast(s64) x.Range.Hi {
+        next := lineAfter(text, at);
+        inString := false;
+        for t: strings {
+            if (t.Kind == .String || t.Kind == .RawString) && cast(s64) t.Lo < at && cast(s64) t.Hi > at  inString = true;
+        }
+        if !inString {
+            own := indentAt(text, at).Count;
+            cut := ifx own < old then own else old;
+            isEmpty := Strings.trimSpace(text[at..<next]).Count == 0;
+            arrayAdd(*edits, SpanEdit.{ .{ cast(u32) at, cast(u32) (at + cut) }, ifx isEmpty then "" else indent });
+        }
+        if next == at  break;
+        at = next;
+    }
+    Sort.sortStable(edits, (a: SpanEdit, b: SpanEdit) -> bool { return a.Span.Lo < b.Span.Lo; }, TEMP);
+
+    b: StringBuilder;
+    builderInit(*b, 256, TEMP);
+    builderAppend(*b, indent);
+    if isResult  builderAppend(*b, "return ");
+    last := x.Range.Lo;
+    for e: edits {
+        builderAppend(*b, text[last..<e.Span.Lo]);
+        builderAppend(*b, e.Text);
+        last = e.Span.Hi;
+    }
+    builderAppend(*b, text[last..<x.Range.Hi]);
+    if isResult  builderAppend(*b, ";");
+    builderAppend(*b, "\n");
+    return builderTakeString(*b);
+}
+
+// Replaces each use of a local variable or constant by its value.
+addInlineVariable :: (ac: *ActionContext, offset: u32) {
+    name, _ := identAt(ac.Text, offset);
+    if name.Count == 0  return;
+    at := lexicalLocal(ac.Lf, offset, name);
+    chain := findNodeChain(ac.Lf.Root, ifx at != null then at.Span.Lo else offset, TEMP);
+    if chain.Count < 3  return;
+    id := chain[chain.Count - 1];
+    dn := chain[chain.Count - 2];
+    if id.Kind != .Ident || dn.Kind != .Decl || (cast(*Ast.Ident) id).Name != name  return;
+    d := cast(*Ast.Decl) dn;
+    if d.Names.Count != 1 || d.Names[0] != id || d.Values.Count != 1 || d.Directives.Count > 0 || d.Notes.Count > 0  return;
+    lit: *Ast.ProcLit;
+    for n: chain  if n.Kind == .ProcLit  lit = cast(*Ast.ProcLit) n;
+    stmts := statementsOf(chain[chain.Count - 3]);
+    if lit == null || stmts.Count == 0  return;
+    value := d.Values[0];
+    if value.Kind == .ProcLit || value.Kind == .ProcType || value.Kind == .StructType || value.Kind == .EnumType || value.Kind == .Directive || value.Kind == .OrBranch  return;
+    if HM.contains(ac.Checked.TypeValues, value)  return;
+    e, _ := HM.get(ac.Checked.Defs, cast(*Ast.Ident) id);
+    if e != null && e.Type != null && (Types.isNoCopy(e.Type) || e.Type.Kind == .Invalid)  return;
+
+    sites := collectSites(ac.Checked, name);
+    key   := keyAt(*sites, ac.File, id.Span.Lo);
+    uses: [..] Source.Span;
+    uses.Allocator = TEMP;
+    for site: sites.Sites {
+        if site.Decl || !sameKey(site.Key, key)  continue;
+        // A use in an inserted string is not in this file.
+        if site.File != ac.File || !site.Bare || site.Write || (site.Span.Lo > 0 && ac.Text[site.Span.Lo - 1] == #char "`")  return;
+        nodes := findNodeChain(ac.Lf.Root, site.Span.Lo, TEMP);
+        last  := nodes.Count - 1;
+        if last < 1 || nodes[last].Kind != .Ident || nodes[last - 1].Kind == .Using  return;
+        isAggregate := e == null || isAggregateType(e.Type);
+        if accessOf(ac.Checked, nodes[0..<last], nodes[last], isAggregate) == .Change  return;
+        if !seesSameNames(ac, value, site.Span.Lo)  return;
+        arrayAdd(*uses, site.Span);
+    }
+    if uses.Count == 0  return;
+    if !d.IsConstant && !isStable(ac, lit, value) {
+        // The value can change, or its code does more: only the next statement can have it, before other calls.
+        if uses.Count != 1  return;
+        next: *Ast.Node;
+        for st, i: stmts  if st == dn && i + 1 < stmts.Count  next = stmts[i + 1];
+        nodes := checkedChain(ac.Checked, ac.Lf, uses[0].Lo);
+        from  := statementIndex(nodes, nodes.Count - 1);
+        if next == null || from < 0 || nodes[from].Span.Lo != next.Span.Lo || nodes[from].Kind != next.Kind  return;
+        if !isEvaluatedOnce(ac.Checked, nodes, from, nodes.Count - 1) || hasCodeBefore(next, uses[0].Lo)  return;
+    }
+
+    text := inlineText(ac, d, value, e);
+    if text.Count == 0  return;
+    a := addAction(ac, tprint("Inline '%'", name), "refactor.inline");
+    editFile(ac, a, wholeLines(ac.Text, d.Span), "");
+    for u: uses {
+        nodes := findNodeChain(ac.Lf.Root, u.Lo, TEMP);
+        isOpen := isOperand(nodes[nodes.Count - 2], nodes[nodes.Count - 1]) && !isPrimary(d, value);
+        editFile(ac, a, u, ifx isOpen then tprint("(%)", text) else text);
+    }
+}
+
+// The value as text that has the type of the variable also at another place, or "".
+inlineText :: (ac: *ActionContext, d: *Ast.Decl, value: *Ast.Node, e: *Check.Entity) -> string {
+    text := textOf(ac.File, value);
+    if d.Type == null  return text;
+    type := textOf(ac.File, d.Type);
+    isNamed := d.Type.Kind == .Ident || d.Type.Kind == .Selector;
+    if value.Kind == .ImplicitSelector || (value.Kind == .CompoundLit && (cast(*Ast.CompoundLit) value).Type == null) {
+        // '.Name' and '.{ }' get the type before the '.'.
+        return ifx isNamed then tprint("%%", type, text) else "";
+    }
+    if e != null && e.Type != null && value.ExprType != null {
+        if value.ExprType == e.Type && !needsType(ac.Checked, value)  return text;
+        if isDefaultType(e.Type) && valueType(ac.Checked, value) == e.Type  return text;
+    }
+    return ifx value.Kind == .Binary || value.Kind == .Ifx || value.Kind == .OrElse then tprint("cast(%) (%)", type, text) else tprint("cast(%) %", type, text);
+}
+
+// True when the value with its type needs no parentheses as an operand.
+isPrimary :: (d: *Ast.Decl, value: *Ast.Node) -> bool {
+    if value.Kind == {
+        case .CompoundLit, .ImplicitSelector; return true;
+        case .Ident, .BasicLit, .Call, .Index, .Selector, .Deref, .Paren; return d.Type == null;
+        case; return false;
+    }
+}
+
+// True when an operator or a '.' of the parent takes the operand n.
+isOperand :: (parent: *Ast.Node, n: *Ast.Node) -> bool {
+    if parent.Kind == {
+        case .Unary, .Binary, .Selector, .Deref, .Cast, .OrElse, .OrBranch, .Spread, .Ifx; return true;
+        case .Index; return (cast(*Ast.Index) parent).Expr == n;
+        case .Call;  return (cast(*Ast.Call) parent).Expr == n;
+        case; return false;
+    }
+}
+
+// True when each name in n means the same at offset.
+seesSameNames :: (ac: *ActionContext, n: *Ast.Node, offset: u32) -> bool {
+    if n == null || n.Kind == .ImplicitSelector  return true;
+    if n.Kind == .Ident {
+        name := (cast(*Ast.Ident) n).Name;
+        // The loop variables have no declaration.
+        if name == "it" || name == "itIndex"  return false;
+        return lexicalLocal(ac.Lf, n.Span.Lo, name) == lexicalLocal(ac.Lf, offset, name);
+    }
+    if n.Kind == .Selector    return seesSameNames(ac, (cast(*Ast.Selector) n).Expr, offset);
+    if n.Kind == .FieldValue  return seesSameNames(ac, (cast(*Ast.FieldValue) n).Value, offset);
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if !seesSameNames(ac, c, offset)  return false;
+    return true;
+}
+
+// True when the value is the same at each place of the procedure and its code has no other effect.
+isStable :: (ac: *ActionContext, lit: *Ast.ProcLit, n: *Ast.Node) -> bool {
+    if n == null  return true;
+    checked := ac.Checked;
+    if HM.contains(checked.Values, n)        return true;
+    if operatorCallOf(checked, n) != null    return false;
+    if n.Kind == {
+        case .BasicLit, .ImplicitSelector; return true;
+        case .Ident;
+            e, ok := HM.get(checked.Uses, cast(*Ast.Ident) n);
+            if !ok || e == null      return false;
+            if e.Kind != .Var        return e.Kind != .FieldAlias && e.Kind != .Context;
+            if e.File != ac.File || !contains(lit.Span, e.Span)  return false;
+            stack: [..] *Ast.Node;
+            stack.Allocator = TEMP;
+            return !isChanged(checked, e, *lit.Body.Base, *stack);
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            if sel.Expr == null || sel.Expr.ExprType == null || HM.contains(checked.ModuleSelectors, sel)  return false;
+            k := Types.underlying(sel.Expr.ExprType).Kind;
+            return k != .Pointer && k != .RelativePtr && isStable(ac, lit, sel.Expr);
+        case .Unary;
+            return (cast(*Ast.Unary) n).Op != .Star && isStable(ac, lit, (cast(*Ast.Unary) n).Expr);
+        case .FieldValue;
+            return isStable(ac, lit, (cast(*Ast.FieldValue) n).Value);
+        case .Cast;
+            return isStable(ac, lit, (cast(*Ast.Cast) n).Expr);
+        case .CompoundLit;
+            for el: (cast(*Ast.CompoundLit) n).Elems  if !isStable(ac, lit, el)  return false;
+            return true;
+        case .Binary, .Paren, .Ifx;
+            children: [..] *Ast.Node;
+            children.Allocator = TEMP;
+            childNodes(n, *children);
+            for c: children  if !isStable(ac, lit, c)  return false;
+            return true;
+        case; return false;
+    }
+}
+
+// True when code in n changes the variable after its declaration, or can use its address.
+isChanged :: (checked: *Check.CheckedFile, e: *Check.Entity, n: *Ast.Node, stack: *[..] *Ast.Node) -> bool {
+    if n.Kind == .Ident {
+        id := cast(*Ast.Ident) n;
+        if id.Name != e.Name || HM.contains(checked.Defs, id)  return false;
+        used, ok := HM.get(checked.Uses, id);
+        // Without an entity the name can mean e.
+        return (!ok || used == null || used == e) && accessOf(checked, stack.*, n, isAggregateType(e.Type)) == .Change;
+    }
+    arrayAdd(stack, n);
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    found := false;
+    for c: children  if !found && isChanged(checked, e, c, stack)  found = true;
+    _ = arrayPop(stack);
+    return found;
+}
+
+// True when a call or other code with an effect in n ends before offset.
+hasCodeBefore :: (n: *Ast.Node, offset: u32) -> bool {
+    if n.Span.Lo >= offset  return false;
+    if (n.Kind == .Call || n.Kind == .OrBranch || n.Kind == .Directive) && n.Span.Hi <= offset  return true;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if hasCodeBefore(c, offset)  return true;
+    return false;
+}
