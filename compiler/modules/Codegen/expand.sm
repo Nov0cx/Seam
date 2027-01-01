@@ -125,6 +125,45 @@ genOffsetCheck :: (g: *Gen, instr: IR.Instr) {
     endTrap(g, ok);
 }
 
+// A call through the procedure value callee with the procedure type pt. A procedure without a type
+// tag, such as one of a C library, is not checked.
+genProcTypeCheck :: (g: *Gen, callee: LIR.Value, pt: *Types.Type) {
+    if !g.Opts.Checks  return;
+    done: LIR.BlockId;
+    if pt.CCall {
+        // The memory before foreign code at the start of a page can be not mapped.
+        at     := reg(emit1(g, .{ Op = .PtrToInt, From = LIR.PTR, Type = LIR.I64 }, callee));
+        inPage := reg(emit2(g, .{ Op = .And, Type = LIR.I64 }, at, LIR.valInt(4095)));
+        check  := newBlock(g);
+        done = newBlock(g);
+        emit1(g, .{ Op = .BrIf, ThenBlock = done, ElseBlock = check, Weight = .Unlikely }, reg(cmp(g, .LtU, LIR.I64, inPage, LIR.valInt(16))));
+        g.Cur = check;
+    }
+    magic    := reg(emit1(g, .{ Op = .Load, Type = LIR.I64, Align = 1 }, ptrAdd(g, callee, -16)));
+    tag      := reg(emit1(g, .{ Op = .Load, Type = LIR.I64, Align = 1 }, ptrAdd(g, callee, -8)));
+    isTagged := cmp(g, .Eq, LIR.I64, magic, LIR.valInt(cast(s64) LIR.PROC_TAG_MAGIC));
+    isOther  := cmp(g, .Ne, LIR.I64, tag, LIR.valInt(cast(s64) procTypeTag(pt)));
+    ok       := beginTrap(g, reg(emit2(g, .{ Op = .And, Type = LIR.I8 }, reg(isTagged), reg(isOther))));
+    file, line, col := trapLocation(g);
+    callRuntime(g, .TrapProcType, .[ file, line, col ]);
+    endTrap(g, ok);
+    if pt.CCall {
+        emit(g, .{ Op = .Br, ThenBlock = done });
+        g.Cur = done;
+    }
+}
+
+// The tag of a procedure type, not 0. It is the same in every build that has the same type. The tag
+// of a #c_call type has no type names: a plugin and its host can have different names for one type.
+procTypeTag :: (t: *Types.Type) -> u64 {
+    pt := Types.underlying(t);
+    if !pt.CCall  return hashTypeName(0, pt) | 1;
+    x := Types.mixHash(ifx pt.CVariadic then cast(u64) 2 else cast(u64) 1, cast(u64) pt.Params.Count);
+    for p: pt.Params   x = hashLayout(x, p);
+    for r: pt.Results  x = hashLayout(x, r);
+    return x | 1;
+}
+
 genCmp :: (g: *Gen, instr: IR.Instr) {
     base := intBase(instr.Type);
     if base.Kind == .String {
@@ -268,6 +307,10 @@ runtimeFn :: (g: *Gen, f: RuntimeFn) -> LIR.ProcRef {
             symbol = "__seam_trap_float_cast";
             params[0] = P; params[1] = I64; params[2] = I64;
             nParams = 3;
+        case .TrapProcType;
+            symbol = "__seam_trap_proc_type";
+            params[0] = P; params[1] = I64; params[2] = I64;
+            nParams = 3;
         case .StrEq;
             symbol = "__seam_str_eq";
             params[0] = P; params[1] = I64; params[2] = P; params[3] = I64;
@@ -338,6 +381,37 @@ endTrap :: (g: *Gen, ok: LIR.BlockId) {
 }
 
 #scope_file
+
+// A type by its layout. All pointers and procedures are equal.
+hashLayout :: (h: u64, t: *Types.Type) -> u64 {
+    u := Types.underlying(t);
+    if u.Kind == .Enum  u = u.Elem;
+    if u.Kind == .Pointer || u.Kind == .Proc  return Types.mixHash(h, cast(u64) Types.Kind.Pointer);
+    x := Types.mixHash(Types.mixHash(h, cast(u64) u.Kind), cast(u64) u.Size);
+    if u.Kind == .Int  return Types.mixHash(x, ifx u.Signed then cast(u64) 1 else cast(u64) 0);
+    if u.Kind == .Array || u.Kind == .Simd  return hashLayout(x, u.Elem);
+    for f: u.Fields  x = hashLayout(Types.mixHash(x, cast(u64) f.Offset), f.Type);
+    return x;
+}
+
+// A named type by its name, another type by its parts.
+hashTypeName :: (h: u64, t: *Types.Type) -> u64 {
+    if t == null  return Types.mixHash(h, 0);
+    x    := Types.mixHash(h, cast(u64) t.Kind + 1);
+    name := ifx t.SymbolName.Count > 0 then t.SymbolName else t.Name;
+    if name.Count > 0 {
+        for c: name  x = Types.mixHash(x, c);
+        return x;
+    }
+    flags: u64 = (ifx t.CCall then cast(u64) 1 else 0) | (ifx t.IsVariadic then cast(u64) 2 else 0) | (ifx t.CVariadic then cast(u64) 4 else 0);
+    x = Types.mixHash(Types.mixHash(Types.mixHash(x, flags), cast(u64) t.Len), cast(u64) t.Size);
+    x = hashTypeName(hashTypeName(x, t.Elem), t.OffsetType);
+    x = Types.mixHash(x, cast(u64) t.Params.Count);
+    for p: t.Params   x = hashTypeName(x, p);
+    for r: t.Results  x = hashTypeName(x, r);
+    for f: t.Fields   x = hashTypeName(x, f.Type);
+    return x;
+}
 
 cmp :: (g: *Gen, kind: LIR.CmpKind, t: LIR.Type, a: LIR.Value, b: LIR.Value) -> LIR.Reg {
     return emit2(g, .{ Op = .Cmp, Cmp = kind, Type = t }, a, b);
