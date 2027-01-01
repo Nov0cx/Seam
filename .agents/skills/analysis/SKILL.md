@@ -21,12 +21,16 @@ If `ANALYSIS.md` is absent, this is a first run. Go to phase 1.
 
 If it exists, read it and copy it to the scratchpad before the first edit. Its markers:
 
-- **[DONE]**: the code does not show the fault now. Never delete the item. Keep its text and add the reason (`fixed`, `code removed`, `moot`).
 - **[V]**: the author of the document read the cited lines again.
 - **[R]**: a repro program showed the fault. The item contains the program or its smallest part.
-- **(new)**: the latest run reported it first. Remove the marker from the items of the run before.
+- **(old)**: an item, or the open rest of an item, from an earlier run. An item without this marker is from the latest run.
 
-Keep each item. Give each open item to the agent that owns its file for a re-check. Put the re-check note after the old text. Continue the numbers of each list for new findings.
+The document contains only open items. Give each item to the agent that owns its file for a re-check. Then:
+
+- Remove an item when its fix is verified (phase 3), or when its code does not exist now.
+- If only a part is fixed, keep the open rest with its current lines and mark it **(old)**.
+- Keep an item that was not checked, mark it **(old)** and name it in the methodology.
+- Start the numbers of each list again, and correct the references to them.
 
 ## Phase 1: Recon
 
@@ -155,11 +159,11 @@ An agent report is input, not a conclusion.
 - For a performance finding on a hot path, find the callers. Do not give a speed value that was not measured.
 - Merge findings with one cause. A fault that a caller and a callee show is one item.
 - If an agent did not read a file in full, start one agent for these files, or list them as thin coverage.
-- On a refresh, mark an item **[DONE]** only after you read the current code or its repro passes.
+- On a refresh, remove an item only after you or its agent read the corrected code, ran its repro without the fault, or found a regression test that passes. A commit message is not sufficient.
 
 ## Phase 4: Write ANALYSIS.md
 
-Use this structure. On a refresh, edit the document in place:
+Use this structure. On a refresh, replace the document, but first make sure that the user did not change it after the copy of phase 0:
 
 ```
 # Seam Repository Analysis
@@ -168,7 +172,7 @@ Use this structure. On a refresh, edit the document in place:
 
 ## 1. State of the repository        <- folder table, recent work, baseline results
 ## 2. Miscompiles and soundness holes
-## 3. Bugs                           <- counts (all and open), then ### High, ### Medium, ### Low
+## 3. Bugs                           <- counts, then ### High, ### Medium, ### Low
 ## 4. Missing or incomplete features <- known from the plan, then found by the audit
 ## 5. Differences between the design document, compiler, specification and examples
 ## 6. Performance
@@ -185,9 +189,9 @@ Use this structure. On a refresh, edit the document in place:
 
 The user does not see the agent reports. In the answer, give:
 
-- the number of findings per severity, all and open
+- the number of open findings per severity
 - the two or three findings that are most important
-- the items that are now **[DONE]**
+- the number of items that were removed as fixed, and the most important of them
 - the baseline failures and the steps that were not run
 - the shares with thin coverage
 
