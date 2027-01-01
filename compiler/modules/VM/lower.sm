@@ -84,6 +84,7 @@ Lowerer :: struct {
     Fixups:     [..] Fixup;
     Spans:      [..] PCSpan;
     Foreign:    [..] ForeignCall;
+    CallTypes:  [..] *Types.Type;
     SimdOps:    [..] SimdOpInfo;
     Block:      s64;
     Index:      s64;      // of the instruction in the block
@@ -101,6 +102,7 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     l.Fixups.Allocator  = TEMP;
     l.Spans.Allocator   = TEMP;
     l.Foreign.Allocator = TEMP;
+    l.CallTypes.Allocator = TEMP;
     l.SimdOps.Allocator = TEMP;
     l.Aggs.Allocator    = TEMP;
     l.Consts     = HM.create(u64, CachedConst, 32, TEMP);
@@ -169,6 +171,8 @@ lowerProc :: (prog: *Program, p: *IR.Proc) -> *ProcCode {
     results := IR.valueResults(p.Type, TEMP);
     pc.ResultSizes = newArray(results.Count, u32, prog.Alloc);
     for t, i: results  pc.ResultSizes[i] = ifx isAggregate(t) then cast(u32) t.Size else cast(u32) 8;
+    pc.CallTypes = newArray(l.CallTypes.Count, *Types.Type, prog.Alloc);
+    for t, i: l.CallTypes  pc.CallTypes[i] = t;
     pc.ForeignCalls = newArray(l.Foreign.Count, ForeignCall, prog.Alloc);
     for f, i: l.Foreign {
         pc.ForeignCalls[i].Callee   = f.Callee;
@@ -1375,6 +1379,14 @@ addrParam :: (m: *IR.Module, t: *Types.Type, i: s64) -> bool {
     return i > pt.Params.Count || !IR.hasContextParam(m, t);
 }
 
+// The check before a call through the procedure value in register x with the procedure type pt.
+procTypeCheck :: (l: *Lowerer, x: u32, pt: *Types.Type) {
+    index := 0;
+    for index < l.CallTypes.Count && l.CallTypes[index] != pt  index += 1;
+    if index == l.CallTypes.Count  arrayAdd(*l.CallTypes, pt);
+    emit2(l, .ProcTypeCheck, x, cast(u32) index);
+}
+
 lowerCall :: (l: *Lowerer, instr: IR.Instr) {
     callee := instr.Args[0];
     args   := instr.Args[1..<instr.Args.Count];
@@ -1440,6 +1452,7 @@ lowerCall :: (l: *Lowerer, instr: IR.Instr) {
             word(l, cast(u32) callee.ProcVal);
         } else {
             x := scalar(l, callee, null);
+            procTypeCheck(l, x, pt);
             emit0(l, .TailCallIndirect);
             word(l, x);
         }
@@ -1474,6 +1487,7 @@ lowerCall :: (l: *Lowerer, instr: IR.Instr) {
         word(l, cast(u32) callee.ProcVal);
     } else {
         x := scalar(l, callee, null);
+        procTypeCheck(l, x, pt);
         emit0(l, .CallIndirect);
         word(l, x);
     }
