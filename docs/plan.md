@@ -226,4 +226,3 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - LSP: "Extract to a procedure" is not offered in templates, macros and `#signature` procedures, for a selection with a `return` or a `break` of an outer loop, or when a type has no name in the file (a polymorphic struct from `x := f()`).
 - LSP: "Move to a new file" is not offered when a variable must get a new name and an `#insert` string that is not a literal at the `#insert` uses it (a variable has no alias), or when an operator that cannot be exported has a parameter without a name or of a `#no_copy` type.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
-- Procedure pointers cannot be cast to or from `*void`. A call through the wrong type has no defined behavior yet.
