@@ -465,6 +465,7 @@ checkUnary :: (c: *Checker, u: *Ast.Unary, expected: *Types.Type) -> Operand {
             }
         }
         noteChange(c, u.Expr);
+        if !checkAligned(c, u.Expr, x.Type)  return invalidOp();
         if Types.underlying(x.Type).Kind == .RelativePtr  noteAddressUse(c, u.Expr);
         return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, x.Type) };
     }
@@ -962,6 +963,7 @@ checkSelector :: (c: *Checker, sel: *Ast.Selector, expected: *Types.Type) -> Ope
                 return invalidOp();
             }
             noteChange(c, sel.Expr);
+            if !checkAligned(c, sel.Expr, x.Type)  return invalidOp();
             return .{ Mode = .Value, Type = Types.pointerTo(*c.Base.Table, t.Elem) };
         }
         checkError(c, fieldIdent.Span, "array has no field '%'", fieldName);
@@ -1185,7 +1187,10 @@ checkSliceExpr :: (c: *Checker, idx: *Ast.Index, base: Operand, rng: *Ast.Binary
     }
 
     if u.Kind == .String || u.Kind == .UntypedString  return .{ Mode = .Value, Type = Types.tString };
-    if u.Kind == .Array  noteChange(c, idx.Expr);
+    if u.Kind == .Array {
+        noteChange(c, idx.Expr);
+        if !checkAligned(c, idx.Expr, base.Type)  return invalidOp();
+    }
     return .{ Mode = .Value, Type = Types.sliceOf(*c.Base.Table, u.Elem) };
 }
 
@@ -2711,6 +2716,69 @@ ofTwoInstances :: (c: *Checker, from: *Types.Type, to: *Types.Type) -> bool {
     a := typeInstanceOf(c, namedBase(Types.underlying(from)));
     b := typeInstanceOf(c, namedBase(Types.underlying(to)));
     return a != null && b != null && a != b;
+}
+
+// Gives an error when the address of n, a place of type t, can be below the alignment of t.
+checkAligned :: (c: *Checker, n: *Ast.Node, t: *Types.Type) -> bool {
+    if t == null || t.Align <= 1 || placeAlign(c, n, t) >= t.Align  return true;
+    checkError(c, n.Span, "cannot take the address of a field of a '#pack' struct: it can be below the alignment % of %; copy the field first", t.Align, typeName(t));
+    return false;
+}
+
+// The alignment that the address of n, a place of type t, has for certain.
+placeAlign :: (c: *Checker, n: *Ast.Node, t: *Types.Type) -> s64 {
+    natural := Math.max(t.Align, 1);
+    if n == null  return natural;
+    if n.Kind == {
+        case .Paren;
+            return placeAlign(c, (cast(*Ast.Paren) n).Expr, t);
+        case .Directive;
+            if (cast(*Ast.Directive) n).Name == "insert"  return placeAlign(c, insertedExpr(c, n), t);
+        case .Ident;
+            e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) n);
+            if !ok || e == null || e.Kind != .FieldAlias || e.UsingBase == null || e.UsingBase.Type == null  return natural;
+            rec := Types.underlying(e.UsingBase.Type);
+            if rec.Kind == .Pointer || rec.Kind == .RelativePtr  rec = Types.underlying(rec.Elem);
+            return stepsAlign(rec, Math.max(rec.Align, 1), e.UsingSteps);
+        case .Index;
+            idx := cast(*Ast.Index) n;
+            bt, ok := nodeType(c, idx.Expr);
+            if ok && bt != null && Types.underlying(bt).Kind == .Array {
+                return alignAt(placeAlign(c, idx.Expr, bt), Types.underlying(bt).Elem.Size);
+            }
+        case .Selector;
+            sel := cast(*Ast.Selector) n;
+            steps, ok := outGet(c.Out.SelectorPaths, c.Base.SelectorPaths, sel);
+            bt, hasType := nodeType(c, sel.Expr);
+            if !ok || !hasType || bt == null  return natural;
+            rec := Types.underlying(bt);
+            if rec.Kind == .Pointer || rec.Kind == .RelativePtr {
+                rec = Types.underlying(rec.Elem);
+                return stepsAlign(rec, Math.max(rec.Align, 1), steps);
+            }
+            return stepsAlign(rec, placeAlign(c, sel.Expr, bt), steps);
+        case;
+    }
+    return natural;
+}
+
+// The alignment of the field at the end of steps, in a struct rec at an address with the alignment align.
+stepsAlign :: (rec: *Types.Type, align: s64, steps: [] FieldStep) -> s64 {
+    a := align;
+    for s: steps {
+        if (rec.Kind != .Struct && rec.Kind != .Union) || s.Index >= rec.Fields.Count  return a;
+        a = alignAt(a, rec.Fields[s.Index].Offset);
+        rec = Types.underlying(s.Type);
+        if !s.Deref  continue;
+        rec = Types.underlying(rec.Elem);
+        a   = Math.max(rec.Align, 1);
+    }
+    return a;
+}
+
+// The alignment of an address offset bytes after one with the alignment align.
+alignAt :: (align: s64, offset: s64) -> s64 {
+    return ifx offset == 0 then align else Math.min(align, offset & -offset);
 }
 
 immutableStringReason :: (c: *Checker, n: *Ast.Node) -> string, bool {
