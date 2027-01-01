@@ -53,11 +53,11 @@ Run the `wsl-linux-test` skill only when the user asks for it. If you do not run
 
 ## Phase 2: Parallel agents
 
-Use 19 agents with `subagent_type: general-purpose` in two waves: shares 1 to 10, then 11 to 19. Send all Agent calls of a wave in one message. Do not write the document before all agents have reported.
+Use 22 agents with `subagent_type: general-purpose` in two waves: shares 1 to 10, then 11 to 22. Send all Agent calls of a wave in one message. Do not write the document before all agents have reported.
 
 Keep the shares the same in each run, because this makes two analyses comparable. If an agent stops at the usage limit, continue it with `SendMessage` after the reset. Do not start a second agent for the same share.
 
-Paths of shares 1 to 9 are below `compiler/modules/` unless they start with `compiler/`. Paths of shares 10 to 15 are below `modules/`.
+Paths of shares 1 to 9 are below `compiler/modules/` unless they start with `compiler/`. Paths of shares 10 to 15, 21 and 22 are below `modules/`.
 
 ### Wave one
 
@@ -77,8 +77,8 @@ Paths of shares 1 to 9 are below `compiler/modules/` unless they start with `com
    Stale `#run` results: each input must be in the cache key. Serialization of pointers, slices, unions and cycles. Signatures of `#foreign` calls. Races and lost wakeups in the pool. The message loop with more than one workspace.
 8. **Code generation**: `LIR`, `Codegen`, `Backend`, `Target`, `compiler/platforms/`.
    Seam ABI. C ABI of Win64 and System V: struct classification, `byval`, `sret`, variadic calls, small structs. Checks and traps in debug and release builds. LLVM attributes and flags (`nsw`, `noalias`, `inbounds`, alignment) that the program does not guarantee. Atomic memory order. Debug information. Keys of the object cache. Splits into batches.
-9. **Runtime and driver**: `Runtime`, `Link`, `Suite`, `Fuzz`, `compiler/main.sm`, `compiler/main_tsan.sm`, `compiler/Build.sm`.
-   Startup and exit. Keys, trim and concurrent use of the link cache. Paths with spaces and quotes. Arguments that are ignored without an error, exit codes and help text. Failures that the suite does not report. Constructs that the fuzzer does not generate.
+9. **Runtime and driver**: `Runtime`, `Link`, `Suite`, `Fuzz`, `Update`, `compiler/main.sm`, `compiler/main_tsan.sm`, `compiler/Build.sm`.
+   Startup and exit. `seam update`: hash check, partial replacement, failure in the middle. Keys, trim and concurrent use of the link cache. Paths with spaces and quotes. Arguments that are ignored without an error, exit codes and help text. Failures that the suite does not report. Constructs that the fuzzer does not generate.
 10. **Base modules**: `Prelude`, `Heap`, `OSMemory`, `Thread`, `Core`, `HashMap`, `SOA`, `Strings`, `Simd`, `SimdX86`, `Syscall`.
     Heap: corruption, free from another thread, thread exit, reuse of pages, alignment, size overflow, out of memory. Allocator protocol. Memory order. `HashMap` with removed entries and bad hashes. Format and float round trips. UTF-8.
 
@@ -88,8 +88,8 @@ Paths of shares 1 to 9 are below `compiler/modules/` unless they start with `com
     Same behavior on Windows and POSIX. Ignored OS errors, partial reads and writes, `EINTR`, long and Unicode paths, leaked handles, quotes of process arguments, pipe deadlocks. `Headless` agrees with `Window.smi`. `Compiler` agrees with `compiler/modules/Workspace`.
 12. **Text formats and bindings**: `JSON`, `XML`, `INI`, `CBindings`.
     Bad input, recursion depth, entity expansion, numbers, escapes and surrogates, round trips. C declarations that get a wrong size, calling convention or name.
-13. **Image, font and math**: `Image`, `Font`, `Math`.
-    Image files are untrusted: overflow of width times height, chunk lengths, palette and Huffman indices, very large output. Font files are untrusted: table offsets, counts and glyph recursion, also in `tools/ttf2smf/`. Math: conventions that do not agree (handedness, row and column order), zero length, NaN, projection matrices.
+13. **Image**: `Image`.
+    Image files are untrusted: overflow of width times height, chunk and box lengths, palette, Huffman and entropy decoder indices, very large output.
 14. **Model**: `Model`.
     Model files are untrusted: indices, counts, offsets, strides, buffer views, cycles in the node graph, decompression size, external paths. Same axis, winding and skinning results for each format.
 15. **UI**: `UI`.
@@ -102,6 +102,12 @@ Paths of shares 1 to 9 are below `compiler/modules/` unless they start with `com
     Compare each claim about the current compiler with the code. Report rules that the compiler does not apply, compiler behavior that the document does not describe, contradictions between two documents, decisions that are still in "Open", and checkboxes with a wrong state. Cite both sides. Compare `docs/spec/seam-spec.md` with its sources, but do not edit it.
 19. **Examples**: `examples/`.
     Language features and standard modules without an example. Members that are not declared, wrong `#where` gates, comments with wrong output, programs that `examples/README.md` does not list. Run each console program. Do not start programs that open a window or wait for input. For a program that you do not start, use `typecheck`.
+20. **Language server**: `compiler/modules/LSP`.
+    Bad and truncated messages. UTF-16 positions, CRLF. Edits that change the meaning or lose text (rename, move, extract, inline). Memory and threads of a check that is replaced. Stale snapshots. URIs with spaces and drive letters.
+21. **Text and shader modules**: `Regex`, `Shader`, `ShaderDXC`, `Sort`, `Bits`.
+    Regex: limits, captures, empty matches, UTF-8, the same result in each engine and in `#run`. Shader: the four outputs agree with the Seam semantics, layouts, reserved names, rejected constructs. Sort: bad comparison procedures, stability, worst case.
+22. **Font, math and solver**: `Font`, `Math`, `Solver`.
+    Font files are untrusted: table offsets, counts and glyph recursion, also in `tools/ttf2smf/`. Math: conventions that do not agree (handedness, row and column order), zero length, NaN, projection matrices. Solver: singular and empty input, wrong dimensions, convergence flags, aliased output.
 
 `vendor/`, `build/`, `assets/` and `files/` are out of scope.
 
