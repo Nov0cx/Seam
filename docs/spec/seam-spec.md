@@ -210,6 +210,8 @@ Only the following conversions are implicit:
 
 All other conversions require an explicit `cast(T) expr` or `xx expr` (auto-cast to the expected type).
 
+A procedure type casts only to and from `*void`: `cast(*void) f` gives the address of `f`, and `cast(F) p` makes a value of the procedure type `F`. A change from one procedure type to another needs two casts.
+
 ## 7. Expressions and Operators
 
 ### Operator Precedence
@@ -244,6 +246,10 @@ Indexing an array, slice, or string checks `0 <= i && i < count` at runtime in d
 On a pointer `p: *T`, `p[i]` is `(p + i).*` and `p[lo..<hi]` is a slice. A pointer has no count, so neither has a bounds check. `*void` cannot be indexed. A pointer can point outside its array, before the first or after the last element; only a load or store through it must be inside.
 
 On a fixed array `[N] T`, `a.Count` is a compile-time constant `N` if `a` has no side effects; otherwise `a` is evaluated and `a.Count` yields `N` as `s64`.
+
+### Calls Through Procedure Values
+
+A call through a procedure value whose type is not the type of the procedure traps in debug builds and the interpreter. Debug builds compare `#c_call` types by the layout of their parameters and results, with all pointers equal. A debug build cannot check a procedure without type data (from a C library or a release build), or a `#c_call` procedure in the first 16 bytes of a memory page. Release builds do not check the call: the caller and the callee each follow the ABI of their own type.
 
 ### Built-in Expression Forms
 
@@ -992,6 +998,9 @@ Let `w = width(τ)` in bits:
 - **Indexing `a[i]` (array, slice, string of length `n`):**
   - In debug builds and interpreter (unless `#no_bounds_check`): if `i < 0` or `i ≥ n`, `Trap("index out of bounds")`.
   - In release builds (or under `#no_bounds_check`): no runtime check is emitted.
+- **Calls `p(a₁, …, aₖ)` through a procedure value `p: τ`:**
+  - In debug builds and interpreter: if the procedure at `p` has type data of a type `τ' ≢ τ`, `Trap("call through the wrong procedure type")`.
+  - In release builds: no runtime check is emitted; the caller follows the ABI of `τ` and the callee the ABI of `τ'`.
 
 #### Scope Exit, `defer`, `errdefer`, and `#tail`
 

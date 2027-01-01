@@ -532,6 +532,8 @@ modules/Gfx/
 
 All other conversions need `cast(T) x` or `xx x`. `xx` casts to the type that the context expects. Between signed and unsigned types, or to a smaller type, there is no implicit conversion.
 
+**Procedure pointers.** `cast(*void) f` gives the address of the procedure `f`, and `cast(F) p` makes a value of the procedure type `F` from a `*void`, for example from `GetProcAddress` or `dlsym`. A procedure type casts to no other pointer type, to no integer and to no other procedure type: a change of the procedure type needs two casts. In `#run` code, `p` must be null or the address of a procedure of the program. A call through a procedure value traps in debug builds and in the interpreter when the procedure has another type than the procedure value (a `#type,distinct` type counts as its base type). Compiled debug builds compare a hash of the two types, which a debug build writes before the code of each Seam procedure. For `#c_call` types the hash holds the layout of the parameters and results, and all pointers are equal: a plugin and its host can have different names for one type. Debug builds cannot check a procedure without this data: one of a C library or of a release build. They also do not check a `#c_call` procedure in the first 16 bytes of a memory page, because the memory before foreign code can be not mapped. A release build does not check the call: the caller passes the arguments by the ABI of the type of the value, and the callee reads the registers and the stack by the ABI of its own type.
+
 **Zero-size types.** A struct without fields has size 0 and alignment 1. `void` and an array of a zero-size type also have size 0. A field of a zero-size type adds no bytes to its struct.
 
 **Zero initialization.** A variable without a value is zero: a local `x: T;`, a global `g: T;`, the fields and elements that a compound literal does not give, a slice literal without elements (its `Data` is null), and `#add_context` fields without a default. Struct field defaults are written after the zero. Every byte is zero, also the padding. A declaration in a loop is zero again on each iteration. There is no syntax for a variable without initialization.
@@ -1952,6 +1954,7 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Integer conversions | As in Jai: untyped constants; implicit only from a smaller to a larger int of the same sign; `int` = `s64`, `float` = `f32` |
 | Format strings | `%` for each value; `\%` becomes ASCII `0x10` (DLE) in string literals and writes `%` in format strings |
 | Pointer conversions | `*T` to `*void` is implicit; `*void` to `*T` needs a cast |
+| Procedure pointer casts | A procedure type casts only to and from `*void`. A call through the wrong procedure type traps in debug builds and in `#run`; a release build does not check it and follows the ABI. A procedure without type data (C library, release build) is not checked (decided 2027-01-01) |
 | Pointer index | `p[i]` on `p: *T` is `(p + i).*`, as in Jai, without a bounds check (decided 2026-12-22) |
 | Pointer outside its array | Valid, also before the first element; only a load or store through it must be inside the array. The compiler does not assume that pointer arithmetic stays inside (decided 2026-12-26) |
 | Zero-size types | A struct without fields has size 0; `sizeOf(void)` is 0 |
