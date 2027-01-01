@@ -172,6 +172,17 @@ parseCharRef :: (body: string) -> cp: u32, ok: bool {
     return cp, true;
 }
 
+// The length of the name of the reference that starts at start, up to its ';', or -1. A '<', a '&' or a
+// space ends the search.
+referenceEnd :: (s: string, start: s64) -> s64 {
+    for i: start..<s.Count {
+        c := s[i];
+        if c == #char ";"  return i - start;
+        if c == #char "&" || c == #char "<" || isXMLSpace(c)  return -1;
+    }
+    return -1;
+}
+
 // Returns true when an internal general entity's replacement text (or any entity it references)
 // contains XML markup ('<'). Iterative so deep entity chains do not use the call stack.
 entityHasMarkup :: (dtd: *DTD, root: *EntityDecl) -> bool {
@@ -187,35 +198,26 @@ entityHasMarkup :: (dtd: *DTD, root: *EntityDecl) -> bool {
 
     mark := tempMark();
     defer tempRewind(mark);
-    work: [..] *EntityDecl;
-    work.Allocator = TEMP;
-    seen := HM.create(string, bool, 16, TEMP);
-    visited: [..] *EntityDecl;
-    visited.Allocator = TEMP;
+    path: [..] MarkupFrame;
+    path.Allocator = TEMP;
+    onPath := HM.create(string, bool, 16, TEMP);
 
-    arrayAdd(*work, root);
-    HM.set(seen, root.Name, true);
-    found := false;
-
-    for work.Count > 0 {
-        cur := work[work.Count - 1];
-        work.Count -= 1;
-        arrayAdd(*visited, cur);
-
-        if cur.HasMarkup == 2 || Str.contains(cur.Value, #char "<") {
-            found = true;
-            break;
-        }
-        if cur.HasMarkup == 1  continue;
-
+    // All entities of the path get the result, so a later call for one of them does not search again.
+    arrayAdd(*path, MarkupFrame.{ Entity = root });
+    HM.set(onPath, root.Name, true);
+    for path.Count > 0 {
+        frame := *path[path.Count - 1];
+        cur := frame.Entity;
+        if frame.Pos == 0 && Str.contains(cur.Value, #char "<")  cur.HasMarkup = 2;
+        next: *EntityDecl;
         s := cur.Value;
-        i: s64 = 0;
-        for i < s.Count {
+        i := frame.Pos;
+        for cur.HasMarkup != 2 && next == null && i < s.Count {
             if s[i] != #char "&" {
                 i += 1;
                 continue;
             }
-            semi := Str.indexOf(s[i + 1..<s.Count], #char ";");
+            semi := referenceEnd(s, i + 1);
             if semi <= 0 {
                 i += 1;
                 continue;
@@ -226,26 +228,33 @@ entityHasMarkup :: (dtd: *DTD, root: *EntityDecl) -> bool {
             _, isPre := predefinedEntity(ref);
             if isPre  continue;
             sub := dtdFindEntity(dtd, ref);
-            if sub == null || sub.IsExternal  continue;
+            if sub == null || sub.IsExternal || sub.HasMarkup == 1  continue;
             if sub.HasMarkup == 2 {
-                found = true;
-                break;
-            }
-            if sub.HasMarkup == 1  continue;
-            if !HM.contains(seen, sub.Name) {
-                HM.set(seen, sub.Name, true);
-                arrayAdd(*work, sub);
+                cur.HasMarkup = 2;
+            } else if !HM.contains(onPath, sub.Name) {
+                next = sub;
             }
         }
-        if found  break;
+        frame.Pos = i;
+        if cur.HasMarkup == 2 {
+            for path  it.Entity.HasMarkup = 2;
+            return true;
+        }
+        if next != null {
+            HM.set(onPath, next.Name, true);
+            arrayAdd(*path, MarkupFrame.{ Entity = next });
+            continue;
+        }
+        // An entity in a cycle can get 1 here; the expansion of a cycle is an error.
+        cur.HasMarkup = 1;
+        path.Count -= 1;
     }
-
-    if found {
-        root.HasMarkup = 2;
-        return true;
-    }
-    for v: visited  v.HasMarkup = 1;
     return false;
+}
+
+MarkupFrame :: struct {
+    Entity: *EntityDecl;
+    Pos:    s64;
 }
 
 predefinedEntity :: (name: string) -> u8, bool {
