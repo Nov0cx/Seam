@@ -1,0 +1,53 @@
+// suite: asan
+// HashMap: a key and a value that point into the map stay readable while set and getOrPut grow it.
+
+Core    :: #import "Core";
+HashMap :: #interface "HashMap";
+
+HM_Simd  :: #import "HashMap"(impl = "SwissSIMD");
+HM_Swar  :: #import "HashMap"(impl = "SwissSWAR");
+HM_Back  :: #import "HashMap"(impl = "BackwardShift");
+HM_Dense :: #import "HashMap"(impl = "Dense");
+
+// Above 16 bytes: a parameter by reference.
+Big :: struct {
+    A: [4] s64;
+}
+
+makeBig :: (i: s64) -> Big {
+    return .{ s64.[ i, i + 1, i + 2, i + 3 ] };
+}
+
+checkImpl :: ($HM: HashMap, name: string) {
+    values := HM.create(s64, Big);
+    defer HM.destroy(values);
+    HM.set(values, 0, makeBig(7));
+    for i: 1..<500  HM.set(values, i, HM.getPtr(values, i - 1).*);
+    for i: 0..<500  Core.assert(HM.getPtr(values, i).A[3] == 10);
+
+    // The key of entry i is the value of entry i - 1.
+    chain := HM.create(Big, Big);
+    defer HM.destroy(chain);
+    HM.set(chain, makeBig(0), makeBig(1));
+    for i: 1..<500 {
+        p, inserted := HM.getOrPut(chain, HM.getPtr(chain, makeBig(i - 1)).*);
+        Core.assert(inserted);
+        p.* = makeBig(i + 1);
+    }
+    for i: 0..<500  Core.assert(HM.getPtr(chain, makeBig(i)).A[0] == i + 1);
+    Core.print("%: ok\n", name);
+}
+
+main :: () {
+    checkImpl(HM_Simd, "SwissSIMD");
+    checkImpl(HM_Swar, "SwissSWAR");
+    checkImpl(HM_Back, "BackwardShift");
+    checkImpl(HM_Dense, "Dense");
+}
+
+/* expected
+SwissSIMD: ok
+SwissSWAR: ok
+BackwardShift: ok
+Dense: ok
+*/
