@@ -165,7 +165,9 @@ freeFormLine :: (r: *OBJ, word: string, line: string) -> ok: bool, known: bool {
 // Adds the lines and the triangles of all curves and surfaces to the faces of r.
 tessellateOBJ :: (r: *OBJ) -> bool {
     work: s64 = MAX_WORK;
+    samples: s64 = 1 << 20;
     for e: r.Free.Elements {
+        samples += e.Points.Count * 256;
         for * e.Points {
             if it.Position >= r.Positions.Count || it.UV >= r.UVs.Count || it.Normal >= r.Normals.Count {
                 return fail(r.L, .InvalidData, "an index is larger than the number of vertices", e.Line);
@@ -174,7 +176,7 @@ tessellateOBJ :: (r: *OBJ) -> bool {
     }
     // The new vertices come after those of the file.
     for e: r.Free.Elements {
-        t := Tessellator.{ R = r, E = e, Work = *work };
+        t := Tessellator.{ R = r, E = e, Work = *work, Samples = *samples };
         problem := tessellate(*t);
         if problem.Count > 0  warn(r.L, "line %: the curve or surface is not loaded: %", e.Line, problem);
     }
@@ -396,7 +398,8 @@ Tessellator :: struct {
     R:         *OBJ;
     E:         *Element;
     Work:      *s64;
-    Full:      bool;        // the work is used up
+    Samples:   *s64;        // the points that the curves and surfaces of the file can still get
+    Full:      bool;        // the work or the samples are used up
     HasUV:     bool;
     HasNormal: bool;
     Cells:     [2] [] Cell;
@@ -427,6 +430,16 @@ spend :: (t: *Tessellator, amount: s64) -> bool {
     }
     t.Work.* -= amount;
     return true;
+}
+
+// Takes count points from the samples of the file, and their work.
+spendSamples :: (t: *Tessellator, count: s64) -> bool {
+    if t.Samples.* < count {
+        t.Full = true;
+        return false;
+    }
+    t.Samples.* -= count;
+    return spend(t, count * sampleCost(t.E));
 }
 
 sampleCost :: (e: *Element) -> s64 {
@@ -531,7 +544,7 @@ tessellate :: (t: *Tessellator) -> string {
         problem = addLoop(t, loop);
         if problem.Count > 0  return problem;
     }
-    if !spend(t, (t.Cells[0].Count + 1) * (t.Cells[1].Count + 1) * sampleCost(e))  return TOO_LARGE;
+    if !spendSamples(t, (t.Cells[0].Count + 1) * (t.Cells[1].Count + 1))  return TOO_LARGE;
     snapSegments(t);
     t.Corners.Allocator = scratch;
     t.NormalAt.Allocator = scratch;
@@ -548,7 +561,7 @@ tessellate :: (t: *Tessellator) -> string {
     } else {
         for * t.Lines  it.* = HashMap.create(u64, s32, 64, scratch);
         for j: 0..<t.Cells[1].Count  if !cutRow(t, j)  return TOO_LARGE;
-        if !spend(t, t.Outline.Count * sampleCost(e))   return TOO_LARGE;
+        if !spendSamples(t, t.Outline.Count)            return TOO_LARGE;
         emitPieces(t);
     }
     return "";
@@ -675,7 +688,7 @@ distanceToLine :: (p: Vec3d, a: Vec3d, b: Vec3d) -> f64 {
 // The points of a curve, for the cells of its axis.
 sampleCurve :: (t: *Tessellator, out: *[..] Vec3d) -> bool {
     cells := t.Cells[0];
-    if !spend(t, (cells.Count + 1) * sampleCost(t.E))  return false;
+    if !spendSamples(t, cells.Count + 1)  return false;
     arrayAdd(out, sampleAt(t, .[cells[0].Span, 0], .[cells[0].Low, 0]).P);
     for * cells  arrayAdd(out, sampleAt(t, .[it.Span, 0], .[it.High, 0]).P);
     return true;
@@ -798,12 +811,17 @@ addLoop :: (t: *Tessellator, loop: *TrimLoop) -> string {
     points: [..] Vec3d;
     points.Allocator = scratch;
     for * part: loop.Parts {
-        curve := t.R.Free.Curves2[part.Curve].*;
+        source := t.R.Free.Curves2[part.Curve];
+        if source.Axes[0].Spans.Count == 0 {
+            problem := prepareElement(source, scratch);
+            if problem.Count > 0  return problem;
+        }
+        curve := source.*;
         curve.Axes[0].Low = Math.min(part.Start, part.End);
         curve.Axes[0].High = Math.max(part.Start, part.End);
-        inner := Tessellator.{ R = t.R, E = *curve, Work = t.Work };
-        problem := prepareElement(*curve, scratch);
-        if problem.Count == 0  problem = makeCells(*inner, 0);
+        inner := Tessellator.{ R = t.R, E = *curve, Work = t.Work, Samples = t.Samples };
+        if !spend(*inner, curve.Axes[0].Spans.Count)  return TOO_LARGE;
+        problem := makeCells(*inner, 0);
         if problem.Count > 0  return problem;
         first := points.Count;
         if !sampleCurve(*inner, *points)  return TOO_LARGE;
