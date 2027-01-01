@@ -3,8 +3,8 @@
 // Phase 1: JSON-RPC 2.0 over stdio, UTF-8/UTF-16 positions, document store + overlay FS,
 //          safe #run policy, project root resolution, publishDiagnostics with relatedInformation.
 // Phase 2: hover, definition, typeDefinition, implementation, references, documentHighlight,
-//          documentSymbol, workspace/symbol.
-// Phase 3: completion, signatureHelp, inlayHint, semanticTokens/full, prepareRename, rename.
+//          documentSymbol, workspace/symbol, call hierarchy, foldingRange, selectionRange, documentLink.
+// Phase 3: completion, signatureHelp, inlayHint, semanticTokens, prepareRename, rename.
 // Phase 4: codeAction, workspace/executeCommand (expansion preview).
 
 #import "Core";
@@ -33,6 +33,9 @@ Jobs     :: #import "Jobs";
 #load "references.sm";
 #load "lexical_types.sm";
 #load "symbols.sm";
+#load "workspace.sm";
+#load "hierarchy.sm";
+#load "ranges.sm";
 #load "edits.sm";
 #load "rename.sm";
 #load "cursor.sm";
@@ -87,6 +90,9 @@ Server :: struct #no_copy {
     CanConfirmEdits: bool; // the client can ask the user before an edit of a workspace edit
     CanShowDocument: bool; // the client has window/showDocument
     CanAsk:          bool; // the client has window/showMessageRequest
+    CanWatchFiles:   bool; // the client reports changes of files when the server asks for it
+    CanTagDiagnostics: bool; // the client shows unnecessary code
+    CanUseSnippets:  bool; // the client accepts snippets in completions
     Rename:          PendingRename;
     RenameCount:     s64;  // the renames that asked the user
     Initialized:     bool;
@@ -95,7 +101,9 @@ Server :: struct #no_copy {
     ExitCode:        s32;
     CancelledIds:    *HM.Map(string, bool);
     PublishedUris:   *HM.Map(string, string); // canon -> uri
-    Modules:         *ModuleIndex; // null until a request needs it
+    Modules:         *ModuleIndex;    // null until a request needs it
+    Workspace:       *WorkspaceIndex; // null until a request needs it
+    TokenResults:    s64;             // the semantic token results with an id
     Allocator:       Allocator;
 }
 
@@ -124,7 +132,7 @@ destroy :: (s: *Server) {
     destroySnapshots(s);
     clearChanged(s);
     clearRename(s);
-    destroyModuleIndex(s);
+    forgetFiles(s);
     Comptime.destroy(*s.Comptime);
     storeDestroy(*s.Store);
     if s.RootPath.Data != null {
@@ -276,11 +284,17 @@ handleMessage :: (s: *Server, payload: string) {
     }
 
     if method == "initialized" {
+        registerFileWatcher(s);
         return;
     }
 
     if method == "workspace/didChangeConfiguration" {
         applySettingsFromParams(s, paramsVal);
+        return;
+    }
+
+    if method == "workspace/didChangeWatchedFiles" {
+        handleWatchedFiles(s, paramsVal);
         return;
     }
 
@@ -294,12 +308,12 @@ handleMessage :: (s: *Server, payload: string) {
         return;
     }
     if method == "textDocument/didSave" {
-        destroyModuleIndex(s);
+        forgetFiles(s);
         handleDidSave(s, paramsVal);
         return;
     }
     if method == "textDocument/didClose" {
-        destroyModuleIndex(s);
+        forgetFiles(s);
         handleDidClose(s, paramsVal);
         return;
     }
@@ -338,6 +352,31 @@ handleMessage :: (s: *Server, payload: string) {
         return;
     }
 
+    if method == "textDocument/prepareCallHierarchy" {
+        handlePrepareCallHierarchy(s, idVal, paramsVal);
+        return;
+    }
+    if method == "callHierarchy/incomingCalls" {
+        handleIncomingCalls(s, idVal, paramsVal);
+        return;
+    }
+    if method == "callHierarchy/outgoingCalls" {
+        handleOutgoingCalls(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/foldingRange" {
+        handleFoldingRange(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/selectionRange" {
+        handleSelectionRange(s, idVal, paramsVal);
+        return;
+    }
+    if method == "textDocument/documentLink" {
+        handleDocumentLink(s, idVal, paramsVal);
+        return;
+    }
+
     if method == "textDocument/completion" {
         handleCompletion(s, idVal, paramsVal);
         return;
@@ -355,7 +394,15 @@ handleMessage :: (s: *Server, payload: string) {
         return;
     }
     if method == "textDocument/semanticTokens/full" {
-        handleSemanticTokens(s, idVal, paramsVal);
+        handleSemanticTokens(s, idVal, paramsVal, .Full);
+        return;
+    }
+    if method == "textDocument/semanticTokens/full/delta" {
+        handleSemanticTokens(s, idVal, paramsVal, .Delta);
+        return;
+    }
+    if method == "textDocument/semanticTokens/range" {
+        handleSemanticTokens(s, idVal, paramsVal, .Range);
         return;
     }
     if method == "textDocument/codeAction" {
@@ -464,6 +511,11 @@ idToKey :: (idVal: *JSON.Value, allocator: Allocator) -> string {
     return Strings.clone("", allocator);
 }
 
+// The URI in params.textDocument, or "".
+documentUri :: (params: *JSON.Value) -> string {
+    return JSON.getString(JSON.get(params, "textDocument"), "uri", "");
+}
+
 extractTextDocPos :: (params: *JSON.Value) -> uri: string, pos: LspPos, ok: bool {
     if params == null || params.Kind != .Object  return "", .{}, false;
     td := JSON.get(params, "textDocument");
@@ -477,17 +529,18 @@ extractTextDocPos :: (params: *JSON.Value) -> uri: string, pos: LspPos, ok: bool
     return uri, .{ Line = line, Character = ch }, true;
 }
 
+// Flags a document for a check. Changes of one document get one check.
+markChanged :: (s: *Server, path: string) {
+    if s.ChangedPath == path  return;
+    flushChanges(s);
+    s.ChangedPath = Strings.clone(path, s.Allocator);
+}
+
 #scope_file
 
 clearChanged :: (s: *Server) {
     if s.ChangedPath.Data != null  free(cast(*void) s.ChangedPath.Data, s.ChangedPath.Count, s.Allocator);
     s.ChangedPath = "";
-}
-
-markChanged :: (s: *Server, path: string) {
-    if s.ChangedPath == path  return;
-    flushChanges(s);
-    s.ChangedPath = Strings.clone(path, s.Allocator);
 }
 
 handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
@@ -544,6 +597,16 @@ handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
             s.CanAsk = ask != null && ask.Kind == .Object;
         }
 
+        watch   := JSON.get(JSON.get(caps, "workspace"), "didChangeWatchedFiles");
+        textDoc := JSON.get(caps, "textDocument");
+        item    := JSON.get(JSON.get(textDoc, "completion"), "completionItem");
+        tags    := JSON.get(JSON.get(JSON.get(textDoc, "publishDiagnostics"), "tagSupport"), "valueSet");
+        s.CanWatchFiles  = JSON.getBool(watch, "dynamicRegistration");
+        s.CanUseSnippets = JSON.getBool(item, "snippetSupport");
+        if tags != null && tags.Kind == .Array {
+            for * t: tags.Items  if t.Kind == .Integer && t.Number.Integer == 1  s.CanTagDiagnostics = true;
+        }
+
         // Opt-in initializationOptions for safe #run policy.
         initOpts := JSON.get(params, "initializationOptions");
         if initOpts != null && initOpts.Kind == .Object {
@@ -575,6 +638,10 @@ handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
         JSON.writeKey(*w, "documentHighlightProvider");  JSON.writeBool(*w, true);
         JSON.writeKey(*w, "documentSymbolProvider");     JSON.writeBool(*w, true);
         JSON.writeKey(*w, "workspaceSymbolProvider");    JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "callHierarchyProvider");      JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "foldingRangeProvider");       JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "selectionRangeProvider");     JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "documentLinkProvider");       JSON.writeRaw(*w, "{\"resolveProvider\":false}");
         JSON.writeKey(*w, "completionProvider");
         JSON.writeObjectStart(*w);
         JSON.writeKey(*w, "resolveProvider"); JSON.writeBool(*w, true);
@@ -589,7 +656,8 @@ handleInitialize :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
         JSON.writeKey(*w, "inlayHintProvider"); JSON.writeBool(*w, true);
         JSON.writeKey(*w, "semanticTokensProvider");
         JSON.writeObjectStart(*w);
-        JSON.writeKey(*w, "full"); JSON.writeBool(*w, true);
+        JSON.writeKey(*w, "full");  JSON.writeRaw(*w, "{\"delta\":true}");
+        JSON.writeKey(*w, "range"); JSON.writeBool(*w, true);
         JSON.writeKey(*w, "legend");
         JSON.writeObjectStart(*w);
         JSON.writeKey(*w, "tokenTypes");

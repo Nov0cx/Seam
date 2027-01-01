@@ -1,4 +1,4 @@
-// LSP textDocument/semanticTokens/full (Apache 2.0 license, see LICENSE).
+// LSP textDocument/semanticTokens: full, delta and range (Apache 2.0 license, see LICENSE).
 
 // In the order of TOKEN_TYPES.
 TokenType :: enum u8 {
@@ -40,9 +40,14 @@ NameStyle :: struct {
     Modifiers: TokenModifier;
 }
 
-handleSemanticTokens :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
-    td := ifx params != null && params.Kind == .Object then JSON.get(params, "textDocument") else null;
-    uri := ifx td != null && td.Kind == .Object then JSON.getString(td, "uri", "") else "";
+TokenRequest :: enum u8 {
+    Full;
+    Delta;
+    Range;
+}
+
+handleSemanticTokens :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value, request: TokenRequest) {
+    uri := documentUri(params);
     if uri.Count == 0 {
         sendError(s, idVal, ERR_INVALID_PARAMS, "invalid semanticTokens params");
         return;
@@ -53,32 +58,27 @@ handleSemanticTokens :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
         return;
     }
     withTempMark {
-        styles := nameStyles(snap.Checked, lf);
+        range := readRange(s, lf.File, ifx request == .Range then JSON.get(params, "range") else null);
+        data  := semanticTokens(s, snap.Checked, lf, range);
         b: StringBuilder;
-        builderInit(*b, lf.File.Text.Count + 64, TEMP);
+        builderInit(*b, data.Count * 3 + 128, TEMP);
         w: JSON.Writer;
         JSON.writerInit(*w, *b);
         JSON.writeObjectStart(*w);
-        JSON.writeKey(*w, "data");
-        JSON.writeArrayStart(*w);
-        tw := TokenWriter.{ Out = *w, File = lf.File, Encoding = s.Encoding };
-        last: u32 = 0;
-        for t: lexText(lf.File.Text) {
-            writeComments(*tw, last, t.Lo);
-            last = t.Hi;
-            if t.Kind == {
-                case .Ident;
-                    style, ok := HM.get(styles, t.Lo);
-                    if ok  writeToken(*tw, t.Lo, t.Hi, style.Type, style.Modifiers);
-                case .Int, .Float;        writeToken(*tw, t.Lo, t.Hi, .Number, 0);
-                case .String, .RawString; writeToken(*tw, t.Lo, t.Hi, .String, 0);
-                case .Directive;          writeToken(*tw, t.Lo, t.Hi, .Keyword, 0);
-                case .Note;               writeToken(*tw, t.Lo, t.Hi, .Decorator, 0);
-                case;
-                    if Lexer.isKeyword(t.Kind)  writeToken(*tw, t.Lo, t.Hi, .Keyword, 0);
-            }
+        doc := storeFindByUri(*s.Store, uri);
+        if request == .Range || doc == null {
+            writeTokenData(*w, "data", data);
+        } else {
+            known := request == .Delta && doc.TokenId > 0 && JSON.getString(params, "previousResultId", "") == tprint("%", doc.TokenId);
+            s.TokenResults += 1;
+            JSON.writeKey(*w, "resultId"); JSON.writeString(*w, tprint("%", s.TokenResults));
+            if known  writeTokenEdit(*w, doc.Tokens, data);
+            else      writeTokenData(*w, "data", data);
+            freeTokens(doc, s.Store.Allocator);
+            doc.Tokens = newArray(data.Count, u32, s.Store.Allocator);
+            for v, i: data  doc.Tokens[i] = v;
+            doc.TokenId = s.TokenResults;
         }
-        JSON.writeArrayEnd(*w);
         JSON.writeObjectEnd(*w);
         sendRawResult(s, idVal, builderStringView(*b));
     }
@@ -86,9 +86,66 @@ handleSemanticTokens :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
 
 #scope_file
 
+// The numbers of one token.
+TOKEN_SIZE :: 5;
+
+// The encoded tokens that touch range.
+semanticTokens :: (s: *Server, checked: *Check.CheckedFile, lf: *Check.LspFile, range: Source.Span) -> [] u32 {
+    styles := nameStyles(checked, lf);
+    tw := TokenWriter.{ File = lf.File, Encoding = s.Encoding, Range = range };
+    tw.Out.Allocator = TEMP;
+    last: u32 = 0;
+    for t: lexText(lf.File.Text) {
+        writeComments(*tw, last, t.Lo);
+        last = t.Hi;
+        if t.Kind == {
+            case .Ident;
+                style, ok := HM.get(styles, t.Lo);
+                if ok  writeToken(*tw, t.Lo, t.Hi, style.Type, style.Modifiers);
+            case .Int, .Float;        writeToken(*tw, t.Lo, t.Hi, .Number, 0);
+            case .String, .RawString; writeToken(*tw, t.Lo, t.Hi, .String, 0);
+            case .Directive;          writeToken(*tw, t.Lo, t.Hi, .Keyword, 0);
+            case .Note;               writeToken(*tw, t.Lo, t.Hi, .Decorator, 0);
+            case;
+                if Lexer.isKeyword(t.Kind)  writeToken(*tw, t.Lo, t.Hi, .Keyword, 0);
+        }
+    }
+    return tw.Out;
+}
+
+writeTokenData :: (w: *JSON.Writer, key: string, data: [] u32) {
+    JSON.writeKey(w, key);
+    JSON.writeArrayStart(w);
+    for v: data  JSON.writeU64(w, v);
+    JSON.writeArrayEnd(w);
+}
+
+// One edit replaces the tokens between the common start and the common end.
+writeTokenEdit :: (w: *JSON.Writer, old: [] u32, data: [] u32) {
+    shorter := ifx old.Count < data.Count then old.Count else data.Count;
+    first := 0;
+    for first < shorter && old[first] == data[first]  first += 1;
+    first -= first % TOKEN_SIZE;
+    last := 0;
+    for last < shorter - first && old[old.Count - 1 - last] == data[data.Count - 1 - last]  last += 1;
+    last -= last % TOKEN_SIZE;
+
+    JSON.writeKey(w, "edits");
+    JSON.writeArrayStart(w);
+    if first + last < old.Count || first + last < data.Count {
+        JSON.writeObjectStart(w);
+        JSON.writeKey(w, "start");       JSON.writeS64(w, first);
+        JSON.writeKey(w, "deleteCount"); JSON.writeS64(w, old.Count - first - last);
+        writeTokenData(w, "data", data[first..<(data.Count - last)]);
+        JSON.writeObjectEnd(w);
+    }
+    JSON.writeArrayEnd(w);
+}
+
 TokenWriter :: struct {
-    Out:       *JSON.Writer;
+    Out:       [..] u32;
     File:      *Source.SourceFile;
+    Range:     Source.Span; // the other tokens are left out
     Encoding:  PositionEncoding;
     Line:      s64;
     Character: s64;
@@ -96,6 +153,7 @@ TokenWriter :: struct {
 
 // Writes one token for each line of the range, relative to the last token.
 writeToken :: (tw: *TokenWriter, lo: u32, hi: u32, type: TokenType, modifiers: TokenModifier) {
+    if hi < tw.Range.Lo || lo > tw.Range.Hi  return;
     text := tw.File.Text;
     start := lo;
     for start < hi {
@@ -105,11 +163,11 @@ writeToken :: (tw: *TokenWriter, lo: u32, hi: u32, type: TokenType, modifiers: T
         if stop > start {
             pos := offsetToPosition(tw.File, start, tw.Encoding);
             lineDelta := pos.Line - tw.Line;
-            JSON.writeS64(tw.Out, lineDelta);
-            JSON.writeS64(tw.Out, ifx lineDelta == 0 then pos.Character - tw.Character else pos.Character);
-            JSON.writeS64(tw.Out, offsetToPosition(tw.File, stop, tw.Encoding).Character - pos.Character);
-            JSON.writeS64(tw.Out, cast(s64) type);
-            JSON.writeS64(tw.Out, cast(s64) modifiers);
+            arrayAdd(*tw.Out, cast(u32) lineDelta);
+            arrayAdd(*tw.Out, cast(u32) (ifx lineDelta == 0 then pos.Character - tw.Character else pos.Character));
+            arrayAdd(*tw.Out, cast(u32) (offsetToPosition(tw.File, stop, tw.Encoding).Character - pos.Character));
+            arrayAdd(*tw.Out, cast(u32) type);
+            arrayAdd(*tw.Out, cast(u32) modifiers);
             tw.Line      = pos.Line;
             tw.Character = pos.Character;
         }
@@ -117,33 +175,13 @@ writeToken :: (tw: *TokenWriter, lo: u32, hi: u32, type: TokenType, modifiers: T
     }
 }
 
-// The lexer drops comments: each one is in the text between two tokens.
 writeComments :: (tw: *TokenWriter, lo: u32, hi: u32) {
-    text := tw.File.Text;
-    i := lo;
-    for i + 1 < hi {
-        if text[i] != #char "/" {
-            i += 1;
-            continue;
-        }
-        end := i + 2;
-        if text[i + 1] == #char "/" {
-            for end < hi && text[end] != #char "\n"  end += 1;
-        } else {
-            depth := 1;
-            for end < hi && depth > 0 {
-                if end + 1 < hi && text[end] == #char "/" && text[end + 1] == #char "*" {
-                    depth += 1;
-                    end += 1;
-                } else if end + 1 < hi && text[end] == #char "*" && text[end + 1] == #char "/" {
-                    depth -= 1;
-                    end += 1;
-                }
-                end += 1;
-            }
-        }
-        writeToken(tw, i, end, .Comment, 0);
-        i = end;
+    at := lo;
+    for true {
+        c, found := nextComment(tw.File.Text, at, hi);
+        if !found  return;
+        writeToken(tw, c.Lo, c.Hi, .Comment, 0);
+        at = c.Hi;
     }
 }
 

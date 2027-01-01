@@ -1,4 +1,4 @@
-// LSP textDocument/references, documentHighlight, documentSymbol, workspace/symbol
+// LSP textDocument/references, documentHighlight, documentSymbol
 // (Apache 2.0 license, see LICENSE).
 
 // LSP SymbolKind values.
@@ -135,62 +135,37 @@ handleDocumentSymbol :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
     }
 }
 
-handleWorkspaceSymbol :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
-    query := "";
-    if params != null && params.Kind == .Object {
-        query = JSON.getString(params, "query", "");
-    }
-
-    flushChanges(s);
-
-    // If no snapshot exists yet, try analyzing the first open document.
-    if s.Snapshot == null && s.Store.Docs != null {
-        slot: s64 = 0;
-        _, docPtr, ok := HM.nextEntry(s.Store.Docs, *slot);
-        if ok && docPtr.* != null  analyzeDocument(s, docPtr.*.Path);
-    }
-
-    if s.Snapshot == null || s.Snapshot.Checked == null || s.Snapshot.Checked.Lsp == null {
-        sendRawResult(s, idVal, "[]");
-        return;
-    }
-
-    checked := s.Snapshot.Checked;
-    withTempMark {
-        qLower := Strings.toLower(query, TEMP);
-
-        b: StringBuilder;
-        builderInit(*b, 512, TEMP);
-        w: JSON.Writer;
-        JSON.writerInit(*w, *b);
-        JSON.writeArrayStart(*w);
-
-        seen := HM.create(*Check.Entity, bool, 64, TEMP);
-        for e: checked.Lsp.AllTopDecls {
-            if e == null || e.File == null || e.Name.Count == 0 || e.Name == "_"  continue;
-            if HM.contains(seen, e)  continue;
-            HM.set(seen, e, true);
-            // Skip implicit prelude modules unless query is non-empty and matches.
-            if e.Module != null && e.Module.Implicit && qLower.Count == 0  continue;
-            if !matchesQuery(e.Name, qLower)  continue;
-
-            openDoc := storeFindByPath(*s.Store, e.File.Path);
-            symUri := ifx openDoc != null then openDoc.Uri else pathToUri(e.File.Path, TEMP);
-            rng := spanToRange(e.File, e.Span, s.Encoding);
-
-            JSON.writeObjectStart(*w);
-            JSON.writeKey(*w, "name"); JSON.writeString(*w, e.Name);
-            JSON.writeKey(*w, "kind"); JSON.writeS64(*w, entitySymbolKind(e));
-            JSON.writeKey(*w, "location"); writeLocationJson(*w, symUri, rng);
-            if e.Module != null && e.Module.Name.Count > 0 {
-                JSON.writeKey(*w, "containerName"); JSON.writeString(*w, e.Module.Name);
+entitySymbolKind :: (e: *Check.Entity) -> s64 {
+    if e == null  return SYM_VARIABLE;
+    if e.Kind == {
+        case .Proc, .PolyProc, .OverloadSet; return SYM_FUNCTION;
+        case .Type;
+            if e.Type != null {
+                u := Types.underlying(e.Type);
+                if u.Kind == .Enum  return SYM_ENUM;
             }
-            JSON.writeObjectEnd(*w);
-        }
-
-        JSON.writeArrayEnd(*w);
-        sendRawResult(s, idVal, builderStringView(*b));
+            return SYM_STRUCT;
+        case .PolyStruct; return SYM_STRUCT;
+        case .Const;      return SYM_CONSTANT;
+        case .Module;     return SYM_MODULE;
+        case .Interface;  return SYM_INTERFACE;
+        case;             return SYM_VARIABLE;
     }
+}
+
+declSymbolKind :: (d: *Ast.Decl, val: *Ast.Node) -> s64 {
+    if val != null {
+        if val.Kind == .ProcLit || val.Kind == .ProcType  return SYM_FUNCTION;
+        if val.Kind == .StructType                        return SYM_STRUCT;
+        if val.Kind == .EnumType                          return SYM_ENUM;
+    }
+    return ifx d.IsConstant then SYM_CONSTANT else SYM_VARIABLE;
+}
+
+matchesQuery :: (name: string, queryLower: string) -> bool {
+    if queryLower.Count == 0  return true;
+    nameLower := Strings.toLower(name, TEMP);
+    return Strings.contains(nameLower, queryLower);
 }
 
 #scope_file
@@ -296,37 +271,4 @@ writeFileSymbols :: (w: *JSON.Writer, checked: *Check.CheckedFile, file: *Source
             JSON.writeObjectEnd(w);
         }
     }
-}
-
-entitySymbolKind :: (e: *Check.Entity) -> s64 {
-    if e == null  return SYM_VARIABLE;
-    if e.Kind == {
-        case .Proc, .PolyProc, .OverloadSet; return SYM_FUNCTION;
-        case .Type;
-            if e.Type != null {
-                u := Types.underlying(e.Type);
-                if u.Kind == .Enum  return SYM_ENUM;
-            }
-            return SYM_STRUCT;
-        case .PolyStruct; return SYM_STRUCT;
-        case .Const;      return SYM_CONSTANT;
-        case .Module;     return SYM_MODULE;
-        case .Interface;  return SYM_INTERFACE;
-        case;             return SYM_VARIABLE;
-    }
-}
-
-declSymbolKind :: (d: *Ast.Decl, val: *Ast.Node) -> s64 {
-    if val != null {
-        if val.Kind == .ProcLit || val.Kind == .ProcType  return SYM_FUNCTION;
-        if val.Kind == .StructType                        return SYM_STRUCT;
-        if val.Kind == .EnumType                          return SYM_ENUM;
-    }
-    return ifx d.IsConstant then SYM_CONSTANT else SYM_VARIABLE;
-}
-
-matchesQuery :: (name: string, queryLower: string) -> bool {
-    if queryLower.Count == 0  return true;
-    nameLower := Strings.toLower(name, TEMP);
-    return Strings.contains(nameLower, queryLower);
 }

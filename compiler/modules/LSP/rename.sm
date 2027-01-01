@@ -115,6 +115,26 @@ cSymbolDirective :: (lf: *Check.LspFile, offset: u32) -> *Ast.Directive {
     return null;
 }
 
+SKIPPED_DIRECTORIES :: string.[ "build", "vendor", "node_modules" ];
+
+// Adds the source files in dir and its directories to out, in TEMP.
+addSourceFiles :: (fs: Check.FsHooks, dir: string, out: *[..] string, depth: s64 = 0) {
+    if depth > 16  return;
+    entries, ok := Check.fsListDirectory(fs, dir, TEMP);
+    if !ok  return;
+    for e: entries {
+        if e.Name.Count == 0 || e.Name[0] == #char "."  continue;
+        path := Check.joinPath(dir, e.Name, TEMP);
+        if e.IsDirectory {
+            skip := false;
+            for d: SKIPPED_DIRECTORIES  if e.Name == d  skip = true;
+            if !skip  addSourceFiles(fs, path, out, depth + 1);
+        } else if Strings.endsWith(e.Name, ".sm") || Strings.endsWith(e.Name, ".smi") {
+            arrayAdd(out, path);
+        }
+    }
+}
+
 #scope_file
 
 RENAME_ALL  :: "Rename all";
@@ -170,8 +190,6 @@ askRename :: (s: *Server, idVal: *JSON.Value, name: string, count: s64, all: str
     JSON.writeObjectEnd(*w);
     writeMessage(s.IO, builderStringView(*b));
 }
-
-SKIPPED_DIRECTORIES :: string.[ "build", "vendor", "node_modules" ];
 
 // Adds the edits of the rename to we. Returns the reason when the rename is not possible.
 renameSymbol :: (s: *Server, snap: *AnalysisSnapshot, lf: *Check.LspFile, offset: u32, newName: string, we: *WorkspaceEdit) -> string {
@@ -350,7 +368,7 @@ filesThatReach :: (s: *Server, targetPath: string, name: string) -> [] string {
     files: [..] *WorkspaceFile;
     files.Allocator = TEMP;
     fs := overlayFsHooks(*s.Store);
-    addWorkspaceFiles(s, fs, s.RootPath, name, *files, 0);
+    addWorkspaceFiles(fs, s.RootPath, name, *files);
 
     reached := HM.create(string, bool, 64, TEMP);
     addModuleNames(reached, targetPath);
@@ -390,20 +408,11 @@ addNameKey :: (names: *HM.Map(string, bool), name: string) {
     if name.Count > 0  HM.set(names, Strings.toLower(name, TEMP), true);
 }
 
-addWorkspaceFiles :: (s: *Server, fs: Check.FsHooks, dir: string, name: string, out: *[..] *WorkspaceFile, depth: s64) {
-    if depth > 16  return;
-    entries, ok := Check.fsListDirectory(fs, dir, TEMP);
-    if !ok  return;
-    for e: entries {
-        if e.Name.Count == 0 || e.Name[0] == #char "."  continue;
-        path := Check.joinPath(dir, e.Name, TEMP);
-        if e.IsDirectory {
-            skip := false;
-            for d: SKIPPED_DIRECTORIES  if e.Name == d  skip = true;
-            if !skip  addWorkspaceFiles(s, fs, path, name, out, depth + 1);
-            continue;
-        }
-        if !Strings.endsWith(e.Name, ".sm") && !Strings.endsWith(e.Name, ".smi")  continue;
+addWorkspaceFiles :: (fs: Check.FsHooks, root: string, name: string, out: *[..] *WorkspaceFile) {
+    paths: [..] string;
+    paths.Allocator = TEMP;
+    addSourceFiles(fs, root, *paths);
+    for path: paths {
         data, readOk := Check.fsReadEntireFile(fs, path, TEMP);
         if !readOk  continue;
         text := cast(string) data;
@@ -412,7 +421,7 @@ addWorkspaceFiles :: (s: *Server, fs: Check.FsHooks, dir: string, name: string, 
         f.Links.Allocator = TEMP;
         f.HasName = Strings.contains(text, name);
         // An impl uses the interface next to it without an import.
-        if Strings.contains(text, "#implements")  arrayAdd(*f.Links, Strings.toLower(Check.baseOf(dir), TEMP));
+        if Strings.contains(text, "#implements")  arrayAdd(*f.Links, Strings.toLower(Check.baseOf(Check.dirOf(path)), TEMP));
         addLinks(f, text);
         arrayAdd(out, f);
     }

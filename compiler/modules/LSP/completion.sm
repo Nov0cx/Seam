@@ -23,6 +23,7 @@ CompletionItem :: struct {
     Detail:     string;
     Sort:       u8; // items with a small value come first
     InsertText: string;
+    Snippet:    string; // for a client with snippets, in place of InsertText
     Path:       string; // the declaration, for the documentation
     Lo:         u32;
     Import:     string; // the text of an #import that the item needs
@@ -35,6 +36,7 @@ CompletionList :: struct {
     Hi:         s64;
     Incomplete: bool;
     ImportAt:   s64; // the offset for a new #import
+    Calls:      bool; // a procedure name gets its arguments
 }
 
 STATEMENT_DIRECTIVES :: string.[
@@ -175,6 +177,7 @@ collectCompletions :: (s: *Server, uri: string, cs: *CursorSnapshot, list: *Comp
     chain := checkedChain(checked, cs.Lf, cs.Offset);
     if chain.Count == 0  return;
     last := chain.Count - 1;
+    list.Calls = s.CanUseSnippets && isCallPlace(checked, cs, chain);
     if before == #char "." {
         if chain[last].Kind == .Ident && last > 0  last -= 1;
         if chain[last].Kind == .Selector {
@@ -210,6 +213,7 @@ addEntity :: (checked: *Check.CheckedFile, e: *Check.Entity, sort: u8, list: *Co
             first := ifx e.Kind == .OverloadSet && e.Overloads.Count > 0 then e.Overloads[0] else e;
             pt, _ := declaredProcType(checked, first);
             if pt != null  Ast.writeToBuilder(*b, *pt.Base);
+            if pt != null && list.Calls  item.Snippet = callSnippet(e.Name, pt, e.Overloads.Count > 1);
             if e.Overloads.Count > 1  formatToBuilder(*b, " (+% overloads)", e.Overloads.Count - 1);
         case .Type, .PolyStruct;
             item.Kind = .Struct;
@@ -236,6 +240,44 @@ addEntity :: (checked: *Check.CheckedFile, e: *Check.Entity, sort: u8, list: *Co
         item.Lo   = e.Span.Lo;
     }
     addItem(list, item);
+}
+
+// False when the name at the cursor is a value or already has arguments.
+isCallPlace :: (checked: *Check.CheckedFile, cs: *CursorSnapshot, chain: [] *Ast.Node) -> bool {
+    i := cs.WordHi;
+    for i < cs.Text.Count && (cs.Text[i] == #char " " || cs.Text[i] == #char "\t")  i += 1;
+    if i < cs.Text.Count && (cs.Text[i] == #char "(" || cs.Text[i] == #char "{")  return false;
+    at := chain.Count - 1;
+    if at > 0 && chain[at].Kind == .Ident && chain[at - 1].Kind == .Selector  at -= 1;
+    if at == 0  return true;
+    parent := chain[at - 1];
+    // 'name :: procedure' makes another name for it, and '#procedure_of_call' and others take it as it is.
+    if parent.Kind == .Directive || (parent.Kind == .Decl && (cast(*Ast.Decl) parent).IsConstant)  return false;
+    t := expectedType(checked, cs.Lf, chain, at);
+    return t == null || Types.underlying(t).Kind != .Proc;
+}
+
+// The call with a placeholder for each argument that it needs. A last Code parameter is a block.
+callSnippet :: (name: string, pt: *Ast.ProcType, isOverloaded: bool) -> string {
+    if pt.Params.Count == 0  return tprint("%()", name);
+    if isOverloaded          return tprint("%($0)", name);
+    args: StringBuilder;
+    builderInit(*args, 64, TEMP);
+    count := 0;
+    block := false;
+    for p, i: pt.Params {
+        if p.DefaultValue != null || p.Name == null || (p.Type != null && p.Type.Kind == .VariadicType)  continue;
+        if i == pt.Params.Count - 1 && p.Type != null && p.Type.Kind == .Ident && (cast(*Ast.Ident) p.Type).Name == "Code" {
+            block = true;
+            continue;
+        }
+        count += 1;
+        builderAppend(*args, ifx count > 1 then ", ${" else "${");
+        formatToBuilder(*args, "%:%", count, p.Name.Name);
+        builderAppend(*args, "}");
+    }
+    if block  return tprint(ifx count > 0 then "%(%) {\n\t$0\n}" else "%% {\n\t$0\n}", name, builderStringView(*args));
+    return ifx count > 0 then tprint("%(%)", name, builderStringView(*args)) else tprint("%($0)", name);
 }
 
 // One line of text for the detail of an item.
@@ -616,7 +658,11 @@ sendCompletions :: (s: *Server, idVal: *JSON.Value, cs: *CursorSnapshot, list: *
             }
             JSON.writeKey(*w, "sortText"); JSON.writeString(*w, tprint("%%", item.Sort, item.Label));
             JSON.writeKey(*w, "textEdit");
-            writeTextEditJson(*w, .{ Range = range, NewText = ifx item.InsertText.Count > 0 then item.InsertText else item.Label });
+            text := ifx item.Snippet.Count > 0 then item.Snippet else ifx item.InsertText.Count > 0 then item.InsertText else item.Label;
+            writeTextEditJson(*w, .{ Range = range, NewText = text });
+            if item.Snippet.Count > 0 {
+                JSON.writeKey(*w, "insertTextFormat"); JSON.writeS64(*w, 2);
+            }
             if item.Import.Count > 0 {
                 JSON.writeKey(*w, "additionalTextEdits");
                 JSON.writeArrayStart(*w);

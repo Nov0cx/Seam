@@ -1,0 +1,192 @@
+// LSP workspace/symbol and workspace/didChangeWatchedFiles (Apache 2.0 license, see LICENSE).
+
+// The top-level names of a file, without a check.
+IndexedFile :: struct {
+    Canon:   string;
+    Uri:     string;
+    Name:    string; // the file name
+    Symbols: [..] IndexedSymbol;
+}
+
+IndexedSymbol :: struct {
+    Name:  string;
+    Kind:  s64;
+    Range: LspRange;
+}
+
+// The files of the workspace on disk.
+WorkspaceIndex :: struct {
+    Memory: Arena;
+    Files:  [..] *IndexedFile;
+}
+
+destroyWorkspaceIndex :: (s: *Server) {
+    if s.Workspace == null  return;
+    arenaFree(*s.Workspace.Memory);
+    free(s.Workspace, sizeOf(WorkspaceIndex), s.Allocator);
+    s.Workspace = null;
+}
+
+// Drops what the server knows about the files on disk.
+forgetFiles :: (s: *Server) {
+    destroyModuleIndex(s);
+    destroyWorkspaceIndex(s);
+}
+
+handleWorkspaceSymbol :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    flushChanges(s);
+
+    // If no snapshot exists yet, try analyzing the first open document.
+    if s.Snapshot == null && s.Store.Docs != null {
+        slot: s64 = 0;
+        _, docPtr, ok := HM.nextEntry(s.Store.Docs, *slot);
+        if ok && docPtr.* != null  analyzeDocument(s, docPtr.*.Path);
+    }
+
+    withTempMark {
+        query := Strings.toLower(JSON.getString(params, "query", ""), TEMP);
+        b: StringBuilder;
+        builderInit(*b, 512, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+
+        covered := HM.create(string, bool, 64, TEMP);
+        if s.Snapshot != null && s.Snapshot.Checked != null && s.Snapshot.Checked.Lsp != null {
+            writeProgramSymbols(s, *w, s.Snapshot.Checked, query);
+            for lf: s.Snapshot.Checked.Lsp.Files  if lf.File != null  HM.set(covered, Check.canonicalPath(lf.File.Path, TEMP), true);
+        }
+        // An empty query would give each name of the workspace.
+        if query.Count > 0 {
+            // Unsaved text comes before the file on disk.
+            slot: s64 = 0;
+            for true {
+                canon, docPtr, ok := HM.nextEntry(s.Store.Docs, *slot);
+                if !ok  break;
+                if HM.contains(covered, canon)  continue;
+                HM.set(covered, canon, true);
+                f: IndexedFile;
+                indexText(s, *f, docPtr.*.Path, docPtr.*.Text, TEMP);
+                f.Uri = docPtr.*.Uri;
+                writeIndexedSymbols(*w, *f, query);
+            }
+            for f: indexWorkspace(s).Files  if !HM.contains(covered, f.Canon)  writeIndexedSymbols(*w, f, query);
+        }
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+// Asks the client to report changes of source files. Without the client the server finds them at the next request.
+registerFileWatcher :: (s: *Server) {
+    if !s.CanWatchFiles  return;
+    writeMessage(s.IO, "{\"jsonrpc\":\"2.0\",\"id\":\"seam.watchFiles\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"seam.watchFiles\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.sm\"},{\"globPattern\":\"**/*.smi\"}]}}]}}");
+}
+
+handleWatchedFiles :: (s: *Server, params: *JSON.Value) {
+    changes := JSON.get(params, "changes");
+    if changes == null || changes.Kind != .Array  return;
+    isChanged := false;
+    for * c: changes.Items {
+        uri := JSON.getString(c, "uri", "");
+        // The text of an open document comes from the client.
+        if uri.Count > 0 && storeFindByUri(*s.Store, uri) == null  isChanged = true;
+    }
+    if !isChanged  return;
+    forgetFiles(s);
+    // The check that waits also reads the files again.
+    if s.ChangedPath.Count > 0 || s.Snapshot == null  return;
+    withTempMark {
+        markChanged(s, Strings.clone(s.Snapshot.DocPath, TEMP));
+    }
+}
+
+#scope_file
+
+writeProgramSymbols :: (s: *Server, w: *JSON.Writer, checked: *Check.CheckedFile, query: string) {
+    seen := HM.create(*Check.Entity, bool, 64, TEMP);
+    for e: checked.Lsp.AllTopDecls {
+        if e == null || e.File == null || e.Name.Count == 0 || e.Name == "_"  continue;
+        if HM.contains(seen, e)  continue;
+        HM.set(seen, e, true);
+        // Skip implicit prelude modules unless query is non-empty and matches.
+        if e.Module != null && e.Module.Implicit && query.Count == 0  continue;
+        if !matchesQuery(e.Name, query)  continue;
+        container := ifx e.Module != null then e.Module.Name else "";
+        writeSymbol(w, e.Name, entitySymbolKind(e), uriOfPath(s, e.File.Path), spanToRange(e.File, e.Span, s.Encoding), container);
+    }
+}
+
+writeIndexedSymbols :: (w: *JSON.Writer, f: *IndexedFile, query: string) {
+    for sym: f.Symbols  if matchesQuery(sym.Name, query)  writeSymbol(w, sym.Name, sym.Kind, f.Uri, sym.Range, f.Name);
+}
+
+writeSymbol :: (w: *JSON.Writer, name: string, kind: s64, uri: string, range: LspRange, container: string) {
+    JSON.writeObjectStart(w);
+    JSON.writeKey(w, "name");     JSON.writeString(w, name);
+    JSON.writeKey(w, "kind");     JSON.writeS64(w, kind);
+    JSON.writeKey(w, "location"); writeLocationJson(w, uri, range);
+    if container.Count > 0 {
+        JSON.writeKey(w, "containerName"); JSON.writeString(w, container);
+    }
+    JSON.writeObjectEnd(w);
+}
+
+// The index of the workspace. The server keeps it until a file changes; without reports from the client it
+// makes the index again for each request.
+indexWorkspace :: (s: *Server) -> *WorkspaceIndex {
+    if s.Workspace != null && s.CanWatchFiles  return s.Workspace;
+    destroyWorkspaceIndex(s);
+    index := new(WorkspaceIndex, s.Allocator);
+    arenaInit(*index.Memory, 64 * KiB, s.Allocator);
+    index.Files.Allocator = arenaAllocator(*index.Memory);
+    s.Workspace = index;
+    if s.RootPath.Count == 0  return index;
+
+    paths: [..] string;
+    paths.Allocator = TEMP;
+    addSourceFiles(s.Store.BaseFS, s.RootPath, *paths);
+    for path: paths {
+        withTempMark {
+            data, ok := Check.fsReadEntireFile(s.Store.BaseFS, path, TEMP);
+            if ok {
+                f := new(IndexedFile, index.Files.Allocator);
+                indexText(s, f, path, cast(string) data, index.Files.Allocator);
+                arrayAdd(*index.Files, f);
+            }
+        }
+    }
+    return index;
+}
+
+indexText :: (s: *Server, f: *IndexedFile, path: string, text: string, a: Allocator) {
+    f.Canon = Check.canonicalPath(path, a);
+    f.Uri   = pathToUri(path, a);
+    f.Name  = Strings.clone(Check.baseOf(path), a);
+    f.Symbols.Allocator = a;
+    file := Source.makeFile(path, text, TEMP);
+    for st: parseQuiet(file).Stmts  indexNode(s, f, file, st, a);
+}
+
+// Adds the names of a declaration, or of the declarations in a top-level '#if'.
+indexNode :: (s: *Server, f: *IndexedFile, file: *Source.SourceFile, n: *Ast.Node, a: Allocator) {
+    if n == null  return;
+    if n.Kind == .If && (cast(*Ast.If) n).IsStatic {
+        indexNode(s, f, file, (cast(*Ast.If) n).Body, a);
+        indexNode(s, f, file, (cast(*Ast.If) n).ElseStmt, a);
+    } else if n.Kind == .Block {
+        for st: (cast(*Ast.Block) n).Stmts  indexNode(s, f, file, st, a);
+    } else if n.Kind == .Decl {
+        d := cast(*Ast.Decl) n;
+        dir, _ := importOf(n);
+        if dir != null  return;
+        for nm, i: d.Names {
+            if nm.Kind != .Ident || (cast(*Ast.Ident) nm).Name == "_"  continue;
+            arrayAdd(*f.Symbols, IndexedSymbol.{
+                Name  = Strings.clone((cast(*Ast.Ident) nm).Name, a),
+                Kind  = declSymbolKind(d, ifx i < d.Values.Count then d.Values[i] else null),
+                Range = spanToRange(file, nm.Span, s.Encoding),
+            });
+        }
+    }
+}

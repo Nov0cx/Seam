@@ -1,0 +1,268 @@
+// LSP textDocument/foldingRange, selectionRange and documentLink (Apache 2.0 license, see LICENSE).
+
+handleFoldingRange :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    withTempMark {
+        root, file := parseOpenDocument(s, documentUri(params));
+        if root == null {
+            sendRawResult(s, idVal, "[]");
+            return;
+        }
+        folds := collectFolds(root, file);
+
+        b: StringBuilder;
+        builderInit(*b, folds.Count * 48 + 16, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        for f: folds {
+            JSON.writeObjectStart(*w);
+            JSON.writeKey(*w, "startLine"); JSON.writeS64(*w, f.First);
+            JSON.writeKey(*w, "endLine");   JSON.writeS64(*w, f.Last);
+            if f.Kind.Count > 0 {
+                JSON.writeKey(*w, "kind"); JSON.writeString(*w, f.Kind);
+            }
+            JSON.writeObjectEnd(*w);
+        }
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+// The answer has one chain of ranges for each position, from the innermost to the file.
+handleSelectionRange :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    positions := JSON.get(params, "positions");
+    if positions == null || positions.Kind != .Array {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid selectionRange params");
+        return;
+    }
+    withTempMark {
+        root, file := parseOpenDocument(s, documentUri(params));
+        if root == null {
+            sendRawResult(s, idVal, "null");
+            return;
+        }
+        b: StringBuilder;
+        builderInit(*b, 1024, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        for * p: positions.Items {
+            pos   := LspPos.{ JSON.getS64(p, "line"), JSON.getS64(p, "character") };
+            spans := selectionSpans(root, file.Text, positionToOffset(file, pos, s.Encoding));
+            for < i: 0..<spans.Count {
+                JSON.writeObjectStart(*w);
+                JSON.writeKey(*w, "range"); writeRangeJson(*w, spanToRange(file, spans[i], s.Encoding));
+                if i > 0  JSON.writeKey(*w, "parent");
+            }
+            for spans  JSON.writeObjectEnd(*w);
+        }
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+// The strings of #load and #import open their files.
+handleDocumentLink :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    snap, lf := ensureFile(s, documentUri(params));
+    if snap == null || lf == null || lf.Root == null {
+        sendRawResult(s, idVal, "[]");
+        return;
+    }
+    withTempMark {
+        b: StringBuilder;
+        builderInit(*b, 512, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        writeLinks(s, *w, snap.Checked, lf.File, *lf.Root.Base);
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+// The syntax tree of an open document in TEMP, without a check.
+parseOpenDocument :: (s: *Server, uri: string) -> *Ast.File, *Source.SourceFile {
+    doc := ifx uri.Count > 0 then storeFindByUri(*s.Store, uri) else null;
+    if doc == null  return null, null;
+    file := Source.makeFile(doc.Path, doc.Text, TEMP);
+    return parseQuiet(file), file;
+}
+
+// The syntax tree of a file in TEMP. The errors are dropped.
+parseQuiet :: (file: *Source.SourceFile) -> *Ast.File {
+    diags: Diag.Diagnostics;
+    Diag.init(*diags, TEMP);
+    return Parser.parseTokens(file, Lexer.tokenize(file, *diags, TEMP), *diags, TEMP);
+}
+
+// The first comment in text[lo..<hi], which has no tokens. The lexer drops comments.
+nextComment :: (text: string, lo: u32, hi: u32) -> Source.Span, bool {
+    i := lo;
+    for i + 1 < hi && text[i] != #char "/"  i += 1;
+    if i + 1 >= hi  return .{ hi, hi }, false;
+    end := i + 2;
+    if text[i + 1] == #char "/" {
+        for end < hi && text[end] != #char "\n"  end += 1;
+        return .{ i, end }, true;
+    }
+    depth := 1;
+    for end < hi && depth > 0 {
+        if end + 1 < hi && text[end] == #char "/" && text[end + 1] == #char "*" {
+            depth += 1;
+            end += 1;
+        } else if end + 1 < hi && text[end] == #char "*" && text[end + 1] == #char "/" {
+            depth -= 1;
+            end += 1;
+        }
+        end += 1;
+    }
+    return .{ i, end }, true;
+}
+
+#scope_file
+
+Fold :: struct {
+    First: s64; // 0-based lines
+    Last:  s64;
+    Kind:  string;
+}
+
+FoldList :: struct {
+    Items:   [..] Fold;
+    ByFirst: *HM.Map(s64, s64); // the index in Items
+}
+
+// Editors use one range for each first line: the longest.
+addFold :: (list: *FoldList, first: s64, last: s64, kind := "") {
+    if last <= first  return;
+    at, found := HM.get(list.ByFirst, first);
+    if found {
+        if last > list.Items[at].Last  list.Items[at].Last = last;
+        return;
+    }
+    HM.set(list.ByFirst, first, list.Items.Count);
+    arrayAdd(*list.Items, Fold.{ first, last, kind });
+}
+
+lineOf :: (file: *Source.SourceFile, offset: u32) -> s64 {
+    return Source.lineCol(file, offset).Line - 1;
+}
+
+collectFolds :: (root: *Ast.File, file: *Source.SourceFile) -> [] Fold {
+    list: FoldList;
+    list.Items.Allocator = TEMP;
+    list.ByFirst = HM.create(s64, s64, 64, TEMP);
+    text := file.Text;
+
+    open: [..] u32;
+    open.Allocator = TEMP;
+    last: u32 = 0;
+    for t: lexText(text) {
+        foldComments(*list, file, last, t.Lo);
+        last = t.Hi;
+        if t.Kind == {
+            case .OpenBrace, .OpenParen, .OpenBracket;
+                arrayAdd(*open, t.Lo);
+            case .CloseBrace, .CloseParen, .CloseBracket;
+                // The line of the closing bracket stays visible.
+                if open.Count > 0  addFold(*list, lineOf(file, arrayPop(*open)), lineOf(file, t.Lo) - 1);
+            case .String, .RawString;
+                addFold(*list, lineOf(file, t.Lo), lineOf(file, t.Hi));
+            case;
+        }
+    }
+
+    first: *Ast.Node;
+    end:   *Ast.Node;
+    for st: root.Stmts {
+        dir, _ := importOf(st);
+        if dir != null {
+            if first == null  first = st;
+            end = st;
+            continue;
+        }
+        if first != null  addFold(*list, lineOf(file, first.Span.Lo), lineOf(file, end.Span.Hi), "imports");
+        first = null;
+    }
+    if first != null  addFold(*list, lineOf(file, first.Span.Lo), lineOf(file, end.Span.Hi), "imports");
+    foldCases(*list, file, *root.Base);
+    return list.Items;
+}
+
+// Folds each block comment, and each group of line comments on consecutive lines.
+foldComments :: (list: *FoldList, file: *Source.SourceFile, from: u32, to: u32) {
+    first: s64 = -1;
+    last:  s64 = -1;
+    lo := from;
+    for true {
+        c, found := nextComment(file.Text, lo, to);
+        if !found  break;
+        lo = c.Hi;
+        line := lineOf(file, c.Lo);
+        if file.Text[c.Lo + 1] == #char "*" {
+            addFold(list, line, lineOf(file, c.Hi), "comment");
+            continue;
+        }
+        start := lineStart(file.Text, cast(s64) c.Lo);
+        if Strings.trimSpace(file.Text[start..<c.Lo]).Count > 0  continue;
+        if first < 0 || line != last + 1 {
+            addFold(list, first, last, "comment");
+            first = line;
+        }
+        last = line;
+    }
+    addFold(list, first, last, "comment");
+}
+
+foldCases :: (list: *FoldList, file: *Source.SourceFile, n: *Ast.Node) {
+    if n.Kind == .CaseClause {
+        cc := cast(*Ast.CaseClause) n;
+        if cc.Body.Count > 0  addFold(list, lineOf(file, n.Span.Lo), lineOf(file, cc.Body[cc.Body.Count - 1].Span.Hi));
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  foldCases(list, file, c);
+}
+
+// The spans around offset. Each one is in the one before it, and the first one is the text.
+selectionSpans :: (root: *Ast.File, text: string, offset: u32) -> [] Source.Span {
+    spans: [..] Source.Span;
+    spans.Allocator = TEMP;
+    arrayAdd(*spans, Source.Span.{ 0, cast(u32) text.Count });
+    for n: findNodeChain(root, offset, TEMP) {
+        if n.Kind == .File  continue;
+        addInner(*spans, n.Span);
+        if n.Kind == .Block && n.Span.Hi > n.Span.Lo + 2 && text[n.Span.Lo] == #char "{" {
+            inner := trimSpan(text, .{ n.Span.Lo + 1, n.Span.Hi - 1 });
+            if spanContains(inner, offset)  addInner(*spans, inner);
+        }
+    }
+    _, word := identAt(text, offset);
+    if word.Hi > word.Lo  addInner(*spans, word);
+    return spans;
+}
+
+addInner :: (spans: *[..] Source.Span, span: Source.Span) {
+    outer := spans.*[spans.*.Count - 1];
+    if span.Lo < outer.Lo || span.Hi > outer.Hi || span.Hi - span.Lo == outer.Hi - outer.Lo  return;
+    arrayAdd(spans, span);
+}
+
+writeLinks :: (s: *Server, w: *JSON.Writer, checked: *Check.CheckedFile, file: *Source.SourceFile, n: *Ast.Node) {
+    if n.Kind == .Directive {
+        d := cast(*Ast.Directive) n;
+        target, ok := HM.get(checked.Lsp.ImportTargets, d);
+        if ok && target.TargetFile != null && d.Operand != null && d.Operand.Span.Hi > d.Operand.Span.Lo + 2 {
+            JSON.writeObjectStart(w);
+            // Without the quotes.
+            JSON.writeKey(w, "range");  writeRangeJson(w, spanToRange(file, .{ d.Operand.Span.Lo + 1, d.Operand.Span.Hi - 1 }, s.Encoding));
+            JSON.writeKey(w, "target"); JSON.writeString(w, uriOfPath(s, target.TargetFile.Path));
+            JSON.writeObjectEnd(w);
+        }
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  writeLinks(s, w, checked, file, c);
+}

@@ -1,0 +1,259 @@
+// LSP textDocument/prepareCallHierarchy, callHierarchy/incomingCalls and outgoingCalls
+// (Apache 2.0 license, see LICENSE).
+
+handlePrepareCallHierarchy :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    uri, pos, ok := extractTextDocPos(params);
+    if !ok {
+        sendError(s, idVal, ERR_INVALID_PARAMS, "invalid prepareCallHierarchy params");
+        return;
+    }
+    withTempMark {
+        item, _ := procedureAt(s, uri, pos);
+        if item.Name == null {
+            sendRawResult(s, idVal, "null");
+            return;
+        }
+        b: StringBuilder;
+        builderInit(*b, 256, TEMP);
+        w: JSON.Writer;
+        JSON.writerInit(*w, *b);
+        JSON.writeArrayStart(*w);
+        writeItem(s, *w, item);
+        JSON.writeArrayEnd(*w);
+        sendRawResult(s, idVal, builderStringView(*b));
+    }
+}
+
+handleIncomingCalls :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    withTempMark {
+        item, snap := itemOfParams(s, params);
+        calls: [..] CallGroup;
+        calls.Allocator = TEMP;
+        if item.Name != null {
+            checked := snap.Checked;
+            sites := collectSites(checked, item.Name.Name);
+            keys  := keysAt(*sites, item.File, item.Name.Span.Lo);
+            for site: sites.Sites {
+                if site.Decl || !hasSameKey(keys, site.Key)  continue;
+                lf := lspFileOf(checked, site.File);
+                if lf == null  continue;
+                call := callAt(checkedChain(checked, lf, site.Span.Lo), site.Span);
+                if call == null || isOtherOverload(calleeEntity(checked, call), item)  continue;
+                addCall(*calls, callerAt(lf, site.Span.Lo), site.File, site.Span);
+            }
+        }
+        sendCalls(s, idVal, calls, "from");
+    }
+}
+
+handleOutgoingCalls :: (s: *Server, idVal: *JSON.Value, params: *JSON.Value) {
+    withTempMark {
+        item, snap := itemOfParams(s, params);
+        calls: [..] CallGroup;
+        calls.Allocator = TEMP;
+        lit := ifx item.Name != null then procedureOf(item.Decl, item.Name) else null;
+        if lit != null {
+            checked := snap.Checked;
+            lf := lspFileOf(checked, item.File);
+            names: [..] *Ast.Ident;
+            names.Allocator = TEMP;
+            collectCallees(lit, *names);
+            for id: names {
+                e := calledAt(checked, lf, id);
+                if e != null && e.Kind == .OverloadSet && e.Overloads.Count > 0  e = e.Overloads[0];
+                if e == null || (e.Kind != .Proc && e.Kind != .PolyProc)  continue;
+                target := itemOfEntity(e);
+                if target.Name != null  addCall(*calls, target, item.File, id.Span);
+            }
+        }
+        sendCalls(s, idVal, calls, "to");
+    }
+}
+
+#scope_file
+
+// A procedure, or the other code around a call. Name is null when there is none; without Decl the item is the file.
+CallItem :: struct {
+    File: *Source.SourceFile;
+    Decl: *Ast.Decl;
+    Name: *Ast.Ident;
+}
+
+CallGroup :: struct {
+    Item:  CallItem;
+    File:  *Source.SourceFile; // of Spans
+    Spans: [..] Source.Span; // the names in the calls
+}
+
+addCall :: (calls: *[..] CallGroup, item: CallItem, file: *Source.SourceFile, span: Source.Span) {
+    group: *CallGroup;
+    for * g: calls.*  if g.Item.File == item.File && g.Item.Name == item.Name  group = g;
+    if group == null {
+        arrayAdd(calls, CallGroup.{ Item = item, File = file });
+        group = *calls.*[calls.*.Count - 1];
+        group.Spans.Allocator = TEMP;
+    }
+    arrayAdd(*group.Spans, span);
+}
+
+// The procedure that the name at a position means. The item has the nodes of the snapshot.
+procedureAt :: (s: *Server, uri: string, pos: LspPos) -> CallItem, *AnalysisSnapshot {
+    snap, lf := ensureFile(s, uri);
+    if snap == null || lf == null || lf.Root == null  return .{}, null;
+    offset := positionToOffset(lf.File, pos, s.Encoding);
+
+    // The name in the declaration also finds a procedure that the checker did not see.
+    chain := findNodeChain(lf.Root, offset, TEMP);
+    if chain.Count >= 2 && chain[chain.Count - 1].Kind == .Ident && chain[chain.Count - 2].Kind == .Decl {
+        name := cast(*Ast.Ident) chain[chain.Count - 1];
+        d    := cast(*Ast.Decl) chain[chain.Count - 2];
+        if procedureTypeOf(d, name) != null  return .{ lf.File, d, name }, snap;
+    }
+    name, span := identAt(lf.File.Text, offset);
+    if name.Count == 0  return .{}, null;
+    checkedNodes := checkedChain(snap.Checked, lf, span.Lo);
+    call := callAt(checkedNodes, span);
+    e: *Check.Entity;
+    if call != null  e = calleeEntity(snap.Checked, call);
+    if e == null     e = resolveAtOffset(snap.Checked, lf, span.Lo).Entity;
+    if e != null && e.Kind == .OverloadSet && e.Overloads.Count > 0  e = e.Overloads[0];
+    if e == null || (e.Kind != .Proc && e.Kind != .PolyProc)  return .{}, null;
+    return itemOfEntity(e), snap;
+}
+
+itemOfParams :: (s: *Server, params: *JSON.Value) -> CallItem, *AnalysisSnapshot {
+    item  := JSON.get(params, "item");
+    start := JSON.get(JSON.get(item, "selectionRange"), "start");
+    uri   := JSON.getString(item, "uri", "");
+    if uri.Count == 0 || start == null  return .{}, null;
+    return procedureAt(s, uri, .{ JSON.getS64(start, "line"), JSON.getS64(start, "character") });
+}
+
+itemOfEntity :: (e: *Check.Entity) -> CallItem {
+    if e.File == null || e.Decl == null || e.Index >= e.Decl.Names.Count || e.Decl.Names[e.Index].Kind != .Ident  return .{};
+    return .{ e.File, e.Decl, cast(*Ast.Ident) e.Decl.Names[e.Index] };
+}
+
+valueOf :: (d: *Ast.Decl, name: *Ast.Ident) -> *Ast.Node {
+    for nm, i: d.Names  if nm == *name.Base && i < d.Values.Count  return d.Values[i];
+    return null;
+}
+
+// The body of a procedure: its literal, or the block of a '#signature'.
+procedureOf :: (d: *Ast.Decl, name: *Ast.Ident) -> *Ast.Node {
+    v := valueOf(d, name);
+    if v == null  return null;
+    if v.Kind == .ProcLit  return v;
+    if v.Kind == .Directive && (cast(*Ast.Directive) v).Name == "signature"  return v;
+    return null;
+}
+
+// Also a procedure without a body, as in an interface.
+procedureTypeOf :: (d: *Ast.Decl, name: *Ast.Ident) -> *Ast.Node {
+    v := valueOf(d, name);
+    return ifx v != null && v.Kind == .ProcType then v else procedureOf(d, name);
+}
+
+// The call in the chain whose callee ends with the name at span, or null.
+callAt :: (chain: [] *Ast.Node, span: Source.Span) -> *Ast.Call {
+    for < n: chain {
+        if n.Kind != .Call  continue;
+        id := calleeName(cast(*Ast.Call) n);
+        if id != null && id.Span.Lo == span.Lo  return cast(*Ast.Call) n;
+    }
+    return null;
+}
+
+// True when the call resolves to another procedure of the same module with the name of item.
+isOtherOverload :: (e: *Check.Entity, item: CallItem) -> bool {
+    if e == null || e.Kind == .OverloadSet || e.OverloadSet == null  return false;
+    own := false;
+    for o: e.OverloadSet.Overloads  if o.Decl == item.Decl  own = true;
+    return own && e.Decl != item.Decl;
+}
+
+// The named procedure around offset, else the top-level declaration, else the file.
+callerAt :: (lf: *Check.LspFile, offset: u32) -> CallItem {
+    chain := findNodeChain(lf.Root, offset, TEMP);
+    outer: CallItem;
+    for < i: 0..<(chain.Count - 1) {
+        if chain[i].Kind != .Decl  continue;
+        d := cast(*Ast.Decl) chain[i];
+        for nm: d.Names {
+            if nm.Kind != .Ident  continue;
+            id := cast(*Ast.Ident) nm;
+            outer = .{ lf.File, d, id };
+            if procedureOf(d, id) == chain[i + 1]  return outer;
+        }
+    }
+    return ifx outer.Name != null then outer else CallItem.{ File = lf.File };
+}
+
+// The names of the called procedures in n. A named procedure in it has its own item.
+collectCallees :: (n: *Ast.Node, out: *[..] *Ast.Ident) {
+    if n.Kind == .Call {
+        id := calleeName(cast(*Ast.Call) n);
+        if id != null  arrayAdd(out, id);
+    }
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children {
+        if n.Kind == .Decl && c.Kind == .ProcLit  continue;
+        collectCallees(c, out);
+    }
+}
+
+// The procedure that the call with the callee name id calls.
+calledAt :: (checked: *Check.CheckedFile, lf: *Check.LspFile, id: *Ast.Ident) -> *Check.Entity {
+    chain := checkedChain(checked, lf, id.Span.Lo);
+    call  := callAt(chain, id.Span);
+    if call != null {
+        e := calleeEntity(checked, call);
+        if e != null  return e;
+        if call.Expr.Kind == .Selector {
+            base := (cast(*Ast.Selector) call.Expr).Expr;
+            if base == null || base.Kind != .Ident  return null;
+            m := lookupInFile(lf, (cast(*Ast.Ident) base).Name);
+            if m == null || m.Kind != .Module || m.Mod == null || m.Mod.ExportScope == null  return null;
+            e, _ = HM.get(m.Mod.ExportScope.Entities, id.Name);
+            return e;
+        }
+    }
+    if lexicalLocal(lf, id.Span.Lo, id.Name) != null  return null;
+    return lookupInFile(lf, id.Name);
+}
+
+writeItem :: (s: *Server, w: *JSON.Writer, item: CallItem) {
+    name := ifx item.Name != null then item.Name.Name else Check.baseOf(item.File.Path);
+    kind := ifx item.Name == null then SYM_FILE else ifx procedureTypeOf(item.Decl, item.Name) != null then SYM_FUNCTION else declSymbolKind(item.Decl, valueOf(item.Decl, item.Name));
+    span := ifx item.Name != null then item.Decl.Span else Source.Span.{ 0, 0 };
+    JSON.writeObjectStart(w);
+    JSON.writeKey(w, "name");           JSON.writeString(w, name);
+    JSON.writeKey(w, "kind");           JSON.writeS64(w, kind);
+    JSON.writeKey(w, "detail");         JSON.writeString(w, Check.baseOf(item.File.Path));
+    JSON.writeKey(w, "uri");            JSON.writeString(w, uriOfPath(s, item.File.Path));
+    JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(item.File, span, s.Encoding));
+    JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(item.File, ifx item.Name != null then item.Name.Span else span, s.Encoding));
+    JSON.writeObjectEnd(w);
+}
+
+// side is "from" for the callers and "to" for the called procedures.
+sendCalls :: (s: *Server, idVal: *JSON.Value, calls: [] CallGroup, side: string) {
+    b: StringBuilder;
+    builderInit(*b, calls.Count * 256 + 16, TEMP);
+    w: JSON.Writer;
+    JSON.writerInit(*w, *b);
+    JSON.writeArrayStart(*w);
+    for g: calls {
+        JSON.writeObjectStart(*w);
+        JSON.writeKey(*w, side); writeItem(s, *w, g.Item);
+        JSON.writeKey(*w, "fromRanges");
+        JSON.writeArrayStart(*w);
+        for sp: g.Spans  writeRangeJson(*w, spanToRange(g.File, sp, s.Encoding));
+        JSON.writeArrayEnd(*w);
+        JSON.writeObjectEnd(*w);
+    }
+    JSON.writeArrayEnd(*w);
+    sendRawResult(s, idVal, builderStringView(*b));
+}
