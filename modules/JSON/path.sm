@@ -408,6 +408,7 @@ makeExpr :: (p: *PathParser, kind: ExprKind, left: *PathExpr = null, right: *Pat
 
 orExpr :: (p: *PathParser) -> *PathExpr {
     left := andExpr(p);
+    last: *PathExpr;
     for !failed(p) {
         end := p.Pos;
         skipBlank(p);
@@ -416,13 +417,14 @@ orExpr :: (p: *PathParser) -> *PathExpr {
             break;
         }
         skipBlank(p);
-        left = makeExpr(p, .Or, left, andExpr(p));
+        left = chainExpr(p, .Or, left, *last, andExpr(p));
     }
     return left;
 }
 
 andExpr :: (p: *PathParser) -> *PathExpr {
     left := basicExpr(p);
+    last: *PathExpr;
     for !failed(p) {
         end := p.Pos;
         skipBlank(p);
@@ -431,9 +433,22 @@ andExpr :: (p: *PathParser) -> *PathExpr {
             break;
         }
         skipBlank(p);
-        left = makeExpr(p, .And, left, basicExpr(p));
+        left = chainExpr(p, .And, left, *last, basicExpr(p));
     }
     return left;
+}
+
+// Adds right to the end of the chain of operators of one kind, whose last operator is last. The chain goes to the right, so an
+// evaluation does not need a level for each term.
+chainExpr :: (p: *PathParser, kind: ExprKind, first: *PathExpr, last: **PathExpr, right: *PathExpr) -> *PathExpr {
+    if last.* == null {
+        last.* = makeExpr(p, kind, first, right);
+        return last.*;
+    }
+    next := makeExpr(p, kind, last.*.Right, right);
+    last.*.Right = next;
+    last.* = next;
+    return first;
 }
 
 // A logical value: a term in parentheses, '!', a comparison, or the test of a query or a function.
@@ -559,6 +574,12 @@ scalar :: (p: *PathParser, e: *PathExpr) {
 function :: (p: *PathParser, which: PathFunction) -> *PathExpr {
     e := makeExpr(p, .Function);
     e.Function = which;
+    if p.Depth >= 128 {
+        pathError(p, "the filter has too many levels");
+        return e;
+    }
+    p.Depth += 1;
+    defer p.Depth -= 1;
     p.Pos += 1;
     skipBlank(p);
     nodes := which == .Count || which == .Value;
@@ -608,12 +629,21 @@ evaluateQuery :: (e: *PathEvaluator, q: *PathQuery, at: *Value) -> [] *Value {
     return nodes;
 }
 
+// Selects in node and in all values in it, each before its children. Not recursive: the document sets the depth.
 descend :: (e: *PathEvaluator, segment: *PathSegment, node: *Value, found: *[..] *Value) {
-    for * segment.Selectors  select(e, it, node, found);
-    if node.Kind == .Array {
-        for * node.Items  descend(e, segment, it, found);
-    } else if node.Kind == .Object {
-        for * node.Members  descend(e, segment, *it.Value, found);
+    pending: [..] *Value;
+    pending.Allocator = e.Allocator;
+    defer arrayFree(*pending);
+    arrayAdd(*pending, node);
+    for pending.Count > 0 {
+        value := pending[pending.Count - 1];
+        pending.Count -= 1;
+        for * segment.Selectors  select(e, it, value, found);
+        if value.Kind == .Array {
+            for i: 0..<value.Items.Count    arrayAdd(*pending, *value.Items[value.Items.Count - 1 - i]);
+        } else if value.Kind == .Object {
+            for i: 0..<value.Members.Count  arrayAdd(*pending, *value.Members[value.Members.Count - 1 - i].Value);
+        }
     }
 }
 
@@ -653,11 +683,14 @@ clampIndex :: (index: s64, count: s64, low: s64, high: s64) -> s64 {
     return ifx i < low then low else ifx i > high then high else i;
 }
 
-condition :: (e: *PathEvaluator, x: *PathExpr, at: *Value) -> bool {
+condition :: (e: *PathEvaluator, expr: *PathExpr, at: *Value) -> bool {
+    x := expr;
+    for x.Kind == .And || x.Kind == .Or {
+        if condition(e, x.Left, at) == (x.Kind == .Or)  return x.Kind == .Or;
+        x = x.Right;
+    }
     if x.Kind == {
         case .Not;    return !condition(e, x.Left, at);
-        case .And;    return condition(e, x.Left, at) && condition(e, x.Right, at);
-        case .Or;     return condition(e, x.Left, at) || condition(e, x.Right, at);
         case .Query;  return evaluateQuery(e, x.Query, at).Count > 0;
         case .Function;
             text, okText := operandValue(e, x.Left, at);

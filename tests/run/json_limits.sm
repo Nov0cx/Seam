@@ -1,0 +1,65 @@
+// suite: llvm-only
+// JSON: long and deep paths, documents and schemas that refer to unknown keywords.
+#import "Core";
+JSON :: #import "JSON";
+
+query :: (path: string, document: string) -> s64 {
+    p, err := JSON.compilePath(path);
+    defer JSON.freePath(*p);
+    if err.Kind != .None  return -1;
+    doc, _ := JSON.parse(document, .{ MaxDepth = document.Count });
+    defer JSON.freeDocument(*doc);
+    nodes := JSON.queryPath(*p, *doc.Root);
+    defer free(nodes.Data, nodes.Count * sizeOf(*JSON.Value));
+    return nodes.Count;
+}
+
+chain :: (link: string, last: string, count: s64) -> string {
+    b: StringBuilder;
+    builderInit(*b, 16 * count, TEMP);
+    builderAppend(*b, "$[?@.a==1");
+    for 0..<count  print(*b, "%@.a==%", link, last);
+    builderAppend(*b, "]");
+    return builderStringView(*b);
+}
+
+nested :: (open: string, middle: string, close: string, count: s64) -> string {
+    b: StringBuilder;
+    builderInit(*b, 16 * count, TEMP);
+    for 0..<count  builderAppend(*b, open);
+    builderAppend(*b, middle);
+    for 0..<count  builderAppend(*b, close);
+    return builderStringView(*b);
+}
+
+main :: () {
+    DOC :: "[{\"a\":1},{\"a\":2},{\"b\":1}]";
+    print("or % and % %\n", query(chain("||", "2", 50_000), DOC), query(chain("&&", "1", 50_000), DOC), query(chain("&&", "2", 50_000), DOC));
+    print("order % % %\n", query("$[?@.a==1||@.a==2&&@.b==1]", DOC), query("$[?@.a==2&&@.b==1||@.b==1]", DOC), query("$[?(@.a==1||@.a==2)&&@.a==2]", DOC));
+    print("functions % %\n", query(tprint("$[?%==1]", nested("length(", "@.a", ")", 50_000)), DOC), query("$[?length(@.a)==1]", "[{\"a\":\"x\"}]"));
+    print("deep %\n", query("$..[0]", nested("[", "", "]", 50_000)));
+
+    // The "$dynamicAnchor" is in a part of the schema that only a pointer finds.
+    set := JSON.createSchemas();
+    defer JSON.freeSchemas(set);
+    schema, _ := JSON.parse("{\"allOf\":[{\"$dynamicRef\":\"#foo\"},{\"$ref\":\"#/x/y\"}],\"x\":{\"y\":{\"$dynamicAnchor\":\"foo\",\"type\":\"string\"}}}");
+    defer JSON.freeDocument(*schema);
+    s, err := JSON.compileSchema(set, *schema.Root);
+    print("schema %", err.Kind);
+    if err.Kind == .None {
+        for string.["1", "\"a\""] {
+            v, _ := JSON.parse(it);
+            print(" %", JSON.validate(s, *v.Root));
+            JSON.freeDocument(*v);
+        }
+    }
+    print("\n");
+}
+
+/* expected
+or 2 and 1 0
+order 1 1 1
+functions -1 1
+deep 49999
+schema None false true
+*/
