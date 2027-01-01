@@ -40,6 +40,8 @@ lowerConstExpr :: (l: *Lowerer, n: *Ast.Node, expectedT: *Types.Type) -> IR.Valu
     if isType  return IR.valGlobal(emitTypeInfo(l, of));
     value, isValue := HM.get(l.Checked.Values, n);
     if isValue  return constValue(l, value, expectedT);
+    run := Check.runDataOf(l.Checked, n);
+    if run != null && from == expectedT  return constRunData(l, run.Data, from);
     if from != null && expectedT != null && isArrayToSlice(from, expectedT) {
         return constSlice(l, "slice_data", from, lowerConstExpr(l, n, from), expectedT);
     }
@@ -128,6 +130,43 @@ lowerConstCompound :: (l: *Lowerer, v: *Ast.CompoundLit, t: *Types.Type) -> IR.V
     return IR.valZero();
 }
 
+// The #run result data of type t as a constant. Its pointers are to the blocks that all uses share.
+constRunData :: (l: *Lowerer, data: *Check.RunData, t: *Types.Type) -> IR.Value {
+    lockShared(l);
+    defer unlockShared(l);
+    blocks  := runBlockGlobals(l, data);
+    globals := newArray(blocks.Count, IR.Global, TEMP);
+    for b, i: blocks  globals[i] = b;
+    for r: data.Blocks[0].Relocs {
+        if r.Kind == .Block && r.Block == 0  globals[0] = runDataGlobal(l, data);
+    }
+    return IR.valAgg(IR.addDataAggregate(l.M, t, runConstData(l, data.Blocks[0], globals)));
+}
+
+// The part of d at offset as a constant of type t.
+constDataPart :: (l: *Lowerer, d: *IR.ConstData, offset: s64, t: *Types.Type) -> IR.Value {
+    part := new(IR.ConstData, l.M.Alloc);
+    part.Bytes = d.Bytes[offset..<offset + t.Size];
+    relocs: [..] IR.DataReloc;
+    relocs.Allocator = l.M.Alloc;
+    for r: d.Relocs {
+        if r.Offset < offset || r.Offset >= offset + t.Size  continue;
+        arrayAdd(*relocs, IR.DataReloc.{ Offset = r.Offset - offset, Target = r.Target, Addend = r.Addend });
+    }
+    part.Relocs = relocs;
+    return IR.valAgg(IR.addDataAggregate(l.M, t, part));
+}
+
+// The value of field f in the struct data d.
+constDataField :: (l: *Lowerer, d: *IR.ConstData, f: Types.Field) -> IR.Value {
+    if f.BitSize == 0  return constDataPart(l, d, f.Offset, f.Type);
+    unit: u64 = 0;
+    copyBytes(*unit, d.Bytes.Data + f.Offset, f.Type.Size);
+    unit >>= cast(u64) f.BitOffset;
+    if f.BitSize < 64  unit &= (cast(u64) 1 << cast(u64) f.BitSize) - 1;
+    return intConst(cast(s64) unit);
+}
+
 // The constant old of type t with val in the field at path, for named literals with 'using'.
 setConstPath :: (l: *Lowerer, old: IR.Value, t: *Types.Type, path: [] Check.FieldStep, val: IR.Value) -> IR.Value {
     if path.Count == 0  return val;
@@ -138,12 +177,18 @@ setConstPath :: (l: *Lowerer, old: IR.Value, t: *Types.Type, path: [] Check.Fiel
     agg: IR.ConstAgg;
     if isAgg  agg = l.M.Aggregates[cast(s64) old.AggVal];
     if tu.Kind == .Union {
-        member := ifx isAgg && agg.UnionField == idx then agg.Elems[0] else IR.valZero();
+        member := IR.valZero();
+        if isAgg && agg.Data != null                 member = constDataPart(l, agg.Data, 0, path[0].Type);
+        else if isAgg && agg.UnionField == idx  member = agg.Elems[0];
         return IR.valAgg(IR.addAggregate(l.M, t, oneArg(setConstPath(l, member, path[0].Type, rest, val)), idx));
     }
     // An old value that is not an aggregate is zero.
     elems := newArray(tu.Fields.Count, IR.Value, TEMP);
-    for i: 0..<elems.Count  elems[i] = ifx isAgg then agg.Elems[i] else IR.valZero();
+    for i: 0..<elems.Count {
+        if !isAgg                elems[i] = IR.valZero();
+        else if agg.Data != null  elems[i] = constDataField(l, agg.Data, tu.Fields[i]);
+        else                     elems[i] = agg.Elems[i];
+    }
     elems[idx] = setConstPath(l, elems[idx], path[0].Type, rest, val);
     return IR.valAgg(IR.addAggregate(l.M, t, elems));
 }

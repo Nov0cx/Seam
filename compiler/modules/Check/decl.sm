@@ -405,16 +405,22 @@ resolveEntityCore :: (c: *Checker, e: *Entity, topLevel: bool) {
     checkDuplicateOverload(c, e);
 }
 
-isConstDefaultNode :: (c: *Checker, n: *Ast.Node) -> bool {
+// True when n is a constant. allowRun: also an array or struct that a #run gives. Its relative pointers
+// reach memory after the value, so a copy of the value is not a constant.
+isConstDefaultNode :: (c: *Checker, n: *Ast.Node, allowRun := false) -> bool {
     if n == null  return false;
+    if allowRun {
+        run := runDataOf(c.Out, n, c.Base);
+        if run != null  return !run.Data.HasTargets;
+    }
     if outContains(c.Out.Values, c.Base.Values, n) || outContains(c.Out.TypeValues, c.Base.TypeValues, n)  return true;
     if n.Kind == .BasicLit && (cast(*Ast.BasicLit) n).TokKind == .Null  return true;
-    if n.Kind == .Paren  return isConstDefaultNode(c, (cast(*Ast.Paren) n).Expr);
+    if n.Kind == .Paren  return isConstDefaultNode(c, (cast(*Ast.Paren) n).Expr, allowRun);
     if n.Kind == .Ifx {
         v := cast(*Ast.Ifx) n;
         if v.IsStatic {
             taken, ok := outGet(c.Out.StaticIfs, c.Base.StaticIfs, n);
-            if ok  return isConstDefaultNode(c, ifx taken then v.ThenExpr else v.ElseExpr);
+            if ok  return isConstDefaultNode(c, ifx taken then v.ThenExpr else v.ElseExpr, allowRun);
         }
         return false;
     }
@@ -434,7 +440,7 @@ isConstDefaultNode :: (c: *Checker, n: *Ast.Node) -> bool {
             if elem != null && elem.Kind == .FieldValue {
                 val = (cast(*Ast.FieldValue) elem).Value;
             }
-            if !isConstDefaultNode(c, val)  return false;
+            if !isConstDefaultNode(c, val, allowRun)  return false;
         }
         return true;
     }
@@ -1303,10 +1309,117 @@ checkStructMembers :: (c: *Checker, members: [] *Ast.Node, fields: *[..] Types.F
                 continue;
             }
         }
+        if m.Kind == .Assign {
+            checkMemberDefault(c, cast(*Ast.Assign) m, fields.*, defaults, isUnion);
+            if c.Yielded  return;
+            continue;
+        }
         if m.Kind != .Bad {
             checkError(c, m.Span, "only field declarations are allowed in a struct or union");
         }
     }
+}
+
+// Other.X = value; in a struct body: the default of a field of the field Other. The values go into a struct
+// literal, which is the default of Other.
+checkMemberDefault :: (c: *Checker, a: *Ast.Assign, fields: [] Types.Field, defaults: *[..] PendingFieldDefault, isUnion: bool) {
+    if isUnion {
+        checkError(c, a.Span, "a union field cannot have a default value");
+        return;
+    }
+    if a.Op != .Eq || a.Lhs.Count != 1 || a.Rhs.Count != 1 || a.Lhs[0].Kind != .Selector {
+        checkError(c, a.Span, "a default in a struct body has the form 'Field.Name = value;'");
+        return;
+    }
+    path: [..] *Ast.Ident; // the last name first
+    path.Allocator = TEMP;
+    root := a.Lhs[0];
+    for root.Kind == .Selector {
+        sel := cast(*Ast.Selector) root;
+        if sel.Field == null || sel.Field.Kind != .Ident {
+            checkError(c, root.Span, "expected a field name");
+            return;
+        }
+        arrayAdd(*path, cast(*Ast.Ident) sel.Field);
+        root = sel.Expr;
+    }
+
+    index := ifx root.Kind == .Ident then fieldIndex(fields, (cast(*Ast.Ident) root).Name) else -1;
+    if index < 0 {
+        checkError(c, root.Span, "a default in a struct body starts with the name of a field that is declared above it");
+        return;
+    }
+    field := *fields[index];
+    if field.Type.Kind == .Invalid  return;
+    if Types.underlying(field.Type).Kind != .Struct {
+        checkError(c, root.Span, "the field '%' is not a struct, found %", field.Name, typeName(field.Type));
+        return;
+    }
+
+    lit: *Ast.CompoundLit;
+    for def: defaults.* {
+        if def.Index != index  continue;
+        lit = cast(*Ast.CompoundLit) def.Expr;
+        if def.Expr.Kind != .CompoundLit || !lit.IsDefault {
+            checkError(c, a.Span, "the field '%' has a default value already: put the value there", field.Name);
+            return;
+        }
+    }
+    isNew := lit == null;
+    if isNew  lit = makeDefaultLit(c, a.Span);
+
+    // The literal of each name before the last one.
+    target := lit;
+    for < i: 1..<path.Count {
+        inner: *Ast.CompoundLit;
+        for el: target.Elems {
+            fv := cast(*Ast.FieldValue) el;
+            if (cast(*Ast.Ident) fv.Name).Name != path[i].Name || fv.Value.Kind != .CompoundLit  continue;
+            if (cast(*Ast.CompoundLit) fv.Value).IsDefault  inner = cast(*Ast.CompoundLit) fv.Value;
+        }
+        if inner == null {
+            inner = makeDefaultLit(c, a.Span);
+            addDefaultElem(c, target, path[i], *inner.Base);
+        }
+        target = inner;
+    }
+    before := target.Elems;
+    valid  := false;
+    defer if !valid  target.Elems = before;
+    addDefaultElem(c, target, path[0], a.Rhs[0]);
+
+    errBefore := c.Diags.ErrorCount;
+    op := checkExpr(c, *lit.Base, field.Type);
+    if c.Yielded || isBad(op) || c.Diags.ErrorCount > errBefore || !convert(c, *op, field.Type, *lit.Base)  return;
+    if !isConstDefaultNode(c, *lit.Base, allowRun = true) {
+        checkError(c, a.Rhs[0].Span, "a default value for a field must be a constant");
+        return;
+    }
+    valid = true;
+    if !isNew  return;
+    field.HasDefault = true;
+    arrayAdd(defaults, PendingFieldDefault.{ Index = index, Expr = *lit.Base });
+}
+
+fieldIndex :: (fields: [] Types.Field, name: string) -> s64 {
+    for f, i: fields  if f.Name == name  return i;
+    return -1;
+}
+
+makeDefaultLit :: (c: *Checker, span: Source.Span) -> *Ast.CompoundLit {
+    lit := Ast.newNode(Ast.CompoundLit, .CompoundLit, span, c.OutAlloc);
+    lit.IsDefault = true;
+    return lit;
+}
+
+addDefaultElem :: (c: *Checker, lit: *Ast.CompoundLit, name: *Ast.Ident, value: *Ast.Node) {
+    fv := Ast.newNode(Ast.FieldValue, .FieldValue, .{ name.Span.Lo, value.Span.Hi }, c.OutAlloc);
+    fv.Name  = *name.Base;
+    fv.Value = value;
+    elems := newArray(lit.Elems.Count + 1, *Ast.Node, c.OutAlloc);
+    for el, i: lit.Elems  elems[i] = el;
+    elems[lit.Elems.Count] = *fv.Base;
+    lit.Elems = elems;
 }
 
 checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, defaults: *[..] PendingFieldDefault, usedNames: *HM.Map(string, bool), isUnion: bool, cLayout: bool, isUsing: bool) {
@@ -1419,7 +1532,7 @@ checkStructFieldDecl :: (c: *Checker, d: *Ast.Decl, fields: *[..] Types.Field, d
                 if defOp.Mode == .Type  useAsValue(c, *defOp, d.Values[i]);
                 if !isBad(defOp) && ft.Kind != .Invalid {
                     if convert(c, *defOp, ft, d.Values[i]) {
-                        if defOp.Mode != .Const && defOp.Mode != .Type && !isConstDefaultNode(c, d.Values[i]) {
+                        if defOp.Mode != .Const && defOp.Mode != .Type && !isConstDefaultNode(c, d.Values[i], allowRun = true) {
                             checkError(c, d.Values[i].Span, "a default value for a field must be a constant");
                         } else {
                             hasDef = true;
