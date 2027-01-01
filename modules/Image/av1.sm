@@ -496,8 +496,8 @@ readFrameHeader :: (b: *BitReader, s: *AV1Sequence, layers: AV1Layers, options: 
     return f, .None;
 }
 
-// Decodes the tiles of a tile group. more is false after the last tile of the frame.
-decodeTileGroup :: (d: *AV1Decoder, data: [] u8) -> more: bool, Error {
+// Decodes the tiles of a tile group, or only counts them. more is false after the last tile of the frame.
+decodeTileGroup :: (d: *AV1Decoder, data: [] u8, decode: bool) -> more: bool, Error {
     f := *d.Frame;
     count := f.TileCols * f.TileRows;
     b := BitReader.{ Data = data };
@@ -519,7 +519,7 @@ decodeTileGroup :: (d: *AV1Decoder, data: [] u8) -> more: bool, Error {
             at += f.TileSizeBytes;
         }
         if size <= 0 || size > data.Count - at  return false, .CorruptData;
-        if !av1DecodeTile(d, data[at..<at + size], tile / f.TileCols, tile % f.TileCols)  return false, .CorruptData;
+        if decode && !av1DecodeTile(d, data[at..<at + size], tile / f.TileCols, tile % f.TileCols)  return false, .CorruptData;
         at += size;
     }
     d.NextTile = last + 1;
@@ -756,19 +756,30 @@ av1NewPlane :: (width: s64, height: s64, allocator: Allocator) -> AV1Plane {
 }
 
 // Decodes the last shown frame of a stream, or the first of the spatial layer when layer is not negative. The planes are in
-// memory of the allocator, which is an arena.
+// memory of the allocator, which is an arena. No frame needs another one, so the other frames are not decoded.
 av1Decode :: (data: [] u8, operatingPoint: s32, layer: s32, options: LoadOptions, allocator: Allocator) -> AV1Picture, Error {
     d := new(AV1Decoder, allocator);
     if d == null  return .{}, .OutOfMemory;
     d.Allocator = allocator;
-    picture, hidden: AV1Picture;
+    _, last, err := walkFrames(d, data, operatingPoint, layer, options, -1);
+    if err != .None  return .{}, err;
+    picture, _, decodeError := walkFrames(d, data, operatingPoint, layer, options, last);
+    return picture, decodeError;
+}
+
+#scope_file
+
+// Reads the headers of the frames and gives the number of the frame to show. Decodes only the frame with the number wanted,
+// gives its picture and stops there.
+walkFrames :: (d: *AV1Decoder, data: [] u8, operatingPoint: s32, layer: s32, options: LoadOptions, wanted: s64) -> AV1Picture, s64, Error {
+    shown, hidden, number: s64 = -1, -1, -1;
     haveSequence, inFrame := false, false;
     layers: AV1Layers;
     at: s64;
     for at < data.Count {
         header := data[at];
         extended := (header & 4) != 0;
-        if (header & 0x80) != 0 || at + (ifx extended then 2 else 1) > data.Count  return .{}, .CorruptData;
+        if (header & 0x80) != 0 || at + (ifx extended then 2 else 1) > data.Count  return .{}, -1, .CorruptData;
         layers = .{};
         if extended {
             layers.Temporal = cast(s32) (data[at + 1] >> 5);
@@ -778,24 +789,24 @@ av1Decode :: (data: [] u8, operatingPoint: s32, layer: s32, options: LoadOptions
         size := data.Count - at;
         if (header & 2) != 0 {
             read, ok := readLEB128(data, *at);
-            if !ok  return .{}, .CorruptData;
+            if !ok  return .{}, -1, .CorruptData;
             size = read;
         }
-        if size > data.Count - at  return .{}, .CorruptData;
+        if size > data.Count - at  return .{}, -1, .CorruptData;
         body := data[at..<at + size];
         at += size;
 
         type := (header >> 3) & 15;
         if type == OBU_SEQUENCE {
-            if inFrame  return .{}, .CorruptData;
+            if inFrame  return .{}, -1, .CorruptData;
             sequence, err := readSequence(body, operatingPoint);
-            if err != .None  return .{}, err;
+            if err != .None  return .{}, -1, err;
             d.Sequence = sequence;
             haveSequence = true;
             continue;
         }
         if type != OBU_FRAME_HEADER && type != OBU_FRAME && type != OBU_TILE_GROUP  continue;
-        if !haveSequence  return .{}, .CorruptData;
+        if !haveSequence  return .{}, -1, .CorruptData;
         mask := d.Sequence.LayerMask;
         if extended && mask != 0 {
             if ((mask >> layers.Temporal) & 1) == 0 || ((mask >> (layers.Spatial + 8)) & 1) == 0  continue;
@@ -804,35 +815,41 @@ av1Decode :: (data: [] u8, operatingPoint: s32, layer: s32, options: LoadOptions
             if inFrame {
                 // A copy of the frame header.
                 if type == OBU_FRAME_HEADER  continue;
-                return .{}, .CorruptData;
+                return .{}, -1, .CorruptData;
             }
             b := BitReader.{ Data = body };
             frame, err := readFrameHeader(*b, *d.Sequence, layers, options);
-            if err != .None  return .{}, err;
+            if err != .None  return .{}, -1, err;
             if frame.ShowExisting {
-                if hidden.Width == 0  return .{}, .UnsupportedFeature;
-                picture = hidden;
-                if layer >= 0 && layers.Spatial == layer  return picture, .None;
+                if hidden < 0  return .{}, -1, .UnsupportedFeature;
+                shown = hidden;
+                if layer >= 0 && layers.Spatial == layer  return .{}, shown, .None;
                 continue;
             }
             d.Frame = frame;
-            err = av1BeginFrame(d);
-            if err != .None  return .{}, err;
+            d.NextTile = 0;
+            number += 1;
+            if number == wanted {
+                err = av1BeginFrame(d);
+                if err != .None  return .{}, -1, err;
+            }
             inFrame = true;
             if type == OBU_FRAME_HEADER  continue;
             body = body[(b.Position + 7) >> 3..<body.Count];
         }
-        if !inFrame  return .{}, .CorruptData;
-        more, err := decodeTileGroup(d, body);
-        if err != .None  return .{}, err;
+        if !inFrame  return .{}, -1, .CorruptData;
+        more, err := decodeTileGroup(d, body, number == wanted);
+        if err != .None  return .{}, -1, err;
         if more  continue;
         inFrame = false;
-        finished, finishError := finishFrame(d);
-        if finishError != .None  return .{}, finishError;
-        if d.Frame.Show  picture = finished;
-        else             hidden = finished;
-        if d.Frame.Show && layer >= 0 && layers.Spatial == layer  return picture, .None;
+        if number == wanted {
+            picture, finishError := finishFrame(d);
+            return picture, number, finishError;
+        }
+        if d.Frame.Show  shown = number;
+        else             hidden = number;
+        if d.Frame.Show && layer >= 0 && layers.Spatial == layer  return .{}, shown, .None;
     }
-    if picture.Width == 0 || inFrame  return .{}, .CorruptData;
-    return picture, .None;
+    if shown < 0 || inFrame  return .{}, -1, .CorruptData;
+    return .{}, shown, .None;
 }

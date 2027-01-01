@@ -2,7 +2,8 @@
 
 #scope_file
 
-MAX_CELLS :: 1024;
+MAX_CELLS  :: 1024;
+MAX_ALPHAS :: 8;      // the references to an image that are examined for its alpha image
 
 // The types of the boxes, items, references and brands.
 BOX_META :: 0x6D657461;
@@ -326,7 +327,7 @@ readProperty :: (item: *Item, type: u32, body: [] u8, essential: bool) {
     }
 }
 
-// The item with its properties.
+// The item with its properties. An item has one entry in the associations.
 readItem :: (c: *Container, id: u32) -> Item {
     if c.IsSequence  return c.Frames[ifx id == 1 then 0 else 1];
     item := Item.{ ID = id, Type = itemType(c, id), Mirror = -1, Layer = -1 };
@@ -342,19 +343,30 @@ readItem :: (c: *Container, id: u32) -> Item {
             entry := read(*r, ifx (head >> 24) == 0 then 2 else 4);
             count := read(*r, 1);
             if r.Failed  break;
-            for 0..<cast(s64) count {
-                wide := (head & 1) != 0;
-                value := read(*r, ifx wide then 2 else 1);
-                if entry != id  continue;
-                essential := (value >> (ifx wide then 15 else 7)) != 0;
-                index := value & (ifx wide then 0x7FFF else 0x7F);
-                properties := Reader.{ Data = c.IPCo };
-                for number: 1..=cast(s64) index {
-                    propertyType, property, found := nextBox(*properties);
-                    if !found  break;
-                    if number == cast(s64) index  readProperty(*item, propertyType, property, essential);
-                }
+            wide := (head & 1) != 0;
+            if entry != id {
+                r.At = Math.min(r.At + cast(s64) count * (ifx wide then 2 else 1), r.Data.Count);
+                continue;
             }
+            // One bit for each property number.
+            used, essential: [512] u64;
+            last: s64;
+            for 0..<cast(s64) count {
+                value := read(*r, ifx wide then 2 else 1);
+                number := cast(s64) (value & (ifx wide then 0x7FFF else 0x7F));
+                bit := cast(u64) 1 << cast(u64) (number % 64);
+                used[number / 64] |= bit;
+                if (value >> (ifx wide then 15 else 7)) != 0  essential[number / 64] |= bit;
+                last = Math.max(last, number);
+            }
+            properties := Reader.{ Data = c.IPCo };
+            for number: 1..=last {
+                propertyType, property, found := nextBox(*properties);
+                if !found  break;
+                bit := cast(u64) 1 << cast(u64) (number % 64);
+                if (used[number / 64] & bit) != 0  readProperty(*item, propertyType, property, (essential[number / 64] & bit) != 0);
+            }
+            return item;
         }
     }
 }
@@ -388,12 +400,18 @@ nextReference :: (c: *Container, boxes: *Reader, type: u32) -> Reference, bool {
 findAlpha :: (c: *Container, id: u32) -> u32 {
     if c.IsSequence  return ifx id == 1 then c.Frames[1].ID else 0;
     boxes: Reader;
+    examined := 0;
     for true {
         reference, ok := nextReference(c, *boxes, BOX_AUXL);
         if !ok  return 0;
         for 0..<reference.Count {
-            if cast(u32) read(*reference.To, reference.Bytes) != id || reference.To.Failed  continue;
+            to := cast(u32) read(*reference.To, reference.Bytes);
+            if reference.To.Failed  break;
+            if to != id             continue;
             if readItem(c, reference.From).IsAlpha  return reference.From;
+            examined += 1;
+            if examined == MAX_ALPHAS  return 0;
+            break;
         }
     }
 }
