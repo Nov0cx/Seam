@@ -226,3 +226,6 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - LSP: "Extract to a procedure" is not offered in templates, macros and `#signature` procedures, for a selection with a `return` or a `break` of an outer loop, or when a type has no name in the file (a polymorphic struct from `x := f()`).
 - LSP: "Move to a new file" is not offered when a variable must get a new name and an `#insert` string that is not a literal at the `#insert` uses it (a variable has no alias), or when an operator that cannot be exported has a parameter without a name or of a `#no_copy` type.
 - `Image` AVIF: images with layers that use inter prediction give `UnsupportedFeature`. The decoder uses one thread.
+- Structs: `X = 5;` does not set the default of a field that `using` promotes. Write `Field.X = 5;`.
+- `Core`: `builderInit` on a `StringBuilder` that is in use keeps the old text.
+- `Font`: `shape` stops the multiple substitutions at 64 glyphs for each character (at least 16384), without a message.
