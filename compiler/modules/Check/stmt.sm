@@ -186,6 +186,7 @@ checkStmt :: (c: *Checker, n: *Ast.Node) {
                 checkError(c, br.Span, "'%' is outside of a loop", ifx br.BranchKind == .Break then "break" else "continue");
             } else {
                 HM.set(c.Out.BranchTargets, n, target);
+                if br.BranchKind == .Break  HM.set(c.Out.LoopBreaks, target, true);
             }
         case .PushContext;
             checkPushContext(c, cast(*Ast.PushContext) n);
@@ -1139,7 +1140,7 @@ terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expan
         info, ok := outGet(c.Out.Fors, c.Base.Fors, f);
         if ok && info.Kind == .Cond && f.Iter != null {
             val, hasVal := outGet(c.Out.Values, c.Base.Values, f.Iter);
-            if hasVal && val.Kind == .Bool && val.BoolVal && !stmtHasBreak(c, f.Body) {
+            if hasVal && val.Kind == .Bool && val.BoolVal && !outContains(c.Out.LoopBreaks, c.Base.LoopBreaks, f) {
                 return true;
             }
         }
@@ -1148,112 +1149,6 @@ terminatesFor :: (c: *Checker, n: *Ast.Node, current: *Expansion, target: *Expan
     if n.Kind == .PushContext {
         pc := cast(*Ast.PushContext) n;
         return pc.Body != null && terminatesListFor(c, pc.Body.Stmts, current, target, includeInfiniteLoop);
-    }
-    return false;
-}
-
-stmtHasBreak :: (c: *Checker, n: *Ast.Node) -> bool {
-    if n == null  return false;
-    if n.Kind == .For  return false;
-    if n.Kind == .Branch {
-        br := cast(*Ast.Branch) n;
-        return br.BranchKind == .Break;
-    }
-    if n.Kind == .Block {
-        for s: (cast(*Ast.Block) n).Stmts  if stmtHasBreak(c, s)  return true;
-        return false;
-    }
-    if n.Kind == .If {
-        ifn := cast(*Ast.If) n;
-        if ifn.IsStatic {
-            taken, ok := outGet(c.Out.StaticIfs, c.Base.StaticIfs, n);
-            if !ok  return true;
-            return stmtHasBreak(c, ifx taken then ifn.Body else ifn.ElseStmt);
-        }
-        if ifn.Cond != null && ifn.Cond.Kind == .Switch {
-            sw := cast(*Ast.Switch) ifn.Cond;
-            for cc: sw.Cases {
-                for s: cc.Body  if stmtHasBreak(c, s)  return true;
-            }
-            return false;
-        }
-        return exprHasOrBreak(c, ifn.Cond) || stmtHasBreak(c, ifn.Body) || stmtHasBreak(c, ifn.ElseStmt);
-    }
-    if n.Kind == .PushContext {
-        pc := cast(*Ast.PushContext) n;
-        return pc.Body != null && stmtHasBreak(c, *pc.Body.Base);
-    }
-    if n.Kind == .Directive {
-        d := cast(*Ast.Directive) n;
-        if d.Name == "insert" {
-            nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, d);
-            if ok  for s: nodes  if stmtHasBreak(c, s)  return true;
-            return false;
-        }
-        return stmtHasBreak(c, d.Operand);
-    }
-    if n.Kind == .ExprStmt {
-        es := cast(*Ast.ExprStmt) n;
-        if es.Expr != null && es.Expr.Kind == .Directive {
-            d := cast(*Ast.Directive) es.Expr;
-            if d.Name == "insert" {
-                nodes, ok := outGet(c.Out.Inserts, c.Base.Inserts, d);
-                if ok  for s: nodes  if stmtHasBreak(c, s)  return true;
-                return false;
-            }
-        }
-        if es.Expr != null && es.Expr.Kind == .Call {
-            exp, ok := outGet(c.Out.Expansions, c.Base.Expansions, cast(*Ast.Call) es.Expr);
-            if ok && exp != null {
-                for s: exp.Body  if stmtHasBreak(c, s)  return true;
-            }
-        }
-        return exprHasOrBreak(c, es.Expr);
-    }
-    if n.Kind == .Decl {
-        d := cast(*Ast.Decl) n;
-        for v: d.Values  if exprHasOrBreak(c, v)  return true;
-        return false;
-    }
-    if n.Kind == .Assign {
-        a := cast(*Ast.Assign) n;
-        for r: a.Rhs  if exprHasOrBreak(c, r)  return true;
-        return false;
-    }
-    if n.Kind == .Return {
-        r := cast(*Ast.Return) n;
-        for v: r.Results  if exprHasOrBreak(c, v)  return true;
-        return false;
-    }
-    return false;
-}
-
-exprHasOrBreak :: (c: *Checker, n: *Ast.Node) -> bool {
-    if n == null  return false;
-    if n.Kind == .OrBranch  return (cast(*Ast.OrBranch) n).BranchKind == .OrBreak || exprHasOrBreak(c, (cast(*Ast.OrBranch) n).Expr);
-    if n.Kind == .Paren     return exprHasOrBreak(c, (cast(*Ast.Paren) n).Expr);
-    if n.Kind == .Unary     return exprHasOrBreak(c, (cast(*Ast.Unary) n).Expr);
-    if n.Kind == .Binary {
-        b := cast(*Ast.Binary) n;
-        return exprHasOrBreak(c, b.Left) || exprHasOrBreak(c, b.Right);
-    }
-    if n.Kind == .Call {
-        call := cast(*Ast.Call) n;
-        if exprHasOrBreak(c, call.Expr)  return true;
-        for a: call.Args  if exprHasOrBreak(c, a)  return true;
-        exp, ok := outGet(c.Out.Expansions, c.Base.Expansions, call);
-        if ok && exp != null {
-            for s: exp.Body  if stmtHasBreak(c, s)  return true;
-        }
-        return false;
-    }
-    if n.Kind == .Ifx {
-        ix := cast(*Ast.Ifx) n;
-        return exprHasOrBreak(c, ix.Cond) || exprHasOrBreak(c, ix.ThenExpr) || exprHasOrBreak(c, ix.ElseExpr);
-    }
-    if n.Kind == .OrElse {
-        oe := cast(*Ast.OrElse) n;
-        return exprHasOrBreak(c, oe.Expr) || exprHasOrBreak(c, oe.Fallback);
     }
     return false;
 }
