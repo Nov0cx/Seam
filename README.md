@@ -32,6 +32,7 @@ seam lir <file>             print the Lowered IR of one file
 seam run <file> [-- args]   build through LLVM 23 and run the executable
 seam build <file> -o <exe>  build through LLVM 23 (clang); a build metaprogram takes arguments after a lone -
 seam test-suite             run tests/run, tests/build and tests/error
+seam changelog              print the changelog embedded in a release build
 seam update                 replace an installed release with the latest release (-check only looks)
 seam fuzz                   compare the VM and the executables on generated programs
 ```

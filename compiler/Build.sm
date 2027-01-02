@@ -74,6 +74,28 @@ runExecutable :: (exePath: string) -> s32 #compile_time {
     return cSystem(tempCString(builderStringView(*b)));
 }
 
+appendEscapedString :: (b: *StringBuilder, text: string) #compile_time {
+    builderAppendByte(b, #char "\"");
+    for i: 0..<text.Count {
+        c := text[i];
+        if c == #char "\r"  continue;
+        if c == #char "\\" {
+            builderAppend(b, "\\\\");
+        } else if c == #char "\"" {
+            builderAppend(b, "\\\"");
+        } else if c == #char "\n" {
+            builderAppend(b, "\\n");
+        } else if c == #char "\t" {
+            builderAppend(b, "\\t");
+        } else if c == 0 {
+            builderAppend(b, "\\0");
+        } else {
+            builderAppendByte(b, c);
+        }
+    }
+    builderAppendByte(b, #char "\"");
+}
+
 build :: () #compile_time {
     setBuildOptionsDc(.{ DoOutput = false });
 
@@ -91,6 +113,16 @@ build :: () #compile_time {
     outDir  := getArg(args, "out", default = "build/stage1");
     version := getArg(args, "version", default = "dev");
 
+    changelog := "";
+    if release && !testing {
+        data, ok := compilerReadFile("../Changelog.md");
+        if !ok || data.Count == 0 {
+            compilerReport("release build requires a non-empty Changelog.md");
+            return;
+        }
+        changelog = data;
+    }
+
     wsName := ifx testing then "compiler_tests" else "seam";
     w      := compilerCreateWorkspace(wsName);
     opts   := getBuildOptions(w);
@@ -100,7 +132,13 @@ build :: () #compile_time {
     if release  setOptimization(*opts, .Optimized);
     setBuildOptions(opts, w);
 
-    addBuildString(tprint("DEBUG :: %;\nTESTING :: %;\nVERSION :: \"%\";\n", !release, testing, version), w);
+    cfg: StringBuilder;
+    builderInit(*cfg, changelog.Count + 128);
+    defer builderFree(*cfg);
+    builderAppend(*cfg, tprint("DEBUG :: %;\nTESTING :: %;\nVERSION :: \"%\";\nCHANGELOG :: ", !release, testing, version));
+    appendEscapedString(*cfg, changelog);
+    builderAppend(*cfg, ";\n");
+    addBuildString(builderStringView(*cfg), w);
 
     compilerBeginIntercept(w);
     if testing  addBuildFile("tests/compiler_tests.sm", w);

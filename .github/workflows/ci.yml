@@ -96,7 +96,7 @@ jobs:
           name="seam-${{ matrix.name }}"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="$GITHUB_REF_NAME"; else version="dev-${GITHUB_SHA::7}"; fi
           build/stage2/seam$EXE build compiler/Build.sm -no-warnings - release version="$version" out="dist/$name"
-          cp -R modules examples README.md LICENSE LICENSE-ZLIB "dist/$name/"
+          cp -R modules examples README.md Changelog.md LICENSE LICENSE-ZLIB "dist/$name/"
           cp vendor/libffi/LICENSE "dist/$name/LICENSE-libffi"
           cp vendor/llvm/LICENSE "dist/$name/LICENSE-llvm"
           cd dist
@@ -111,6 +111,7 @@ jobs:
         run: |
           cd "dist/seam-${{ matrix.name }}"
           ./seam$EXE version
+          test -n "$(./seam$EXE changelog)"
           ./seam$EXE check examples
           ./seam$EXE run examples/01_basics/hello.sm
           ./seam$EXE run examples/07_interfaces/basic_binding.sm
@@ -142,6 +143,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
@@ -151,13 +153,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          notes="$(cat <<'EOF'
+          tag="$GITHUB_REF_NAME"
+          changelog="$(awk -v hdr="## $tag" '
+            index($0, hdr) == 1 && (length($0) == length(hdr) || substr($0, length(hdr) + 1, 1) == " ") { found=1; next }
+            /^## / && found { exit }
+            found { print }
+          ' Changelog.md)"
+          if [ -z "$changelog" ]; then
+            echo "::error::Changelog.md has no section for $tag"
+            exit 1
+          fi
+          {
+            printf '## Changes\n\n%s\n\n' "$changelog"
+            cat <<'EOF'
           ## Runtime requirements
 
-          Release archives contain the `seam` compiler binary (with LLVM 23 statically linked), `modules/`, `examples/` and license files. `clang` 23 is required on `PATH` for linking compiled programs:
+          Release archives contain the `seam` compiler binary (with LLVM 23 statically linked), `modules/`, `examples/`, `Changelog.md` and license files. `clang` 23 is required on `PATH` for linking compiled programs:
 
           - **Windows x64**: install LLVM 23 with `clang` on `PATH`.
           - **Linux x64**: install `clang-23` (for example from `apt.llvm.org`) with `clang` on `PATH`.
           EOF
-          )"
-          gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --notes "$notes" --generate-notes --verify-tag
+          } > release-notes.md
+          gh release create "$tag" release/* --title "$tag" --notes-file release-notes.md --verify-tag
