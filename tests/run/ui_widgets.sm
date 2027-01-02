@@ -1,0 +1,203 @@
+// UI module: the value widgets, by a click or a key: buttons, choices, steppers, pickers, trees,
+// plots and the color picker.
+#import "Core";
+#import "UI";
+
+Kind  :: enum { Box; Ball; Cone; }
+Many  :: enum { One; Two; Three; Four; Five; }
+Perms :: enum_flags u32 { Read; Write; Run; }
+
+State :: struct {
+    Clicks:   s64;
+    On:       bool;
+    Check:    bool;
+    Row:      s64;
+    Count:    s64;
+    Small:    f32;
+    Kind:     Kind;
+    Many:     Many;
+    Perms:    Perms;
+    Open:     bool;
+    Node:     s64;
+    Color:    Color;
+    Vector:   [3] f32;
+    Span:     s64;
+    Range:    TimeRange;
+}
+
+Driver :: struct {
+    UI:    UIContext;
+    In:    Input;
+    State: State;
+    Build: (s: *State);
+}
+
+frame :: (d: *Driver) { uiMultiFrame(*d.UI, d.In) { d.Build(*d.State); } }
+
+find :: (d: *Driver, text: string, nth := 0) -> Rect {
+    left := nth;
+    for uiDrawList(*d.UI) {
+        if it.Kind != .Text || it.Text != text  continue;
+        if left == 0  return it.Rect;
+        left -= 1;
+    }
+    print("(no text '%')\n", text);
+    return .{};
+}
+
+clickAt :: (d: *Driver, x: f32, y: f32) {
+    d.In.MouseX = x;
+    d.In.MouseY = y;
+    for down: [3] bool.[false, true, false] {
+        d.In.MouseDown = down;
+        frame(d);
+    }
+}
+
+click :: (d: *Driver, text: string, nth := 0) {
+    r := find(d, text, nth);
+    clickAt(d, r.Pos[0] + r.Size[0] * 0.5, r.Pos[1] + r.Size[1] * 0.5);
+}
+
+press :: (d: *Driver, key: Key) {
+    d.In.KeyEvents = KeyEvent.[.{ Key = key }];
+    frame(d);
+    none: [] KeyEvent;
+    d.In.KeyEvents = none;
+}
+
+begin :: (d: *Driver, build: (s: *State)) {
+    uiInit(*d.UI);
+    d.UI.Config.NoAnim = true;
+    d.Build = build;
+    d.In = .{ ViewW = 600, ViewH = 900, DeltaTime = 0.016, MouseX = -10, MouseY = -10 };
+    frame(d);
+    frame(d);
+}
+
+buttons :: () {
+    d: Driver;
+    begin(*d, (s: *State) {
+        heading("Title");
+        spacer();
+        if primaryButton("Save")  s.Clicks += 1;
+        if iconButton("x")        s.Clicks += 10;
+        toggleButton("Snap", *s.On);
+        checkbox("Visible", *s.Check);
+        for name, i: string.["first", "second"]  if selectable(name, s.Row == i, .{ Key = name }).Clicked  s.Row = i;
+    });
+    defer uiShutdown(*d.UI);
+    title := find(*d, "Title");
+    click(*d, "Save");
+    click(*d, "x");
+    click(*d, "Snap");
+    click(*d, "Visible");
+    click(*d, "second");
+    s := *d.State;
+    print("buttons: clicks=% on=% check=% row=%\n", s.Clicks, s.On, s.Check, s.Row);
+    press(*d, .Enter);
+    click(*d, "Visible");
+    click(*d, "Snap");
+    print("again: on=% check=% heading=%\n", s.On, s.Check, title.Size[1] > find(*d, "Save").Size[1]);
+}
+
+numbers :: () {
+    d: Driver;
+    begin(*d, (s: *State) {
+        stepper("Count", *s.Count, 5);
+        stepper("Small", *s.Small, 0.25);
+        enumPicker("Kind", *s.Kind);
+        enumPicker("Perms", *s.Perms);
+        enumPicker("Many", *s.Many);
+        dragVector("Vector", s.Vector, step = 0.5);
+    });
+    defer uiShutdown(*d.UI);
+    click(*d, "+");
+    click(*d, "+");
+    click(*d, "-");
+    click(*d, "-", 1);
+    click(*d, "Ball");
+    click(*d, "Read");
+    click(*d, "Run");
+    click(*d, "Read");
+    click(*d, "One");     // the combo box of an enum with more than four members
+    click(*d, "Four");
+    s := *d.State;
+    print("numbers: count=% small=% kind=% perms=% many=%\n", s.Count, s.Small, s.Kind, s.Perms, s.Many);
+    print("text: % % % %\n", numberText(-0.5, 3), numberText(2.0005, 3), numberText(-0.0001, 3), numberText(12, 0));
+}
+
+trees :: () {
+    d: Driver;
+    begin(*d, (s: *State) {
+        if treeRow("root", 0, *s.Open, s.Node == 1).Clicked  s.Node = 1;
+        if s.Open && treeRow("leaf", 1, null, s.Node == 2).Clicked  s.Node = 2;
+        if assetTile("mesh", 0, false).Clicked  s.Node = 3;
+    });
+    defer uiShutdown(*d.UI);
+    s := *d.State;
+    click(*d, "root");
+    print("tree: node=% open=%", s.Node, s.Open);
+    press(*d, .Right);
+    print(" right=%", s.Open);
+    frame(*d);
+    print(" indent=%", find(*d, "leaf").Pos[0] - find(*d, "root").Pos[0]);
+    click(*d, "leaf");
+    print(" node=%", s.Node);
+    click(*d, "mesh");
+    print(" tile=%\n", s.Node);
+}
+
+plots :: () {
+    d: Driver;
+    d.State.Span = -1;
+    begin(*d, (s: *State) {
+        plotLines(f32.[1, 3, 2], lo = 0, hi = 4);
+        plotBars(f32.[1, -1, 2]);
+        budgetBar("Frame", 12.5, 16);
+        picked := flameGraph(FlameSpan.[.{ "update", 0, 6, 0, .{} }, .{ "draw", 6, 10, 0, .{} }, .{ "shadows", 6, 9, 1, .{} }], *s.Range);
+        if picked >= 0  s.Span = picked;
+        label(fitText("a long text that does not fit", 60));
+    });
+    defer uiShutdown(*d.UI);
+    click(*d, "draw");
+    s := *d.State;
+    print("plots: span=% range=% % budget=%\n", s.Span, s.Range.Start, s.Range.End, find(*d, "12.5 / 16 ms").Size[0] > 0);
+}
+
+colors :: () {
+    d: Driver;
+    d.State.Color = rgba(0, 0, 1);
+    begin(*d, (s: *State) {
+        colorPicker(*s.Color);
+        label("below");
+    });
+    defer uiShutdown(*d.UI);
+    // The top right corner of the square is the pure hue, the bottom is black.
+    box := d.UI.Root.First;
+    square := box.First.Rect;
+    clickAt(*d, square.Pos[0] + 1, square.Pos[1]);
+    white := tprint("%", hexText(d.State.Color)); // the text lives for one frame
+    clickAt(*d, square.Pos[0] + square.Size[0] - 1, square.Pos[1]);
+    blue := tprint("%", hexText(d.State.Color));
+    clickAt(*d, square.Pos[0] + 20, square.Pos[1] + square.Size[1] - 0.25);
+    print("colors: % % %\n", white, blue, hexText(d.State.Color));
+}
+
+main :: () {
+    buttons();
+    numbers();
+    trees();
+    plots();
+    colors();
+}
+
+/* expected
+buttons: clicks=11 on=true check=true row=1
+again: on=false check=false heading=true
+numbers: count=5 small=-0.25 kind=Ball perms=Run many=Four
+text: -0.5 2.001 0 12
+tree: node=1 open=false right=true indent=14 node=2 tile=3
+plots: span=1 range=0 10 budget=true
+colors: #FFFFFF #0000FF #000000
+*/
