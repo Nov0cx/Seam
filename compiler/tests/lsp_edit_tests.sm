@@ -2060,3 +2060,44 @@ lspNoNameAtCursor :: () @test {
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
+
+// Types and signatures in hovers and completions have the syntax of the language.
+lspReadableTypes :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        A :: "/ws/types.sm";
+        head := #string END
+apply :: (list: [] s64, call: (a: s64) -> s64, n := 2) -> s64 { return call(list[0]) + n; }
+twice :: (v: $T) -> T { return v + v; }
+make :: ($T: Type, count: s64) -> *T { _ = count; return null; }
+none :: (v: $T, call: (a: T) -> T) { _ = call(v); }
+END;
+        detail :: (list: *JSON.Value, label: string) -> string {
+            item := fixtureItem(list, label);
+            return ifx item == null then "" else JSON.getString(item, "detail", "");
+        }
+        list := fixtureAskAt(*f, "completion", A, tprint("%\nmain :: () { ap| }\n", head));
+        expectEq(detail(list, "apply"), "(list: [] s64, call: (a: s64) -> s64, n := 2) -> s64");
+        expectEq(detail(list, "twice"), "(v: $T) -> T");
+        list = fixtureAskAt(*f, "completion", A, tprint("%\nmain :: () { _ = apply(ca|); }\n", head));
+        expectEq(detail(list, "call ="), "(a: s64) -> s64");
+        // A template without an instance has no types.
+        list = fixtureAskAt(*f, "completion", A, "never :: (list: [] $T, call: (a: T) -> T) { local: [2] *s64; lo| }\nmain :: () { }\n");
+        expectEq(detail(list, "list"), "[] $T");
+        expectEq(detail(list, "call"), "(a: T) -> T");
+        expectEq(detail(list, "local"), "[2] *s64");
+
+        hover :: (f: *LspFixture, text: string) -> string {
+            return JSON.getString(JSON.get(fixtureAskAt(f, "hover", A, text), "contents"), "value", "");
+        }
+        expect(Strings.contains(hover(*f, tprint("%\nmain :: () { _ = twi|ce(1); }\n", head)), "twice :: (v: s64) -> s64\n"));
+        expect(Strings.contains(hover(*f, tprint("%\nmain :: () { _ = ma|ke(s32, 1); }\n", head)), "make :: (count: s64) -> *s32\n"));
+        expect(Strings.contains(hover(*f, "non|e :: (v: $T, call: (a: T) -> T) { _ = call(v); }\nmain :: () { }\n"), "none :: (v: $T, call: (a: T) -> T)\n"));
+        expect(Strings.contains(hover(*f, "twi|ce :: (v: $T) -> T { return v + v; }\nmain :: () { _ = twice(1); }\n"), "twice :: (v: $T) -> T\n"));
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

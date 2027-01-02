@@ -212,7 +212,7 @@ addEntity :: (checked: *Check.CheckedFile, e: *Check.Entity, sort: u8, list: *Co
             item.Kind = .Function;
             first := ifx e.Kind == .OverloadSet && e.Overloads.Count > 0 then e.Overloads[0] else e;
             pt, _ := declaredProcType(checked, first);
-            if pt != null  Ast.writeToBuilder(*b, *pt.Base);
+            if pt != null  builderAppend(*b, sourceSignature(checked, first, "").Label);
             if pt != null && list.Calls  item.Snippet = callSnippet(e.Name, pt, e.Overloads.Count > 1);
             if e.Overloads.Count > 1  formatToBuilder(*b, " (+% overloads)", e.Overloads.Count - 1);
         case .Type, .PolyStruct;
@@ -334,15 +334,15 @@ addNames :: (checked: *Check.CheckedFile, lf: *Check.LspFile, chain: [] *Ast.Nod
 addSyntaxNames :: (lf: *Check.LspFile, offset: u32, list: *CompletionList) {
     for < n: findNodeChain(lf.Root, offset, TEMP) {
         if n.Kind == {
-            case .Block;      addDeclNames((cast(*Ast.Block) n).Stmts, offset, list);
-            case .CaseClause; addDeclNames((cast(*Ast.CaseClause) n).Body, offset, list);
+            case .Block;      addDeclNames(lf.File, (cast(*Ast.Block) n).Stmts, offset, list);
+            case .CaseClause; addDeclNames(lf.File, (cast(*Ast.CaseClause) n).Body, offset, list);
             case .For;
                 for nm: (cast(*Ast.For) n).Names  addItem(list, .{ Label = Strings.clone(nm.Name, TEMP), Kind = .Variable });
             case .ProcLit;
                 pt := (cast(*Ast.ProcLit) n).Type;
                 if pt == null  continue;
                 for p: pt.Params {
-                    if p.Name != null  addItem(list, .{ Label = Strings.clone(p.Name.Name, TEMP), Kind = .Variable, Detail = nodeDetail(p.Type) });
+                    if p.Name != null  addItem(list, .{ Label = Strings.clone(p.Name.Name, TEMP), Kind = .Variable, Detail = nodeDetail(lf.File, p.Type) });
                     addPolyNames(p.Type, list);
                 }
             case .StructType;
@@ -354,11 +354,13 @@ addSyntaxNames :: (lf: *Check.LspFile, offset: u32, list: *CompletionList) {
     }
 }
 
-nodeDetail :: (n: *Ast.Node) -> string {
-    if n == null  return "";
+// The source text of a node on one line.
+nodeDetail :: (file: *Source.SourceFile, n: *Ast.Node) -> string {
+    text := textOf(file, n);
+    if text.Count == 0  return "";
     b: StringBuilder;
     builderInit(*b, 32, TEMP);
-    Ast.writeToBuilder(*b, n);
+    appendOneLine(*b, text);
     return shortText(builderTakeString(*b));
 }
 
@@ -375,14 +377,14 @@ addPolyNames :: (n: *Ast.Node, list: *CompletionList) {
     for c: children  addPolyNames(c, list);
 }
 
-addDeclNames :: (stmts: [] *Ast.Node, offset: u32, list: *CompletionList) {
+addDeclNames :: (file: *Source.SourceFile, stmts: [] *Ast.Node, offset: u32, list: *CompletionList) {
     for st: stmts {
         if st == null || st.Kind != .Decl  continue;
         d := cast(*Ast.Decl) st;
         if !d.IsConstant && d.Span.Hi > offset  continue;
         for nm: d.Names {
             if nm.Kind != .Ident  continue;
-            addItem(list, .{ Label = Strings.clone((cast(*Ast.Ident) nm).Name, TEMP), Kind = ifx d.IsConstant then CompletionKind.Constant else CompletionKind.Variable, Detail = nodeDetail(d.Type) });
+            addItem(list, .{ Label = Strings.clone((cast(*Ast.Ident) nm).Name, TEMP), Kind = ifx d.IsConstant then CompletionKind.Constant else CompletionKind.Variable, Detail = nodeDetail(file, d.Type) });
         }
     }
 }
@@ -405,11 +407,11 @@ addNamedElements :: (checked: *Check.CheckedFile, lf: *Check.LspFile, chain: [] 
         count := ifx e.Kind == .OverloadSet then e.Overloads.Count else 1;
         for i: 0..<count {
             o := ifx e.Kind == .OverloadSet then e.Overloads[i] else e;
-            params, _ := calleeParams(checked, o);
+            params, owner := calleeParams(checked, o);
             for f: params {
                 if f.Name == null || HM.contains(used, f.Name.Name)  continue;
                 name := Strings.clone(f.Name.Name, TEMP);
-                addItem(list, .{ Label = tprint("% =", name), InsertText = tprint("% = ", name), Kind = .Property, Detail = nodeDetail(f.Type), Sort = 1 });
+                addItem(list, .{ Label = tprint("% =", name), InsertText = tprint("% = ", name), Kind = .Property, Detail = nodeDetail(owner.File, f.Type), Sort = 1 });
             }
         }
     }
