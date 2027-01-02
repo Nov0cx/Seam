@@ -230,5 +230,8 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - `Core`: `builderInit` on a `StringBuilder` that is in use keeps the old text.
 - `Font`: `shape` stops the multiple substitutions at 64 glyphs for each character (at least 16384), without a message.
 - Names of imports: no error when an overload set gets a member from an `#if`, `#insert` or `#import` after the directive itself used the set. The use keeps the overload that it selected.
-- Linux: `#run` cannot pass a `#pack` struct to C by value when a `#bits` field of it crosses its storage unit. It gives an error.
+- Linux: `#run` cannot pass a `#pack` struct to C by value when a `#bits` field of it crosses its storage unit, or when another field is not aligned. It gives an error.
 - Globals: in a cycle of initializers, only `*name` is an address constant. `*name[0]`, `*name.Field`, `*Module.name`, or a `#run` call in the same initializer, gives "depends on itself".
+- Relative pointers: a literal in an `ifx`, in a `return` of an inlined body or in `a, b = .{...}, .{...};` is built on the stack, so a `~T` in it traps when its target is a global or on the heap. Only `x = .{...};` builds it in the destination.
+- `bool`: `b == true` is false for a byte that is not 0 or 1, but `if b` is true.
+- `#run` cache: a hit writes all standard output and then all error output. The order between the two is lost.
