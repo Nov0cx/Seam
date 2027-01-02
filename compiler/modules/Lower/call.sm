@@ -60,18 +60,18 @@ canInline :: (l: *Lowerer, lit: *Ast.ProcLit) -> bool {
 }
 
 // The results of an inlined body or a macro from its result slots: None, one value, or a tuple.
-loadResults :: (l: *Lowerer, results: [] *Types.Type, resultSlots: [] IR.Slot, resT: *Types.Type) -> IR.Value {
+loadResults :: (l: *Lowerer, results: [] *Types.Type, resultSlots: [] MergeSlot, resT: *Types.Type) -> IR.Value {
     if results.Count == 0  return IR.valNone();
-    if results.Count == 1  return load(l, results[0], IR.valSlot(resultSlots[0]));
+    if results.Count == 1  return loadMerge(l, results[0], resultSlots[0]);
     vals := newArray(results.Count, IR.Value, TEMP);
-    for rt, i: results  vals[i] = load(l, rt, IR.valSlot(resultSlots[i]));
+    for rt, i: results  vals[i] = loadMerge(l, rt, resultSlots[i]);
     return emit(l, .{ Op = .MakeTuple, Type = resT }, ..vals);
 }
 
 inlineProcCall :: (l: *Lowerer, callNode: *Ast.Call, info: *Check.ProcInfo, argVals: [] IR.Value, resT: *Types.Type, callSpan: Source.Span) -> IR.Value {
     results     := info.Type.Results;
-    resultSlots := newArray(results.Count, IR.Slot, TEMP);
-    for rt, i: results  resultSlots[i] = tempSlot(l, rt);
+    resultSlots := newArray(results.Count, MergeSlot, TEMP);
+    for rt, i: results  resultSlots[i] = mergeSlot(l, rt);
     exitB := addBlock(l);
 
     savedSite := enterCallSite(l, callSpan);
@@ -165,8 +165,8 @@ inlineProcCall :: (l: *Lowerer, callNode: *Ast.Call, info: *Check.ProcInfo, argV
 // The code of a macro call: its body with the argument values in its parameters.
 lowerExpansion :: (l: *Lowerer, exp: *Check.Expansion, argVals: [] IR.Value, resT: *Types.Type) -> IR.Value {
     results     := exp.Results;
-    resultSlots := newArray(results.Count, IR.Slot, TEMP);
-    for rt, i: results  resultSlots[i] = tempSlot(l, rt);
+    resultSlots := newArray(results.Count, MergeSlot, TEMP);
+    for rt, i: results  resultSlots[i] = mergeSlot(l, rt);
     exitB := addBlock(l);
     savedSite   := enterCallSite(l, exp.Call.Span);
     savedSpan   := l.Span;
@@ -680,7 +680,7 @@ lowerOrElse :: (l: *Lowerer, v: *Ast.OrElse, resT: *Types.Type) -> IR.Value {
     val     := extract(l, valT, 0, x);
     errVal  := extract(l, errT, 1, x);
     isErr   := lowerIsError(l, errVal, errT);
-    resSlot := IR.valSlot(tempSlot(l, resT));
+    resSlot := mergeSlot(l, resT);
 
     errB  := addBlock(l);
     okB   := addBlock(l);
@@ -689,21 +689,21 @@ lowerOrElse :: (l: *Lowerer, v: *Ast.OrElse, resT: *Types.Type) -> IR.Value {
     base  := l.Defers.Count;
 
     l.Block = okB;
-    store(l, valT, resSlot, val);
+    storeMerge(l, valT, resSlot, val);
     br(l, doneB);
 
     l.Block = errB;
     fb := lowerExpr(l, v.Fallback);
     guardDefers(l, base, condB);
     if !terminated(l) {
-        store(l, valT, resSlot, fb);
+        storeMerge(l, valT, resSlot, fb);
         br(l, doneB);
     }
     l.Block = condB;
     brIf(l, isErr, errB, okB);
 
     l.Block = doneB;
-    return load(l, resT, resSlot);
+    return loadMerge(l, resT, resSlot);
 }
 
 // Packs a value of the concrete type from into an Any { Type: *TypeInfo, ValuePointer: *void }.

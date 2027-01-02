@@ -265,6 +265,43 @@ fixRelElems :: (l: *Lowerer, elem: *Types.Type, data: IR.Value, count: IR.Value,
     l.Block = exitB;
 }
 
+// A slot for a value from one of several blocks. The bytes of an aggregate with relative pointers stay
+// as they are at the home of the value, because the slot can be too far from the targets for the
+// offset type. Home is a slot with the address of the home as an integer.
+MergeSlot :: struct {
+    Value: IR.Value;
+    Home:  IR.Value; // None without relative pointers in an aggregate
+}
+
+mergeSlot :: (l: *Lowerer, t: *Types.Type) -> MergeSlot {
+    m := MergeSlot.{ Value = IR.valSlot(tempSlot(l, t)) };
+    if usesRelativePtrs(l) && Types.isRelativeAggregate(t)  m.Home = IR.valSlot(tempSlot(l, Types.tU64));
+    return m;
+}
+
+storeMerge :: (l: *Lowerer, t: *Types.Type, m: MergeSlot, v: IR.Value) {
+    if m.Home.Kind == .None {
+        store(l, t, m.Value, v);
+        return;
+    }
+    emit(l, .{ Op = .Store, Type = t }, m.Value, v);
+    home := m.Value;
+    if v.Kind == .Reg {
+        h, ok := HM.get(l.Homes, v.RegVal);
+        if ok  home = h;
+    }
+    store(l, Types.tU64, m.Home, offsetBase(l, home, Types.tU64));
+}
+
+loadMerge :: (l: *Lowerer, t: *Types.Type, m: MergeSlot) -> IR.Value {
+    v := load(l, t, m.Value);
+    if m.Home.Kind != .None {
+        home := emit(l, .{ Op = .IntToPtr, Type = ptrTo(l, t) }, load(l, Types.tU64, m.Home));
+        HM.set(l.Homes, v.RegVal, home);
+    }
+    return v;
+}
+
 // Lowers rhs into dstAddr. Compound literals are built in place.
 lowerStoreTo :: (l: *Lowerer, dstAddr: IR.Value, rhs: *Ast.Node, dstType: *Types.Type) {
     if rhs.Kind == .CompoundLit && !HM.contains(l.Checked.Converts, rhs) && !HM.contains(l.Precomputed, rhs) {
@@ -377,24 +414,24 @@ lowerIfx :: (l: *Lowerer, v: *Ast.Ifx, t: *Types.Type) -> IR.Value {
     if v.IsStatic  return lowerExpr(l, chosenExpr(l, v));
     if v.Cond.Kind == .Switch  return lowerSwitchIfx(l, cast(*Ast.Switch) v.Cond, t);
     if v.ThenExpr == null {
-        result := IR.valSlot(tempSlot(l, t));
+        result := mergeSlot(l, t);
         aVal   := lowerExpr(l, v.Cond);
-        store(l, t, result, aVal);
+        storeMerge(l, t, result, aVal);
         cond  := lowerTruthy(l, aVal, t);
         elseB := addBlock(l);
         done  := addBlock(l);
         condB := l.Block;
         base  := l.Defers.Count;
         l.Block = elseB;
-        store(l, t, result, lowerExpr(l, v.ElseExpr));
+        storeMerge(l, t, result, lowerExpr(l, v.ElseExpr));
         guardDefers(l, base, condB);
         br(l, done);
         l.Block = condB;
         brIf(l, cond, done, elseB, branchWeight(l, *v.Base));
         l.Block = done;
-        return load(l, t, result);
+        return loadMerge(l, t, result);
     }
-    result := IR.valSlot(tempSlot(l, t));
+    result := mergeSlot(l, t);
     cond   := lowerExpr(l, v.Cond);
     thenB  := addBlock(l);
     elseB  := addBlock(l);
@@ -402,18 +439,18 @@ lowerIfx :: (l: *Lowerer, v: *Ast.Ifx, t: *Types.Type) -> IR.Value {
     condB  := l.Block;
     base   := l.Defers.Count;
     l.Block = thenB;
-    store(l, t, result, lowerExpr(l, v.ThenExpr));
+    storeMerge(l, t, result, lowerExpr(l, v.ThenExpr));
     guardDefers(l, base, condB);
     br(l, done);
     base = l.Defers.Count;
     l.Block = elseB;
-    store(l, t, result, lowerExpr(l, v.ElseExpr));
+    storeMerge(l, t, result, lowerExpr(l, v.ElseExpr));
     guardDefers(l, base, condB);
     br(l, done);
     l.Block = condB;
     brIf(l, cond, thenB, elseB, branchWeight(l, *v.Base));
     l.Block = done;
-    return load(l, t, result);
+    return loadMerge(l, t, result);
 }
 
 lowerSelector :: (l: *Lowerer, v: *Ast.Selector, t: *Types.Type) -> IR.Value {
@@ -514,7 +551,7 @@ lowerTruthy :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> IR.Value {
 lowerSwitchIfx :: (l: *Lowerer, sw: *Ast.Switch, t: *Types.Type) -> IR.Value {
     subj   := lowerExpr(l, sw.Subject);
     subjT  := finalType(l, sw.Subject);
-    result := IR.valSlot(tempSlot(l, t));
+    result := mergeSlot(l, t);
     done   := addBlock(l);
 
     bodies := newArray(sw.Cases.Count, IR.BlockId, TEMP);
@@ -547,7 +584,7 @@ lowerSwitchIfx :: (l: *Lowerer, sw: *Ast.Switch, t: *Types.Type) -> IR.Value {
         }
         if !terminated(l) {
             es := cast(*Ast.ExprStmt) clause.Body[clause.Body.Count - 1];
-            store(l, t, result, lowerExpr(l, es.Expr));
+            storeMerge(l, t, result, lowerExpr(l, es.Expr));
         }
         runDefers(l, base);
         l.Defers.Count = base;
@@ -559,7 +596,7 @@ lowerSwitchIfx :: (l: *Lowerer, sw: *Ast.Switch, t: *Types.Type) -> IR.Value {
         enumTrap(l, subj, subjT);
     }
     l.Block = done;
-    return load(l, t, result);
+    return loadMerge(l, t, result);
 }
 
 lowerFieldPath :: (l: *Lowerer, baseAddr: IR.Value, steps: [] Check.FieldStep) -> IR.Value {
