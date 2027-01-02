@@ -2250,3 +2250,47 @@ lspDiagnosticsOfPrograms :: () @test {
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
+
+// Each of these files has an error that only the check of the correct program finds.
+lspProgramOfFile :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        // The errors in the open file, and the number of errors that are not in it.
+        errorsOf :: (f: *LspFixture, path: string, text: string) -> string {
+            fixtureFile(path, text);
+            fixtureOpen(f, path, text);
+            b: StringBuilder;
+            builderInit(*b, 64, TEMP);
+            if f.Server.Snapshot == null  return "no check";
+            for d: f.Server.Snapshot.Diags.List {
+                if d.Severity != .Error  continue;
+                formatToBuilder(*b, "%:% ", Check.baseOf(d.File.Path), d.Message);
+            }
+            return builderTakeString(*b);
+        }
+        MISSING :: "undeclared name 'missing' ";
+
+        // The second entry of Build.sm reads the file, through a module.
+        fixtureFile("/bld/Build.sm", "build :: () {\n    addBuildFile(\"main.sm\", w);\n    addBuildFile(\"tool/tool.sm\", w);\n}\n");
+        fixtureFile("/bld/main.sm", "main :: () { }\n");
+        fixtureFile("/bld/tool/tool.sm", "#import \"Kit\";\nmain :: () { kit(); }\n");
+        fixtureFile("/bld/modules/Kit/Kit.sm", "#load \"sub/deep.sm\";\nkit :: () { deep(LIMIT); }\nLIMIT :: 3;\n");
+        // The owner is in a directory above. 'LIMIT' is only in the module.
+        expectEq(errorsOf(*f, "/bld/modules/Kit/sub/deep.sm", "deep :: (n: s64) { _ = n + LIMIT; missing(); }\n"), tprint("deep.sm:%", MISSING));
+        expectEq(f.Server.Snapshot.Project.EntryPath, "/bld/tool/tool.sm");
+        // No entry reads this file.
+        expectEq(errorsOf(*f, "/bld/modules/Alone.sm", "alone :: () { missing(); }\n"), tprint("Alone.sm:%", MISSING));
+
+        // Impls with parameters that have no default value.
+        fixtureFile("/impls/modules/Wave/Wave.smi", "#interface Wave(SIZE: s64, K: #interface \"Key\");\nwave :: () -> s64;\n");
+        fixtureFile("/impls/modules/Wave/Plain.sm", "#implements Wave, \"Plain\";\nwave :: #signature { return SIZE; }\n");
+        fixtureFile("/impls/modules/Key/Key.smi", "#interface Key;\nkey :: () -> s64;\n");
+        fixtureFile("/impls/modules/Key/Any.sm", "#implements Key, \"Any\";\nkey :: #signature { return 1; }\n");
+        expectEq(errorsOf(*f, "/impls/modules/Wave/Trace.sm", "#implements Wave, \"Trace\"(inner: Wave, LEVEL: s64, NAME: string, ON: bool, SCALE: f32);\nwave :: #signature { missing(); return inner.wave() + K.key(); }\n"), tprint("Trace.sm:%", MISSING));
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
