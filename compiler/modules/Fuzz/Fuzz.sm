@@ -9,6 +9,7 @@ IR        :: #import "IR";
 Workspace :: #import "Workspace";
 Build     :: #import "Build";
 Link      :: #import "Link";
+Target    :: #import "Target";
 Strings   :: #import "Strings";
 OSFS      :: #import "FileSystem"(impl = "OS");
 OSClock   :: #import "Clock"(impl = "OS");
@@ -42,6 +43,7 @@ Failure :: struct {
 // The strings of the failures live in Allocator.
 Summary :: struct {
     Allocator: Allocator;
+    Error:     string; // not empty: the run did not start
     Total:     s64;
     Passed:    s64;
     Completed: s64; // programs that finished without a trap
@@ -49,7 +51,8 @@ Summary :: struct {
     Failures:  [..] Failure;
 }
 
-// Runs opts.Count generated programs from opts.Seed, prints the failures and a summary line.
+// Runs opts.Count generated programs from opts.Seed, prints the failures and a summary line. The
+// comparison needs clang: without it, no program runs and Error is set.
 runFuzz :: (opts: Options, allocator: Allocator) -> Summary {
     s: Summary;
     s.Allocator = allocator;
@@ -59,22 +62,24 @@ runFuzz :: (opts: Options, allocator: Allocator) -> Summary {
     maxSteps := ifx opts.MaxSteps > 0 then opts.MaxSteps else DEFAULT_MAX_STEPS;
 
     clang, clangErr := Link.findToolchain(opts.Clang, allocator);
-    haveClang := clangErr.Count == 0;
-    if !haveClang  print("note: skipping LLVM differential checks (%)\n", clangErr);
+    if clangErr.Count > 0 {
+        s.Error = clangErr;
+        return s;
+    }
 
     tmpDir := aprint(allocator, "%/seam-fuzz-%-%", Link.tempDirectory(), Link.processId(), OSClock.wallClock());
-    if haveClang && !Link.makeDirectories(tmpDir) {
-        print("fuzz: cannot make '%'\n", tmpDir);
-        haveClang = false;
+    if !Link.makeDirectories(tmpDir) {
+        s.Error = aprint(allocator, "cannot make '%'", tmpDir);
+        return s;
     }
-    defer if haveClang  Link.removeTree(tmpDir);
+    defer Link.removeTree(tmpDir);
 
     if opts.SaveDir.Count > 0  Link.makeDirectories(opts.SaveDir);
 
     for i: 0..<count {
         seed := startSeed + cast(u64) i;
         s.Total += 1;
-        ok, trapped := runOne(*s, seed, i, haveClang, clang, tmpDir, maxSteps, opts);
+        ok, trapped := runOne(*s, seed, i, clang, tmpDir, maxSteps, opts);
         if ok {
             s.Passed += 1;
             if trapped {
@@ -114,7 +119,7 @@ saveFailure :: (dir: string, seed: u64, src: string) {
 }
 
 // Returns whether the program of seed passed, and whether it trapped.
-runOne :: (s: *Summary, seed: u64, idx: s64, haveClang: bool, clang: string, tmpDir: string, maxSteps: s64, opts: Options) -> bool, bool {
+runOne :: (s: *Summary, seed: u64, idx: s64, clang: string, tmpDir: string, maxSteps: s64, opts: Options) -> bool, bool {
     arena: Arena;
     arenaInit(*arena, 256 * KiB);
     defer arenaFree(*arena);
@@ -181,8 +186,6 @@ runOne :: (s: *Summary, seed: u64, idx: s64, haveClang: bool, clang: string, tmp
         }
     }
 
-    if !haveClang  return true, !vmOk;
-
     // The debug build must match the VM on the output and on the trap.
     if !checkBuild(s, seed, idx, false, clang, tmpDir, *m, src, vmOk, vmOut, trapFile, trapLine, trapCol, trapMsg, opts, a) {
         return false, !vmOk;
@@ -202,11 +205,15 @@ runOne :: (s: *Summary, seed: u64, idx: s64, haveClang: bool, clang: string, tmp
 checkBuild :: (s: *Summary, seed: u64, idx: s64, release: bool, clang: string, tmpDir: string, m: *IR.Module, src: string, vmOk: bool, vmOut: string, trapFile: string, trapLine: s64, trapCol: s64, trapMsg: string, opts: Options, a: Allocator) -> bool {
     kind := ifx release then "llvm-release" else "llvm-debug";
     exePath := Workspace.exePathIn(tmpDir, aprint(a, "fuzz_%_%", idx, ifx release then "rel" else "dbg"), a);
-    defer OSFS.remove(exePath);
+    defer {
+        OSFS.remove(exePath);
+        debugExt := Target.hostTarget().SDK.Packaging.DebugInfoExtension;
+        if debugExt.Count > 0  OSFS.remove(aprint(a, "%%", Strings.trimSuffix(exePath, ".exe"), debugExt));
+    }
 
     bd: Diag.Diagnostics;
     Diag.init(*bd, a);
-    bo := Build.Options.{ Clang = clang, CacheDir = tmpDir, Verify = true, FullPath = opts.FullPath };
+    bo := Build.Options.{ Clang = clang, CacheDir = tmpDir, NoObjectCache = true, Verify = true, FullPath = opts.FullPath };
     if !Build.writeOutput(cast(*void) *bo, m, *bd, exePath, .Executable, release) {
         msg := ifx bd.ErrorCount > 0 then Strings.trimSpace(Diag.toString(*bd, a)) else "the build failed";
         addFailure(s, seed, kind, msg, src);
