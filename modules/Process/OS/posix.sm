@@ -40,11 +40,9 @@ run :: (args: [] string, allocator := context.Allocator) -> Result {
                     cClose(devNull);
                 }
             }
+            // exec closes the pipes: dup2 removes close-on-exec only from the copies.
             dup2Retry(out[1], 1);
             dup2Retry(out[1], 2);
-            if out[0] > 2     cClose(out[0]);
-            if out[1] > 2     cClose(out[1]);
-            if failed[0] > 2  cClose(failed[0]);
             cExecvp(argv[0], argv.Data);
             byte: u8 = 1;
             writeRetry(failed[1], *byte, 1);
@@ -67,15 +65,14 @@ run :: (args: [] string, allocator := context.Allocator) -> Result {
     probe: u8;
     execFailed := readRetry(failed[0], *probe, 1) > 0;
     cClose(failed[0]);
-    status: s32;
-    waitpidRetry(child, *status, 0);
+    exitCode := waitExitCode(child);
     if execFailed {
         arrayFree(*bytes);
         result.Output = failureText(args[0], allocator);
         return result;
     }
     result.Started  = true;
-    result.ExitCode = decodeStatus(status);
+    result.ExitCode = exitCode;
     result.Output   = cast(string) bytes;
     return result;
 }
@@ -105,10 +102,9 @@ runInherited :: (args: [] string) -> s32, bool {
     probe: u8;
     execFailed := readRetry(failed[0], *probe, 1) > 0;
     cClose(failed[0]);
-    status: s32;
-    waitpidRetry(pid, *status, 0);
+    exitCode := waitExitCode(pid);
     if execFailed  return 0, false;
-    return decodeStatus(status), true;
+    return exitCode, true;
 }
 
 currentId :: () -> s64 {
@@ -124,19 +120,21 @@ currentId :: () -> s64 {
             arg := argv[i];
             n: s64 = 0;
             for arg[n] != 0  n += 1;
-            out[i] = cast(string) arg[0..<n];
+            out[i] = copyText(arg[0..<n], allocator);
         }
         return out;
     }
 } else {
     // Linux: the arguments are in /proc/self/cmdline, each with a 0 byte after it.
     arguments :: (allocator := context.Allocator) -> [] string {
+        mark := tempMark();
+        defer tempRewindUnlessTemp(mark, allocator);
         fd := cOpen(tempCString("/proc/self/cmdline"), O_RDONLY | O_CLOEXEC);
         if fd < 0  return .[];
         defer cClose(fd);
 
         raw: [..] u8;
-        raw.Allocator = allocator;
+        raw.Allocator = TEMP;
         chunk: [1024] u8;
         for true {
             n := readRetry(fd, *chunk[0], 1024);
@@ -144,12 +142,14 @@ currentId :: () -> s64 {
             for i: 0..<n  arrayAdd(*raw, chunk[i]);
         }
 
-        out: [..] string;
-        out.Allocator = allocator;
-        start: s64 = 0;
+        count := 0;
+        for raw  if it == 0  count += 1;
+        out := newArray(count, string, allocator);
+        start, index: s64;
         for i: 0..<raw.Count {
             if raw[i] != 0  continue;
-            arrayAdd(*out, cast(string) raw[start..<i]);
+            out[index] = copyText(raw[start..<i], allocator);
+            index += 1;
             start = i + 1;
         }
         return out;
@@ -160,21 +160,22 @@ currentId :: () -> s64 {
 
 LIBC :: #system_library "libc";
 
-O_RDONLY   :: cast(s32) 0;
-O_CLOEXEC  :: cast(s32) (#if OS == .MacOS then 0x1000000 else 0x80000);
-EINTR      :: cast(s32) 4;
+O_RDONLY        :: cast(s32) 0;
+O_CLOEXEC       :: cast(s32) (#if OS == .MacOS then 0x1000000 else 0x80000);
+F_DUPFD_CLOEXEC :: cast(s32) (#if OS == .MacOS then 67 else 1030);
+EINTR           :: cast(s32) 4;
 
 #if OS == .MacOS {
     F_SETFD    :: cast(s32) 2;
     FD_CLOEXEC :: cast(s32) 1;
     errnoLocation :: () -> *s32 #foreign LIBC "__error";
     cPipe    :: (fds: *s32) -> s32 #foreign LIBC "pipe";
-    cFcntl   :: (fd: s32, command: s32, args: ..) -> s32 #foreign LIBC "fcntl" #c_variadic;
 } else {
     errnoLocation :: () -> *s32 #foreign LIBC "__errno_location";
     cPipe2 :: (fds: *s32, flags: s32) -> s32 #foreign LIBC "pipe2";
 }
 
+cFcntl   :: (fd: s32, command: s32, args: ..) -> s32 #foreign LIBC "fcntl" #c_variadic;
 cFork    :: () -> s32 #foreign LIBC "fork";
 cDup2    :: (from: s32, to: s32) -> s32 #foreign LIBC "dup2";
 cClose   :: (fd: s32) -> s32 #foreign LIBC "close";
@@ -190,15 +191,26 @@ cGetpid  :: () -> s32 #foreign LIBC "getpid";
     cNSGetArgv :: () -> ***u8 #foreign LIBC "_NSGetArgv";
 }
 
+// A pipe that exec closes. Its descriptors are above the standard descriptors, which can be closed in this
+// process: the child puts its own streams there.
 makePipe :: (fds: *[2] s32) -> bool {
     #if OS == .MacOS {
         if cPipe(fds.*.Data) != 0  return false;
         cFcntl(fds.*[0], F_SETFD, FD_CLOEXEC);
         cFcntl(fds.*[1], F_SETFD, FD_CLOEXEC);
-        return true;
     } else {
-        return cPipe2(fds.*.Data, O_CLOEXEC) == 0;
+        if cPipe2(fds.*.Data, O_CLOEXEC) != 0  return false;
     }
+    for i: 0..<2 {
+        low := fds.*[i];
+        if low > 2  continue;
+        fds.*[i] = cFcntl(low, F_DUPFD_CLOEXEC, cast(s32) 3);
+        cClose(low);
+    }
+    if fds.*[0] >= 0 && fds.*[1] >= 0  return true;
+    cClose(fds.*[0]);
+    cClose(fds.*[1]);
+    return false;
 }
 
 readRetry :: (fd: s32, buf: *u8, count: u64) -> s64 {
@@ -225,12 +237,21 @@ dup2Retry :: (from: s32, to: s32) -> s32 {
     return -1;
 }
 
-waitpidRetry :: (pid: s32, status: *s32, options: s32) -> s32 {
+// Waits for the child. -1 when the OS does not give the exit code: a process that ignores SIGCHLD gets none.
+waitExitCode :: (pid: s32) -> s32 {
     for true {
-        r := cWaitpid(pid, status, options);
-        if r >= 0 || errnoLocation().* != EINTR  return r;
+        status: s32;
+        if cWaitpid(pid, *status, 0) >= 0    return decodeStatus(status);
+        if errnoLocation().* != EINTR  break;
     }
     return -1;
+}
+
+copyText :: (text: [] u8, allocator: Allocator) -> string {
+    if text.Count == 0  return "";
+    copy := newArray(text.Count, u8, allocator);
+    copyBytes(copy.Data, text.Data, text.Count);
+    return cast(string) copy;
 }
 
 failureText :: (program: string, allocator: Allocator) -> string {
