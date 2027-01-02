@@ -84,7 +84,8 @@ isUnsizedArray :: (t: *CType) -> bool {
 }
 
 // Size and signedness of the C type of an enum. On Windows it is `int`, also with values above S32_MAX.
-enumShape :: (target: Target, items: [] EnumItem, packed: bool) -> size: s64, unsigned: bool {
+enumShape :: (target: Target, items: [] EnumItem, packed: bool, base: string) -> size: s64, unsigned: bool {
+    if base.Count > 0  return seamIntSize(base), base[0] == #char "u";
     lo: s64 = 0;
     hi: u64 = 0;
     for items {
@@ -106,11 +107,11 @@ enumShape :: (target: Target, items: [] EnumItem, packed: bool) -> size: s64, un
 }
 
 // The Seam backing type of an enum.
-enumBacking :: (target: Target, items: [] EnumItem, packed: bool, isFlags: bool) -> string {
-    size, unsigned := enumShape(target, items, packed);
+enumBacking :: (target: Target, items: [] EnumItem, packed: bool, base: string, isFlags: bool) -> string {
+    size, unsigned := enumShape(target, items, packed, base);
     if isFlags {
         unsigned = true;
-    } else if size == 4 {
+    } else if size == 4 && base.Count == 0 {
         // s32 is the default. u32 is for values that only an unsigned type holds.
         hasNeg := false;
         hasHigh := false;
@@ -121,6 +122,10 @@ enumBacking :: (target: Target, items: [] EnumItem, packed: bool, isFlags: bool)
         }
         unsigned = hasHigh && !hasNeg;
     }
+    return seamIntName(size, unsigned);
+}
+
+seamIntName :: (size: s64, unsigned: bool) -> string {
     if size == {
         case 1; return ifx unsigned then "u8" else "s8";
         case 2; return ifx unsigned then "u16" else "s16";
@@ -154,12 +159,12 @@ cIntegerType :: (ctx: *LayoutContext, type: *CType) -> size: s64, unsigned: bool
         case .SSizeT, .PtrDiffT, .IntPtr; return target.PointerSize, false, true;
         case .SizeT, .UIntPtr;            return target.PointerSize, true, true;
         case .InlineEnum;
-            size, unsigned := enumShape(target, t.EnumItems, t.Packed);
+            size, unsigned := enumShape(target, t.EnumItems, t.Packed, t.EnumBase);
             return size, unsigned, true;
         case .Named;
             d := findTypeDecl(ctx, t.Name);
-            if d != null && d.Kind == .Enum {
-                size, unsigned := enumShape(target, cast([] EnumItem) d.EnumItems, d.Packed);
+            if d != null && d.Kind == .Enum && d.Problem.Count == 0 {
+                size, unsigned := enumShape(target, cast([] EnumItem) d.EnumItems, d.Packed, d.EnumBase);
                 return size, unsigned, true;
             }
     }
@@ -477,8 +482,9 @@ typeProblem :: (ctx: *LayoutContext, t: *CType) -> string {
 }
 
 enumProblem :: (ctx: *LayoutContext, d: *Decl) -> string {
+    if d.Problem.Count > 0      return d.Problem;
     if d.EnumBacking.Count == 0  return "";
-    size, _ := enumShape(ctx.Unit.Target, cast([] EnumItem) d.EnumItems, d.Packed);
+    size, _ := enumShape(ctx.Unit.Target, cast([] EnumItem) d.EnumItems, d.Packed, d.EnumBase);
     if seamIntSize(d.EnumBacking) == size  return "";
     return tprint("the enum '%' has the backing type %, but % bytes in C", d.CName, d.EnumBacking, size);
 }

@@ -10,6 +10,9 @@ Parser :: struct {
     EnumValues: *HMap.Map(string, CValue);
     DeclIndex:  *HMap.Map(string, s64); // CName -> index in Unit.Decls (for upgrading forward decls)
     ProcNames:  *HMap.Map(string, bool); // the declared procedures
+    Tags:       *HMap.Map(string, bool); // the tags of structs, unions and enums
+    Typedefs:   [..] string;             // the typedefs of other types than the tag with their name
+    SplitTags:  *HMap.Map(string, bool); // the tags that are also in Typedefs
     Layouts:    LayoutContext;
     IsPreproc:  bool;                   // evaluates a `#if` condition: no types, 64-bit values
     EvalReason: string;                 // why evalConst gave no value
@@ -19,6 +22,29 @@ TypeAttributes :: struct {
     Packed:      bool;
     AlignAs:     s64;
     Unsupported: string; // the reason why Seam has no such type
+    CallConv:    string; // a calling convention that Seam does not have
+}
+
+// Parses the tokens into u. In C a tag and a typedef with the same name can be different types, for example
+// in `typedef struct Foo *Foo;`. The second parse then gives the tag a name of its own.
+parseUnit :: (p: *Parser, u: *Unit, toks: [] Token) {
+    diagnostics := u.Diagnostics.Count;
+    parserInit(p, u, toks);
+    parseTokens(p);
+    split := HMap.create(string, bool, 16, p.Alloc);
+    hasSplit := false;
+    for p.Typedefs {
+        if !HMap.contains(p.Tags, it)  continue;
+        _ = HMap.set(split, it, true);
+        hasSplit = true;
+    }
+    if !hasSplit  return;
+
+    u.Decls.Count = 0;
+    u.Diagnostics.Count = diagnostics;
+    parserInit(p, u, toks);
+    p.SplitTags = split;
+    parseTokens(p);
 }
 
 parserInit :: (p: *Parser, u: *Unit, toks: [] Token) {
@@ -31,6 +57,10 @@ parserInit :: (p: *Parser, u: *Unit, toks: [] Token) {
     p.EnumValues = HMap.create(string, CValue, 128, a);
     p.DeclIndex = HMap.create(string, s64, 128, a);
     p.ProcNames = HMap.create(string, bool, 128, a);
+    p.Tags = HMap.create(string, bool, 128, a);
+    p.Typedefs.Count = 0;
+    p.Typedefs.Allocator = a;
+    p.SplitTags = HMap.create(string, bool, 8, a);
     layoutInit(*p.Layouts, u);
 }
 
@@ -96,8 +126,14 @@ skipIgnorable :: (p: *Parser) {
                 skipBalanced(p, .LParen, .RParen);
                 continue;
             }
+            if t.Text == "__vectorcall" || t.Text == "__regcall" {
+                p.Attrs.CallConv = t.Text;
+                p.Pos += 1;
+                continue;
+            }
+            // On x64 the other calling conventions are the one of the target.
             if t.Text == "__extension__" || t.Text == "__cdecl" || t.Text == "__stdcall" ||
-               t.Text == "__fastcall" || t.Text == "__vectorcall" || t.Text == "__forceinline" ||
+               t.Text == "__fastcall" || t.Text == "__forceinline" ||
                t.Text == "__inline" || t.Text == "__inline__" || t.Text == "_Noreturn" ||
                t.Text == "__ptr64" || t.Text == "__unaligned" || t.Text == "_Nonnull" || t.Text == "_Nullable" ||
                t.Text == "WINAPI" || t.Text == "APIENTRY" || t.Text == "CALLBACK" {
@@ -110,7 +146,7 @@ skipIgnorable :: (p: *Parser) {
 }
 
 // Reads `__attribute__((...))`, `__declspec(...)` or `_Alignas(...)` into p.Attrs. Only attributes that
-// change the layout have an effect.
+// change the layout or the calling convention have an effect.
 parseAttributes :: (p: *Parser) {
     word := pAdvance(p).Text;
     start := p.Pos;
@@ -144,11 +180,35 @@ parseAttributes :: (p: *Parser) {
             addAlignment(p, v);
         } else if name == "vector_size" || name == "ext_vector_type" || name == "mode" {
             p.Attrs.Unsupported = aprint(p.Alloc, "the attribute '%' is not supported", name);
+        } else if isOtherCallConv(p.Unit.Target, name) {
+            p.Attrs.CallConv = name;
         } else if pPeek(p).Kind == .LParen {
             skipBalanced(p, .LParen, .RParen);
         }
     }
     p.Pos = end;
+}
+
+// True for a calling convention that is not the C calling convention of the target.
+isOtherCallConv :: (target: Target, name: string) -> bool {
+    if name == "sysv_abi"  return target.OS == .Windows;
+    if name == "ms_abi"    return target.OS != .Windows;
+    return name == "vectorcall" || name == "regcall" || name == "swiftcall" || name == "swiftasynccall" ||
+           name == "preserve_most" || name == "preserve_all" || name == "preserve_none" || name == "intel_ocl_bicc";
+}
+
+// Applies the calling convention in p.Attrs to the procedure type that is type or that type points to.
+applyCallConv :: (p: *Parser, type: *CType) -> *CType {
+    if p.Attrs.CallConv.Count == 0  return type;
+    reason := aprint(p.Alloc, "the calling convention '%' is not supported", p.Attrs.CallConv);
+    t := type;
+    for t.Kind == .Pointer || t.Kind == .Array  t = t.Elem;
+    if t.Kind == .Proc {
+        t.Name = reason;
+        return type;
+    }
+    if resolveTypedefs(*p.Layouts, t).Kind == .Proc  return unsupportedType(p, reason);
+    return type;
 }
 
 addAlignment :: (p: *Parser, v: CValue) {
@@ -203,6 +263,7 @@ addDecl :: (p: *Parser, decl: Decl) {
 parseTokens :: (p: *Parser) {
     for pPeek(p).Kind != .Eof {
         before := p.Pos;
+        p.Attrs = .{};
         skipIgnorable(p);
         t := pPeek(p);
         if t.Kind == .Eof  break;
@@ -257,6 +318,7 @@ addOrUpdateDecl :: (p: *Parser, decl: Decl) {
                 existing.Opaque = false;
                 existing.Fields = decl.Fields;
                 existing.EnumItems = decl.EnumItems;
+                existing.EnumBase = decl.EnumBase;
                 existing.Pack = decl.Pack;
                 existing.Packed = decl.Packed;
                 existing.AlignAs = decl.AlignAs;
@@ -437,6 +499,39 @@ mapFixedCType :: (name: string) -> CTypeKind, bool {
     return .Void, false;
 }
 
+// The CName of a tag.
+tagCName :: (p: *Parser, keyword: string, tag: string) -> string {
+    if tag.Count == 0  return tag;
+    _ = HMap.set(p.Tags, tag, true);
+    return ifx HMap.contains(p.SplitTags, tag) then aprint(p.Alloc, "% %", keyword, tag) else tag;
+}
+
+hasTagKeyword :: (cName: string) -> bool {
+    return Str.indexOf(cName, #char " ") >= 0;
+}
+
+// The C identifier in a CName.
+cIdentifier :: (cName: string) -> string {
+    return cName[Str.indexOf(cName, #char " ") + 1..<cName.Count];
+}
+
+// The Seam name of a tag: a typedef has the name `Foo` when the CName is `struct Foo`.
+tagSeamName :: (p: *Parser, cName: string) -> string {
+    return ifx hasTagKeyword(cName) then aprint(p.Alloc, "%_", cIdentifier(cName)) else cName;
+}
+
+addOpaqueTag :: (p: *Parser, kind: DeclKind, cName: string, at: Token) {
+    addOrUpdateDecl(p, Decl.{
+        Kind            = kind,
+        Name            = tagSeamName(p, cName),
+        CName           = cName,
+        SourceFile      = at.File,
+        Line            = at.Line,
+        Opaque          = true,
+        NeedsTagKeyword = !hasTagKeyword(cName),
+    });
+}
+
 parseStructOrUnionSpec :: (p: *Parser, isUnion: bool, spec: *DeclSpec) -> *CType {
     startTok := pAdvance(p); // consume 'struct' or 'union'
     outer := p.Attrs;
@@ -445,12 +540,13 @@ parseStructOrUnionSpec :: (p: *Parser, isUnion: bool, spec: *DeclSpec) -> *CType
 
     tag := "";
     if pPeek(p).Kind == .Ident {
-        tag = pAdvance(p).Text;
+        tag = tagCName(p, ifx isUnion then "union" else "struct", pAdvance(p).Text);
         skipIgnorable(p);
     }
 
     if pPeek(p).Kind != .LBrace {
         // Forward reference or struct type usage: `struct Foo`
+        if hasTagKeyword(tag)  addOpaqueTag(p, ifx isUnion then DeclKind.Union else DeclKind.Struct, tag, startTok);
         t := newCType(p.Unit, .Named);
         t.Name = tag;
         t.TagKind = ifx isUnion then DeclKind.Union else DeclKind.Struct;
@@ -470,11 +566,11 @@ parseStructOrUnionSpec :: (p: *Parser, isUnion: bool, spec: *DeclSpec) -> *CType
         declKind := ifx isUnion then DeclKind.Union else DeclKind.Struct;
         addOrUpdateDecl(p, Decl.{
             Kind            = declKind,
-            Name            = tag,
+            Name            = tagSeamName(p, tag),
             CName           = tag,
             SourceFile      = startTok.File,
             Line            = startTok.Line,
-            NeedsTagKeyword = true,
+            NeedsTagKeyword = !hasTagKeyword(tag),
             Pack            = pack,
             Packed          = attrs.Packed,
             AlignAs         = attrs.AlignAs,
@@ -576,7 +672,7 @@ addField :: (p: *Parser, fields: *[..] Field, name: string, type: *CType) {
     arrayAdd(fields, Field.{
         Name    = name,
         CName   = name,
-        Type    = ifx p.Attrs.Unsupported.Count > 0 then unsupportedType(p, p.Attrs.Unsupported) else type,
+        Type    = ifx p.Attrs.Unsupported.Count > 0 then unsupportedType(p, p.Attrs.Unsupported) else applyCallConv(p, type),
         Packed  = p.Attrs.Packed,
         AlignAs = p.Attrs.AlignAs,
         Offset  = -1,
@@ -606,8 +702,23 @@ parseEnumSpec :: (p: *Parser, spec: *DeclSpec) -> *CType {
 
     tag := "";
     if pPeek(p).Kind == .Ident {
-        tag = pAdvance(p).Text;
+        tag = tagCName(p, "enum", pAdvance(p).Text);
         skipIgnorable(p);
+    }
+
+    base, problem := parseEnumBase(p);
+    if tag.Count > 0 && base.Count > 0 {
+        // The type is complete before its body.
+        addOrUpdateDecl(p, Decl.{
+            Kind       = .Enum,
+            Name       = tagSeamName(p, tag),
+            CName      = tag,
+            SourceFile = startTok.File,
+            Line       = startTok.Line,
+            Opaque     = true,
+            EnumBase   = base,
+        });
+        spec.TagDeclAdded = true;
     }
 
     if pPeek(p).Kind != .LBrace {
@@ -618,19 +729,21 @@ parseEnumSpec :: (p: *Parser, spec: *DeclSpec) -> *CType {
         return t;
     }
 
-    items := parseEnumBody(p);
+    items := parseEnumBody(p, base);
     skipIgnorable(p);
     packed := p.Attrs.Packed;
     p.Attrs = outer;
-    setEnumConstantTypes(p, cast([] EnumItem) items, packed);
+    setEnumConstantTypes(p, cast([] EnumItem) items, packed, base);
     if tag.Count > 0 {
         addOrUpdateDecl(p, Decl.{
             Kind       = .Enum,
-            Name       = tag,
+            Name       = tagSeamName(p, tag),
             CName      = tag,
             SourceFile = startTok.File,
             Line       = startTok.Line,
             Packed     = packed,
+            EnumBase   = base,
+            Problem    = problem,
             EnumItems  = items,
         });
         spec.TagName = tag;
@@ -640,17 +753,36 @@ parseEnumSpec :: (p: *Parser, spec: *DeclSpec) -> *CType {
         return t;
     }
 
+    if problem.Count > 0  return unsupportedType(p, problem);
     t := newCType(p.Unit, .InlineEnum);
     t.EnumItems = cast([] EnumItem) items;
     t.Packed = packed;
+    t.EnumBase = base;
     return t;
 }
 
-parseEnumBody :: (p: *Parser) -> [..] EnumItem {
+// The underlying type in `enum E : T`, as the name of the Seam type, or "". In a struct, `enum E : 3` is a bitfield.
+parseEnumBase :: (p: *Parser) -> base: string, problem: string {
+    if pPeek(p).Kind != .Colon || pPeek(p, 1).Kind != .Ident  return "", "";
+    if !isTypeStart(p, pPeek(p, 1)) && pPeek(p, 2).Kind != .LBrace  return "", "";
+    p.Pos += 1;
+    name := pPeek(p).Text;
+    spec := parseDeclSpec(p);
+    if spec.BaseType != null {
+        size, unsigned, ok := cIntegerType(*p.Layouts, spec.BaseType);
+        if ok  return seamIntName(size, unsigned), "";
+    }
+    return "", aprint(p.Alloc, "the underlying type '%' of the enum is not a known integer type", name);
+}
+
+parseEnumBody :: (p: *Parser, base: string) -> [..] EnumItem {
     items: [..] EnumItem;
     items.Allocator = p.Alloc;
     if !pMatch(p, .LBrace)  return items;
 
+    hasBase := base.Count > 0;
+    baseSize := seamIntSize(base);
+    isBaseUnsigned := hasBase && base[0] == #char "u";
     next := makeCValue(0, 4, false);
     reason := "";
     for pPeek(p).Kind != .Eof && pPeek(p).Kind != .RBrace {
@@ -669,6 +801,7 @@ parseEnumBody :: (p: *Parser) -> [..] EnumItem {
             reason = p.EvalReason;
             hasVal = true;
         }
+        if hasBase  val = convertCValue(val, baseSize, isBaseUnsigned);
         arrayAdd(*items, EnumItem.{
             Name       = name,
             CName      = name,
@@ -677,9 +810,10 @@ parseEnumBody :: (p: *Parser) -> [..] EnumItem {
             HasValue   = hasVal,
             Problem    = reason,
         });
-        if p.Unit.Target.OS == .Windows  val = convertCValue(val, 4, false);
+        if !hasBase && p.Unit.Target.OS == .Windows  val = convertCValue(val, 4, false);
         _ = HMap.set(p.EnumValues, name, val);
-        next = nextEnumValue(p, val);
+        next = ifx hasBase then makeCValue(val.Bits + 1, baseSize, isBaseUnsigned) else nextEnumValue(p, val);
+        next.Ok = next.Ok && val.Ok;
         if !next.Ok && reason.Count == 0  reason = "the value is out of range";
         skipIgnorable(p);
         _ = pMatch(p, .Comma);
@@ -702,14 +836,16 @@ nextEnumValue :: (p: *Parser, v: CValue) -> CValue {
 }
 
 // An enum constant is an `int`. When one value does not fit, all constants have the type of the enum.
-setEnumConstantTypes :: (p: *Parser, items: [] EnumItem, packed: bool) {
+setEnumConstantTypes :: (p: *Parser, items: [] EnumItem, packed: bool, base: string) {
     size: s64 = 4;
     unsigned := false;
-    if p.Unit.Target.OS != .Windows {
+    if base.Count > 0 {
+        size, unsigned = enumShape(p.Unit.Target, items, packed, base);
+    } else if p.Unit.Target.OS != .Windows {
         for items {
             isBig := ifx it.IsUnsigned then cast(u64) it.Value > 0x7FFF_FFFF else it.Value != cast(s64) cast(s32) it.Value;
             if it.Problem.Count > 0 || !isBig  continue;
-            size, unsigned = enumShape(p.Unit.Target, items, packed);
+            size, unsigned = enumShape(p.Unit.Target, items, packed, base);
             break;
         }
     }
@@ -769,10 +905,12 @@ parseDeclarator :: (p: *Parser, baseType: *CType) -> name: string, type: *CType 
 isDeclaratorGroup :: (p: *Parser) -> bool {
     if pPeek(p).Kind != .LParen  return false;
     start := p.Pos;
+    attrs := p.Attrs;
     p.Pos += 1;
     skipIgnorable(p);
     t := pPeek(p);
     p.Pos = start;
+    p.Attrs = attrs;
     if t.Kind == .Ident  return !isTypeStart(p, t);
     return t.Kind == .Star || t.Kind == .Caret || t.Kind == .LParen || t.Kind == .LBracket;
 }
@@ -818,6 +956,7 @@ parseParamList :: (p: *Parser) -> params: [] Param, variadic: bool {
 
     for pPeek(p).Kind != .Eof && pPeek(p).Kind != .RParen {
         before := p.Pos;
+        p.Attrs = .{};
         skipIgnorable(p);
         if pPeek(p).Kind == .RParen  break;
         if pMatch(p, .Ellipsis) {
@@ -835,6 +974,8 @@ parseParamList :: (p: *Parser) -> params: [] Param, variadic: bool {
         }
 
         pName, pType := parseDeclarator(p, pSpec.BaseType);
+        skipIgnorable(p);
+        pType = applyCallConv(p, pType);
 
         // Single `(void)` parameter means zero parameters.
         if pType.Kind == .Void && pName.Count == 0 && list.Count == 0 && pPeek(p).Kind == .RParen {
@@ -850,7 +991,6 @@ parseParamList :: (p: *Parser) -> params: [] Param, variadic: bool {
         }
 
         arrayAdd(*list, Param.{ Name = pName, CName = pName, Type = pType });
-        skipIgnorable(p);
         if !pMatch(p, .Comma)  break;
     }
     _ = pMatch(p, .RParen);
@@ -859,7 +999,6 @@ parseParamList :: (p: *Parser) -> params: [] Param, variadic: bool {
 
 parseTypedef :: (p: *Parser) {
     startTok := pAdvance(p); // consume 'typedef'
-    p.Attrs = .{};
     spec := parseDeclSpec(p);
     if spec.BaseType == null {
         skipToSemiOrRBrace(p);
@@ -874,6 +1013,7 @@ parseTypedef :: (p: *Parser) {
         if pPeek(p).Kind == .Semi  break;
         name, type := parseDeclarator(p, spec.BaseType);
         skipIgnorable(p);
+        type = applyCallConv(p, type);
         if p.Attrs.Unsupported.Count > 0  type = unsupportedType(p, p.Attrs.Unsupported);
         if name.Count > 0 {
             if type.Kind == .InlineStruct || type.Kind == .InlineUnion {
@@ -906,6 +1046,7 @@ parseTypedef :: (p: *Parser) {
                     SourceFile = startTok.File,
                     Line       = startTok.Line,
                     Packed     = type.Packed,
+                    EnumBase   = type.EnumBase,
                     EnumItems  = items,
                 });
                 spec.BaseType = newCType(p.Unit, .Named);
@@ -926,6 +1067,8 @@ parseTypedef :: (p: *Parser) {
                     });
                 }
             } else {
+                target := resolveTypedefs(*p.Layouts, type);
+                if target.Kind != .Named || target.Name != name  arrayAdd(*p.Typedefs, name);
                 if findTypeDecl(*p.Layouts, name) == null {
                     addDecl(p, Decl.{
                         Kind       = .Typedef,
@@ -947,7 +1090,6 @@ parseTypedef :: (p: *Parser) {
 
 parseTopLevelDecl :: (p: *Parser) {
     startTok := pPeek(p);
-    p.Attrs = .{};
     spec := parseDeclSpec(p);
     if spec.BaseType == null {
         skipToSemiOrRBrace(p);
@@ -978,24 +1120,19 @@ parseTopLevelDecl :: (p: *Parser) {
             d := findTypeDecl(*p.Layouts, spec.TagName);
             if p.Attrs.AlignAs > d.AlignAs  d.AlignAs = p.Attrs.AlignAs;
         } else if spec.TagName.Count > 0 && !spec.TagDeclAdded {
-            addOrUpdateDecl(p, Decl.{
-                Kind       = .Struct,
-                Name       = spec.TagName,
-                CName      = spec.TagName,
-                SourceFile = startTok.File,
-                Line       = startTok.Line,
-                Opaque     = true,
-                NeedsTagKeyword = true,
-            });
+            addOpaqueTag(p, .Struct, spec.TagName, startTok);
         }
         return;
     }
 
+    baseAttrs := p.Attrs;
     for pPeek(p).Kind != .Eof {
+        p.Attrs = baseAttrs;
         skipIgnorable(p);
         if pPeek(p).Kind == .Semi  break;
         name, type := parseDeclarator(p, spec.BaseType);
         skipIgnorable(p);
+        type = applyCallConv(p, type);
 
         // Function definition (e.g. `static inline int foo() { ... }`): skip body.
         if pPeek(p).Kind == .LBrace {
@@ -1031,6 +1168,7 @@ parseTopLevelDecl :: (p: *Parser) {
                         Type       = type.ReturnType,
                         Params     = params,
                         Variadic   = type.Variadic,
+                        Problem    = type.Name,
                     });
                 }
             } else if spec.IsExtern {

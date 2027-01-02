@@ -9,6 +9,7 @@ EmitContext :: struct {
     B:               *StringBuilder;
     Layouts:         LayoutContext;
     Decl:            *Decl; // the declaration in progress, for messages
+    ImplicitTags:    [..] ImplicitTag;
 }
 
 // Reports a declaration that has no correct Seam form, in Unit.Diagnostics and as a comment in the output.
@@ -19,7 +20,8 @@ emitProblem :: (ctx: *EmitContext, name: string, result: string, reason: string)
 }
 
 // Writes the Seam declarations. A type that Seam cannot give the C layout is opaque, and a constant or a
-// procedure without a correct Seam form is not written. Unit.Diagnostics then has a message.
+// procedure without a correct Seam form is not written. Unit.Diagnostics then has a message. Names that are
+// equal in Seam get a '_' suffix, also in the Unit.
 emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> string {
     b: StringBuilder;
     builderInit(*b, 8192, allocator);
@@ -55,6 +57,9 @@ emit :: (u: *Unit, opts := EmitOptions.{}, allocator := context.Allocator) -> st
     };
     layoutInit(*ctx.Layouts, u);
     for decl: u.Decls  layoutAddType(*ctx.Layouts, decl, itIndex);
+
+    collectAllImplicitTags(*ctx);
+    makeNamesUnique(*ctx);
 
     if opts.HeaderComment.Count > 0 {
         builderAppend(*b, opts.HeaderComment);
@@ -144,25 +149,107 @@ ImplicitTag :: struct {
     Kind: DeclKind;
 }
 
-emitImplicitOpaqueTags :: (ctx: *EmitContext) {
+collectAllImplicitTags :: (ctx: *EmitContext) {
     seen := HMap.create(string, bool, 16, TEMP);
-    tags: [..] ImplicitTag;
-    tags.Allocator = TEMP;
+    ctx.ImplicitTags.Allocator = TEMP;
+    tags := *ctx.ImplicitTags;
     for *decl: ctx.Unit.Decls {
         if decl.Skip  continue;
         if decl.Kind == .Struct || decl.Kind == .Union {
-            for f: decl.Fields  collectImplicitOpaqueTags(ctx, f.Type, seen, *tags);
+            for f: decl.Fields  collectImplicitOpaqueTags(ctx, f.Type, seen, tags);
         } else if decl.Kind == .Typedef {
-            collectImplicitOpaqueTags(ctx, decl.Type, seen, *tags);
+            collectImplicitOpaqueTags(ctx, decl.Type, seen, tags);
         } else if decl.Kind == .Proc {
-            collectImplicitOpaqueTags(ctx, decl.Type, seen, *tags);
-            for p: decl.Params  collectImplicitOpaqueTags(ctx, p.Type, seen, *tags);
+            collectImplicitOpaqueTags(ctx, decl.Type, seen, tags);
+            for p: decl.Params  collectImplicitOpaqueTags(ctx, p.Type, seen, tags);
         }
     }
-    for tag: tags {
+}
+
+emitImplicitOpaqueTags :: (ctx: *EmitContext) {
+    for tag: ctx.ImplicitTags {
         kw := ifx tag.Kind == .Union then "union" else "struct";
-        print(ctx.B, "\n% :: % {}\n", sanitizeIdent(tag.Name), kw);
+        name, _ := HMap.get(ctx.NameMap, tag.Name);
+        print(ctx.B, "\n% :: % {}\n", name, kw);
     }
+}
+
+// Gives the declarations and members their final names.
+makeNamesUnique :: (ctx: *EmitContext) {
+    u := ctx.Unit;
+    used := HMap.create(string, bool, 256, TEMP);
+    for string.["void", "bool", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "int", "f32", "f64", "float", "string"] {
+        _ = HMap.set(used, it, true);
+    }
+    _ = HMap.set(used, ifx ctx.Opts.DynamicLoader then "Procs" else ctx.LibConst, true);
+    for ctx.ImplicitTags  _ = HMap.set(ctx.NameMap, it.Name, uniqueName(u, used, seamTypeName(it.Name)));
+
+    // In `typedef struct _Foo Foo;` both can have the Seam name Foo. One declaration is then sufficient.
+    isSame := newArray(u.Decls.Count, bool, TEMP);
+    isCName := newArray(u.Decls.Count, bool, TEMP); // the name is the C name
+    for *d, i: u.Decls {
+        d.Name = sanitizeIdent(d.Name);
+        isCName[i] = d.Name == d.CName;
+    }
+    for *d, i: u.Decls {
+        if d.Skip || d.Kind != .Typedef || d.AlignAs > 0 || d.Type.Kind != .Named  continue;
+        target := findTypeDecl(*ctx.Layouts, d.Type.Name);
+        if target == null || target == d || target.Skip || target.Name != d.Name  continue;
+        isSame[i] = true;
+        k, _ := HMap.get(ctx.Layouts.Types, d.Type.Name);
+        isCName[k] = isCName[k] || isCName[i];
+    }
+
+    // C names stay, and a type keeps its name before a procedure or constant.
+    procs := ifx ctx.Opts.DynamicLoader then HMap.create(string, bool, 256, TEMP) else used;
+    for pass: 0..<4 {
+        for *d, i: u.Decls {
+            if d.Skip || isSame[i] || d.Kind == .Var || isCName[i] != (pass % 2 == 0)  continue;
+            isValue := d.Kind == .Proc || d.Kind == .Constant;
+            if isValue != (pass >= 2) || d.Kind == .Constant && d.Problem.Count > 0  continue;
+            d.Name = uniqueName(u, ifx d.Kind == .Proc then procs else used, d.Name);
+            if !isValue  _ = HMap.set(ctx.NameMap, d.CName, d.Name);
+        }
+    }
+    for *d, i: u.Decls {
+        if !isSame[i]  continue;
+        target := findTypeDecl(*ctx.Layouts, d.Type.Name);
+        for target.Kind == .Typedef && isSame[typeIndex(ctx, target)]  target = findTypeDecl(*ctx.Layouts, target.Type.Name);
+        d.Name = target.Name;
+        d.Skip = true;
+        _ = HMap.set(ctx.NameMap, d.CName, d.Name);
+    }
+
+    for *d: u.Decls {
+        if d.Skip  continue;
+        makeFieldNamesUnique(u, cast([] Field) d.Fields, HMap.create(string, bool, 16, TEMP));
+        members := HMap.create(string, bool, 16, TEMP);
+        for *item: d.EnumItems {
+            if item.Problem.Count == 0  item.Name = uniqueName(u, members, sanitizeEnumMember(item.Name));
+        }
+    }
+}
+
+typeIndex :: (ctx: *EmitContext, d: *Decl) -> s64 {
+    index, _ := HMap.get(ctx.Layouts.Types, d.CName);
+    return index;
+}
+
+makeFieldNamesUnique :: (u: *Unit, fields: [] Field, used: *HMap.Map(string, bool)) {
+    for *f: fields {
+        if f.Name.Count > 0  f.Name = uniqueName(u, used, sanitizeIdent(f.Name));
+        // The fields of an anonymous member are in the scope of the struct.
+        else if f.Type.Kind == .InlineStruct || f.Type.Kind == .InlineUnion  makeFieldNamesUnique(u, f.Type.Fields, used);
+    }
+}
+
+// The name, with a '_' for each time it is already in used. Adds the result to used.
+uniqueName :: (u: *Unit, used: *HMap.Map(string, bool), name: string) -> string {
+    n := name;
+    for HMap.contains(used, n)  n = tprint("%_", n);
+    if n.Count != name.Count  n = Str.clone(n, unitAlloc(u));
+    _ = HMap.set(used, n, true);
+    return n;
 }
 
 emitConstant :: (ctx: *EmitContext, decl: *Decl) {
@@ -183,9 +270,15 @@ emitConstant :: (ctx: *EmitContext, decl: *Decl) {
 emitEnum :: (ctx: *EmitContext, decl: *Decl) {
     name := sanitizeIdent(decl.Name);
     kw := ifx decl.IsFlags then "enum_flags" else "enum";
+    if decl.Problem.Count > 0 {
+        builderAppend(ctx.B, "\n");
+        emitProblem(ctx, decl.CName, "is opaque in Seam", decl.Problem);
+        print(ctx.B, "% :: struct {}\n", name);
+        return;
+    }
     backing := decl.EnumBacking;
     if backing.Count == 0 {
-        backing = enumBacking(ctx.Unit.Target, cast([] EnumItem) decl.EnumItems, decl.Packed, decl.IsFlags);
+        backing = enumBacking(ctx.Unit.Target, cast([] EnumItem) decl.EnumItems, decl.Packed, decl.EnumBase, decl.IsFlags);
     }
     isUnsigned := backing[0] == #char "u";
 
@@ -308,7 +401,7 @@ emitTypedef :: (ctx: *EmitContext, decl: *Decl) {
 
 // Reports a procedure that Seam cannot call.
 hasProcProblem :: (ctx: *EmitContext, decl: *Decl) -> bool {
-    problem := procProblem(*ctx.Layouts, cast([] Param) decl.Params, decl.Type);
+    problem := ifx decl.Problem.Count > 0 then decl.Problem else procProblem(*ctx.Layouts, cast([] Param) decl.Params, decl.Type);
     if problem.Count == 0  return false;
     emitProblem(ctx, decl.CName, "is not a procedure in Seam", problem);
     return true;
@@ -357,19 +450,14 @@ emitDynamicProcTable :: (ctx: *EmitContext) {
 
 emitParamList :: (ctx: *EmitContext, params: [] Param, variadic: bool) {
     used := HMap.create(string, bool, 8, TEMP);
+    names := newArray(params.Count, string, TEMP);
     for p: params {
-        if p.Name.Count > 0  _ = HMap.set(used, sanitizeIdent(p.Name), true);
+        if p.Name.Count > 0  names[itIndex] = uniqueName(ctx.Unit, used, sanitizeIdent(p.Name));
     }
     for p: params {
         if itIndex > 0  builderAppend(ctx.B, ", ");
-        pName: string;
-        if p.Name.Count > 0 {
-            pName = sanitizeIdent(p.Name);
-        } else {
-            pName = tprint("p%", itIndex);
-            for HMap.contains(used, pName)  pName = tprint("%_", pName);
-            _ = HMap.set(used, pName, true);
-        }
+        pName := names[itIndex];
+        if pName.Count == 0  pName = uniqueName(ctx.Unit, used, tprint("p%", itIndex));
         print(ctx.B, "%: ", pName);
         emitType(ctx, p.Type, "");
     }
@@ -444,7 +532,7 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
                 emitType(ctx, t.Elem, indent);
             }
         case .Proc;
-            problem := procProblem(*ctx.Layouts, t.Params, t.ReturnType);
+            problem := ifx t.Name.Count > 0 then t.Name else procProblem(*ctx.Layouts, t.Params, t.ReturnType);
             if t.Variadic && problem.Count == 0  problem = "a variadic function pointer is not supported";
             if problem.Count > 0 {
                 unitAddDiag(ctx.Unit, ctx.Decl.SourceFile, ctx.Decl.Line,
@@ -467,7 +555,7 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
             } else {
                 resolved := resolveSkippedTypedef(ctx, t.Name);
                 if resolved != null  emitType(ctx, resolved, indent);
-                else                 builderAppend(ctx.B, sanitizeIdent(t.Name));
+                else                 builderAppend(ctx.B, seamTypeName(t.Name));
             }
         case .InlineStruct, .InlineUnion;
             isUnion := t.Kind == .InlineUnion;
@@ -478,7 +566,7 @@ emitType :: (ctx: *EmitContext, t: *CType, indent: string) {
             emitFields(ctx, inlineRecord(t), tprint("%    ", indent), *padIdx);
             print(ctx.B, "%}", indent);
         case .InlineEnum;
-            builderAppend(ctx.B, enumBacking(ctx.Unit.Target, t.EnumItems, t.Packed, false));
+            builderAppend(ctx.B, enumBacking(ctx.Unit.Target, t.EnumItems, t.Packed, t.EnumBase, false));
     }
 }
 
@@ -544,6 +632,11 @@ sanitizeEnumMember :: (name: string) -> string {
     return sanitizeIdent(name);
 }
 
+// The Seam name of a type without a declaration.
+seamTypeName :: (cName: string) -> string {
+    return ifx hasTagKeyword(cName) then tprint("%_", cIdentifier(cName)) else sanitizeIdent(cName);
+}
+
 sanitizeIdent :: (name: string) -> string {
     if isSeamKeyword(name)  return tprint("%_", name);
     return name;
@@ -555,6 +648,6 @@ isSeamKeyword :: (s: string) -> bool {
            s == "defer" || s == "errdefer" || s == "using" || s == "cast" || s == "xx" ||
            s == "struct" || s == "union" || s == "enum" || s == "enum_flags" ||
            s == "true" || s == "false" || s == "null" || s == "context" || s == "push_context" ||
-           s == "or_return" || s == "or_else" || s == "or_break" || s == "sizeOf" ||
+           s == "operator" || s == "or_return" || s == "or_else" || s == "or_break" || s == "sizeOf" ||
            s == "alignOf" || s == "offsetOf" || s == "typeOf" || s == "typeInfo";
 }

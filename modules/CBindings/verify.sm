@@ -46,17 +46,17 @@ verifyLayoutsWith :: ($FS: FileSystem, $Proc: Process, u: *Unit, headerPath: str
     print(*b, "#include \"%\"\n\n", headerPath);
     builderAppend(*b, "int main(void) {\n");
 
-    for d: u.Decls {
+    for d, i: u.Decls {
         if d.Skip || (d.Kind != .Struct && d.Kind != .Union) || d.Opaque || d.Fields.Count == 0 || d.CName.Count == 0  continue;
         cType := d.CName;
         if d.NeedsTagKeyword {
             kw := ifx d.Kind == .Union then "union" else "struct";
             cType = tprint("% %", kw, d.CName);
         }
-        print(*b, "    printf(\"S % \%zu \%zu\\n\", sizeof(%), _Alignof(%));\n", d.CName, cType, cType);
-        for f: d.Fields {
+        print(*b, "    printf(\"S % \%zu \%zu\\n\", sizeof(%), _Alignof(%));\n", i, cType, cType);
+        for f, k: d.Fields {
             if f.IsBitField || f.CName.Count == 0  continue;
-            print(*b, "    printf(\"F % % \%zu\\n\", offsetof(%, %));\n", d.CName, f.CName, cType, f.CName);
+            print(*b, "    printf(\"F % % \%zu\\n\", offsetof(%, %));\n", i, k, cType, f.CName);
         }
     }
     builderAppend(*b, "    return 0;\n");
@@ -110,63 +110,37 @@ verifyLayoutsWith :: ($FS: FileSystem, $Proc: Process, u: *Unit, headerPath: str
         return false;
     }
 
-    // Index decls by CName for fast lookup.
-    byName := HMap.create(string, s64, 64, TEMP);
-    for d: u.Decls {
-        if !d.Skip && (d.Kind == .Struct || d.Kind == .Union) && d.CName.Count > 0 {
-            _ = HMap.set(byName, d.CName, itIndex);
-        }
-    }
-
-    // Parse lines:
-    //   S <cname> <size> <align>
-    //   F <cname> <fname> <offset>
+    // Parse lines with the indices of the declaration and the field:
+    //   S <decl> <size> <align>
+    //   F <decl> <field> <offset>
     lines := Str.splitLines(runRes.Output);
     for true {
         rawLine, more := Str.lineNext(*lines);
         if !more  break;
         line := Str.trimSpace(rawLine);
-        if line.Count < 3  continue;
+        if line.Count < 3 || (line[0] != #char "S" && line[0] != #char "F") || line[1] != #char " "  continue;
 
-        if line[0] == #char "S" && line[1] == #char " " {
-            rest := line[2..<line.Count];
-            sp1 := Str.indexOf(rest, #char " ");
-            if sp1 < 0  continue;
-            cname := rest[0..<sp1];
-            rest2 := rest[sp1 + 1..<rest.Count];
-            sp2 := Str.indexOf(rest2, #char " ");
-            if sp2 < 0  continue;
-            sz, _, ok1 := parseCIntLiteral(rest2[0..<sp2]);
-            al, _, ok2 := parseCIntLiteral(rest2[sp2 + 1..<rest2.Count]);
-            if !ok1 || !ok2  continue;
-
-            idxPtr := HMap.getPtr(byName, cname);
-            if idxPtr != null {
-                u.Decls[idxPtr.*].Layout = .{ Size = sz, Align = al, Verified = true };
-            }
-        } else if line[0] == #char "F" && line[1] == #char " " {
-            rest := line[2..<line.Count];
-            sp1 := Str.indexOf(rest, #char " ");
-            if sp1 < 0  continue;
-            cname := rest[0..<sp1];
-            rest2 := rest[sp1 + 1..<rest.Count];
-            sp2 := Str.indexOf(rest2, #char " ");
-            if sp2 < 0  continue;
-            fname := rest2[0..<sp2];
-            off, _, ok := parseCIntLiteral(rest2[sp2 + 1..<rest2.Count]);
-            if !ok  continue;
-
-            idxPtr := HMap.getPtr(byName, cname);
-            if idxPtr != null {
-                decl := *u.Decls[idxPtr.*];
-                for *f: decl.Fields {
-                    if f.CName == fname {
-                        f.Offset = off;
-                        f.HasOffset = true;
-                        break;
-                    }
-                }
-            }
+        rest := line[2..<line.Count];
+        values: [3] s64;
+        count: s64 = 0;
+        for count < 3 {
+            space := Str.indexOf(rest, #char " ");
+            end := ifx space < 0 then rest.Count else space;
+            value, _, ok := parseCIntLiteral(rest[0..<end]);
+            if !ok  break;
+            values[count] = value;
+            count += 1;
+            if space < 0  break;
+            rest = rest[end + 1..<rest.Count];
+        }
+        if count < 3 || values[0] < 0 || values[0] >= u.Decls.Count  continue;
+        decl := *u.Decls[values[0]];
+        if line[0] == #char "S" {
+            decl.Layout = .{ Size = values[1], Align = values[2], Verified = true };
+        } else if values[1] >= 0 && values[1] < decl.Fields.Count {
+            field := *decl.Fields[values[1]];
+            field.Offset = values[2];
+            field.HasOffset = true;
         }
     }
 
