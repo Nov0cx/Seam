@@ -51,6 +51,7 @@ ModuleParam :: struct {
     Iface:      *InterfaceSchema;
     HasDefault: bool;
     DefaultVal: Types.ConstValue;
+    Deferred:   *Ast.Field; // a parameter of the root module whose default waits for a #run: a task gives the value
 }
 
 SchemaEnum :: struct {
@@ -62,6 +63,7 @@ ModuleSchema :: struct {
     Params:      [] ModuleParam;
     EntryFile:   *Source.SourceFile;
     SchemaEnums: [] SchemaEnum;
+    Scope:       *Scope; // of the default values
 }
 
 PendingImport :: struct {
@@ -412,6 +414,20 @@ loadModuleWithMods :: (c: *Checker, mod: *Module, entryFile: *Source.SourceFile,
             e.Kind = .Module;
             e.Mod  = ifx i < paramMods.Count then paramMods[i] else null;
             e.Type = Types.tVoid;
+        } else if p.Deferred != null {
+            d := Ast.newNode(Ast.Decl, .Decl, p.Deferred.Span, c.OutAlloc);
+            d.Names      = newArray(1, *Ast.Node, c.OutAlloc);
+            d.Names[0]   = *p.Deferred.Name.Base;
+            d.Type       = p.Deferred.Type;
+            d.Values     = newArray(1, *Ast.Node, c.OutAlloc);
+            d.Values[0]  = p.Deferred.DefaultValue;
+            d.HasValues  = true;
+            d.IsConstant = true;
+            e.Kind  = .Const;
+            e.State = .Unresolved;
+            e.Decl  = d;
+            e.Scope = schema.Scope;
+            enqueueTopDecl(c, e);
         } else {
             e.Kind  = .Const;
             e.Type  = p.Type;
@@ -812,6 +828,7 @@ extractModuleSchema :: (c: *Checker, entryFile: *Source.SourceFile, root: *Ast.F
         Params      = params,
         EntryFile   = entryFile,
         SchemaEnums = schemaEnums,
+        Scope       = schemaScope,
     };
 }
 
@@ -851,6 +868,7 @@ checkParamFieldsWithIfaces :: (c: *Checker, file: *Source.SourceFile, fields: []
                 continue;
             }
             op := checkExpr(c, f.DefaultValue, null);
+            deferRootDefault(c, *mp, f);
             if op.Mode == .Invalid {
                 arrayAdd(params, mp);
                 continue;
@@ -901,6 +919,7 @@ checkParamFieldsWithIfaces :: (c: *Checker, file: *Source.SourceFile, fields: []
             mp.Type = pt;
             if f.DefaultValue != null {
                 op := checkExpr(c, f.DefaultValue, pt);
+                deferRootDefault(c, *mp, f);
                 if op.Mode != .Invalid && pt.Kind != .Invalid {
                     if op.Mode != .Const {
                         checkError(c, f.DefaultValue.Span, "the default value of a module parameter must be a constant");
@@ -913,6 +932,14 @@ checkParamFieldsWithIfaces :: (c: *Checker, file: *Source.SourceFile, fields: []
         }
         arrayAdd(params, mp);
     }
+}
+
+// No task can wait while the root module starts: a default that waits becomes a declaration.
+deferRootDefault :: (c: *Checker, mp: *ModuleParam, f: *Ast.Field) {
+    if !c.Yielded || c.RootMod != null  return;
+    c.Yielded = false;
+    c.Wait    = .{};
+    mp.Deferred = f;
 }
 
 isConstParamType :: (t: *Types.Type) -> bool {
