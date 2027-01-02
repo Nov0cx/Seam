@@ -58,8 +58,8 @@ run :: (opts: Options, allocator: Allocator) -> string {
     }
 
     work := aprint(allocator, "%/%", opts.Directory, WORK_DIRECTORY);
-    removeAll(work);
-    if !Link.makeDirectories(work)  return aprint(allocator, "cannot write to '%'", opts.Directory);
+    workErr := startWork(work, allocator);
+    if workErr.Count > 0  return workErr;
     result := downloadAndInstall(release, opts, work, allocator);
     if result.KeepWork  return result.Error;
     // Windows cannot remove the running compiler: old/ keeps it until the next update.
@@ -128,17 +128,37 @@ parseVersion :: (text: string) -> [3] s64, bool {
     return parts, part == 2 && digits > 0;
 }
 
+// Makes the empty work directory of an update. Returns an error when it has the files of an install
+// that did not complete: they can be the only copy of the old version.
+startWork :: (work: string, allocator: Allocator) -> string {
+    incomplete, _ := OSFS.exists(aprint(allocator, "%/old%", work, INCOMPLETE_EXTENSION));
+    if incomplete {
+        return aprint(allocator, "the last update did not complete; the files of the old version are in '%/old'. Move them back, then delete '%'", work, work);
+    }
+    removeAll(work);
+    if !Link.makeDirectories(work)  return aprint(allocator, "cannot write '%'", work);
+    return "";
+}
+
+// A file with the name of the directory for the old version and this extension exists while files of
+// the install are moved.
+INCOMPLETE_EXTENSION :: ".incomplete";
+
 InstallResult :: struct {
     Error:    string;
     KeepWork: bool; // the work directory has files of the install
 }
 
 // Moves each entry of the directory from into the directory to. An entry with the same name moves to
-// the directory aside first. The compiler moves last. A failure puts all entries back.
+// the directory aside first. The compiler moves last. A failure puts all entries back. When that fails
+// too, the file aside.incomplete stays, and startWork keeps the files.
 install :: (from: string, to: string, aside: string, allocator: Allocator) -> InstallResult {
     entries, err := OSFS.listDirectory(from, allocator);
     if err != .None  return .{ Error = aprint(allocator, "cannot read '%'", from) };
     if !Link.makeDirectories(aside)  return .{ Error = aprint(allocator, "cannot write '%'", aside) };
+
+    incomplete := aprint(allocator, "%%", aside, INCOMPLETE_EXTENSION);
+    if OSFS.writeEntireFile(incomplete, .[]) != .None  return .{ Error = aprint(allocator, "cannot write '%'", incomplete) };
 
     names: [..] string;
     names.Allocator = allocator;
@@ -164,10 +184,12 @@ install :: (from: string, to: string, aside: string, allocator: Allocator) -> In
             j -= 1;
         }
         if restored {
+            OSFS.remove(incomplete);
             return .{ Error = aprint(allocator, "cannot replace '%'; nothing changed. Close the programs that use it", dest) };
         }
         return .{ Error = aprint(allocator, "cannot replace '%'; the files of the old version are in '%'", dest, aside), KeepWork = true };
     }
+    OSFS.remove(incomplete);
     return .{};
 }
 
