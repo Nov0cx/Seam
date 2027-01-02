@@ -47,9 +47,7 @@ x11Open :: (w: *Window, desc: WindowDesc) -> bool {
     wmDelete := x11.InternAtom(dpy, "WM_DELETE_WINDOW\0".Data, 0);
     if wmDelete != 0  x11.SetWMProtocols(dpy, handle, *wmDelete, 1);
 
-    mark := tempMark();
-    x11.StoreName(dpy, handle, tempCString(desc.Title));
-    tempRewind(mark);
+    storeTitle(dpy, handle, desc.Title);
 
     if x11.ChangeProperty != null {
         if (desc.Flags & .Borderless) != 0 {
@@ -126,9 +124,7 @@ x11Wait :: (w: *Window) -> bool {
 
 x11SetTitle :: (w: *Window, title: string) {
     if w.X11.Display == null  return;
-    mark := tempMark();
-    defer tempRewind(mark);
-    x11.StoreName(w.X11.Display, w.X11.Handle, tempCString(title));
+    storeTitle(w.X11.Display, w.X11.Handle, title);
     x11.Flush(w.X11.Display);
 }
 
@@ -146,6 +142,12 @@ x11SetCursor :: (w: *Window, cursor: Cursor) {
     }
     if cursor == .Default {
         x11.UndefineCursor(w.X11.Display, w.X11.Handle);
+        x11.Flush(w.X11.Display);
+        return;
+    }
+    if cursor == .Hidden {
+        w.X11.XCursor = emptyCursor(w.X11.Display, w.X11.Handle);
+        if w.X11.XCursor != 0  x11.DefineCursor(w.X11.Display, w.X11.Handle, w.X11.XCursor);
         x11.Flush(w.X11.Display);
         return;
     }
@@ -213,6 +215,29 @@ x11PresentPixels :: (w: *Window, pixels: [] u32, width: s32, height: s32) -> boo
 }
 
 #scope_file
+
+// WM_NAME is Latin-1. _NET_WM_NAME has the UTF-8 title, and window managers prefer it.
+storeTitle :: (dpy: *void, handle: u64, title: string) {
+    mark := tempMark();
+    defer tempRewind(mark);
+    x11.StoreName(dpy, handle, tempCString(title));
+    if x11.ChangeProperty == null  return;
+    name := x11.InternAtom(dpy, "_NET_WM_NAME\0".Data, 0);
+    utf8 := x11.InternAtom(dpy, "UTF8_STRING\0".Data, 0);
+    if name != 0 && utf8 != 0  x11.ChangeProperty(dpy, handle, name, utf8, 8, 0, title.Data, cast(s32) title.Count);
+}
+
+// A cursor of one pixel that its mask hides.
+emptyCursor :: (dpy: *void, handle: u64) -> u64 {
+    if x11.CreateBitmapFromData == null || x11.CreatePixmapCursor == null || x11.FreePixmap == null  return 0;
+    bits: [1] u8;
+    pixmap := x11.CreateBitmapFromData(dpy, handle, bits.Data, 1, 1);
+    if pixmap == 0  return 0;
+    color: XColor;
+    cursor := x11.CreatePixmapCursor(dpy, pixmap, pixmap, *color, *color, 0, 0);
+    x11.FreePixmap(dpy, pixmap);
+    return cursor;
+}
 
 EXPOSURE_MASK         : s64 : 1 << 15;
 STRUCTURE_NOTIFY_MASK : s64 : 1 << 17;
@@ -329,6 +354,15 @@ XClientMessageEvent :: struct #c_layout {
     Data:        [5] s64;
 }
 
+XColor :: struct #c_layout {
+    Pixel: u64;
+    Red:   u16;
+    Green: u16;
+    Blue:  u16;
+    Flags: u8;
+    Pad:   u8;
+}
+
 XImage :: struct #c_layout {
     Width:          s32;
     Height:         s32;
@@ -382,6 +416,9 @@ X11Procs :: struct {
     ChangeProperty:     #type (dpy: *void, win: u64, prop: u64, type: u64, format: s32, mode: s32, data: *u8, nelements: s32) -> s32 #c_call;
     DisplayWidth:       #type (dpy: *void, screen: s32) -> s32 #c_call;
     DisplayHeight:      #type (dpy: *void, screen: s32) -> s32 #c_call;
+    CreateBitmapFromData:    #type (dpy: *void, drawable: u64, data: *u8, w: u32, h: u32) -> u64 #c_call;
+    CreatePixmapCursor:      #type (dpy: *void, source: u64, mask: u64, foreground: *XColor, background: *XColor, x: u32, y: u32) -> u64 #c_call;
+    FreePixmap:              #type (dpy: *void, pixmap: u64) -> s32 #c_call;
 }
 
 x11: X11Procs;
@@ -425,6 +462,9 @@ loadX11 :: () -> bool {
     loadSym(*x11.ChangeProperty,     h, "XChangeProperty");
     loadSym(*x11.DisplayWidth,       h, "XDisplayWidth");
     loadSym(*x11.DisplayHeight,      h, "XDisplayHeight");
+    loadSym(*x11.CreateBitmapFromData,    h, "XCreateBitmapFromData");
+    loadSym(*x11.CreatePixmapCursor,      h, "XCreatePixmapCursor");
+    loadSym(*x11.FreePixmap,              h, "XFreePixmap");
 
     if x11.OpenDisplay == null || x11.CreateSimpleWindow == null || x11.NextEvent == null {
         x11.Handle = null;
