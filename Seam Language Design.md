@@ -389,7 +389,7 @@ retry(3) {                         // retry :: (times: int, body: Code) #expand
 
 **Procedure overloading.** Multiple procedures with the same name in a scope or across imported modules form an overload set. Duplicate parameter signatures in the same scope are a compile error. At a call site, the compiler matches visible overloads against the arguments (positional, named, defaults, variadics and polymorphs). Exact type matches beat implicit conversions, and concrete procedures beat polymorphic ones. If no single overload wins, it is a compile error.
 
-- The set contains all visible procedures with the name at one lookup level: the procedures of a block, or of the file, the module and the imported modules together. An inner block hides the procedures of the outer scopes. A name that is not a procedure keeps the normal rules: the module hides the imports, and the same name from two imports is ambiguous.
+- The set contains all visible procedures with the name at one lookup level: the procedures of a block, or of the file, the module and the imported modules together. An inner block hides the procedures of the outer scopes. A name that is not a procedure keeps the normal rules: the module hides the imports, and the same name from two imports is ambiguous. This is also true for a declaration that an `#if`, `#insert` or `#import` of the module makes: a use of the name waits for it. When the condition or the text of that directive itself needs the name, the use is a compile error, because the name has two meanings.
 - Ranking: the candidate with the lowest conversion cost wins. An exact type, and an untyped constant to its default type, cost 0. An untyped constant to another type of the same kind (`1` to `s32`) costs 1. Any other implicit conversion costs more. Concrete over polymorphic only decides between candidates with the same cost, so `f(1)` selects `f :: (x: $T)` before `f :: (x: float)`.
 - Overloads get IR names from their parameter types (`f$s64`, `operatorAdd$Vec2$Vec2`). When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`.
 
@@ -2080,6 +2080,8 @@ The forms differ when the interface changes: a changed signature is a compile er
 | Invalid pointers in `#run` | A limit: a pointer that is not null and not valid can stop the compiler (decided 2027-01-01) |
 | `#procedure_name` in a polymorphic procedure | The plain name without the arguments: `poly`, not `poly(s64)` (decided 2027-01-01) |
 | Untyped floats and overloads | `Math.pow(10.0, -0.5)` selects the `f32` overload: `f32` is the default type (decided 2027-01-01) |
+| Names of imports | A declaration that an `#if`, `#insert` or `#import` of the module makes hides the import for all uses; a use that such a directive needs is a compile error when its meaning changes |
+| Type of a compile-time parameter | `$n: T` uses the bound polymorphic `T`, never a `T` of the file |
 | License of the runtime | zlib, because each program contains it (decided 2027-01-01) |
 | Defaults of nested fields | `Field.Name = value;` in a struct body, with the name of a field that is declared above it; the value is a constant or a `#run` result (decided 2027-01-01) |
 

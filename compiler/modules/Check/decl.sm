@@ -9,6 +9,7 @@ PendingFieldDefault :: struct {
 LookupResult :: struct {
     Entity:    *Entity;
     Ambiguous: bool;
+    Open:      OpenName;
 }
 
 scopeKey :: (e: *Entity) -> string {
@@ -145,6 +146,7 @@ appendUniqueMember :: (set: *Entity, m: *Entity) {
 
 // Finds a name from scope s outward. With ownOnly, without the names of imports.
 lookup :: (c: *Checker, s: *Scope, name: string, ownOnly := false) -> LookupResult {
+    open: OpenName;
     cur := s;
     for cur != null {
         lv: LevelLookup;
@@ -167,19 +169,24 @@ lookup :: (c: *Checker, s: *Scope, name: string, ownOnly := false) -> LookupResu
             me, hasMe := HM.get(cur.Module.ExportScope.Entities, name);
             if hasMe {
                 if lv.First == null && !isOverloadable(me) {
-                    return .{ Entity = me };
+                    if #unlikely cur.OpenPrivate > 0  noteOpenName(c, *open, cur, cur.Module, name, imports = false);
+                    return .{ Entity = me, Open = open };
                 }
                 levelAdd(c, *lv, me, own = true);
             }
+            if !ownOnly  noteOpenName(c, *open, cur, cur.Module, name, imports = true);
             if cur.Module.Instance != null && lv.First == null {
                 ie, hasIe := HM.get(cur.Module.Instance.ExportScope.Entities, name);
                 if hasIe {
                     if !isOverloadable(ie) {
-                        return .{ Entity = ie };
+                        // The impl declaration of the member has the same meaning.
+                        open.Recorded = false;
+                        return .{ Entity = ie, Open = open };
                     }
                     levelAdd(c, *lv, ie, own = true);
                 }
             }
+            if !ownOnly && cur.Module.Instance != null  noteOpenName(c, *open, cur, cur.Module.Instance, name, imports = false);
             for m: imports {
                 ie, hasIe := HM.get(m.ExportScope.Entities, name);
                 if hasIe {
@@ -209,17 +216,17 @@ lookup :: (c: *Checker, s: *Scope, name: string, ownOnly := false) -> LookupResu
 
         if lv.Ambiguous {
             for tr: usedTrackers  markTrackerUsed(c, tr);
-            return .{ Ambiguous = true };
+            return .{ Ambiguous = true, Open = open };
         }
         if lv.Set != null {
             for tr: usedTrackers  markTrackerUsed(c, tr);
-            return .{ Entity = lv.Set };
+            return .{ Entity = lv.Set, Open = open };
         }
         if lv.First != null {
             if !lv.FirstOwn {
                 for tr: usedTrackers  markTrackerUsed(c, tr);
             }
-            return .{ Entity = lv.First };
+            return .{ Entity = lv.First, Open = open };
         }
         cur = cur.Parent;
     }

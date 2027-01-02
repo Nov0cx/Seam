@@ -18,6 +18,7 @@ WaitKind :: enum u8 {
     NameInScope;
     ModuleMember;
     ProcBody;
+    Visible; // Name has a declaration, but an open producer of Module can declare it too
 }
 
 WaitInfo :: struct {
@@ -39,6 +40,32 @@ PendingRun :: struct {
     Origin:     *Origin;
 }
 
+// The declarations that a producer task can make.
+Declares :: struct {
+    Names:   [..] string;
+    Any:     bool;
+    Imports: bool;
+    Private: bool; // also file-private declarations
+}
+
+// A name for which an open producer of Module can add a declaration. Module is null without one.
+OpenName :: struct {
+    Module:   *Module;
+    Level:    *Scope; // the file scope of the lookup; null: a member of Module
+    OwnOnly:  bool;   // only the active task can add it
+    Recorded: bool;   // a use before the declaration is an error
+}
+
+// A use of the visible declaration of a name that an open producer could hide.
+EarlyUse :: struct {
+    Entity: *Entity;
+    Level:  *Scope;
+    Name:   string;
+    File:   *Source.SourceFile;
+    Span:   Source.Span;
+    Diags:  *Diag.Diagnostics;
+}
+
 Task :: struct {
     Id:         s64;
     Kind:       TaskKind;
@@ -53,6 +80,7 @@ Task :: struct {
     Insert:     PendingInsert;
     Forward:    PendingForward;
     Run:        PendingRun;
+    Declares:   Declares;
 }
 
 sessionOutput :: (s: *Session) -> *CheckedFile {
@@ -181,8 +209,11 @@ enqueueRunStmt :: (c: *Checker, pr: PendingRun) -> *Task {
 enqueueStaticIf :: (c: *Checker, pif: PendingIf) -> *Task {
     t := newTask(c, .StaticIf);
     t.StaticIf = pif;
-    c.OpenProducers += 1;
-    pif.Module.OpenProducers += 1;
+    t.Declares.Names.Allocator = c.ScratchAlloc;
+    t.Declares.Private = pif.IsFilePrivate;
+    addDeclares(*t.Declares, pif.Node.Body);
+    addDeclares(*t.Declares, pif.Node.ElseStmt);
+    openProducer(c, t, pif.Module, pif.Scope);
     c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
@@ -191,8 +222,8 @@ enqueueStaticIf :: (c: *Checker, pif: PendingIf) -> *Task {
 enqueueBareImport :: (c: *Checker, imp: PendingImport) -> *Task {
     t := newTask(c, .BareImport);
     t.BareImport = imp;
-    c.OpenProducers += 1;
-    imp.Module.OpenProducers += 1;
+    t.Declares = .{ Imports = true, Private = imp.IsFilePrivate };
+    openProducer(c, t, imp.Module, imp.Scope);
     c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
@@ -201,8 +232,8 @@ enqueueBareImport :: (c: *Checker, imp: PendingImport) -> *Task {
 enqueueInsert :: (c: *Checker, pi: PendingInsert) -> *Task {
     t := newTask(c, .Insert);
     t.Insert = pi;
-    c.OpenProducers += 1;
-    pi.Module.OpenProducers += 1;
+    t.Declares = .{ Any = true, Imports = true, Private = pi.IsFilePrivate };
+    openProducer(c, t, pi.Module, pi.Scope);
     c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
@@ -211,12 +242,127 @@ enqueueInsert :: (c: *Checker, pi: PendingInsert) -> *Task {
 enqueueForward :: (c: *Checker, pf: PendingForward) -> *Task {
     t := newTask(c, .Forward);
     t.Forward = pf;
-    c.OpenProducers += 1;
-    pf.Module.OpenProducers += 1;
+    t.Declares = .{ Any = true };
+    openProducer(c, t, pf.Module, pf.Scope);
     pf.Module.OpenForwards += 1;
     c.ProducersBlocked = false;
     enqueueTask(c, t);
     return t;
+}
+
+// Adds the names that the file-scope statement n can declare. The text of an '#insert' and the files of a
+// '#load' are not known.
+addDeclares :: (d: *Declares, n: *Ast.Node) {
+    if n == null  return;
+    if n.Kind == {
+        case .Block;
+            for stmt: (cast(*Ast.Block) n).Stmts  addDeclares(d, stmt);
+        case .If;
+            addDeclares(d, (cast(*Ast.If) n).Body);
+            addDeclares(d, (cast(*Ast.If) n).ElseStmt);
+        case .Decl;
+            for name: (cast(*Ast.Decl) n).Names {
+                if name.Kind == .Ident  arrayAdd(*d.Names, (cast(*Ast.Ident) name).Name);
+            }
+        case .ExprStmt;
+            addDeclares(d, (cast(*Ast.ExprStmt) n).Expr);
+        case .Directive;
+            dir := cast(*Ast.Directive) n;
+            if dir.Name == "import" {
+                d.Imports = true;
+            } else if dir.Name == "insert" || dir.Name == "load" || dir.Name == "forward" {
+                d.Any = true;
+                d.Imports = true;
+            } else if dir.Name == "scope_file" {
+                d.Private = true;
+            } else if dir.Name == "no_warnings" {
+                addDeclares(d, dir.Operand);
+            }
+        case;
+    }
+}
+
+openProducer :: (c: *Checker, t: *Task, mod: *Module, scope: *Scope) {
+    c.OpenProducers += 1;
+    mod.OpenProducers += 1;
+    countDeclares(c, t, mod, scope, 1);
+}
+
+// Adds by to the counts of what the open producers of mod can declare.
+countDeclares :: (c: *Checker, t: *Task, mod: *Module, scope: *Scope, by: s64) {
+    d := *t.Declares;
+    if d.Any      mod.OpenAny += by;
+    if d.Imports  mod.OpenImports += by;
+    if d.Private && scope != null  scope.OpenPrivate += by;
+    if d.Names.Count > 0 && mod.OpenNames == null  mod.OpenNames = HM.create(string, s64, 16, c.ScratchAlloc);
+    for name: d.Names {
+        n, _ := HM.get(mod.OpenNames, name);
+        HM.set(mod.OpenNames, name, n + by);
+    }
+}
+
+producerModule :: (t: *Task) -> *Module, *Scope {
+    if t.Kind == {
+        case .StaticIf;   return t.StaticIf.Module, t.StaticIf.Scope;
+        case .BareImport; return t.BareImport.Module, t.BareImport.Scope;
+        case .Insert;     return t.Insert.Module, t.Insert.Scope;
+        case .Forward;    return t.Forward.Module, t.Forward.Scope;
+        case;
+    }
+    return null, null;
+}
+
+// Sets open when an open producer of mod can declare name or, with imports, import it.
+noteOpenName :: (c: *Checker, open: *OpenName, level: *Scope, mod: *Module, name: string, imports: bool) {
+    if #likely mod.OpenProducers == 0  return;
+    if open.Module != null && !open.OwnOnly  return;
+    count := mod.OpenAny;
+    if imports  count += mod.OpenImports;
+    if mod.OpenNames != null {
+        n, _ := HM.get(mod.OpenNames, name);
+        count += n;
+    }
+    if count == 0  return;
+    own: s64 = 0;
+    t := c.ActiveTask;
+    if t != null && isProducerTask(t.Kind) {
+        active, _ := producerModule(t);
+        if active == mod {
+            if t.Declares.Any                 own += 1;
+            if t.Declares.Imports && imports  own += 1;
+            for n: t.Declares.Names  if n == name  own += 1;
+        }
+    }
+    open.* = .{ Module = mod, Level = level, OwnOnly = count == own, Recorded = true };
+}
+
+// True when the task must wait, because an open producer can change the declaration of name that the lookup
+// res found. A use that cannot wait is recorded: reportEarlyUses finds the ones with another declaration.
+waitsForOpenName :: (c: *Checker, res: LookupResult, name: string, span: Source.Span) -> bool {
+    if #likely res.Open.Module == null || (res.Entity == null && !res.Ambiguous)  return false;
+    if !res.Open.OwnOnly && !c.FinalPass && !c.UseVisible {
+        yieldWait(c, .{ Kind = .Visible, Module = res.Open.Module, Name = name });
+        return true;
+    }
+    if c.Draft == null && res.Entity != null && res.Open.Level != null && res.Open.Recorded {
+        arrayAdd(*c.EarlyUses, EarlyUse.{ Entity = res.Entity, Level = res.Open.Level, Name = name, File = c.File, Span = span, Diags = c.OutDiags });
+    }
+    return false;
+}
+
+// Reports the uses of a name that has another declaration now.
+reportEarlyUses :: (c: *Checker) {
+    if c.EarlyUses.Count == 0  return;
+    reported: LocSet = HM.create(*Source.SourceFile, *HM.Map(u32, bool), 8, TEMP);
+    for u: c.EarlyUses {
+        now := lookup(c, u.Level, u.Name).Entity;
+        if now == null || now == u.Entity || (isOverloadable(now) && isOverloadable(u.Entity))  continue;
+        if locSetHas(reported, u.File, u.Span.Lo)  continue;
+        locSetAdd(reported, u.File, u.Span.Lo);
+        Diag.error(u.Diags, u.File, u.Span, "the compiler needs '%' before it finds the declaration that hides it: an '#if', '#insert' or '#import' that declares '%' depends on this use", u.Name, u.Name);
+        Diag.note(u.Diags, now.File, now.Span, "'%' is declared here", u.Name);
+    }
+    c.EarlyUses.Count = 0;
 }
 
 isProducerTask :: (kind: TaskKind) -> bool {
@@ -300,6 +446,14 @@ parkTask :: (c: *Checker, t: *Task, w: WaitInfo) {
                 }
                 arrayAdd(mlist, t);
             }
+        case .Visible;
+            list, ok := HM.get(c.VisibleWaiters, w.Module);
+            if !ok {
+                list = new([..] *Task, c.ScratchAlloc);
+                list.*.Allocator = c.ScratchAlloc;
+                HM.set(c.VisibleWaiters, w.Module, list);
+            }
+            arrayAdd(list, t);
         case .ProcBody;
             list, ok := HM.get(c.ProcWaiters, w.ProcInfo);
             if !ok {
@@ -368,6 +522,25 @@ wakeModuleWaiters :: (c: *Checker, mod: *Module) {
     }
 }
 
+// Queues the tasks that wait for a name that no open producer of mod can declare any more.
+wakeVisibleWaiters :: (c: *Checker, mod: *Module) {
+    list, ok := HM.get(c.VisibleWaiters, mod);
+    if !ok  return;
+    n := 0;
+    for t: list.* {
+        if t.Done || t.InQueue || t.Waiting.Kind != .Visible || t.Waiting.Module != mod  continue;
+        open: OpenName;
+        noteOpenName(c, *open, null, mod, t.Waiting.Name, imports = true);
+        if open.Module == null {
+            enqueueTask(c, t);
+            continue;
+        }
+        list.*[n] = t;
+        n += 1;
+    }
+    list.*.Count = n;
+}
+
 wakeNameWaiters :: (c: *Checker) {
     if HM.count(c.NameWaiters) == 0  return;
     slot := 0;
@@ -387,6 +560,10 @@ wakeNameWaiters :: (c: *Checker) {
 finishProducer :: (c: *Checker, mod: *Module) {
     c.OpenProducers -= 1;
     mod.OpenProducers -= 1;
+    _, scope := producerModule(c.ActiveTask);
+    countDeclares(c, c.ActiveTask, mod, scope, -1);
+    c.ActiveTask.Declares = .{};
+    wakeVisibleWaiters(c, mod);
     if c.OpenProducers == 0 {
         c.ProducersBlocked = false;
         wakeNameWaiters(c);
@@ -449,6 +626,9 @@ stepTasks :: (s: *Session) -> StepEvent {
         }
         if runReadyProc(c)  continue;
 
+        // A producer that needs a name that another producer can declare uses the visible declaration.
+        if useVisibleName(c)  continue;
+
         // 5: All ready queues are empty.
         if !c.ContextQueued {
             queueContextTask(c);
@@ -464,10 +644,61 @@ stepTasks :: (s: *Session) -> StepEvent {
                 addCheckAllInstances(c);
                 if taskQueueCount(c.ReadyDecls) > 0 || taskQueueCount(c.ReadyProcs) > 0  continue;
             }
+            reportEarlyUses(c);
             return .Done;
         }
     }
     return .Done;
+}
+
+// The first task that keeps a producer from its end and that waits for a name with a visible declaration,
+// or null.
+blockedByVisible :: (c: *Checker) -> *Task {
+    if c.OpenProducers == 0  return null;
+    for p: c.Producers {
+        if p.Done  continue;
+        t := endOfWaits(c, p);
+        if t != null && t.Waiting.Kind == .Visible  return t;
+    }
+    return null;
+}
+
+// Runs the task of blockedByVisible. False when there is none.
+useVisibleName :: (c: *Checker) -> bool {
+    t := blockedByVisible(c);
+    if t == null  return false;
+    runWithVisible(c, t);
+    return true;
+}
+
+runWithVisible :: (c: *Checker, t: *Task) {
+    c.UseVisible = true;
+    runTask(c, t, finalPass = false);
+    c.UseVisible = false;
+}
+
+// As endOfDeclWaits, but also through the waits for procedure bodies.
+endOfWaits :: (c: *Checker, t: *Task) -> *Task {
+    cur := t;
+    for _: 0..<c.Tasks.Count {
+        cur = endOfDeclWaits(c, cur);
+        if cur == null || cur.Waiting.Kind != .ProcBody  return cur;
+        next: *Task;
+        for w: c.WaitingProcs {
+            if !w.Done && !w.InQueue && w.ProcInfo == cur.Waiting.ProcInfo {
+                next = w;
+                break;
+            }
+        }
+        if next == null  return null;
+        cur = next;
+    }
+    return null;
+}
+
+waitsForVisible :: (c: *Checker, t: *Task) -> bool {
+    last := endOfWaits(c, t);
+    return last != null && last.Waiting.Kind == .Visible;
 }
 
 popFrontTask :: (q: *TaskQueue) -> *Task {
@@ -565,7 +796,7 @@ hasProducerWaitingForBody :: (c: *Checker) -> bool {
 
 hasWaitingDeclTask :: (c: *Checker) -> bool {
     for t: waitingIn(*c.WaitingDecls) {
-        if !waitsForBody(c, t)  return true;
+        if !waitsForBody(c, t) && !waitsForVisible(c, t)  return true;
     }
     return false;
 }
@@ -575,10 +806,12 @@ hasAnyWaitingTask :: (c: *Checker) -> bool {
 }
 
 breakDeclStall :: (c: *Checker) -> bool {
+    // Such a producer runs when no procedure body is ready (useVisibleName).
+    if blockedByVisible(c) != null  return false;
     earliest: *Task;
     earliestProducer: *Task;
     for t: waitingIn(*c.WaitingDecls) {
-        if waitsForBody(c, t)  continue;
+        if waitsForBody(c, t) || waitsForVisible(c, t)  continue;
         if !c.Out.ContextType.Complete && t.Kind != .ContextType && waitsForContext(c, t)  continue;
         if earliest == null  earliest = t;
         if earliestProducer == null && isProducerTask(t.Kind) {
@@ -619,6 +852,13 @@ breakDeclStall :: (c: *Checker) -> bool {
 
 breakAnyStall :: (c: *Checker) -> bool {
     if unblockProducers(c)  return true;
+    visible := firstVisible(waitingIn(*c.WaitingDecls));
+    if visible == null  visible = firstVisible(waitingIn(*c.WaitingProcs));
+    if visible != null {
+        // The producers come first: their end wakes the task.
+        if !breakDeclStall(c)  runWithVisible(c, visible);
+        return true;
+    }
     first := earlier(firstWaitingForBody(waitingIn(*c.WaitingDecls)), firstWaitingForBody(waitingIn(*c.WaitingProcs)));
     if first != null {
         runTask(c, first, finalPass = true);
@@ -631,6 +871,11 @@ breakAnyStall :: (c: *Checker) -> bool {
         return true;
     }
     return false;
+}
+
+firstVisible :: (list: [] *Task) -> *Task {
+    for t: list  if t.Waiting.Kind == .Visible  return t;
+    return null;
 }
 
 // The tasks of list from the first one that waits for a procedure body, or none.
