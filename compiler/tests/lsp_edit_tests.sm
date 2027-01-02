@@ -2101,3 +2101,55 @@ END;
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
+
+lspSymbolsInBranches :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        A :: "/ws/symbols.sm";
+        text := #string END
+Color :: enum { Red; Green :: 4; Blue @last; }
+#if OS == .Windows {
+    onWindows :: () { }
+    Mode :: enum { Off; On; }
+} else #if OS == .Linux {
+    onLinux :: () { }
+} else {
+    onOther :: () { }
+}
+Pair :: struct { A: s64; #if OS == .Windows { B: s64; } else { C: s64; } using D: Base; }
+Base :: struct { E: s64; }
+main :: () { c := Color.Red; _ = c; }
+END;
+        names :: (list: *JSON.Value, b: *StringBuilder) {
+            for * sym: list.Items {
+                builderAppend(b, JSON.getString(sym, "name"));
+                children := JSON.get(sym, "children");
+                if children != null {
+                    builderAppend(b, "(");
+                    names(children, b);
+                    builderAppend(b, ")");
+                }
+                builderAppend(b, " ");
+            }
+        }
+        fixtureOpen(*f, A, text);
+        b: StringBuilder;
+        builderInit(*b, 256, TEMP);
+        names(JSON.get(fixtureAsk(*f, "documentSymbol", A, 0, 0), "result"), *b);
+        expectEq(builderStringView(*b), "Color(Red Green Blue ) onWindows Mode(Off On ) onLinux onOther Pair(A B C D ) Base(E ) main ");
+
+        // The definition of a member without a value.
+        line, col := fixturePos(text, "Color.Red", 7);
+        list := JSON.get(fixtureAsk(*f, "definition", A, line, col), "result");
+        expect(list != null && list.Kind == .Array && list.Items.Count == 1);
+        start := JSON.get(JSON.get(*list.Items[0], "range"), "start");
+        wantLine, wantCol := fixturePos(text, "Red; Green");
+        expectEq(JSON.getS64(start, "line"), wantLine);
+        expectEq(JSON.getS64(start, "character"), wantCol);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}

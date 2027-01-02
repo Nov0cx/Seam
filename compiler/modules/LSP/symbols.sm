@@ -172,7 +172,16 @@ matchesQuery :: (name: string, queryLower: string) -> bool {
 
 writeFileSymbols :: (w: *JSON.Writer, checked: *Check.CheckedFile, file: *Source.SourceFile, stmts: [] *Ast.Node, enc: PositionEncoding) {
     for stmt: stmts {
-        if stmt == null || stmt.Kind != .Decl  continue;
+        if stmt == null  continue;
+        if stmt.Kind == .If && (cast(*Ast.If) stmt).IsStatic {
+            writeFileSymbols(w, checked, file, branchesOf(cast(*Ast.If) stmt), enc);
+            continue;
+        }
+        if stmt.Kind == .Block {
+            writeFileSymbols(w, checked, file, (cast(*Ast.Block) stmt).Stmts, enc);
+            continue;
+        }
+        if stmt.Kind != .Decl  continue;
         d := cast(*Ast.Decl) stmt;
         for nm, idx: d.Names {
             if nm == null || nm.Kind != .Ident  continue;
@@ -191,84 +200,61 @@ writeFileSymbols :: (w: *JSON.Writer, checked: *Check.CheckedFile, file: *Source
                 detail = builderStringView(*db);
             }
 
-            JSON.writeObjectStart(w);
-            JSON.writeKey(w, "name"); JSON.writeString(w, ident.Name);
+            startSymbol(w, file, ident, d.Span, kind, enc);
             if detail.Count > 0 {
                 JSON.writeKey(w, "detail"); JSON.writeString(w, detail);
             }
-            JSON.writeKey(w, "kind");           JSON.writeS64(w, kind);
-            JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, d.Span, enc));
-            JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, ident.Span, enc));
-
-            if val != null && val.Kind == .StructType {
-                st := cast(*Ast.StructType) val;
-                if st.Members.Count > 0 {
-                    JSON.writeKey(w, "children");
-                    JSON.writeArrayStart(w);
-                    for m: st.Members {
-                        if m == null  continue;
-                        if m.Kind == .Decl {
-                            md := cast(*Ast.Decl) m;
-                            for fnm: md.Names {
-                                if fnm == null || fnm.Kind != .Ident  continue;
-                                fid := cast(*Ast.Ident) fnm;
-                                JSON.writeObjectStart(w);
-                                JSON.writeKey(w, "name");           JSON.writeString(w, fid.Name);
-                                JSON.writeKey(w, "kind");           JSON.writeS64(w, SYM_FIELD);
-                                JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, md.Span, enc));
-                                JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, fid.Span, enc));
-                                JSON.writeObjectEnd(w);
-                            }
-                        } else if m.Kind == .Using {
-                            us := cast(*Ast.Using) m;
-                            if us.Stmt != null && us.Stmt.Kind == .Decl {
-                                md := cast(*Ast.Decl) us.Stmt;
-                                for fnm: md.Names {
-                                    if fnm == null || fnm.Kind != .Ident  continue;
-                                    fid := cast(*Ast.Ident) fnm;
-                                    JSON.writeObjectStart(w);
-                                    JSON.writeKey(w, "name");           JSON.writeString(w, fid.Name);
-                                    JSON.writeKey(w, "kind");           JSON.writeS64(w, SYM_FIELD);
-                                    JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, us.Span, enc));
-                                    JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, fid.Span, enc));
-                                    JSON.writeObjectEnd(w);
-                                }
-                            }
-                        }
-                    }
-                    JSON.writeArrayEnd(w);
-                }
-            } else if val != null && val.Kind == .EnumType {
-                en := cast(*Ast.EnumType) val;
-                if en.Members.Count > 0 {
-                    JSON.writeKey(w, "children");
-                    JSON.writeArrayStart(w);
-                    for m: en.Members {
-                        if m == null  continue;
-                        mName := "";
-                        mSpan := m.Span;
-                        if m.Kind == .Decl {
-                            md := cast(*Ast.Decl) m;
-                            if md.Names.Count > 0 && md.Names[0].Kind == .Ident {
-                                mName = (cast(*Ast.Ident) md.Names[0]).Name;
-                                mSpan = md.Names[0].Span;
-                            }
-                        } else if m.Kind == .Ident {
-                            mName = (cast(*Ast.Ident) m).Name;
-                        }
-                        if mName.Count == 0  continue;
-                        JSON.writeObjectStart(w);
-                        JSON.writeKey(w, "name");           JSON.writeString(w, mName);
-                        JSON.writeKey(w, "kind");           JSON.writeS64(w, SYM_ENUM_MEMBER);
-                        JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, m.Span, enc));
-                        JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, mSpan, enc));
-                        JSON.writeObjectEnd(w);
-                    }
-                    JSON.writeArrayEnd(w);
-                }
+            members: [] *Ast.Node;
+            if val != null && val.Kind == .StructType  members = (cast(*Ast.StructType) val).Members;
+            if val != null && val.Kind == .EnumType    members = (cast(*Ast.EnumType) val).Members;
+            if members.Count > 0 {
+                JSON.writeKey(w, "children");
+                JSON.writeArrayStart(w);
+                writeMemberSymbols(w, file, members, ifx val.Kind == .EnumType then SYM_ENUM_MEMBER else SYM_FIELD, enc);
+                JSON.writeArrayEnd(w);
             }
-
             JSON.writeObjectEnd(w);
         }
     }
+}
+
+writeMemberSymbols :: (w: *JSON.Writer, file: *Source.SourceFile, members: [] *Ast.Node, kind: s64, enc: PositionEncoding) {
+    for m: members {
+        if m == null  continue;
+        if m.Kind == .If {
+            writeMemberSymbols(w, file, branchesOf(cast(*Ast.If) m), kind, enc);
+        } else if m.Kind == .Block {
+            writeMemberSymbols(w, file, (cast(*Ast.Block) m).Stmts, kind, enc);
+        } else if kind == SYM_ENUM_MEMBER {
+            id := enumMemberName(m);
+            if id != null  writeMemberSymbol(w, file, id, m.Span, kind, enc);
+        } else {
+            decl := ifx m.Kind == .Using then (cast(*Ast.Using) m).Stmt else m;
+            if decl == null || decl.Kind != .Decl  continue;
+            for nm: (cast(*Ast.Decl) decl).Names {
+                if nm != null && nm.Kind == .Ident  writeMemberSymbol(w, file, cast(*Ast.Ident) nm, m.Span, kind, enc);
+            }
+        }
+    }
+}
+
+branchesOf :: (n: *Ast.If) -> [] *Ast.Node {
+    branches := newArray(2, *Ast.Node, TEMP);
+    branches[0] = n.Body;
+    branches[1] = n.ElseStmt;
+    return branches;
+}
+
+writeMemberSymbol :: (w: *JSON.Writer, file: *Source.SourceFile, id: *Ast.Ident, span: Source.Span, kind: s64, enc: PositionEncoding) {
+    startSymbol(w, file, id, span, kind, enc);
+    JSON.writeObjectEnd(w);
+}
+
+// Starts the object of a DocumentSymbol.
+startSymbol :: (w: *JSON.Writer, file: *Source.SourceFile, id: *Ast.Ident, span: Source.Span, kind: s64, enc: PositionEncoding) {
+    JSON.writeObjectStart(w);
+    JSON.writeKey(w, "name");           JSON.writeString(w, id.Name);
+    JSON.writeKey(w, "kind");           JSON.writeS64(w, kind);
+    JSON.writeKey(w, "range");          writeRangeJson(w, spanToRange(file, span, enc));
+    JSON.writeKey(w, "selectionRange"); writeRangeJson(w, spanToRange(file, id.Span, enc));
 }
