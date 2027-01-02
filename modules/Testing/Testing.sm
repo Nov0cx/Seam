@@ -6,9 +6,11 @@
 // A @test procedure. Interface is the interface of the instance parameter of a conformance test,
 // "" for a test without one.
 TestProcedure :: struct {
-    Name:      string;
-    Interface: string;
-    Valid:     bool; // no parameters, or one instance parameter
+    Name:             string;
+    Interface:        string;
+    Valid:            bool;   // no polymorphic parameters, or one instance parameter
+    MissingParameter: string; // a parameter that the runner has no value for, or ""
+    Location:         SourceCodeLocation;
 }
 
 // An instance that the conformance tests of Interface run with.
@@ -58,7 +60,8 @@ testingAddInstance :: (t: *Testing, w: Workspace, interfaceName: string, implNam
 // test without an instance parameter once and each conformance test once for each instance of its
 // interface, prints 'test name(Impl)... ok' or 'FAIL', and returns the count of failed tests.
 // When an impl has more than one instance of the interface, the import arguments are in the
-// parentheses. A test must be in the files and strings of w.
+// parentheses. A test must be in the files and strings of w. A test with a parameter that the runner
+// has no value for is an error at the test.
 testingHandleMessage :: (t: *Testing, w: Workspace, msg: *Message) #compile_time {
     if msg.Workspace != w  return;
     if msg.Kind == .Typechecked {
@@ -68,6 +71,9 @@ testingHandleMessage :: (t: *Testing, w: Workspace, msg: *Message) #compile_time
             test.Name  = copyText(it.Name);
             test.Valid = !it.Polymorphic || it.InstanceParameters.Count == 1;
             if it.Polymorphic && it.InstanceParameters.Count == 1  test.Interface = copyText(it.InstanceParameters[0]);
+            if test.Valid  test.MissingParameter = copyText(missingParameter(it));
+            test.Location = it.Location;
+            test.Location.FullyPathedFilename = copyText(it.Location.FullyPathedFilename);
             arrayAdd(*t.Tests, test);
         }
         return;
@@ -125,6 +131,17 @@ expectGe :: (actual: $T, bound: T, message: string = "", loc := #caller_location
     if actual >= bound  return true;
     recordComparisonFailure(loc, "expectGe failed: expected >= %, got %", bound, actual, message);
     return false;
+}
+
+// The runner calls it in a #run for a test that it cannot call.
+testingParameterError :: (test: string, parameter: string, loc: SourceCodeLocation) #compile_time {
+    message: [..] u8;
+    addText(*message, "the runner has no value for the parameter '");
+    addText(*message, parameter);
+    addText(*message, "' of the @test procedure '");
+    addText(*message, test);
+    addText(*message, "'; a test has no parameters or one instance parameter");
+    compilerReport(cast(string) message, loc);
 }
 
 testingCheckBool :: (v: bool) -> bool {
@@ -216,6 +233,37 @@ emitFailureLine :: (line: string) {
     }
 }
 
+// The name of the first parameter of test that the runner has no value for, or "". The runner gives a
+// value only to an instance parameter.
+missingParameter :: (test: TypecheckedDeclaration) -> string #compile_time {
+    node := compilerGetNodes(test.Code);
+    if node == null || node.Kind != .Declaration  return "";
+    values := (cast(*CodeDeclaration) node).Values;
+    if values.Count != 1 || values[0].Kind != .Procedure  return "";
+    given := test.InstanceParameters.Count;
+    for (cast(*CodeProcedure) values[0]).Header.Parameters {
+        if it.DefaultValue != null || it.TypeExpression.Kind == .VariadicType  continue;
+        if given == 0  return it.Name.Name;
+        given -= 1;
+    }
+    return "";
+}
+
+// A compile error at the test. The report runs in the workspace of the test, which knows its file.
+addParameterError :: (code: *[..] u8, test: TestProcedure) #compile_time {
+    addText(code, "    #run __Testing.testingParameterError(\"");
+    addText(code, test.Name);
+    addText(code, "\", \"");
+    addText(code, test.MissingParameter);
+    addText(code, "\",\n        .{ \"");
+    addEscaped(code, test.Location.FullyPathedFilename);
+    addText(code, "\", ");
+    addNumber(code, test.Location.LineNumber);
+    addText(code, ", ");
+    addNumber(code, test.Location.CharacterNumber);
+    addText(code, " });\n");
+}
+
 runnerText :: (t: *Testing) -> string #compile_time {
     code: [..] u8;
     addText(*code, "__Testing :: #import \"Testing\";\n");
@@ -225,6 +273,10 @@ runnerText :: (t: *Testing) -> string #compile_time {
             addText(*code, "    writeStdout(\"test ");
             addText(*code, test.Name);
             addText(*code, "... FAIL: a test has no parameters or one instance parameter\\n\");\n    failed += 1;\n");
+            continue;
+        }
+        if test.MissingParameter != "" {
+            addParameterError(*code, test);
             continue;
         }
         if test.Interface == "" {
@@ -298,8 +350,13 @@ addArguments :: (b: *[..] u8, importText: string) #compile_time {
         addText(b, importText);
         return;
     }
-    for first + 1..<last {
-        c := importText[it];
+    addEscaped(b, importText[first + 1..<last]);
+}
+
+// Adds s as part of a string literal.
+addEscaped :: (b: *[..] u8, s: string) #compile_time {
+    for 0..<s.Count {
+        c := s[it];
         if c == #char "\"" || c == #char "\\"  arrayAdd(b, #char "\\"); // '"' and '\' get a '\'
         arrayAdd(b, c);
     }
