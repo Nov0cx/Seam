@@ -29,6 +29,7 @@ WaitInfo :: struct {
     Module:   *Module;
     Name:     string;
     ProcInfo: *ProcInfo;
+    Address:  bool; // only the address of Entity is necessary
 }
 
 PendingRun :: struct {
@@ -387,6 +388,10 @@ yieldWait :: (c: *Checker, w: WaitInfo) {
 
 yieldEntity :: (c: *Checker, e: *Entity) {
     yieldWait(c, .{ Kind = .Entity, Entity = e });
+}
+
+yieldEntityUse :: (c: *Checker, e: *Entity, id: *Ast.Ident) {
+    yieldWait(c, .{ Kind = .Entity, Entity = e, Address = id != null && id == c.AddressIdent });
 }
 
 yieldTypeComplete :: (c: *Checker, t: *Types.Type) {
@@ -824,8 +829,7 @@ breakDeclStall :: (c: *Checker) -> bool {
     if earliest.Waiting.Kind == .Entity || earliest.Waiting.Kind == .TypeComplete {
         cycleTask := findDeclCycle(c, earliest);
         if cycleTask != null {
-            if cycleTask.Waiting.Kind == .Entity  reportEntityCycle(c, cycleTask);
-            else                                  runTask(c, cycleTask, finalPass = true);
+            breakCycle(c, cycleTask);
             return true;
         }
     }
@@ -839,8 +843,7 @@ breakDeclStall :: (c: *Checker) -> bool {
         if t.Kind == .TopDecl && (t.Waiting.Kind == .Entity || t.Waiting.Kind == .TypeComplete) {
             cycleTask := findDeclCycle(c, t);
             if cycleTask != null {
-                if cycleTask.Waiting.Kind == .Entity  reportEntityCycle(c, cycleTask);
-                else                                  runTask(c, cycleTask, finalPass = true);
+                breakCycle(c, cycleTask);
                 return true;
             }
         }
@@ -964,6 +967,31 @@ findDeclCycle :: (c: *Checker, start: *Task) -> *Task {
         arrayAdd(*chain, cur);
         cur = nextWaitTask(c, cur);
     }
+    return null;
+}
+
+// t is in a cycle of waits. A task that needs only the address of a global with a written type continues.
+// A cycle without one is an error.
+breakCycle :: (c: *Checker, t: *Task) {
+    cur := t;
+    for true {
+        e := cur.Waiting.Entity;
+        if cur.Waiting.Kind == .Entity && cur.Waiting.Address && e.DeclType != null && !e.AddressKnown {
+            e.AddressKnown = true;
+            arrayAdd(*c.AddressUses, e);
+            enqueueTask(c, cur);
+            return;
+        }
+        cur = nextWaitTask(c, cur);
+        if cur == null || cur == t  break;
+    }
+    if t.Waiting.Kind == .Entity  reportEntityCycle(c, t);
+    else                          runTask(c, t, finalPass = true);
+}
+
+// A global whose address is in use before its initializer is checked, or null.
+openAddressUse :: (c: *Checker) -> *Entity {
+    for c.AddressUses  if it.State != .Resolved  return it;
     return null;
 }
 

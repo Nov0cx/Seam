@@ -52,6 +52,7 @@ RunInfo :: struct {
     File:      *Source.SourceFile;
     Info:      *ProcInfo;
     Result:    *Types.Type;
+    Expected:  *Types.Type; // the type of the global that an implicit #run initializes, or null
     TypeValue: *Types.Type;
     Value:     Types.ConstValue;
     Data:      *RunData;
@@ -149,7 +150,7 @@ checkRunCode :: (c: *Checker, run: *RunInfo, d: *Ast.Directive) -> bool {
     info.UsesFailed = false;
 
     if d.Operand != null {
-        op := checkExpr(c, d.Operand, null);
+        op := checkExpr(c, d.Operand, run.Expected);
         if c.Yielded || op.Mode == .Invalid  return false;
 
         if op.Mode == .Type {
@@ -247,6 +248,17 @@ executeRun :: (c: *Checker, run: *RunInfo) -> bool {
     }
     if c.Opts.RunEval == null {
         Diag.error(c.OutDiags, run.File, run.Node.Span, "#run needs the compile-time interpreter, which this compiler command does not have");
+        run.State = .Failed;
+        return false;
+    }
+    // The code could read a global of a cycle that has no value yet.
+    open := openAddressUse(c);
+    if open != null {
+        if !c.FinalPass {
+            yieldEntity(c, open);
+            return false;
+        }
+        Diag.error(c.OutDiags, run.File, run.Node.Span, "#run cannot run: the declaration of '%' needs its result", open.Name);
         run.State = .Failed;
         return false;
     }
@@ -358,7 +370,7 @@ runDataOf :: (out: *CheckedFile, n: *Ast.Node, base: *CheckedFile = null) -> *Ru
 // A global variable whose initializer is not a constant: the initializer runs as an implicit #run.
 // A scalar result becomes the constant value of the initializer; other results become the data of
 // the global. Returns false on an error or a yield.
-runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bool {
+runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand, explicitType: *Types.Type) -> bool {
     existingRun := runDataOf(c.Out, value, c.Base);
     if existingRun != null {
         e.Run = existingRun;
@@ -371,10 +383,14 @@ runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bo
     d := implicitRun(c, value);
     savedReason := c.RunReason;
     c.RunReason = .GlobalInit;
+    run, found := outGet(c.Out.Runs, c.Base.Runs, d);
+    if !found || run == null {
+        run = newRun(c, d);
+        run.Expected = explicitType;
+    }
     res := checkRun(c, d);
     c.RunReason = savedReason;
     if c.Yielded || res.Mode == .Invalid  return false;
-    run, _ := outGet(c.Out.Runs, c.Base.Runs, d);
     if res.Mode == .Type {
         HM.set(c.Out.TypeValues, value, res.Type);
         op.Mode = .Value;
@@ -387,7 +403,7 @@ runGlobalInit :: (c: *Checker, e: *Entity, value: *Ast.Node, op: *Operand) -> bo
         op.Value = res.Value;
         return true;
     }
-    if run != null && run.Result != op.Type {
+    if run.Result != op.Type {
         checkError(c, value.Span, "the initializer has the type %, but its #run result has the type %", typeName(op.Type), typeName(run.Result));
         return false;
     }

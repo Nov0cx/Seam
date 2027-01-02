@@ -231,3 +231,4 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - `Font`: `shape` stops the multiple substitutions at 64 glyphs for each character (at least 16384), without a message.
 - Names of imports: no error when an overload set gets a member from an `#if`, `#insert` or `#import` after the directive itself used the set. The use keeps the overload that it selected.
 - Linux: `#run` cannot pass a `#pack` struct to C by value when a `#bits` field of it crosses its storage unit. It gives an error.
+- Globals: in a cycle of initializers, only `*name` is an address constant. `*name[0]`, `*name.Field`, `*Module.name`, or a `#run` call in the same initializer, gives "depends on itself".

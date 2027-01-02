@@ -463,6 +463,31 @@ isAggregateConst :: (c: *Checker, n: *Ast.Node, t: *Types.Type) -> bool {
     return false;
 }
 
+// True when the initializer n of a global of type t needs no #run: constants and addresses of globals.
+isAddressConst :: (c: *Checker, n: *Ast.Node, t: *Types.Type) -> bool {
+    if n == null || t == null || Types.underlying(t).Kind == .RelativePtr  return false;
+    if n.Kind == .Paren  return isAddressConst(c, (cast(*Ast.Paren) n).Expr, t);
+    if n.Kind == .Unary && (cast(*Ast.Unary) n).Op == .Star {
+        target := unwrapParens((cast(*Ast.Unary) n).Expr);
+        if target.Kind != .Ident  return false;
+        e, ok := outGet(c.Out.Uses, c.Base.Uses, cast(*Ast.Ident) target);
+        if !ok || e == null || e.Kind != .Var || e.Owner != null || e.ThreadLocal  return false;
+        to, converts := outGet(c.Out.Converts, c.Base.Converts, n);
+        return !converts || Types.underlying(to).Kind != .RelativePtr;
+    }
+    if n.Kind == .CompoundLit {
+        u := Types.underlying(t);
+        if u.Kind != .Struct && u.Kind != .Union && u.Kind != .Array && u.Kind != .Slice  return false;
+        for elem: (cast(*Ast.CompoundLit) n).Elems {
+            val := ifx elem.Kind == .FieldValue then (cast(*Ast.FieldValue) elem).Value else elem;
+            vt, ok := nodeType(c, val);
+            if !ok || !isAddressConst(c, val, vt)  return false;
+        }
+        return true;
+    }
+    return isConstDefaultNode(c, n);
+}
+
 resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     d := e.Decl;
     if d == null {
@@ -485,6 +510,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
             checkError(c, d.Type.Span, "a declaration cannot have type void");
             explicitType = Types.tInvalid;
         }
+        if topLevel && !d.IsConstant && explicitType.Kind != .Invalid  e.DeclType = explicitType;
     }
 
     if !d.HasValues {
@@ -999,12 +1025,13 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
     c.AllowCompileTimeAlias = savedCTAlias;
     if c.Yielded  return;
     runs := topLevel && c.Diags.ErrorCount == errsBefore && op.Mode != .Const && !isBad(op) && !isAggregateConst(c, valNode, op.Type);
+    if runs && openAddressUse(c) != null && isAddressConst(c, valNode, explicitType)  runs = false;
     if !runs && c.CompileTimeUse != null && !checkCompileTimeUse(c, c.CompileTimeUse, c.CompileTimeUseSpan) {
         e.Type = ifx explicitType != null then explicitType else Types.tInvalid;
         return;
     }
     if runs {
-        if !runGlobalInit(c, e, valNode, *op) {
+        if !runGlobalInit(c, e, valNode, *op, explicitType) {
             if !c.Yielded  e.Type = ifx explicitType != null then explicitType else Types.tInvalid;
             return;
         }
