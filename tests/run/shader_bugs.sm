@@ -1,6 +1,8 @@
 // Shader regressions: for-loop index evaluation, compound assignment RHS order,
-// cast(f32) cast(u64) sign change, and mixed float/int constant arithmetic (0.5 + 1).
+// cast(f32) cast(u64) sign change, mixed float/int constant arithmetic (0.5 + 1), '~' and '>>' in
+// constants, and names that are words of the targets.
 #import "Core";
+#import "Math";
 #import "Shader";
 Strings :: #import "Strings";
 
@@ -52,6 +54,30 @@ shaderInt64 :: () -> ShaderModule #compile_time {
     };
 }
 
+shaderNames :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        COUNT :: 7 >> 1;
+        Input  :: struct { Id: u32 @builtin(Builtin.LocalInvocationIndex); }
+        Out    :: struct { Data: [] s32 @storage(write = true) @binding(COUNT, ~0 + 1); }
+        Vertex :: struct { Position: Vec4 @builtin(Builtin.Position); Color: Vec3 @location(0); }
+
+        point :: (input: Input, o: Out) @compute @workgroupSize(~0 & 4) {
+            list: [COUNT] s32;
+            list[0] = -7 >> 1;
+            list[1] = cast(s32) (~cast(u32) 0 >> 28);
+            o.Data[input.Id] = list[0] + list[1];
+        }
+
+        kernel :: (mesh: MeshOutput(Vertex, NoOutput)) @mesh @workgroupSize(1) @meshLimits(3, 1) {
+            setMeshCounts(3, 1);
+            gl  := vec4(1);
+            out := vec3(1);
+            mesh.Vertices[0] = .{ gl, out };
+        }
+    };
+}
+
+NAMES :: #run shaderNames();
 BASIC :: #run shaderBasic();
 I64   :: #run shaderInt64();
 
@@ -67,6 +93,19 @@ main :: () {
     print("loopTemp=%\n", Strings.contains(g1.Text, "uint temp_"));
     // cast(f32) cast(u64) x keeps uint64_t conversion
     print("keepsU64=%\n", Strings.contains(g2.Text, "uint64_t"));
+
+    point := emitGLSL(NAMES, "point").Text;
+    print("constants: % % % %\n", Strings.contains(point, "binding = 3)"), Strings.contains(point, "local_size_x = 4,"),
+          Strings.contains(point, "list_1[0u] = (-4);"), Strings.contains(point, "list_1[1u] = 15;"));
+    // The mesh outputs are gl_* and out_1, so no local has these names.
+    mesh := emitGLSL(NAMES, "kernel", .Vulkan).Text;
+    print("locals: % %\n", Strings.contains(mesh, "vec4 glx_0 ="), Strings.contains(mesh, "vec3 outx_1 ="));
+    print("entries: % % % %\n",
+          Strings.contains(emitHLSL(NAMES, "point").Text, "void point0("), Strings.contains(emitMSL(NAMES, "point").Text, "kernel void point("),
+          Strings.contains(emitHLSL(NAMES, "kernel").Text, "void kernel("), Strings.contains(emitMSL(NAMES, "kernel").Text, "void kernel0("));
+    for string.["main", "vertexMain", "float4", "uint2x3", "float4Main", "x2"] {
+        print("% % %\n", it, entryPointName(it, .HLSL), entryPointName(it, .MSL));
+    }
 }
 
 /* expected
@@ -75,4 +114,13 @@ floatAdd=true
 compoundTemp=true
 loopTemp=true
 keepsU64=true
+constants: true true true true
+locals: true true
+entries: true true true true
+main main main0
+vertexMain vertexMain vertexMain
+float4 float40 float40
+uint2x3 uint2x30 uint2x30
+float4Main float4Main float4Main
+x2 x2 x2
 */

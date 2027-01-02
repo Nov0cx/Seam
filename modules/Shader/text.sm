@@ -1,5 +1,6 @@
 // The writer that GLSL, HLSL and MSL share (zlib license, see LICENSE-ZLIB). Each name gets a suffix
-// with its index, so no name of the shader can be a word of the target.
+// with its index, so no name of the shader can be a word of the target. Only an entry point keeps its name:
+// see entryPointName.
 
 ShaderDialect :: enum u32 { GLSL; HLSL; MSL; }
 
@@ -34,6 +35,9 @@ putLine :: (w: *TextWriter, format: string, args: ..Any) @format {
     builderAppend(*w.Out, "\n");
 }
 
+// GLSL reserves gl_, and the emitters write variables like out_0.
+PREFIX_WORDS :: string.["gl", "in", "out", "primitive", "builtin"];
+
 // name without the characters that no target has, then the suffix.
 targetName :: (name: string, kind: string, index: s64) -> string {
     b: StringBuilder;
@@ -43,6 +47,7 @@ targetName :: (name: string, kind: string, index: s64) -> string {
         if isLetter || c >= #char "0" && c <= #char "9" && builderLength(*b) > 0  builderAppendByte(*b, c);
     }
     if builderLength(*b) == 0  builderAppend(*b, "x");
+    for PREFIX_WORDS  if it == builderStringView(*b) { builderAppend(*b, "x"); break; }
     return tprint("%_%%", builderToString(*b), kind, index);
 }
 
@@ -50,6 +55,45 @@ localName    :: (w: *TextWriter, i: s32) -> string { return targetName(w.F.Local
 functionName :: (w: *TextWriter, i: s32) -> string { return targetName(w.M.Functions[i].Name, "f", cast(s64) i); }
 resourceName :: (w: *TextWriter, i: s32) -> string { return targetName(w.M.Resources[i].Name, "r", cast(s64) i); }
 fieldName    :: (t: ShaderType, i: s64) -> string  { return targetName(t.Fields[i].Name, "m", i); }
+
+// Keywords and types of C++, HLSL and MSL that are not keywords of Seam.
+COMMON_WORDS :: string.[
+    "asm", "auto", "bool", "catch", "char", "class", "const", "const_cast", "default", "delete", "do", "double",
+    "dynamic_cast", "explicit", "export", "extern", "float", "friend", "goto", "half", "inline", "int", "long",
+    "matrix", "mutable", "namespace", "new", "private", "protected", "public", "register", "reinterpret_cast",
+    "sampler", "short", "signed", "sizeof", "static", "static_cast", "switch", "template", "this", "throw", "try",
+    "typedef", "typeid", "typename", "uint", "unsigned", "virtual", "void", "volatile", "wchar_t", "while",
+];
+HLSL_WORDS :: string.[
+    "cbuffer", "centroid", "column_major", "discard", "dword", "float32_t", "float64_t", "groupshared", "in", "inout",
+    "int32_t", "int64_t", "interface", "line", "lineadj", "linear", "min10float", "min12int", "min16float", "min16int",
+    "min16uint", "nointerpolation", "noperspective", "out", "packoffset", "point", "row_major", "shared", "snorm",
+    "string", "tbuffer", "technique", "technique10", "technique11", "triangle", "triangleadj", "uint32_t", "uint64_t",
+    "uniform", "unorm", "vector",
+];
+MSL_WORDS :: string.[
+    "alignas", "alignof", "and", "and_eq", "array", "bfloat", "bitand", "bitor", "char16_t", "char32_t", "compl",
+    "constant", "constexpr", "decltype", "device", "fragment", "kernel", "level", "main", "mesh", "noexcept", "not",
+    "not_eq", "nullptr", "or", "or_eq", "ptrdiff_t", "size_t", "static_assert", "thread", "thread_local", "threadgroup",
+    "threadgroup_imageblock", "topology", "uchar", "ulong", "ushort", "vec", "vertex", "xor", "xor_eq",
+];
+
+// The name of the entry point in the HLSL or MSL of an entry procedure. It is the name of the procedure, with
+// a '0' when that is a word of the target: 'point' becomes 'point0' in HLSL. In GLSL it is always main.
+entryPointName :: (entry: string, dialect: ShaderDialect) -> string {
+    if dialect == .GLSL  return "main";
+    // A vector or matrix type: float4, float4x4.
+    base := entry;
+    isDimension :: (c: u8) -> bool { return c >= #char "1" && c <= #char "4"; }
+    if base.Count > 3 && base[base.Count - 2] == #char "x" && isDimension(base[base.Count - 1]) && isDimension(base[base.Count - 3]) {
+        base = base[0..<base.Count - 2];
+    }
+    if base.Count > 1 && isDimension(base[base.Count - 1])  base = base[0..<base.Count - 1];
+    for COMMON_WORDS  if it == entry || it == base  return tprint("%0", entry);
+    words := ifx dialect == .HLSL then HLSL_WORDS else MSL_WORDS;
+    for words  if it == entry || it == base  return tprint("%0", entry);
+    return entry;
+}
 
 textTypeName :: (w: *TextWriter, type: s32) -> string {
     t := w.M.Types[type];
