@@ -212,12 +212,25 @@ writeInteger :: (p: *u8, size: s64, value: s64) {
 
 // The value of a #bits field.
 readBits :: (p: *u8, m: *TypeInfoStructMember) -> s64 {
-    unit: u64 = 0;
-    copyMemory(*unit, p, m.Type.RuntimeSize);
+    bits: u64 = 0;
+    for i: 0..<(m.BitOffset + m.BitSize + 7) / 8 {
+        at := i * 8 - m.BitOffset;
+        bits |= ifx at < 0 then cast(u64) p[i] >> cast(u64) -at else cast(u64) p[i] << cast(u64) at;
+    }
     left := cast(u64) (64 - m.BitSize);
-    v := (unit >> cast(u64) m.BitOffset) << left;
+    v := bits << left;
     signed := m.Type.Type == .Integer && (cast(*TypeInfoInteger) m.Type).Signed;
     return ifx signed then cast(s64) v >> cast(s64) left else cast(s64) (v >> left);
+}
+
+// Sets a #bits field to the low bits of value.
+writeBits :: (p: *u8, m: *TypeInfoStructMember, value: s64) {
+    for k: 0..<m.BitSize {
+        bit := m.BitOffset + k;
+        one := cast(u8) 1 << cast(u8) (bit % 8);
+        if (value >> cast(s64) k) & 1 != 0  p[bit / 8] |= one;
+        else                                p[bit / 8] &= ~one;
+    }
 }
 
 encodeValue :: (w: *Writer, value: Any, options: EncodeOptions, depth: s64) -> Error {
@@ -566,11 +579,7 @@ decodeStruct :: (d: *Decoder, v: *Value, info: *TypeInfoStruct, out: *u8) -> boo
         }
         value: s64 = readBits(p, field);
         if !decodeValue(d, *member.Value, field.Type, cast(*u8) *value)  return false;
-        unit: u64 = 0;
-        copyMemory(*unit, p, field.Type.RuntimeSize);
-        mask := (cast(u64) 0xFFFF_FFFF_FFFF_FFFF >> cast(u64) (64 - field.BitSize)) << cast(u64) field.BitOffset;
-        unit = (unit & ~mask) | ((cast(u64) value << cast(u64) field.BitOffset) & mask);
-        copyMemory(p, *unit, field.Type.RuntimeSize);
+        writeBits(p, field, value);
         stored := readBits(p, field);
         if !compareBytes(*stored, *value, field.Type.RuntimeSize)  return reject(d, *member.Value, .OutOfRange, "the number is too large for the field");
     }

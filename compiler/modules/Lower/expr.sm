@@ -1070,7 +1070,7 @@ precomputeElems :: (l: *Lowerer, v: *Ast.CompoundLit, nodes: *[..] *Ast.Node) {
 }
 
 fieldBits :: (f: Types.Field, index: s64) -> Check.FieldStep {
-    return .{ Index = index, Type = f.Type, BitOffset = f.BitOffset, BitSize = f.BitSize };
+    return .{ Index = index, Type = f.Type, BitOffset = f.BitOffset, BitSize = f.BitSize, BitBytes = f.BitBytes };
 }
 
 // The low n bits set.
@@ -1096,6 +1096,7 @@ wrapConst :: (v: u64, width: s64, t: *Types.Type) -> IR.Value {
 // Reads a #bits field from its storage unit at unit: shifts it down and extends the sign
 // for a signed type.
 loadBits :: (l: *Lowerer, unit: IR.Value, step: Check.FieldStep) -> IR.Value {
+    if step.BitBytes  return loadBitBytes(l, unit, step);
     t     := step.Type;
     width := t.Size * 8;
     x     := load(l, t, unit);
@@ -1110,9 +1111,61 @@ loadBits :: (l: *Lowerer, unit: IR.Value, step: Check.FieldStep) -> IR.Value {
     return x;
 }
 
+// Reads a #bits field from the bytes at addr that hold its bits.
+loadBitBytes :: (l: *Lowerer, addr: IR.Value, step: Check.FieldStep) -> IR.Value {
+    signed := Types.underlying(step.Type).Signed;
+    wide   := ifx signed then Types.tS64 else Types.tU64;
+    bytes  := emit(l, .{ Op = .PtrCast, Type = ptrTo(l, Types.tU8) }, addr);
+    x: IR.Value;
+    for i: 0..<(step.BitOffset + step.BitSize + 7) / 8 {
+        b  := emit(l, .{ Op = .Zext, Type = wide }, load(l, Types.tU8, indexAddr(l, Types.tU8, bytes, intConst(i))));
+        at := i * 8 - step.BitOffset;
+        if at < 0       b = emit(l, .{ Op = .ShrU, Type = wide }, b, intConst(-at));
+        else if at > 0  b = emit(l, .{ Op = .Shl, Type = wide }, b, intConst(at));
+        x = ifx i == 0 then b else emit(l, .{ Op = .Or, Type = wide }, x, b);
+    }
+    if step.BitSize < 64 {
+        if signed {
+            x = emit(l, .{ Op = .Shl, Type = wide }, x, intConst(64 - step.BitSize));
+            x = emit(l, .{ Op = .ShrS, Type = wide }, x, intConst(64 - step.BitSize));
+        } else {
+            x = emit(l, .{ Op = .And, Type = wide }, x, wrapConst(lowBits(step.BitSize), 64, wide));
+        }
+    }
+    return convertValue(l, x, wide, step.Type);
+}
+
+// Writes the low bits of v into the bytes at addr that hold a #bits field. The other bits keep their value.
+storeBitBytes :: (l: *Lowerer, addr: IR.Value, step: Check.FieldStep, v: IR.Value) {
+    wide  := Types.tU64;
+    bytes := emit(l, .{ Op = .PtrCast, Type = ptrTo(l, Types.tU8) }, addr);
+    x     := ifx v.Kind == .ConstInt then wrapConst(Types.s128ToU64(v.IntVal), 64, wide) else convertValue(l, v, step.Type, wide);
+    end   := step.BitOffset + step.BitSize;
+    for i: 0..<(end + 7) / 8 {
+        at := i * 8 - step.BitOffset;
+        b  := x;
+        if at < 0       b = emit(l, .{ Op = .Shl, Type = wide }, b, intConst(-at));
+        else if at > 0  b = emit(l, .{ Op = .ShrU, Type = wide }, b, intConst(at));
+        b = emit(l, .{ Op = .Trunc, Type = Types.tU8 }, b);
+        p    := indexAddr(l, Types.tU8, bytes, intConst(i));
+        low  := ifx at < 0 then -at else 0;
+        high := ifx end < (i + 1) * 8 then end - i * 8 else 8;
+        mask := lowBits(high) & ~lowBits(low);
+        if mask != 0xFF {
+            kept := emit(l, .{ Op = .And, Type = Types.tU8 }, load(l, Types.tU8, p), wrapConst(~mask, 8, Types.tU8));
+            b = emit(l, .{ Op = .Or, Type = Types.tU8 }, kept, emit(l, .{ Op = .And, Type = Types.tU8 }, b, wrapConst(mask, 8, Types.tU8)));
+        }
+        store(l, Types.tU8, p, b);
+    }
+}
+
 // Writes the low bits of v into a #bits field of the storage unit at unit. The other bits
 // of the unit keep their value.
 storeBits :: (l: *Lowerer, unit: IR.Value, step: Check.FieldStep, v: IR.Value) {
+    if step.BitBytes {
+        storeBitBytes(l, unit, step, v);
+        return;
+    }
     t     := step.Type;
     width := t.Size * 8;
     if step.BitSize == width {

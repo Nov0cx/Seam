@@ -1,0 +1,52 @@
+// suite: llvm-only
+// #pack structs with #bits fields cross the C boundary. System V puts the bits without padding, so a
+// field can cross its storage unit and a unit can end after the struct. The C side is c_bits_pack.c.
+
+#import "Core";
+
+HELPER :: #library "c_bits_pack";
+
+P1 :: struct #c_layout #pack { A: u8 #bits 3; B: u32 #bits 20; C: u8; D: s32 #bits 30; }
+P2 :: struct #c_layout #pack { A: u32 #bits 20; B: u32 #bits 20; C: u8; }
+P3 :: struct #c_layout #pack { A: u64 #bits 5; B: u64 #bits 62; C: u16 #bits 9; }
+P4 :: struct #c_layout #pack(2) { A: u8; B: u32 #bits 30; C: s32 #bits 5; }
+
+c_pack_sizes :: () -> s64 #foreign HELPER;
+c_make_P1    :: () -> P1 #foreign HELPER;
+c_make_P3    :: () -> P3 #foreign HELPER;
+c_check_P1   :: (v: P1) -> s32 #foreign HELPER;
+c_check_P2   :: (v: P2) -> s32 #foreign HELPER;
+c_check_P3   :: (v: P3) -> s32 #foreign HELPER;
+c_check_P4   :: (v: P4) -> s32 #foreign HELPER;
+
+CONSTANT :: P3.{ 21, 0x2AAA_BBBB_CCCC_DDDD, 300 };
+MADE     :: #run () -> P3 { return .{ 21, 0x2AAA_BBBB_CCCC_DDDD, 300 }; }();
+
+main :: () {
+    sizes := cast(s64) sizeOf(P1) * 1000000 + cast(s64) sizeOf(P2) * 10000 + cast(s64) sizeOf(P3) * 100 + cast(s64) sizeOf(P4);
+    print("sizes %\n", ifx sizes == c_pack_sizes() then "same" else "different");
+    print("%\n", c_make_P1());
+    print("%\n", c_make_P3());
+
+    // Bytes around the value show a write outside of its bits.
+    guarded: struct #pack { Before: u8; V: P2; After: u8; };
+    guarded.Before = 0xFF;
+    guarded.After  = 0xFF;
+    guarded.V.A = 0xFFFFF;
+    guarded.V.B = 0x12345;
+    guarded.V.A = 0xABCDE;
+    guarded.V.C = 9;
+    print("% % % % %\n", guarded.Before, guarded.V.A, guarded.V.B, guarded.V.C, guarded.After);
+
+    print("% % % %\n", c_check_P1(.{ 6, 0x54321, 200, -5 }), c_check_P2(guarded.V), c_check_P3(CONSTANT), c_check_P4(.{ 1, 0x2BCDEF01, -16 }));
+    print("% % %\n", c_check_P3(MADE), MADE.B == CONSTANT.B, CONSTANT.B == 0x2AAA_BBBB_CCCC_DDDD);
+}
+
+/* expected
+sizes same
+P1.{ A = 5, B = 703710, C = 200, D = -77 }
+P3.{ A = 17, B = 4611686018427387901, C = 511 }
+255 703710 74565 9 255
+1 1 1 1
+1 true true
+*/
