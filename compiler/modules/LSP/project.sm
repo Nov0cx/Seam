@@ -11,6 +11,14 @@ ProjectRoot :: struct {
     ModulePaths:   [..] string;
 }
 
+// A file whose diagnostics the client shows.
+PublishedFile :: struct {
+    Uri:     string;
+    Program: string; // the program with the diagnostics, as in programName
+    DocPath: string; // an open document of that program
+    Text:    u64;    // the hash of the text with the diagnostics
+}
+
 AnalysisSnapshot :: struct {
     Project:         ProjectRoot;
     DocPath:         string; // the document that the check was for
@@ -232,28 +240,44 @@ isPreview :: (s: *Server, path: string) -> bool {
     }
 }
 
-// Publishes diagnostics for all files with diagnostics, clearing any files whose diagnostics vanished.
-publishDiagnostics :: (s: *Server) {
-    if s.Snapshot == null  return;
+// The name of a program, in TEMP.
+programName :: (pr: *ProjectRoot) -> string {
+    return tprint("%|%", pr.EntryPath, pr.SyntheticText);
+}
+
+// An open document that the check read, or "". The document that the check was for comes first.
+openDocumentOf :: (s: *Server, snap: *AnalysisSnapshot) -> string {
+    if storeFindByPath(*s.Store, snap.DocPath) != null  return snap.DocPath;
+    slot: s64 = 0;
+    for true {
+        canon, doc, ok := HM.nextEntry(s.Store.Docs, *slot);
+        if !ok  break;
+        if HM.contains(snap.Files.Reads, canon)  return doc.*.Path;
+    }
+    return "";
+}
+
+// Publishes the diagnostics of a check and clears those that it replaces. The diagnostics of other programs stay.
+publishDiagnostics :: (s: *Server, snap: *AnalysisSnapshot) {
+    if snap == null  return;
     withTempMark {
-        ordered := Diag.sorted(*s.Snapshot.Diags, TEMP);
+        ordered := Diag.sorted(*snap.Diags, TEMP);
+        program := programName(*snap.Project);
+        docPath := openDocumentOf(s, snap);
+        if docPath.Count == 0  docPath = snap.DocPath;
 
         // Group diagnostics by canonical path. Each .Note attaches to the preceding .Error/.Warning.
-        GroupedDiag :: struct {
-            Main:    Diag.Diagnostic;
-            Related: [..] Diag.Diagnostic;
-        }
         DiagGroup :: struct {
             Uri:   string;
             Path:  string;
-            Items: [..] GroupedDiag;
+            Items: [..] PublishedItem;
         }
 
         groups := HM.create(string, *DiagGroup, 16, TEMP);
         groupOrder: [..] *DiagGroup;
         groupOrder.Allocator = TEMP;
 
-        lastMain: *GroupedDiag;
+        lastMain: *PublishedItem;
         for d: ordered {
             if d.Severity == .Note {
                 if lastMain != null && d.File != null {
@@ -277,7 +301,7 @@ publishDiagnostics :: (s: *Server) {
                 HM.set(groups, canon, g);
                 arrayAdd(*groupOrder, g);
             }
-            item: GroupedDiag;
+            item: PublishedItem;
             item.Main = d;
             item.Related.Allocator = TEMP;
             arrayAdd(*g.Items, item);
@@ -290,32 +314,98 @@ publishDiagnostics :: (s: *Server) {
             canon := Check.canonicalPath(g.Path, TEMP);
             HM.set(currentPublished, canon, true);
             sendPublishDiagnostics(s, g.Uri, g.Items);
-            // Record in s.PublishedUris so we can clear it later.
-            if !HM.contains(s.PublishedUris, canon) {
-                HM.set(s.PublishedUris, Strings.clone(canon, s.Allocator), Strings.clone(g.Uri, s.Allocator));
+            text, _ := HM.get(snap.Files.Reads, canon);
+            file := PublishedFile.{
+                Uri     = Strings.clone(g.Uri, s.Allocator),
+                Program = Strings.clone(program, s.Allocator),
+                DocPath = Strings.clone(docPath, s.Allocator),
+                Text    = text,
+            };
+            old := HM.getPtr(s.Published, canon);
+            if old != null {
+                freePublished(s, old.*);
+                old.* = file;
+            } else {
+                HM.set(s.Published, Strings.clone(canon, s.Allocator), file);
             }
         }
 
-        // Clear any previously published files that now have 0 diagnostics.
+        // Clear the other files of this program, and those with a text that changed.
         toClear: [..] string;
         toClear.Allocator = TEMP;
         slot: s64 = 0;
         for true {
-            canon, uriPtr, ok := HM.nextEntry(s.PublishedUris, *slot);
+            canon, file, ok := HM.nextEntry(s.Published, *slot);
             if !ok  break;
-            if !HM.contains(currentPublished, canon) {
-                emptyItems: [..] GroupedDiag;
-                sendPublishDiagnostics(s, uriPtr.*, emptyItems);
-                arrayAdd(*toClear, canon);
-            }
+            if HM.contains(currentPublished, canon)  continue;
+            text, wasRead := HM.get(snap.Files.Reads, canon);
+            if file.*.Program == program || (wasRead && text != file.*.Text)  arrayAdd(*toClear, canon);
         }
-        for c: toClear {
-            uri, found := HM.get(s.PublishedUris, c);
-            if found {
-                HM.remove(s.PublishedUris, c);
-                free(cast(*void) c.Data, c.Count, s.Allocator);
-                free(cast(*void) uri.Data, uri.Count, s.Allocator);
-            }
+        for c: toClear  clearPublished(s, c);
+    }
+}
+
+// Removes the diagnostics of a file from the client.
+clearPublished :: (s: *Server, canon: string) {
+    slot: s64 = 0;
+    for true {
+        key, file, ok := HM.nextEntry(s.Published, *slot);
+        if !ok  return;
+        if key != canon  continue;
+        old := file.*;
+        none: [] PublishedItem;
+        sendPublishDiagnostics(s, old.Uri, none);
+        HM.remove(s.Published, key);
+        free(cast(*void) key.Data, key.Count, s.Allocator);
+        freePublished(s, old);
+        return;
+    }
+}
+
+freePublished :: (s: *Server, file: PublishedFile) {
+    for text: string.[ file.Uri, file.Program, file.DocPath ] {
+        if text.Data != null  free(cast(*void) text.Data, text.Count, s.Allocator);
+    }
+}
+
+// Clears the diagnostics of a closed document and of the programs without another open document.
+closePublished :: (s: *Server, path: string, canon: string) {
+    clearPublished(s, canon);
+    for program: publishedPrograms(s) {
+        if program.DocPath != path  continue;
+        next := "";
+        slot: s64 = 0;
+        for next.Count == 0 {
+            _, doc, ok := HM.nextEntry(s.Store.Docs, *slot);
+            if !ok  break;
+            pr := resolveProject(s, doc.*.Path, TEMP);
+            if programName(*pr) == program.Program  next = doc.*.Path;
+        }
+        if next.Count == 0 {
+            clearProgram(s, program.Program);
+            continue;
+        }
+        slot = 0;
+        for true {
+            _, file, ok := HM.nextEntry(s.Published, *slot);
+            if !ok  break;
+            if file.*.Program != program.Program  continue;
+            free(cast(*void) file.*.DocPath.Data, file.*.DocPath.Count, s.Allocator);
+            file.*.DocPath = Strings.clone(next, s.Allocator);
+        }
+    }
+}
+
+// Checks the programs with diagnostics again, without the current one. A program with no changed file needs no check.
+checkOtherPrograms :: (s: *Server) {
+    withTempMark {
+        current := ifx s.Snapshot != null then programName(*s.Snapshot.Project) else "";
+        for program: publishedPrograms(s) {
+            if program.Program == current  continue;
+            pr := resolveProject(s, program.DocPath, TEMP);
+            // Another program reads the document now.
+            if programName(*pr) != program.Program  clearProgram(s, program.Program);
+            publishDiagnostics(s, acquireSnapshot(s, program.DocPath));
         }
     }
 }
@@ -333,12 +423,45 @@ minS64 :: (a: s64, b: s64) -> s64 {
 
 #scope_file
 
+PublishedItem :: struct {
+    Main:    Diag.Diagnostic;
+    Related: [..] Diag.Diagnostic;
+}
+
+// One file of each program with diagnostics, in TEMP.
+publishedPrograms :: (s: *Server) -> [] PublishedFile {
+    out: [..] PublishedFile;
+    out.Allocator = TEMP;
+    slot: s64 = 0;
+    for true {
+        _, file, ok := HM.nextEntry(s.Published, *slot);
+        if !ok  break;
+        known := false;
+        for p: out  if p.Program == file.*.Program  known = true;
+        if known  continue;
+        arrayAdd(*out, PublishedFile.{ Program = Strings.clone(file.*.Program, TEMP), DocPath = Strings.clone(file.*.DocPath, TEMP) });
+    }
+    return out;
+}
+
+clearProgram :: (s: *Server, program: string) {
+    files: [..] string;
+    files.Allocator = TEMP;
+    slot: s64 = 0;
+    for true {
+        canon, file, ok := HM.nextEntry(s.Published, *slot);
+        if !ok  break;
+        if file.*.Program == program  arrayAdd(*files, canon);
+    }
+    for canon: files  clearPublished(s, canon);
+}
+
 // Editors show code with such a warning in gray.
 isUnnecessary :: (tag: string) -> bool {
     return tag == "unreachable" || (Strings.startsWith(tag, "unused_") && tag != "unused_expr");
 }
 
-sendPublishDiagnostics :: (s: *Server, uri: string, items: [] $T) {
+sendPublishDiagnostics :: (s: *Server, uri: string, items: [] PublishedItem) {
     withTempMark {
         b: StringBuilder;
         builderInit(*b, 256, TEMP);

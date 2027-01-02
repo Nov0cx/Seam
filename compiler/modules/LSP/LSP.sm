@@ -97,7 +97,8 @@ Server :: struct #no_copy {
     Exited:          bool;
     ExitCode:        s32;
     CancelledIds:    *HM.Map(string, bool);
-    PublishedUris:   *HM.Map(string, string); // canon -> uri
+    Published:       *HM.Map(string, PublishedFile); // by canonical path
+    CheckOthers:     bool; // other programs with diagnostics get a check at the next flush
     Modules:         *ModuleIndex;    // null until a request needs it
     Workspace:       *WorkspaceIndex; // null until a request needs it
     TokenResults:    s64;             // the semantic token results with an id
@@ -122,7 +123,7 @@ initWithHooks :: (baseFS: Check.FsHooks, s: *Server, io: Transport, cfg := Confi
     s.Snapshots.Allocator = allocator;
     storeInit(*s.Store, baseFS, allocator);
     s.CancelledIds  = HM.create(string, bool, 8, allocator);
-    s.PublishedUris = HM.create(string, string, 16, allocator);
+    s.Published     = HM.create(string, PublishedFile, 16, allocator);
 }
 
 destroy :: (s: *Server) {
@@ -146,16 +147,16 @@ destroy :: (s: *Server) {
         HM.destroy(s.CancelledIds);
         s.CancelledIds = null;
     }
-    if s.PublishedUris != null {
+    if s.Published != null {
         slot: s64 = 0;
         for true {
-            k, vPtr, ok := HM.nextEntry(s.PublishedUris, *slot);
+            k, file, ok := HM.nextEntry(s.Published, *slot);
             if !ok  break;
             free(cast(*void) k.Data, k.Count, s.Allocator);
-            free(cast(*void) vPtr.*.Data, vPtr.*.Count, s.Allocator);
+            freePublished(s, file.*);
         }
-        HM.destroy(s.PublishedUris);
-        s.PublishedUris = null;
+        HM.destroy(s.Published);
+        s.Published = null;
     }
 }
 
@@ -426,12 +427,16 @@ handleMessage :: (s: *Server, payload: string) {
 
 // Checks the changed document and sends its diagnostics. A request that needs the snapshot calls it first.
 flushChanges :: (s: *Server) {
-    if s.ChangedPath.Count == 0  return;
-    withTempMark {
-        path := Strings.clone(s.ChangedPath, TEMP);
-        clearChanged(s);
-        analyzeDocument(s, path);
-        publishDiagnostics(s);
+    if s.ChangedPath.Count > 0 {
+        withTempMark {
+            path := Strings.clone(s.ChangedPath, TEMP);
+            clearChanged(s);
+            publishDiagnostics(s, analyzeDocument(s, path));
+        }
+    }
+    if s.CheckOthers {
+        s.CheckOthers = false;
+        checkOtherPrograms(s);
     }
 }
 
@@ -723,8 +728,7 @@ handleDidOpen :: (s: *Server, params: *JSON.Value) {
     failRename(s, ERR_CONTENT_MODIFIED, "a document changed");
     flushChanges(s);
     doc := storeOpen(*s.Store, uri, text, ver);
-    analyzeDocument(s, doc.Path);
-    publishDiagnostics(s);
+    publishDiagnostics(s, analyzeDocument(s, doc.Path));
 }
 
 handleDidChange :: (s: *Server, params: *JSON.Value) {
@@ -775,7 +779,9 @@ handleDidSave :: (s: *Server, params: *JSON.Value) {
     hasText := textVal != null && textVal.Kind == .String;
     text := ifx hasText then textVal.String else "";
     doc := storeSave(*s.Store, uri, hasText, text);
-    if doc != null  markChanged(s, doc.Path);
+    if doc == null  return;
+    markChanged(s, doc.Path);
+    s.CheckOthers = true;
 }
 
 handleDidClose :: (s: *Server, params: *JSON.Value) {
@@ -787,43 +793,22 @@ handleDidClose :: (s: *Server, params: *JSON.Value) {
 
     flushChanges(s);
     withTempMark {
-        path := uriToPath(uri, TEMP);
-        canon := Check.canonicalPath(path, TEMP);
+        doc := storeFindByUri(*s.Store, uri);
+        if doc == null  return;
+        path  := Strings.clone(doc.Path, TEMP);
+        canon := Strings.clone(doc.Canon, TEMP);
+        data, ok := Check.fsReadEntireFile(s.Store.BaseFS, path, TEMP);
+        isSaved  := ok && cast(string) data == doc.Text;
         storeClose(*s.Store, uri);
+        closePublished(s, path, canon);
+        if isSaved  return;
 
-        // Clear published diagnostics for the closed document.
-        if HM.contains(s.PublishedUris, canon) {
-            pubUri, _ := HM.get(s.PublishedUris, canon);
-            // Send empty diagnostics array.
-            b: StringBuilder;
-            builderInit(*b, 128, TEMP);
-            w: JSON.Writer;
-            JSON.writerInit(*w, *b);
-            JSON.writeObjectStart(*w);
-            JSON.writeKey(*w, "jsonrpc"); JSON.writeString(*w, "2.0");
-            JSON.writeKey(*w, "method");  JSON.writeString(*w, "textDocument/publishDiagnostics");
-            JSON.writeKey(*w, "params");
-            JSON.writeObjectStart(*w);
-            JSON.writeKey(*w, "uri");         JSON.writeString(*w, pubUri);
-            JSON.writeKey(*w, "diagnostics"); JSON.writeArrayStart(*w); JSON.writeArrayEnd(*w);
-            JSON.writeObjectEnd(*w);
-            JSON.writeObjectEnd(*w);
-            writeMessage(s.IO, builderStringView(*b));
-
-            // Free key and value from PublishedUris.
-            slot: s64 = 0;
-            for true {
-                k, vPtr, ok := HM.nextEntry(s.PublishedUris, *slot);
-                if !ok  break;
-                if k == canon {
-                    v := vPtr.*;
-                    HM.remove(s.PublishedUris, k);
-                    free(cast(*void) k.Data, k.Count, s.Allocator);
-                    free(cast(*void) v.Data, v.Count, s.Allocator);
-                    break;
-                }
-            }
-        }
+        // The checks with the unsaved text are not correct now.
+        snap := s.Snapshot;
+        s.Snapshot = null;
+        next := ifx snap != null then openDocumentOf(s, snap) else "";
+        if next.Count > 0  markChanged(s, next);
+        s.CheckOthers = true;
     }
 }
 

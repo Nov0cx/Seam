@@ -51,6 +51,10 @@ fixtureOpen :: (f: *LspFixture, path: string, text: string) {
     }
 }
 
+fixtureClose :: (f: *LspFixture, path: string) {
+    lspSend(*f.Server, tprint("{\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file://%\"}}}", path));
+}
+
 // The line and column of the first at in text, plus skip bytes.
 fixturePos :: (text: string, at: string, skip: s64 = 0) -> line: s64, character: s64 {
     i := Strings.indexOf(text, at);
@@ -2150,6 +2154,99 @@ END;
         wantLine, wantCol := fixturePos(text, "Red; Green");
         expectEq(JSON.getS64(start, "line"), wantLine);
         expectEq(JSON.getS64(start, "character"), wantCol);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// A close without a save: the next request uses the text on disk.
+lspCloseWithoutSave :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        MAIN :: "/ws/close/main.sm";
+        PART :: "/ws/close/part.sm";
+        main := "#load \"part.sm\";\nmain :: () { _ = helper(); }\n";
+        part := "helper :: () -> s64 { return 1; }\n";
+        fixtureFile(MAIN, main);
+        fixtureFile(PART, part);
+        fixtureOpen(*f, MAIN, main);
+        fixtureOpen(*f, PART, tprint("// More lines.\n// Not saved.\n%missing();\n", part));
+        builderReset(*f.Out.Output);
+        fixtureClose(*f, PART);
+        // The open document of the program gets the diagnostics of the saved text.
+        expectEq(f.Server.Snapshot.Diags.ErrorCount, cast(s64) 0);
+
+        line, col := fixturePos(main, "helper");
+        result := JSON.get(fixtureAsk(*f, "rename", MAIN, line, col, ",\"newName\":\"better\""), "result");
+        expectEq(fixtureApply(result, PART, part), "better :: () -> s64 { return 1; }\n");
+        expectEq(fixtureApply(result, MAIN, main), "#load \"part.sm\";\nmain :: () { _ = better(); }\n");
+
+        // The last document: nothing stays.
+        fixtureOpen(*f, MAIN, "main :: () { missing(); }\n");
+        fixtureClose(*f, MAIN);
+        expect(f.Server.Snapshot == null);
+        expectEq(HM.count(f.Server.Published), cast(s64) 0);
+    }
+    expectEq(trackingReport(*tracker), cast(s64) 0);
+}
+
+// The diagnostics of each open program stay until its files change.
+lspDiagnosticsOfPrograms :: () @test {
+    tracker: TrackingAllocator;
+    trackingInit(*tracker);
+    withAllocator(trackingAllocator(*tracker)) {
+        f: LspFixture;
+        fixtureInit(*f);
+        defer fixtureDestroy(*f);
+        A      :: "/progs/a.sm";
+        B      :: "/progs/b.sm";
+        SHARED :: "/progs/modules/Shared.sm";
+        // The errors that the client shows for a file.
+        shown :: (f: *LspFixture, counts: *HM.Map(string, s64), path: string) -> s64 {
+            docs := lspParseResponses(builderStringView(*f.Out.Output));
+            defer lspFreeResponses(*docs);
+            for * d: docs.Docs {
+                params := JSON.get(*d.Root, "params");
+                if JSON.getString(*d.Root, "method", "") != "textDocument/publishDiagnostics"  continue;
+                HM.set(counts, Strings.clone(JSON.getString(params, "uri"), TEMP), JSON.get(params, "diagnostics").Items.Count);
+            }
+            builderReset(*f.Out.Output);
+            count, _ := HM.get(counts, tprint("file://%", path));
+            return count;
+        }
+        counts := HM.create(string, s64, 8, TEMP);
+        useShared := "Shared :: #import \"Shared\";\nmain :: () { x: s64 = Shared.VALUE; _ = x; }\n";
+        fixtureFile(SHARED, "VALUE :: 1;\n");
+        fixtureFile(A, useShared);
+
+        fixtureOpen(*f, A, "main :: () { missing(); }\n");
+        expectEq(shown(*f, counts, A), cast(s64) 1);
+        fixtureOpen(*f, B, "main :: () { }\n");
+        expectEq(shown(*f, counts, A), cast(s64) 1);
+        fixtureOpen(*f, B, "main :: () { missing(); }\n");
+        fixtureOpen(*f, A, useShared);
+        expectEq(shown(*f, counts, A), cast(s64) 0);
+        expectEq(shown(*f, counts, B), cast(s64) 1);
+
+        // A module with its own program breaks the other program. A save checks that one again.
+        fixtureOpen(*f, SHARED, "VALUE :: \"text\";\n");
+        fixtureOpen(*f, A, useShared);
+        expectEq(shown(*f, counts, A), cast(s64) 1);
+        fixtureOpen(*f, SHARED, "VALUE :: 2;\n");
+        lspSend(*f.Server, tprint("{\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file://%\"}}}", SHARED));
+        expectEq(shown(*f, counts, A), cast(s64) 0);
+        expectEq(shown(*f, counts, B), cast(s64) 1);
+
+        // A close clears the program, also its files that are not open.
+        fixtureFile("/progs/part.sm", "broken :: () { missing(); }\n");
+        fixtureOpen(*f, A, "#load \"part.sm\";\nmain :: () { broken(); }\n");
+        expectEq(shown(*f, counts, "/progs/part.sm"), cast(s64) 1);
+        fixtureClose(*f, A);
+        expectEq(shown(*f, counts, "/progs/part.sm"), cast(s64) 0);
+        expectEq(shown(*f, counts, B), cast(s64) 1);
     }
     expectEq(trackingReport(*tracker), cast(s64) 0);
 }
