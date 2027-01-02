@@ -79,41 +79,23 @@ reserve :: (m: *Map($K, $V), minCapacity: s64) {
 }
 
 set :: (m: *Map($K, $V), key: K, value: V) -> bool {
-    if #unlikely m.Capacity == 0  rehash(m, 16);
-
-    h := hashKey(key);
-    tag := cast(u8) (0x80 | (h >> 57));
-    mask := cast(u64) (m.Capacity - 1);
-    idx := cast(s64) (h & mask);
-
-    for true {
-        c := m.Ctrl[idx];
-        if c == 0 {
-            oldBuf: *void;
-            oldBufSize: s64;
-            if #unlikely (m.Count + 1) * 10 > m.Capacity * 7 {
-                oldBuf, oldBufSize = growTable(m, m.Capacity * 2);
-                mask = cast(u64) (m.Capacity - 1);
-                idx = cast(s64) (h & mask);
-                for m.Ctrl[idx] != 0  idx = cast(s64) ((cast(u64) idx + 1) & mask);
-            }
-            m.Ctrl[idx]   = tag;
-            m.Keys[idx]   = key;
-            m.Values[idx] = value;
-            m.Count += 1;
-            if #unlikely oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
-            return true;
-        }
-        if c == tag && keysEqual(m.Keys[idx], key) {
-            m.Values[idx] = value;
-            return false;
-        }
-        idx = cast(s64) ((cast(u64) idx + 1) & mask);
-    }
-    return false;
+    slot, inserted, oldBuf, oldBufSize := findOrInsertSlot(m, key);
+    slot.* = value;
+    if #unlikely oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
+    return inserted;
 }
 
 getOrPut :: (m: *Map($K, $V), key: K) -> *V, bool {
+    slot, inserted, oldBuf, oldBufSize := findOrInsertSlot(m, key);
+    if inserted {
+        zero: V;
+        slot.* = zero;
+    }
+    if #unlikely oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
+    return slot, inserted;
+}
+
+findOrInsertSlot :: (m: *Map($K, $V), key: K) -> *V, bool, *void, s64 #force_inline {
     if #unlikely m.Capacity == 0  rehash(m, 16);
 
     h := hashKey(key);
@@ -134,18 +116,15 @@ getOrPut :: (m: *Map($K, $V), key: K) -> *V, bool {
             }
             m.Ctrl[idx] = tag;
             m.Keys[idx] = key;
-            zero: V;
-            m.Values[idx] = zero;
             m.Count += 1;
-            if #unlikely oldBuf != null  free(oldBuf, oldBufSize, m.Allocator);
-            return m.Values + idx, true;
+            return m.Values + idx, true, oldBuf, oldBufSize;
         }
         if c == tag && keysEqual(m.Keys[idx], key) {
-            return m.Values + idx, false;
+            return m.Values + idx, false, null, 0;
         }
         idx = cast(s64) ((cast(u64) idx + 1) & mask);
     }
-    return null, false;
+    return null, false, null, 0;
 }
 
 getPtr :: (m: *Map($K, $V), key: K) -> *V {

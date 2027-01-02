@@ -8,7 +8,6 @@
 Source    :: #import "Source";
 Diag      :: #import "Diag";
 IR        :: #import "IR";
-Lower     :: #import "Lower";
 Workspace :: #import "Workspace";
 Build     :: #import "Build";
 Link      :: #import "Link";
@@ -18,6 +17,7 @@ Strings   :: #import "Strings";
 OSFS      :: #import "FileSystem"(impl = "OS");
 OSClock   :: #import "Clock"(impl = "OS");
 Jobs      :: #import "Jobs";
+Sort      :: #import "Sort";
 Process   :: #import "Process"(impl = "OS");
 
 Options :: struct {
@@ -124,17 +124,14 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
     if items.Count > 0 {
         // Dispatch heavier tests (Run, then Build, then Error, largest files first) to avoid tail stragglers.
         order := newArray(items.Count, s64, allocator);
-        for i: 0..<items.Count  order[i] = i;
         if opts.Pool != null && opts.Pool.Threads.Count > 0 {
-            for i: 1..<order.Count {
-                v := order[i];
-                j := i;
-                for j > 0 && itemBefore(items[v], items[order[j - 1]]) {
-                    order[j] = order[j - 1];
-                    j -= 1;
-                }
-                order[j] = v;
-            }
+            OrderEntry :: struct { Idx: s64; Item: TestItem; }
+            entries := newArray(items.Count, OrderEntry, allocator);
+            for item, i: items  entries[i] = .{ Idx = i, Item = item };
+            Sort.sortStable(entries, (a: OrderEntry, b: OrderEntry) -> bool { return itemBefore(a.Item, b.Item); }, allocator);
+            for e, i: entries  order[i] = e.Idx;
+        } else {
+            for i: 0..<items.Count  order[i] = i;
         }
 
         results := newArray(items.Count, TestResult, HEAP);
@@ -358,21 +355,14 @@ printTimings :: (items: [] TestItem, results: [] TestResult, allocator: Allocato
     print("timings (sum across threads): run=% ms (check=% vm=% dbgBuild=% dbgRun=% relBuild=% relRun=%), build=% ms, error=% ms\n",
         runNs / 1_000_000, checkNs / 1_000_000, vmNs / 1_000_000, dbgBuildNs / 1_000_000, dbgRunNs / 1_000_000, relBuildNs / 1_000_000, relRunNs / 1_000_000,
         buildNs / 1_000_000, errNs / 1_000_000);
-    ranked := newArray(items.Count, s64, allocator);
-    for i: 0..<items.Count  ranked[i] = i;
-    for i: 1..<ranked.Count {
-        v := ranked[i];
-        j := i;
-        for j > 0 && results[v].TotalNs > results[ranked[j - 1]].TotalNs {
-            ranked[j] = ranked[j - 1];
-            j -= 1;
-        }
-        ranked[j] = v;
-    }
+    RankedItem :: struct { Idx: s64; TotalNs: s64; }
+    ranked := newArray(items.Count, RankedItem, allocator);
+    for i: 0..<items.Count  ranked[i] = .{ Idx = i, TotalNs = results[i].TotalNs };
+    Sort.sortStable(ranked, (a: RankedItem, b: RankedItem) -> bool { return a.TotalNs > b.TotalNs; }, allocator);
     top := ifx ranked.Count < 15 then ranked.Count else 15;
     print("slowest % tests:\n", top);
     for k: 0..<top {
-        idx := ranked[k];
+        idx := ranked[k].Idx;
         r := *results[idx];
         if items[idx].Kind == .Run {
             print("  % ms  % (check=% vm=% dbgB=% dbgR=% relB=% relR=%)\n",
@@ -411,15 +401,7 @@ collectSmFiles :: (dir: string, allocator: Allocator) -> [] SmFile {
         }
     }
     items := paths[0..<paths.Count];
-    for i: 1..<items.Count {
-        v := items[i];
-        j := i;
-        for j > 0 && v.Path < items[j - 1].Path {
-            items[j] = items[j - 1];
-            j -= 1;
-        }
-        items[j] = v;
-    }
+    Sort.sort(items, (a: SmFile, b: SmFile) -> bool { return a.Path < b.Path; });
     return items;
 }
 
@@ -621,18 +603,11 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
     defer IR.destroy(*m);
 
     tCheck := OSClock.now();
-    def := Workspace.addDefault(*h, file);
-    Workspace.runUntil(*h, def, .Checked);
-    Workspace.completeCreated(*h);
     diags: Diag.Diagnostics;
     Diag.init(*diags, a);
-    if Workspace.errorCount(*h) == 0 && def.Checked != null {
-        Lower.lowerFile(*m, def.Checked, .{ FullPath = opts.FullPath });
-    }
-    Workspace.completeAll(*h);
-    Workspace.writeDiagnostics(*h, *diags);
+    lowered := Workspace.checkAndLower(*h, file, *m, *diags);
     res.CheckNs = OSClock.now() - tCheck;
-    if diags.ErrorCount > 0 || def.Checked == null {
+    if !lowered {
         setFailure(res, "check", diagsText(*diags, a));
         return false;
     }
