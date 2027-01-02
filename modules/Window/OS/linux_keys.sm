@@ -25,6 +25,46 @@ keysymToUnicode :: (ks: u64) -> u32 {
     }
 }
 
+// The repeat of a held key, for a display server that leaves it to the client. Times are in nanoseconds.
+KeyRepeatTimer :: struct {
+    Code:     u32;  // the evdev code of the key that repeats, or 0
+    Delay:    s64;
+    Interval: s64;  // 0: keys do not repeat
+    Next:     s64;
+}
+
+repeatConfigure :: (r: *KeyRepeatTimer, perSecond: s32, delayMilliseconds: s32) {
+    r.Interval = ifx perSecond > 0 then 1_000_000_000 / cast(s64) perSecond else 0;
+    r.Delay = cast(s64) delayMilliseconds * 1_000_000;
+    if r.Interval == 0  r.Code = 0;
+}
+
+repeatStart :: (r: *KeyRepeatTimer, code: u32, now: s64) {
+    if r.Interval == 0  return;
+    r.Code = code;
+    r.Next = now + r.Delay;
+}
+
+// The release of a key that does not repeat changes nothing.
+repeatStop :: (r: *KeyRepeatTimer, code: u32) {
+    if r.Code == code  r.Code = 0;
+}
+
+// True when the key repeats now. A slow caller gets fewer repeats, not a burst.
+repeatDue :: (r: *KeyRepeatTimer, now: s64) -> bool {
+    if r.Code == 0 || now < r.Next  return false;
+    r.Next += r.Interval;
+    if r.Next <= now  r.Next = now + r.Interval;
+    return true;
+}
+
+// The time to the next repeat for poll, rounded up. -1: no key repeats.
+repeatTimeout :: (r: *KeyRepeatTimer, now: s64) -> s32 {
+    if r.Code == 0    return -1;
+    if now >= r.Next  return 0;
+    return cast(s32) ((r.Next - now + 999_999) / 1_000_000);
+}
+
 keysymToKey :: (ks: u64) -> Key {
     if ks >= #char "a" && ks <= #char "z"  return cast(Key) (cast(u16) Key.A + cast(u16) (ks - #char "a"));
     if ks >= #char "A" && ks <= #char "Z"  return cast(Key) (cast(u16) Key.A + cast(u16) (ks - #char "A"));

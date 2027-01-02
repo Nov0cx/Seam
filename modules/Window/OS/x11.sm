@@ -9,6 +9,7 @@ X11State :: struct {
     GC:           *void;
     WmDeleteAtom: u64;
     XCursor:      u64;
+    Down:         [256] bool;  // the held keys, by keycode
 }
 
 x11Open :: (w: *Window, desc: WindowDesc) -> bool {
@@ -46,6 +47,9 @@ x11Open :: (w: *Window, desc: WindowDesc) -> bool {
 
     wmDelete := x11.InternAtom(dpy, "WM_DELETE_WINDOW\0".Data, 0);
     if wmDelete != 0  x11.SetWMProtocols(dpy, handle, *wmDelete, 1);
+
+    // Without this, the repeat of a held key also sends releases.
+    if x11.SetDetectableAutoRepeat != null  x11.SetDetectableAutoRepeat(dpy, 1, null);
 
     storeTitle(dpy, handle, desc.Title);
 
@@ -416,6 +420,7 @@ X11Procs :: struct {
     ChangeProperty:     #type (dpy: *void, win: u64, prop: u64, type: u64, format: s32, mode: s32, data: *u8, nelements: s32) -> s32 #c_call;
     DisplayWidth:       #type (dpy: *void, screen: s32) -> s32 #c_call;
     DisplayHeight:      #type (dpy: *void, screen: s32) -> s32 #c_call;
+    SetDetectableAutoRepeat: #type (dpy: *void, detectable: s32, supported: *s32) -> s32 #c_call;
     CreateBitmapFromData:    #type (dpy: *void, drawable: u64, data: *u8, w: u32, h: u32) -> u64 #c_call;
     CreatePixmapCursor:      #type (dpy: *void, source: u64, mask: u64, foreground: *XColor, background: *XColor, x: u32, y: u32) -> u64 #c_call;
     FreePixmap:              #type (dpy: *void, pixmap: u64) -> s32 #c_call;
@@ -462,6 +467,7 @@ loadX11 :: () -> bool {
     loadSym(*x11.ChangeProperty,     h, "XChangeProperty");
     loadSym(*x11.DisplayWidth,       h, "XDisplayWidth");
     loadSym(*x11.DisplayHeight,      h, "XDisplayHeight");
+    loadSym(*x11.SetDetectableAutoRepeat, h, "XkbSetDetectableAutoRepeat");
     loadSym(*x11.CreateBitmapFromData,    h, "XCreateBitmapFromData");
     loadSym(*x11.CreatePixmapCursor,      h, "XCreatePixmapCursor");
     loadSym(*x11.FreePixmap,              h, "XFreePixmap");
@@ -510,6 +516,7 @@ translateXEvent :: (w: *Window, xev: *XEventBuf) {
             enqueue(w, ev);
 
         case X_FOCUS_OUT;
+            w.X11.Down = .{};
             ev: Event;
             ev.Kind = .FocusChanged;
             ev.Focus = .{ Focused = false };
@@ -575,8 +582,13 @@ translateXEvent :: (w: *Window, xev: *XEventBuf) {
             }
             logicalChar := keysymToUnicode(unshiftedKs);
 
+            pressed := xev.Type == X_KEY_PRESS;
+            down := *w.X11.Down[cast(s64) (ke.Keycode & 0xFF)];
             ev: Event;
-            ev.Kind = ifx xev.Type == X_KEY_PRESS then .KeyDown else .KeyUp;
+            if !pressed      ev.Kind = .KeyUp;
+            else if down.*   ev.Kind = .KeyRepeat;
+            else             ev.Kind = .KeyDown;
+            down.* = pressed;
             ev.Key = .{
                 Scancode = sc,
                 Key = keysymToKey(unshiftedKs),
@@ -585,7 +597,7 @@ translateXEvent :: (w: *Window, xev: *XEventBuf) {
             };
             enqueue(w, ev);
 
-            if xev.Type == X_KEY_PRESS && (mods & (.Ctrl | .Alt | .Super)) == 0 && x11.LookupString != null {
+            if pressed && (mods & (.Ctrl | .Alt | .Super)) == 0 && x11.LookupString != null {
                 buf: [16] u8;
                 ks: u64 = 0;
                 _ = x11.LookupString(ke, buf.Data, 16, *ks, null);
