@@ -20,6 +20,25 @@ All notable changes to Seam are recorded in this file.
 - `Sort`: prevent an inconsistent comparison from writing before the slice.
 - `JSON`, `XML`, `Image`, `Model`, `Font`: add limits and linear-time parsing for nested paths, entity chains, AVIF frames, Draco groups, and glyph substitutions.
 - `LSP`: keep an import in Organize when it shares its lines with other code.
+- `LSP`: drop unsaved checks at a close, keep the diagnostics of each open program, and check the files of each `Build.sm` entry and impls with required parameters.
+- `LSP`: show types and signatures in Seam syntax, and list enum members without a value and declarations in `#if`.
+- `LSP`: do not offer "Extract to a variable" when it changes the order of calls and reads, and put the comma of a new field before a comment.
+- `HashMap`: use only the bytes up to `Count` of a `FixedString` key.
+- `Memory`: align the address in the virtual arena, also above the page size.
+- `Strings`: report an assertion failure when a `SmallString` gets no memory.
+- `Heap`: stop at a free or resize of a block that was never given out (`CHECKS`), and give zeroed memory after `mlock` and `mlockall` on Linux.
+- `Sort`: sort elements with relative pointers inside the slice.
+- `Testing`: report a `@test` parameter that the runner cannot fill at the test.
+- `Process`: on Linux and macOS, keep the output of a program when the standard streams are closed, and give the exit code -1 when the OS does not give one. `arguments` allocates each string on each OS.
+- `Net`: listen again on a port immediately after a server stops on Linux and macOS.
+- `FileSystem`: read pipes and `/proc` files with `readEntireFile`, and resolve `/`, `.`, `..` and the empty path in `Memory` as in `OS`.
+- `Window`: on Linux, add `KeyRepeat` events, text input for the number pad and all keyboard layouts (X11), UTF-8 titles and the hidden cursor (X11), and free the buffers after a resize (Wayland).
+- `JSON`: keep a `SchemaSet` unchanged after an error, compare duplicate keys in their order, and give `OutOfRange` for a number that is too large for a float field.
+- `XML`: declare UTF-8 in written documents, write `?>` in an instruction as `? >`, and accept parameter entities that reference other ones.
+- `Regex`: match `^` and `$` with `MultiLine` at U+2028 and U+2029.
+- `CBindings`: expand macro calls on several lines, chained `##` and macros that give macro names; support `enum E : T` and `typedef struct Foo *Foo;`; give a message for calling conventions that Seam does not have; give equal Seam names a `_` suffix.
+- `Shader`: accept `~` and `>>` in constants, rename locals and entries that are reserved words of the target, and add `entryPointName`.
+- `Model`: check all indices before a scene is written, give different images with one path different files, and correct OBJ winding, MTL paths and faces that draw nothing.
 
 ## v0.6.1 (2027-01-01)
 
