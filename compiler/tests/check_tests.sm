@@ -1949,3 +1949,185 @@ checkExportOfPreludeSymbol :: () @test {
     defer Check.destroy(out);
     expectDiagContains(*diags, "is used by the prelude, so the program cannot define it");
 }
+
+// Regression tests for checker fixes: redundant_cast with xx, $N: P at declaration,
+// #export_instance C keywords and seam_string guard, #type struct shared across instances,
+// and #plugin rejecting array parameters/returns by value.
+checkAuditMedium13To20 :: () @test {
+    // Item 13: no false redundant_cast for cast(s32) (xx a + 1).
+    {
+        code := #string DONE
+            f :: (a: s64) -> s32 {
+                return cast(s32) (xx a + 1);
+            }
+            main :: () { _ = f(5); }
+        DONE;
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+        file := Source.makeFile("cast_xx.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(diags.WarningCount, cast(s64) 0);
+    }
+
+    // Item 16: $N: P with a struct or [] int is rejected at the declaration even when uncalled.
+    {
+        code := #string DONE
+            P :: struct { X: s64; }
+            badProc  :: ($N: P) {}
+            badSlice :: ($N: [] s64) {}
+            BadBox   :: struct ($N: P) { A: s64; }
+            main :: () {}
+        DONE;
+        arena: Arena;
+        arenaInit(*arena, 32 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+        file := Source.makeFile("poly_decl.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+        expectEq(diags.ErrorCount, cast(s64) 3);
+        expectDiagContains(*diags, "cannot have type P");
+        expectDiagContains(*diags, "cannot have type [] s64");
+    }
+
+    // Item 18: #export_instance escapes C/C++ keyword parameter/field names and guards seam_string.
+    {
+        _ = MemFS.makeDirectory("audit18");
+        _ = MemFS.makeDirectory("audit18/modules");
+        _ = MemFS.makeDirectory("audit18/modules/Kw");
+        kwSmi := #string DONE
+            #interface Kw;
+            Rec :: struct { default: s32; class: s32; }
+            run :: (int: s32, default: Rec, label: string) -> s32;
+        DONE;
+        kwBasic := #string DONE
+            #implements Kw, "Basic";
+            run :: (int: s32, default: Rec, label: string) -> s32 { _ = label; return int + default.default + default.class; }
+        DONE;
+        expectEq(MemFS.writeEntireFile("audit18/modules/Kw/Kw.smi", cast([] u8) kwSmi), .None);
+        expectEq(MemFS.writeEntireFile("audit18/modules/Kw/Basic.sm", cast([] u8) kwBasic), .None);
+        defer MemFS.remove("audit18/modules/Kw/Kw.smi");
+        defer MemFS.remove("audit18/modules/Kw/Basic.sm");
+        code := #string DONE
+            Kw :: #import "Kw"(impl = "Basic");
+            #export_instance Kw, prefix = "kw_", header = "kw.h";
+            main :: () {}
+        DONE;
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+        file := Source.makeFile("audit18/kw_main.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+        expectEq(out.ExportedInstances.Count, cast(s64) 1);
+        if out.ExportedInstances.Count == 1 {
+            hdr := Check.generateCHeader(out.ExportedInstances[0], alloc);
+            expect(Strings.contains(hdr, "#ifndef SEAM_STRING_DEFINED"));
+            expect(Strings.contains(hdr, "int32_t default_;"));
+            expect(Strings.contains(hdr, "int32_t class_;"));
+            expect(Strings.contains(hdr, "int32_t int_, kw_Rec default_, seam_string label"));
+        }
+    }
+
+    // Item 19: Pair :: #type struct {...} in an interface is one shared type across instances.
+    {
+        _ = MemFS.makeDirectory("audit19");
+        _ = MemFS.makeDirectory("audit19/modules");
+        _ = MemFS.makeDirectory("audit19/modules/Sh");
+        shSmi := #string DONE
+            #interface Sh;
+            Pair :: #type struct { A: s32; B: s32; };
+            make :: () -> Pair;
+        DONE;
+        shOne := #string DONE
+            #implements Sh, "One";
+            make :: () -> Pair { return .{ 1, 2 }; }
+        DONE;
+        shTwo := #string DONE
+            #implements Sh, "Two";
+            make :: () -> Pair { return .{ 3, 4 }; }
+        DONE;
+        expectEq(MemFS.writeEntireFile("audit19/modules/Sh/Sh.smi", cast([] u8) shSmi), .None);
+        expectEq(MemFS.writeEntireFile("audit19/modules/Sh/One.sm", cast([] u8) shOne), .None);
+        expectEq(MemFS.writeEntireFile("audit19/modules/Sh/Two.sm", cast([] u8) shTwo), .None);
+        defer MemFS.remove("audit19/modules/Sh/Sh.smi");
+        defer MemFS.remove("audit19/modules/Sh/One.sm");
+        defer MemFS.remove("audit19/modules/Sh/Two.sm");
+        code := #string DONE
+            A :: #import "Sh"(impl = "One");
+            B :: #import "Sh"(impl = "Two");
+            #assert A.Pair == B.Pair;
+            main :: () {
+                p: B.Pair = A.make();
+                _ = p;
+            }
+        DONE;
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+        file := Source.makeFile("audit19/shared_pair.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+        expectEq(diags.ErrorCount, cast(s64) 0);
+    }
+
+    // Item 20: #plugin rejects array parameters and return types by value.
+    {
+        _ = MemFS.makeDirectory("audit20");
+        _ = MemFS.makeDirectory("audit20/modules");
+        _ = MemFS.makeDirectory("audit20/modules/ArrPlug");
+        arrSmi := #string DONE
+            #interface ArrPlug;
+            take :: (a: [4] s32);
+            give :: () -> [4] s32;
+        DONE;
+        expectEq(MemFS.writeEntireFile("audit20/modules/ArrPlug/ArrPlug.smi", cast([] u8) arrSmi), .None);
+        defer MemFS.remove("audit20/modules/ArrPlug/ArrPlug.smi");
+        code := #string DONE
+            P :: #import "ArrPlug"(impl = #plugin "arrplug*.dll");
+            main :: () { _ = P.take; _ = P.give; }
+        DONE;
+        arena: Arena;
+        arenaInit(*arena, 64 * KiB);
+        defer arenaFree(*arena);
+        alloc := arenaAllocator(*arena);
+        file := Source.makeFile("audit20/plug_arr.sm", code, alloc);
+        diags: Diag.Diagnostics;
+        Diag.init(*diags);
+        defer Diag.destroy(*diags);
+        tokens := Lexer.tokenize(file, *diags, alloc);
+        root := Parser.parseTokens(file, tokens, *diags, alloc);
+        out := Check.checkFile(MemFS, file, root, *diags, opts = .{ NoMemoryModule = true });
+        defer Check.destroy(out);
+        expect(diags.ErrorCount >= 2);
+        expectDiagContains(*diags, "parameter 1 has type [4] s32, which is not supported by the C plugin ABI");
+        expectDiagContains(*diags, "return type [4] s32 is not supported by the C plugin ABI");
+    }
+}

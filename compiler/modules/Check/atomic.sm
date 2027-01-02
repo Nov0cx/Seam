@@ -107,10 +107,11 @@ resolveIntrinsicProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType) {
             checkError(c, e.Span, "the compiler has no SIMD intrinsic '%'", e.Name);
             return;
         }
-        e.Kind    = .Builtin;
-        e.Builtin = .Simd;
-        e.Index   = cast(s64) sk;
-        e.Type    = Types.tVoid;
+        e.Kind          = .Builtin;
+        e.Builtin       = .Simd;
+        e.Index         = cast(s64) sk;
+        e.IntrinsicType = pt;
+        e.Type          = Types.tVoid;
         return;
     }
     b := Builtin.None;
@@ -134,9 +135,108 @@ resolveIntrinsicProc :: (c: *Checker, e: *Entity, pt: *Ast.ProcType) {
             e.Module.MemoryOrder = t;
         }
     }
-    e.Kind    = .Builtin;
-    e.Builtin = b;
-    e.Type    = Types.tVoid;
+    e.Kind          = .Builtin;
+    e.Builtin       = b;
+    e.IntrinsicType = pt;
+    e.Type          = Types.tVoid;
+}
+
+// Rewrites named arguments of an #intrinsic call into positional order using pt.Params.
+normalizeIntrinsicArgs :: (c: *Checker, call: *Ast.Call, pt: *Ast.ProcType, name: string) -> bool {
+    if pt == null  return true;
+    hasNamed := false;
+    for arg: call.Args {
+        if arg.Kind == .FieldValue {
+            hasNamed = true;
+            break;
+        }
+    }
+    if !hasNamed  return true;
+
+    numParams := pt.Params.Count;
+    isVariadic := numParams > 0 && pt.Params[numParams - 1].Type != null && pt.Params[numParams - 1].Type.Kind == .VariadicType;
+    fixedCount := ifx isVariadic then numParams - 1 else numParams;
+
+    slots := newArray(fixedCount, *Ast.Node, TEMP);
+    filled := newArray(fixedCount, bool, TEMP);
+    extra: [..] *Ast.Node;
+    extra.Allocator = TEMP;
+
+    seenNamed := false;
+    posIdx: s64 = 0;
+    ok := true;
+    for arg: call.Args {
+        if arg.Kind == .FieldValue {
+            fv := cast(*Ast.FieldValue) arg;
+            seenNamed = true;
+            if fv.Name == null || fv.Name.Kind != .Ident {
+                checkError(c, arg.Span, "expected a parameter name");
+                ok = false;
+                continue;
+            }
+            argName := (cast(*Ast.Ident) fv.Name).Name;
+            pIdx: s64 = -1;
+            for f, j: pt.Params {
+                if j >= fixedCount  break;
+                if f.Name != null && f.Name.Name == argName {
+                    pIdx = j;
+                    break;
+                }
+            }
+            if pIdx < 0 {
+                checkError(c, fv.Name.Span, "procedure '%' has no parameter '%'", name, argName);
+                ok = false;
+                continue;
+            }
+            if filled[pIdx] {
+                checkError(c, fv.Name.Span, "parameter '%' is specified more than once", argName);
+                ok = false;
+                continue;
+            }
+            slots[pIdx] = fv.Value;
+            filled[pIdx] = true;
+            continue;
+        }
+        if seenNamed {
+            checkError(c, arg.Span, "a positional argument cannot follow a named argument");
+            ok = false;
+            continue;
+        }
+        if posIdx < fixedCount {
+            slots[posIdx] = arg;
+            filled[posIdx] = true;
+            posIdx += 1;
+        } else if isVariadic {
+            arrayAdd(*extra, arg);
+        } else {
+            checkError(c, arg.Span, "'%' expects at most % arguments, found %", name, fixedCount, call.Args.Count);
+            ok = false;
+        }
+    }
+    if !ok  return false;
+
+    lastFilled: s64 = -1;
+    for i: 0..<fixedCount {
+        if filled[i]  lastFilled = i;
+    }
+    ordered: [..] *Ast.Node;
+    ordered.Allocator = c.OutAlloc;
+    for i: 0..<fixedCount {
+        if filled[i] {
+            arrayAdd(*ordered, slots[i]);
+        } else if pt.Params[i].DefaultValue != null {
+            if i < lastFilled || extra.Count > 0 {
+                arrayAdd(*ordered, Ast.cloneNode(pt.Params[i].DefaultValue, c.OutAlloc, hygieneHook(c)));
+            }
+        } else if i < lastFilled || extra.Count > 0 {
+            pName := ifx pt.Params[i].Name != null then pt.Params[i].Name.Name else "";
+            checkError(c, call.Span, "missing required argument for parameter '%' of '%'", pName, name);
+            return false;
+        }
+    }
+    for e: extra  arrayAdd(*ordered, e);
+    call.Args = ordered;
+    return true;
 }
 
 // mo is MemoryOrder of the Thread module that declares the procedure: a program can have more than one

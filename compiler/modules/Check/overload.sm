@@ -219,6 +219,20 @@ isSpreadArg :: (arg: *Ast.Node) -> bool {
 
 cacheArgNode :: (c: *Checker, node: *Ast.Node, cached: *[..] *Ast.Node) -> bool {
     if node == null || HM.contains(c.ArgCache, node)  return true;
+    if node.Kind == .Binary {
+        b := cast(*Ast.Binary) node;
+        if b.Op == .Shl || b.Op == .Shr {
+            ok1 := cacheArgNode(c, b.Left, cached);
+            if c.Yielded  return false;
+            ok2 := cacheArgNode(c, b.Right, cached);
+            if c.Yielded || !ok1 || !ok2  return false;
+            lOp, hasL := HM.get(c.ArgCache, b.Left);
+            if hasL && lOp.Type != null && lOp.Type.Kind == .UntypedInt {
+                // 1 << n takes the expected integer type from each overload trial.
+                return true;
+            }
+        }
+    }
     if !needsHint(node) {
         op := checkExpr(c, node, null);
         if c.Yielded  return false;
@@ -1025,6 +1039,41 @@ checkIndexOperator :: (c: *Checker, v: *Ast.Index, x: Operand, idx: Operand, wan
         }
     }
     return .{}, false;
+}
+
+// a[i] = r with 'operator []=' where the value is already computed (e.g. a tuple element).
+checkIndexWriteValue :: (c: *Checker, idx: *Ast.Index, rSpan: Source.Span, valOp: Operand) -> bool {
+    if idx.Index != null && idx.Index.Kind == .Binary {
+        b := cast(*Ast.Binary) idx.Index;
+        if b.Op == .DotDotLt || b.Op == .DotDot  return false;
+    }
+    scoped, _ := lookupAt(c, *idx.Base, "operator[]=");
+
+    x := checkExpr(c, idx.Expr, null);
+    if c.Yielded || x.Mode == .Invalid  return true;
+    HM.set(c.ArgCache, idx.Expr, x);
+    if x.Mode != .Var || !isUserType(x.Type)  return false;
+    found: [..] *Entity;
+    found.Allocator = TEMP;
+    addOperators(c, *found, scoped.Entity, "operator[]=", .[ x ]);
+    if found.Count == 0  return false;
+
+    iOp := checkExpr(c, idx.Index, null);
+    if c.Yielded || iOp.Mode == .Invalid  return true;
+    HM.set(c.ArgCache, idx.Index, iOp);
+
+    valNode := Ast.newNode(Ast.Ident, .Ident, rSpan, c.OutAlloc);
+    setNodeType(c, *valNode.Base, valOp.Type);
+    HM.set(c.ArgCache, *valNode.Base, valOp);
+    defer HM.remove(c.ArgCache, *valNode.Base);
+
+    call, res, _, ok := tryOperator(c, "operator[]=", *idx.Base, .[ syntheticAddr(c, idx.Expr), idx.Index, *valNode.Base ], .[ addrOperand(x.Type), iOp, valOp ]);
+    if c.Yielded  return true;
+    if !ok  return false;
+    if res.Mode != .Invalid {
+        HM.set(c.Out.IndexWrites, idx, call);
+    }
+    return true;
 }
 
 // a[i] = r with 'operator []='. Returns true when the assignment is handled (also after an error).

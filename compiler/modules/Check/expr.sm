@@ -372,7 +372,7 @@ resolveEntityOperand :: (c: *Checker, e: *Entity, id: *Ast.Ident, span: Source.S
             if e.ProcLit != null  pi = outGet(c.Out.Lits, c.Base.Lits, e.ProcLit) or_else null;
             return .{ Mode = .Const, Type = e.Type, MacroName = mName, Proc = pi };
         case .Builtin;
-            return .{ Mode = .Builtin, Type = Types.tVoid, Mod = e.Module, Builtin = e.Builtin, SimdKind = ifx e.Builtin == .Simd then cast(SimdIntrinsic) e.Index else .None };
+            return .{ Mode = .Builtin, Type = Types.tVoid, Mod = e.Module, Builtin = e.Builtin, SimdKind = ifx e.Builtin == .Simd then cast(SimdIntrinsic) e.Index else .None, IntrinsicType = e.IntrinsicType, IntrinsicName = e.Name };
         case .Module;
             if e.Mod == null  return invalidOp();
             return .{ Mode = .Module, Type = Types.tVoid, Mod = e.Mod };
@@ -1237,6 +1237,9 @@ checkCall :: (c: *Checker, call: *Ast.Call, expected: *Types.Type) -> Operand {
         return invalidOp();
     }
     if callee.Mode == .Builtin {
+        if callee.IntrinsicType != null {
+            if !normalizeIntrinsicArgs(c, call, callee.IntrinsicType, callee.IntrinsicName)  return invalidOp();
+        }
         if callee.Builtin == .Simd {
             return checkSimdIntrinsicCall(c, call, callee.SimdKind, expected);
         }
@@ -1417,6 +1420,7 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
                         au := Types.underlying(aOp.Type);
                         if au.Kind == .Array && au.Elem == varSliceType.Elem {
                             // Fixed array spread into variadic slice.
+                            if call == c.TrialCall  c.TrialCost += conversionCost(aOp, varSliceType);
                             noteChange(c, sp.Expr);
                         } else {
                             convertArg(c, call, *aOp, varSliceType, sp.Expr);
@@ -1466,9 +1470,12 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
                         if posIdx + au.Len <= fixedCount {
                             reported := false;
                             for k: 0..<au.Len {
-                                if !Types.canConvertImplicit(au.Elem, pt.Params[posIdx + k]) && !reported {
-                                    mismatch(c, sp.Expr.Span, au.Elem, pt.Params[posIdx + k]);
+                                target := pt.Params[posIdx + k];
+                                if !Types.canConvertImplicit(au.Elem, target) && !reported {
+                                    mismatch(c, sp.Expr.Span, au.Elem, target);
                                     reported = true;
+                                } else if call == c.TrialCall {
+                                    c.TrialCost += conversionCost(.{ Mode = .Value, Type = au.Elem }, target);
                                 }
                                 assigned[posIdx + k] = true;
                             }
@@ -1504,6 +1511,7 @@ checkCallWith :: (c: *Checker, call: *Ast.Call, calleeIn: Operand, directEnt: *E
                     checkError(c, arg.Span, "cannot spread % into variadic parameter '..%'; expected a slice or array", typeName(aOp.Type), typeName(varSliceType.Elem));
                 } else if au.Kind == .Array && au.Elem == varSliceType.Elem {
                     // Fixed array spread into variadic slice.
+                    if call == c.TrialCall  c.TrialCost += conversionCost(aOp, varSliceType);
                     noteChange(c, sp.Expr);
                 } else {
                     convertArg(c, call, *aOp, varSliceType, sp.Expr);

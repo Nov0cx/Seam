@@ -563,7 +563,11 @@ makePolyStructTemplate :: (c: *Checker, v: *Ast.StructType, name: string, isFile
             if pt == Types.tType {
                 spec.IsType = true;
             } else if pt.Kind != .Invalid {
-                spec.Type = pt;
+                if !isValidPolyParamType(pt) {
+                    checkError(c, f.Type.Span, "polymorphic parameter '%' cannot have type %; only scalar, enum, string, procedure, Type and [] Type constants are allowed", f.Name.Name, typeName(pt));
+                } else {
+                    spec.Type = pt;
+                }
             }
         }
         params[i] = spec;
@@ -710,8 +714,18 @@ checkPolyStructInst :: (c: *Checker, call: *Ast.Call, tmpl: *PolyStructTemplate)
 
 isValidPolyValueType :: (t: *Types.Type) -> bool {
     if t == null  return false;
+    if Types.isTypeValue(t)  return true;
     u := Types.underlying(t);
-    return u.Kind == .Int || u.Kind == .Float || u.Kind == .Bool || u.Kind == .Enum || u.Kind == .String || u == Types.tType;
+    return u.Kind == .Int || u.Kind == .Float || u.Kind == .Bool || u.Kind == .Enum || u.Kind == .String;
+}
+
+isValidPolyParamType :: (t: *Types.Type) -> bool {
+    if isValidPolyValueType(t)  return true;
+    if t == null  return false;
+    u := Types.underlying(t);
+    if u.Kind == .Proc  return true;
+    if u.Kind == .Slice && Types.isTypeValue(u.Elem)  return true;
+    return false;
 }
 
 // The procedure constant that the checked expression n names, or null.
@@ -879,6 +893,10 @@ evalPolyParamArg :: (c: *Checker, node: *Ast.Node, p: PolyStructParam) -> PolyAr
         return .{ IsType = true, Type = t }, true;
     }
     if p.Type != null {
+        if !isValidPolyParamType(p.Type) {
+            checkError(c, node.Span, "polymorphic parameter '%' cannot have type %; only scalar, enum, string, procedure, Type and [] Type constants are allowed", p.Name, typeName(p.Type));
+            return .{}, false;
+        }
         op := checkExpr(c, node, p.Type);
         if c.Yielded || op.Mode == .Invalid  return .{}, false;
         arg, res := checkProcOrTypeListArg(c, *op, p.Type, node, p.Name);
@@ -1203,6 +1221,18 @@ makePolyProcTemplate :: (c: *Checker, lit: *Ast.ProcLit, name: string) -> *PolyP
                     arrayAdd(*polyNames, f.Name.Name);
                 }
             }
+            if f.Type != null && !astContainsPoly(f.Type) && !typeMentions(f.Type, polyNames) {
+                _, isIface := polyParamInterface(c, f.Type);
+                if c.Yielded  return null;
+                if !isIface {
+                    paramT := checkType(c, f.Type);
+                    if c.Yielded  return null;
+                    if paramT.Kind != .Invalid && !isValidPolyParamType(paramT) {
+                        pname := ifx f.Name != null then f.Name.Name else "";
+                        checkError(c, f.Type.Span, "compile-time parameter '$%' cannot have type %; only scalar, enum, string, procedure, Type and [] Type constants are allowed", pname, typeName(paramT));
+                    }
+                }
+            }
         }
         nodes: [..] *Ast.Poly;
         nodes.Allocator = TEMP;
@@ -1325,6 +1355,12 @@ bindCompileTimeArg :: (c: *Checker, tmpl: *PolyProcTemplate, f: *Ast.Field, argN
         if ptT == Types.tType {
             isTypeParam = true;
         } else if ptT != null && ptT.Kind != .Invalid {
+            if !isValidPolyParamType(ptT) {
+                if astContainsPoly(f.Type) || typeMentions(f.Type, tmpl.PolyNames) {
+                    checkError(c, f.Type.Span, "compile-time parameter '$%' cannot have type %; only scalar, enum, string, procedure, Type and [] Type constants are allowed", f.Name.Name, typeName(ptT));
+                }
+                return false;
+            }
             paramConstT = ptT;
         }
     }
