@@ -5,6 +5,9 @@
 //
 // An assertion such as $ needs the byte after the position, so the automaton is one byte late: the transition
 // for byte i says if there is a match that ends before byte i. The end of the text is a class of its own.
+//
+// With '^' or '$' for lines, a byte of SEPARATOR_BYTES has two columns more: for a byte of U+2028 or U+2029, and for
+// one of another character. The column of its class stays 0, so the loop over the bytes has no other test for it.
 
 SearchKind :: enum u8 {
     Any;       // stops at the first position where the result is known
@@ -20,7 +23,7 @@ DfaState :: struct {
 }
 
 Dfa :: struct {
-    Table:  [..] s32;       // by state * stride + class
+    Table:  [..] s32;       // by state * stride + column
     States: [..] DfaState;  // state 0 is not used
     Pool:   [..] s32;
     Index:  *HashMap.Map(u64, s32);
@@ -108,11 +111,15 @@ dfaSearch :: (r: *Regex, text: string, start: s64, kind: SearchKind, skip: *Skip
         value := w.D.Table[state + cast(s32) r.ByteClass[text[pos]]];
         if (value & 3) != 0 || value == 0 {
             if value == 0 {
-                value = transition(*w, state, cast(s64) r.ByteClass[text[pos]], pos);
-                if w.Failed  return -1, false;
-                if skips {
-                    loop = startState(*w, 0);
-                    loopWord = ifx r.HasAssertions then startState(*w, CONTEXT_WORD) else loop;
+                column := columnAt(r, text, pos);
+                value = w.D.Table[state + cast(s32) column];
+                if value == 0 {
+                    value = transition(*w, state, column, pos);
+                    if w.Failed  return -1, false;
+                    if skips {
+                        loop = startState(*w, 0);
+                        loopWord = ifx r.HasAssertions then startState(*w, CONTEXT_WORD) else loop;
+                    }
                 }
             }
             if (value & MATCHED) != 0 && kind != .Whole {
@@ -147,10 +154,10 @@ dfaSearchBack :: (r: *Regex, text: string, end: s64, limit: s64) -> start: s64, 
     last: s64 = -1;
     pos := end;
     for true {
-        class := ifx pos > 0 then cast(s64) r.ByteClass[text[pos - 1]] else r.ClassCount;
-        value := w.D.Table[state + cast(s32) class];
+        column := ifx pos > 0 then columnAt(r, text, pos - 1) else r.ClassCount;
+        value := w.D.Table[state + cast(s32) column];
         if value == 0 {
-            value = transition(*w, state, class, end - pos);
+            value = transition(*w, state, column, end - pos);
             if w.Failed  return -1, false;
         }
         if (value & MATCHED) != 0              last = pos;
@@ -203,6 +210,19 @@ dfaReset :: (d: *Dfa) {
     if d.Index != null  HashMap.clear(d.Index);
 }
 
+strideOf :: (r: *Regex) -> s64 {
+    return r.ClassCount + 1 + (ifx r.HasLines then 2 * SEPARATOR_BYTES.Count else 0);
+}
+
+// The column of Table for the byte at pos.
+columnAt :: (r: *Regex, text: string, pos: s64) -> s64 #no_bounds_check {
+    b := text[pos];
+    if r.HasLines && b >= 128 {
+        for SEPARATOR_BYTES  if it == b  return r.ClassCount + 1 + 2 * itIndex + (ifx isSeparatorAt(text, pos) then 1 else 0);
+    }
+    return cast(s64) r.ByteClass[b];
+}
+
 // The context of the byte at pos. All positions are the same for an expression without assertions.
 contextOf :: (r: *Regex, text: string, pos: s64) -> u8 {
     return ifx r.HasAssertions then contextAt(text, pos) else 0;
@@ -227,7 +247,7 @@ startState :: (w: *Walker, around: u8) -> s32 {
 stateOf :: (w: *Walker, around: u8) -> s32 {
     d := w.D;
     list := w.R.Cache.List[0..<w.R.Cache.List.Count];
-    stride := w.R.ClassCount + 1;
+    stride := strideOf(w.R);
     if d.States.Count == 0 {
         arrayAdd(*d.States, DfaState.{});
         for 0..<stride  arrayAdd(*d.Table, 0);
@@ -273,20 +293,22 @@ nextStamp :: (w: *Walker) {
     c.Stamp += 1;
 }
 
-// Computes the transition of a state (multiplied by the stride) for a class of bytes. walked is the number of
+// Computes the transition of a state (multiplied by the stride) for a column. walked is the number of
 // bytes since the start of the search.
-transition :: (w: *Walker, state: s32, class: s64, walked: s64) -> s32 {
+transition :: (w: *Walker, state: s32, column: s64, walked: s64) -> s32 {
     c := *w.R.Cache;
     d := w.D;
-    stride := w.R.ClassCount + 1;
+    stride := strideOf(w.R);
     s := d.States[cast(s64) state / stride];
-    atEdge := class == w.R.ClassCount;
-    byte: u8 = ifx atEdge then 0 else w.R.ClassByte[class];
+    atEdge := column == w.R.ClassCount;
+    // Above 0 for the columns of SEPARATOR_BYTES.
+    special := column - w.R.ClassCount;
+    byte: u8 = ifx atEdge then 0 else ifx special > 0 then SEPARATOR_BYTES[(special - 1) / 2] else w.R.ClassByte[column];
     if byte >= 128 && w.R.UnicodeBoundary {
         w.Failed = true;
         return 0;
     }
-    ahead: u8 = ifx atEdge then CONTEXT_EDGE else byteContext(byte);
+    ahead: u8 = ifx atEdge then CONTEXT_EDGE else ifx special > 0 && special % 2 == 0 then CONTEXT_NEWLINE else byteContext(byte);
     before := ifx w.Back then ahead else s.Context;
     after := ifx w.Back then s.Context else ahead;
     if !w.Back && !atEdge && (byte & 0xC0) == 0x80  after |= CONTEXT_CONTINUATION;
@@ -333,6 +355,6 @@ transition :: (w: *Walker, state: s32, class: s64, walked: s64) -> s32 {
         }
         value |= stateOf(w, around) << 2;
     }
-    d.Table[state + cast(s32) class] = value;
+    d.Table[state + cast(s32) column] = value;
     return value;
 }
