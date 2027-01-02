@@ -446,6 +446,44 @@ linkMoveFileUtf8 :: () @test {
     expectEq(cast(string) data, "ok");
 }
 
+#if OS == .Windows {
+    MOVE_KERNEL32 :: #system_library "kernel32";
+    moveLoadLibrary :: (path: *u8) -> *void #foreign MOVE_KERNEL32 "LoadLibraryA";
+    moveFreeLibrary :: (module: *void) -> s32 #foreign MOVE_KERNEL32 "FreeLibrary";
+
+    // A DLL that a process uses gets a free name, so that the linker can write the output. A later link
+    // removes the old file when no process uses it.
+    linkMovesRunningOutput :: () @test {
+        dir := jobsTestDirectory("running_output");
+        defer Link.removeTree(dir);
+        out := aprint(TEMP, "%/lib.dll", dir);
+        expectEq(Link.moveRunningOutput(out), "");
+        data, err := OSFS.readEntireFile("C:/Windows/System32/version.dll", TEMP);
+        expectEq(err, .None);
+        expectEq(OSFS.writeEntireFile(out, data), .None);
+        expectEq(Link.moveRunningOutput(out), "");
+
+        first := moveLoadLibrary(tempCString(out));
+        expect(first != null);
+        expectEq(Link.moveRunningOutput(out), aprint(TEMP, "%.running-0", out));
+        found, _ := OSFS.exists(out);
+        expect(!found);
+
+        expectEq(OSFS.writeEntireFile(out, data), .None);
+        second := moveLoadLibrary(tempCString(out));
+        expect(second != null);
+        expectEq(Link.moveRunningOutput(out), aprint(TEMP, "%.running-1", out));
+
+        _ = moveFreeLibrary(first);
+        _ = moveFreeLibrary(second);
+        expectEq(Link.moveRunningOutput(out), "");
+        for i: 0..<2 {
+            kept, _ := OSFS.exists(aprint(TEMP, "%.running-%", out, i));
+            expect(!kept);
+        }
+    }
+}
+
 // The kept hash of a compiler executable gives way to the hash of a changed file.
 linkCompilerHash :: () @test {
     dir := jobsTestDirectory("compiler_hash");
@@ -700,6 +738,23 @@ backendLanguageTraps :: () @test {
     runTrapCase(dir, "shift_vec", "main :: () { x := #simd [4] s16.{ 1, 1, 1, 1 }; n := #simd [4] s16.{ 1, 3, -5, 40 }; _ = x << n; }\n", false, "runtime error: shift count -5 out of range 0..<16");
     runTrapCase(dir, "shift_vec_u", "main :: () { x := #simd [2] u64.{ 1, 1 }; n := #simd [2] u64.{ 63, 70 }; _ = x >> n; }\n", false, "runtime error: shift count 70 out of range 0..<64");
     runTrapCase(dir, "slice", "main :: () { a := [3] s64.[1, 2, 3]; hi := 5; _ = a[0..<hi]; }\n", false, "runtime error: slice bounds");
+    runTrapCase(dir, "relative", "S :: struct { P: ~s16 s64; Pad: [40000] u8; V: s64; }\nmain :: () { s: S; s.P = *s.V; }\n", false, "does not fit in s16");
+
+    CAST :: "runtime error: float to integer cast out of range";
+    runTrapCase(dir, "cast_s32", "main :: () { f := 2147483648.0; _ = cast(s32) f; }\n", false, CAST);
+    runTrapCase(dir, "cast_u8", "main :: () { f: f32 = -1; _ = cast(u8) f; }\n", false, CAST);
+    runTrapCase(dir, "cast_nan", "main :: () { z := 0.0; _ = cast(s64) (z / z); }\n", false, CAST);
+    // In a release build the cast gives the nearest value of the type, and 0 for a NaN.
+    runTrapCase(dir, "cast_rel", #string DONE
+#import "Core";
+main :: () {
+    big := 1e10;
+    zero := 0.0;
+    if cast(s32) big != 2147483647 || cast(s32) (-big) != -2147483648 || cast(u8) (-big) != 0 || cast(s16) (zero / zero) != 0  exitProcess(2);
+    none := 0;
+    _ = 1 / none;
+}
+DONE, true, "runtime error: division by zero");
 
     WRONG :: "runtime error: call through the wrong procedure type";
     runTrapCase(dir, "proc", "F :: #type (a: s64) -> s64;\nf :: (a: s64, b: s64) -> s64 { return a + b; }\nmain :: () { g := cast(F) cast(*void) f; _ = g(1); }\n", false, WRONG);
