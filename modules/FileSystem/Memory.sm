@@ -4,6 +4,9 @@
 // The nodes and their contents are in HEAP and live until the program ends or remove frees them. An
 // open file that is removed has no path, but its handles keep its contents until the last close.
 // The modification time of a node is 0 until setModificationTime changes it: the impl has no clock.
+//
+// The current directory is the top directory: "/a", "./a" and "a" are the same file. ".." at the top
+// stays at the top.
 
 #implements FileSystem, "Memory";
 
@@ -17,16 +20,8 @@ File :: struct {
 }
 
 open :: (path: string, mode: OpenMode, allocator := context.Allocator) -> *File, FsError {
-    p := normalize(path);
-    node := find(p);
-    if node == null {
-        if mode & .Create == 0  return null, .NotFound;
-        parentErr := checkParent(p);
-        if parentErr != .None  return null, parentErr;
-        node = addNode(p, false);
-    } else if node.IsDirectory {
-        return null, .IsDirectory;
-    }
+    node, err := openNode(path, mode);
+    if err != .None  return null, err;
     if mode & .Truncate != 0  node.Data.Count = 0;
     f := new(File, allocator);
     f.Node = node;
@@ -76,19 +71,22 @@ size :: (f: *File) -> s64 {
 }
 
 exists :: (path: string) -> bool, isDirectory: bool {
-    p := normalize(path);
-    if p.Count == 0  return true, true;
-    node := find(p);
+    mark := tempMark();
+    defer tempRewind(mark);
+    node := find(path);
     if node == null  return false, false;
     return true, node.IsDirectory;
 }
 
 remove :: (path: string) -> FsError {
-    p := normalize(path);
+    mark := tempMark();
+    defer tempRewind(mark);
+    target := find(path);
+    if target == *top  return .Other;
     for i: 0..<nodes.Count {
         node := nodes[i];
-        if Str.view(*node.Path) != p  continue;
-        if node.IsDirectory && hasChildren(p)  return .NotEmpty;
+        if node != target  continue;
+        if node.IsDirectory && hasChildren(Str.view(*node.Path))  return .NotEmpty;
         nodes[i] = nodes[nodes.Count - 1];
         nodes.Count -= 1;
         node.Removed = true;
@@ -99,23 +97,23 @@ remove :: (path: string) -> FsError {
 }
 
 makeDirectory :: (path: string) -> FsError {
-    p := normalize(path);
-    if p.Count == 0 || find(p) != null  return .Exists;
-    parentErr := checkParent(p);
-    if parentErr != .None  return parentErr;
-    addNode(p, true);
-    return .None;
+    mark := tempMark();
+    defer tempRewind(mark);
+    if find(path) != null  return .Exists;
+    _, err := addNode(path, true);
+    return err;
 }
 
 listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, FsError {
-    p := normalize(path);
     entries: [..] DirEntry;
     entries.Allocator = allocator;
-    if p.Count != 0 {
-        dir := find(p);
-        if dir == null          return entries, .NotFound;
-        if !dir.IsDirectory     return entries, .NotDirectory;
-    }
+    // The rewind comes before the entries are allocated: allocator can be TEMP.
+    mark := tempMark();
+    dir := find(path);
+    tempRewind(mark);
+    if dir == null       return entries, .NotFound;
+    if !dir.IsDirectory  return entries, .NotDirectory;
+    p := Str.view(*dir.Path);
     for nodes {
         nodePath := Str.view(*it.Path);
         if parentOf(nodePath) != p  continue;
@@ -128,9 +126,9 @@ listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, 
 }
 
 setModificationTime :: (path: string, time: s64) -> FsError {
-    p := normalize(path);
-    if p.Count == 0  return .AccessDenied;
-    node := find(p);
+    mark := tempMark();
+    defer tempRewind(mark);
+    node := find(path);
     if node == null  return .NotFound;
     node.Time = time;
     return .None;
@@ -148,17 +146,31 @@ Node :: struct {
 }
 
 nodes: [..] *Node;
+top := Node.{ IsDirectory = true };  // not in nodes, its path is empty
 
-DOT :: 46;
 SLASH :: 47;
 
-// Without "./" at the start and '/' at the end.
+// The names of path with one '/' between them, in temp storage. "" is the top directory.
 normalize :: (path: string) -> string {
-    p := path;
-    for p.Count >= 2 && p[0] == DOT && p[1] == SLASH  p = p[2..<p.Count];
-    for p.Count > 0 && p[p.Count - 1] == SLASH  p = p[0..<p.Count - 1];
-    if p.Count == 1 && p[0] == DOT  p = p[0..<0];
-    return p;
+    out := newArray(path.Count, u8, TEMP);
+    count, start: s64;
+    for i: 0..=path.Count {
+        if i < path.Count && path[i] != SLASH  continue;
+        name := path[start..<i];
+        start = i + 1;
+        if name.Count == 0 || name == "."  continue;
+        if name == ".." {
+            count = parentOf(cast(string) out[0..<count]).Count;
+            continue;
+        }
+        if count > 0 {
+            out[count] = SLASH;
+            count += 1;
+        }
+        copyBytes(out.Data + count, name.Data, name.Count);
+        count += name.Count;
+    }
+    return cast(string) out[0..<count];
 }
 
 parentOf :: (p: string) -> string {
@@ -168,20 +180,27 @@ parentOf :: (p: string) -> string {
     return p[0..<0];
 }
 
-find :: (p: string) -> *Node {
+// The node of path, or null. Its temporary memory is for the caller to rewind.
+find :: (path: string) -> *Node {
+    if path.Count == 0  return null;
+    p := normalize(path);
+    if p.Count == 0  return *top;
     for nodes {
         if Str.view(*it.Path) == p  return it;
     }
     return null;
 }
 
-checkParent :: (p: string) -> FsError {
-    parent := parentOf(p);
-    if parent.Count == 0  return .None;
-    node := find(parent);
-    if node == null          return .NotFound;
-    if !node.IsDirectory     return .NotDirectory;
-    return .None;
+openNode :: (path: string, mode: OpenMode) -> *Node, FsError {
+    mark := tempMark();
+    defer tempRewind(mark);
+    node := find(path);
+    if node == null {
+        if mode & .Create == 0  return null, .NotFound;
+        return addNode(path, false);
+    }
+    if node.IsDirectory  return null, .IsDirectory;
+    return node, .None;
 }
 
 hasChildren :: (p: string) -> bool {
@@ -191,14 +210,21 @@ hasChildren :: (p: string) -> bool {
     return false;
 }
 
-addNode :: (p: string, isDirectory: bool) -> *Node {
+// A new node at path, which has none. Its parent must be a directory.
+addNode :: (path: string, isDirectory: bool) -> *Node, FsError {
+    if path.Count == 0  return null, .NotFound;
+    p := normalize(path);
+    parentPath := parentOf(p);
+    parent := ifx parentPath.Count == 0 then *top else find(parentPath);
+    if parent == null        return null, .NotFound;
+    if !parent.IsDirectory   return null, .NotDirectory;
     if nodes.Allocator.Proc == null  nodes.Allocator = HEAP;
     node := new(Node, HEAP);
     Str.set(*node.Path, p, HEAP);
     node.IsDirectory = isDirectory;
     node.Data.Allocator = HEAP;
     arrayAdd(*nodes, node);
-    return node;
+    return node, .None;
 }
 
 freeNode :: (node: *Node) {
