@@ -241,7 +241,7 @@ addExtractVariable :: (ac: *ActionContext, range: Source.Span) {
     at := expressionIndex(ac, chain, range);
     if at < 0  return;
     from := statementIndex(chain, at);
-    if from < 0 || !isEvaluatedOnce(ac.Checked, chain, from, at)  return;
+    if from < 0 || !isEvaluatedOnce(ac.Checked, chain, from, at) || !canRunFirst(ac, chain, from, at)  return;
 
     n := chain[at];
     t := valueType(ac.Checked, n);
@@ -264,6 +264,58 @@ addExtractVariable :: (ac: *ActionContext, range: Source.Span) {
     a := addAction(ac, "Extract to a variable", "refactor.extract");
     insertAt(ac, a, lo, ifx own then tprint("%\n%", line, indentAt(ac.Text, lo)) else tprint("% ", line));
     editFile(ac, a, range, name);
+}
+
+// True when chain[at] gives the same value before the other code of the statement chain[from], and that code
+// gives the same values after it.
+canRunFirst :: (ac: *ActionContext, chain: [] *Ast.Node, from: s64, at: s64) -> bool {
+    lit: *Ast.ProcLit;
+    for n: chain[0..<from]  if n.Kind == .ProcLit  lit = cast(*Ast.ProcLit) n;
+    if lit == null  return false;
+    n := chain[at];
+    // A macro can change a variable without its address.
+    oneStatement := !hasExpansion(ac.Checked, chain[from]);
+    canChange, hasCode := codeBefore(ac, lit, chain[from], n.Span.Lo, oneStatement);
+    if hasCode  return isStable(ac, lit, n, oneStatement);
+    return !canChange || !hasEffect(ac.Checked, n);
+}
+
+// The code of a statement that ends before offset: if a call can change its value, and if it has calls.
+codeBefore :: (ac: *ActionContext, lit: *Ast.ProcLit, n: *Ast.Node, offset: u32, oneStatement: bool) -> canChange: bool, hasCode: bool {
+    if n == null || n.Span.Lo >= offset  return false, false;
+    if n.Span.Hi <= offset  return !isStable(ac, lit, n, oneStatement), hasEffect(ac.Checked, n);
+    parts: [..] *Ast.Node;
+    parts.Allocator = TEMP;
+    // Names and types are no values. The places on the left of an assignment are evaluated after the values.
+    if n.Kind == {
+        case .Decl;        for v: (cast(*Ast.Decl) n).Values        arrayAdd(*parts, v);
+        case .Assign;      for v: (cast(*Ast.Assign) n).Rhs         arrayAdd(*parts, v);
+        case .CompoundLit; for v: (cast(*Ast.CompoundLit) n).Elems  arrayAdd(*parts, v);
+        case .FieldValue;  arrayAdd(*parts, (cast(*Ast.FieldValue) n).Value);
+        case .Cast;        arrayAdd(*parts, (cast(*Ast.Cast) n).Expr);
+        case .Call;
+            call := cast(*Ast.Call) n;
+            e := calleeEntity(ac.Checked, call);
+            if e == null || e.Kind == .Var  arrayAdd(*parts, call.Expr);
+            for a: call.Args  arrayAdd(*parts, a);
+        case; childNodes(n, *parts);
+    }
+    canChange, hasCode: bool;
+    for p: parts {
+        change, code := codeBefore(ac, lit, p, offset, oneStatement);
+        canChange = canChange || change;
+        hasCode   = hasCode || code;
+    }
+    return canChange, hasCode;
+}
+
+hasExpansion :: (checked: *Check.CheckedFile, n: *Ast.Node) -> bool {
+    if n.Kind == .Call && HM.contains(checked.Expansions, cast(*Ast.Call) n)  return true;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if hasExpansion(checked, c)  return true;
+    return false;
 }
 
 // How the nodes around n use it. stack has them, the innermost at the end. Without types from the checker the
@@ -749,7 +801,7 @@ addInlineVariable :: (ac: *ActionContext, offset: u32) {
         nodes := checkedChain(ac.Checked, ac.Lf, uses[0].Lo);
         from  := statementIndex(nodes, nodes.Count - 1);
         if next == null || from < 0 || nodes[from].Span.Lo != next.Span.Lo || nodes[from].Kind != next.Kind  return;
-        if !isEvaluatedOnce(ac.Checked, nodes, from, nodes.Count - 1) || hasCodeBefore(next, uses[0].Lo)  return;
+        if !isEvaluatedOnce(ac.Checked, nodes, from, nodes.Count - 1) || hasCodeBefore(ac.Checked, nodes[from], uses[0].Lo)  return;
     }
 
     text := inlineText(ac, d, value, e);
@@ -817,8 +869,9 @@ seesSameNames :: (ac: *ActionContext, n: *Ast.Node, offset: u32) -> bool {
     return true;
 }
 
-// True when the value is the same at each place of the procedure and its code has no other effect.
-isStable :: (ac: *ActionContext, lit: *Ast.ProcLit, n: *Ast.Node) -> bool {
+// True when the value is the same at each place of the procedure and its code has no other effect. With
+// oneStatement the value must be the same only while one statement runs.
+isStable :: (ac: *ActionContext, lit: *Ast.ProcLit, n: *Ast.Node, oneStatement := false) -> bool {
     if n == null  return true;
     checked := ac.Checked;
     if HM.contains(checked.Values, n)        return true;
@@ -832,57 +885,75 @@ isStable :: (ac: *ActionContext, lit: *Ast.ProcLit, n: *Ast.Node) -> bool {
             if e.File != ac.File || !contains(lit.Span, e.Span)  return false;
             stack: [..] *Ast.Node;
             stack.Allocator = TEMP;
-            return !isChanged(checked, e, *lit.Body.Base, *stack);
+            return !isChanged(checked, e, *lit.Body.Base, *stack, oneStatement);
         case .Selector;
             sel := cast(*Ast.Selector) n;
             if sel.Expr == null || sel.Expr.ExprType == null || HM.contains(checked.ModuleSelectors, sel)  return false;
             k := Types.underlying(sel.Expr.ExprType).Kind;
-            return k != .Pointer && k != .RelativePtr && isStable(ac, lit, sel.Expr);
+            return k != .Pointer && k != .RelativePtr && isStable(ac, lit, sel.Expr, oneStatement);
         case .Unary;
-            return (cast(*Ast.Unary) n).Op != .Star && isStable(ac, lit, (cast(*Ast.Unary) n).Expr);
+            return (cast(*Ast.Unary) n).Op != .Star && isStable(ac, lit, (cast(*Ast.Unary) n).Expr, oneStatement);
         case .FieldValue;
-            return isStable(ac, lit, (cast(*Ast.FieldValue) n).Value);
+            return isStable(ac, lit, (cast(*Ast.FieldValue) n).Value, oneStatement);
         case .Cast;
-            return isStable(ac, lit, (cast(*Ast.Cast) n).Expr);
+            return isStable(ac, lit, (cast(*Ast.Cast) n).Expr, oneStatement);
         case .CompoundLit;
-            for el: (cast(*Ast.CompoundLit) n).Elems  if !isStable(ac, lit, el)  return false;
+            for el: (cast(*Ast.CompoundLit) n).Elems  if !isStable(ac, lit, el, oneStatement)  return false;
             return true;
         case .Binary, .Paren, .Ifx;
             children: [..] *Ast.Node;
             children.Allocator = TEMP;
             childNodes(n, *children);
-            for c: children  if !isStable(ac, lit, c)  return false;
+            for c: children  if !isStable(ac, lit, c, oneStatement)  return false;
             return true;
         case; return false;
     }
 }
 
-// True when code in n changes the variable after its declaration, or can use its address.
-isChanged :: (checked: *Check.CheckedFile, e: *Check.Entity, n: *Ast.Node, stack: *[..] *Ast.Node) -> bool {
+// True when code in n changes the variable after its declaration, or can use its address. With onlyAddress
+// an assignment to the variable does not count.
+isChanged :: (checked: *Check.CheckedFile, e: *Check.Entity, n: *Ast.Node, stack: *[..] *Ast.Node, onlyAddress: bool) -> bool {
     if n.Kind == .Ident {
         id := cast(*Ast.Ident) n;
         if id.Name != e.Name || HM.contains(checked.Defs, id)  return false;
         used, ok := HM.get(checked.Uses, id);
         // Without an entity the name can mean e.
-        return (!ok || used == null || used == e) && accessOf(checked, stack.*, n, isAggregateType(e.Type)) == .Change;
+        if ok && used != null && used != e                                            return false;
+        if accessOf(checked, stack.*, n, isAggregateType(e.Type)) != .Change  return false;
+        return !onlyAddress || !isAssigned(checked, stack.*, n);
     }
     arrayAdd(stack, n);
     children: [..] *Ast.Node;
     children.Allocator = TEMP;
     childNodes(n, *children);
     found := false;
-    for c: children  if !found && isChanged(checked, e, c, stack)  found = true;
+    for c: children  if !found && isChanged(checked, e, c, stack, onlyAddress)  found = true;
     _ = arrayPop(stack);
     return found;
 }
 
+// True when an assignment without a user-defined operator gives n or a field of n its value.
+isAssigned :: (checked: *Check.CheckedFile, stack: [] *Ast.Node, n: *Ast.Node) -> bool {
+    cur := n;
+    for < p: stack {
+        if p.Kind == .Paren || p.Kind == .Selector {
+            cur = p;
+            continue;
+        }
+        if p.Kind != .Assign || operatorCallOf(checked, p) != null  return false;
+        for l: (cast(*Ast.Assign) p).Lhs  if l == cur  return true;
+        return false;
+    }
+    return false;
+}
+
 // True when a call or other code with an effect in n ends before offset.
-hasCodeBefore :: (n: *Ast.Node, offset: u32) -> bool {
+hasCodeBefore :: (checked: *Check.CheckedFile, n: *Ast.Node, offset: u32) -> bool {
     if n.Span.Lo >= offset  return false;
-    if (n.Kind == .Call || n.Kind == .OrBranch || n.Kind == .Directive) && n.Span.Hi <= offset  return true;
+    if (n.Kind == .Call || n.Kind == .OrBranch || n.Kind == .Directive || operatorCallOf(checked, n) != null) && n.Span.Hi <= offset  return true;
     children: [..] *Ast.Node;
     children.Allocator = TEMP;
     childNodes(n, *children);
-    for c: children  if hasCodeBefore(c, offset)  return true;
+    for c: children  if hasCodeBefore(checked, c, offset)  return true;
     return false;
 }

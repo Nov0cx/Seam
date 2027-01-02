@@ -18,6 +18,17 @@ addFixActions :: (ac: *ActionContext) {
     }
 }
 
+// True when the value can do more than give a value: it has a call or code that runs.
+hasEffect :: (checked: *Check.CheckedFile, n: *Ast.Node) -> bool {
+    if n == null || n.Kind == .ProcLit  return false;
+    if n.Kind == .Call || n.Kind == .OrBranch || n.Kind == .Directive || operatorCallOf(checked, n) != null  return true;
+    children: [..] *Ast.Node;
+    children.Allocator = TEMP;
+    childNodes(n, *children);
+    for c: children  if hasEffect(checked, c)  return true;
+    return false;
+}
+
 #scope_file
 
 addUnusedActions :: (ac: *ActionContext, d: Diag.Diagnostic) {
@@ -47,7 +58,7 @@ addUnusedActions :: (ac: *ActionContext, d: Diag.Diagnostic) {
     assigned := Strings.endsWith(d.Message, "is assigned but never read");
     if decl.Names.Count == 1 && !assigned {
         keep := false;
-        for v: decl.Values  if hasEffect(v)  keep = true;
+        for v: decl.Values  if hasEffect(ac.Checked, v)  keep = true;
         if keep && !decl.IsConstant && decl.Values.Count == 1 {
             a := addAction(ac, tprint("Remove '%' and keep its value", name), "quickfix", true);
             editFile(ac, a, .{ decl.Span.Lo, decl.Values[0].Span.Lo }, "_ = ");
@@ -69,17 +80,6 @@ addUnusedActions :: (ac: *ActionContext, d: Diag.Diagnostic) {
             insertAt(ac, a, stop, tprint(" _ = %;", name));
         }
     }
-}
-
-// True when the value can do more than give a value: it has a call or code that runs.
-hasEffect :: (n: *Ast.Node) -> bool {
-    if n == null || n.Kind == .ProcLit  return false;
-    if n.Kind == .Call || n.Kind == .OrBranch || n.Kind == .Directive  return true;
-    children: [..] *Ast.Node;
-    children.Allocator = TEMP;
-    childNodes(n, *children);
-    for c: children  if hasEffect(c)  return true;
-    return false;
 }
 
 addMissingCases :: (ac: *ActionContext) {
@@ -191,10 +191,13 @@ addMissingFields :: (ac: *ActionContext) {
     for open > 0 && Strings.isSpace(text[open - 1])  open -= 1;
     multi  := Strings.contains(text[cl.Span.Lo..<cl.Span.Hi], #char "\n") || length > 90;
     base   := indentAt(text, cast(s64) cl.Span.Lo);
-    comma  := cl.Elems.Count > 0 && text[open - 1] != #char ",";
+    comma  := cl.Elems.Count > 0;
+    last   := ifx comma then cast(s64) cl.Elems[cl.Elems.Count - 1].Span.Hi else open;
+    for token: lexText(text[last..<close])  if token.Kind == .Comma  comma = false;
     b: StringBuilder;
     builderInit(*b, 256, TEMP);
-    if comma  builderAppend(*b, ",");
+    // A comment can be between the last field and the '}'.
+    if comma && last == open  builderAppend(*b, ",");
     for f, i: fields {
         if multi  formatToBuilder(*b, "\n%    %,", base, f);
         else      formatToBuilder(*b, ifx i > 0 then ", %" else " %", f);
@@ -202,6 +205,7 @@ addMissingFields :: (ac: *ActionContext) {
     if multi  formatToBuilder(*b, "\n%", base);
     else      builderAppend(*b, " ");
     a := addAction(ac, ifx fields.Count == 1 then "Add the missing field" else tprint("Add the % missing fields", fields.Count), "refactor.rewrite");
+    if comma && last != open  insertAt(ac, a, last, ",");
     editFile(ac, a, .{ cast(u32) open, cast(u32) close }, builderTakeString(*b));
 }
 
