@@ -1098,8 +1098,9 @@ purge :: (heap: *ThreadHeap, now: u64, force: bool) {
     heap.PurgeAt = ifx waiting then now + PURGE_DELAY else 0;
 }
 
-// Decommits each run of slices in mask.
+// Decommits each run of slices in mask. The slices that the OS does not take back stay dirty.
 decommitSlices :: (heap: *ThreadHeap, segment: *HeapSegment, mask: u64) {
+    given := mask;
     i := 1;
     for i < HEAP_SLICE_COUNT {
         if (mask >> cast(u64) i) & 1 == 0 {
@@ -1108,11 +1109,13 @@ decommitSlices :: (heap: *ThreadHeap, segment: *HeapSegment, mask: u64) {
         }
         first := i;
         for i < HEAP_SLICE_COUNT && (mask >> cast(u64) i) & 1 != 0  i += 1;
-        giveBack(cast(*u8) segment + first * HEAP_SLICE_SIZE, cast(u64) ((i - first) * HEAP_SLICE_SIZE));
+        if !giveBack(cast(*u8) segment + first * HEAP_SLICE_SIZE, cast(u64) ((i - first) * HEAP_SLICE_SIZE)) {
+            for k: first..<i  given &= ~((cast(u64) 1) << cast(u64) k);
+        }
     }
-    heap.Committed -= committedBytes(segment, mask);
-    segment.DirtySlices &= ~mask;
-    for k: 1..<HEAP_SLICE_COUNT  if (mask >> cast(u64) k) & 1 != 0  segment.SliceCommitted[k] = 0;
+    heap.Committed -= committedBytes(segment, given);
+    segment.DirtySlices &= ~given;
+    for k: 1..<HEAP_SLICE_COUNT  if (given >> cast(u64) k) & 1 != 0  segment.SliceCommitted[k] = 0;
 }
 
 // The committed bytes of the slices in mask.
@@ -1122,12 +1125,14 @@ committedBytes :: (segment: *HeapSegment, mask: u64) -> s64 {
     return n * cast(s64) COMMIT_STEP;
 }
 
-// Gives the memory of retired slices back. Committed again, they are zero.
-giveBack :: (base: *void, size: u64) {
+// Gives the memory of retired slices back. Committed again, they are zero. False when the OS does not
+// take the memory back: Linux keeps locked pages (mlock, mlockall).
+giveBack :: (base: *void, size: u64) -> bool {
     #if COMMIT_SEGMENT {
-        madvise(base, size, MADV_DONTNEED);
+        return madvise(base, size, MADV_DONTNEED) == 0;
     } else {
         OSMem.decommit(base, size);
+        return true;
     }
 }
 
