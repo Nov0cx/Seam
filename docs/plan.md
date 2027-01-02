@@ -45,7 +45,7 @@ This plan lists done and open work for the Seam compiler, in order. `Seam Langua
 ### Stage D: Swap - Done
 
 - [x] `compiler-bootstrap/` and `runtime/seam_runtime.c` removed; Seam compiler is the only compiler in development
-- [x] CI (`.github/workflows/ci.yml`) runs 3-stage bootstrap, unit tests, `test-suite`, `check examples` and release archives on `windows-x64` and `linux-x64`; bootstrap chain uses tagged releases (`tools/bootstrap.sh`)
+- [x] CI (`.github/workflows/ci.yml`) runs 3-stage bootstrap, unit tests, `test-suite`, `tools/test_driver.sh`, `check examples`, `tools/test_examples.sh`, `tools/check_generated.sh`, `fuzz` and release archives on `windows-x64` and `linux-x64`; bootstrap chain uses tagged releases (`tools/bootstrap.sh`)
 - [x] Compiler and standard modules updated to use `p[i]`, `#char`, `T.[...]`, implicit `[N] T` to `[] T`, slice literals, and SIMD line-comment scanning
 - [x] `#run` speed work: persistent `IR.Module` and `VM.Machine` per check, reused VM virtual arenas, compact frames, fused compare-and-branch, direct-threaded dispatch, VM memory builtins, faster `Core` formatter (`docs/benchmarks.md`)
 
@@ -235,3 +235,7 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - Relative pointers: a literal in an `ifx`, in a `return` of an inlined body or in `a, b = .{...}, .{...};` is built on the stack, so a `~T` in it traps when its target is a global or on the heap. Only `x = .{...};` builds it in the destination.
 - `bool`: `b == true` is false for a byte that is not 0 or 1, but `if b` is true.
 - `#run` cache: a hit writes all standard output and then all error output. The order between the two is lost.
+- Tests: no test runs the HLSL, MSL or GLSL of `Shader` on a device. Only the SPIR-V of a compute shader runs (`tests/run/shader_values.sm`), and no tool checks the MSL.
+- Tests: about 87 error texts of `Check` have no test. Most are behind an error of the parser, or need a file that cannot be read.
+- Fuzz: the values of a float to integer cast out of the range are compared only as a trap. The saturation of a release build has only unit tests.
+- Interfaces: a comparison in `#required_if` of a `.smi` (`#required_if N == 1`) gives "cannot convert untyped int to Type" two times. Only a name works.
