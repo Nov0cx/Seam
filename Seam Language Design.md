@@ -343,7 +343,7 @@ The value must be a constant, as for each field default. An array or struct that
 | `for x, i: items { }` | Named element and index |
 | `for * items { }` | `it` is a pointer to the element |
 | `for < items { }` | Reverse order |
-| `for <=COND items { }` | Reverse order when the constant `COND` is true. For `forExpansion` macros that forward their flags |
+| `for <=COND items { }` | Reverse order when the constant `COND` is true. For `forExpansion` macros that forward their flags. After `COND`, a `(`, `[` or `.[` with a space before it starts the items |
 | `for cond { }` | `cond` is a `bool`: loop while it is true. Other types are not tested for zero: write `for p != null { }` |
 
 A range always includes its start. It must use `..<` or `..=`; `a..b` is an error. A lone `..` only spreads arguments (`f(..args)`), marks variadic parameters (`args: ..Any`) and dynamic arrays (`[..] T`).
@@ -391,7 +391,7 @@ retry(3) {                         // retry :: (times: int, body: Code) #expand
 
 - The set contains all visible procedures with the name at one lookup level: the procedures of a block, or of the file, the module and the imported modules together. An inner block hides the procedures of the outer scopes. A name that is not a procedure keeps the normal rules: the module hides the imports, and the same name from two imports is ambiguous. This is also true for a declaration that an `#if`, `#insert` or `#import` of the module makes: a use of the name waits for it. When the condition or the text of that directive itself needs the name, the use is a compile error, because the name has two meanings.
 - Ranking: the candidate with the lowest conversion cost wins. An exact type, and an untyped constant to its default type, cost 0. An untyped constant to another type of the same kind (`1` to `s32`) costs 1. Any other implicit conversion costs more. Concrete over polymorphic only decides between candidates with the same cost, so `f(1)` selects `f :: (x: $T)` before `f :: (x: float)`.
-- Overloads get IR names from their parameter types (`f$s64`, `operatorAdd$Vec2$Vec2`). When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`.
+- Overloads get IR names from their parameter types (`f$s64`, `operatorAdd$Vec2$Vec2`). When an overloaded name is used as a procedure value, the expected type selects the overload, or `#procedure_of_call f(args)` selects the overload that the call would pick without calling `f`. Two overloads with the expected type (from two modules) are ambiguous.
 
 **Operator overloading.** User-defined types (structs, unions, enums and `#type,distinct` types) can overload operators with `operator <op> :: (params) -> Return { ... }`. At least one operand must be a user-defined type; built-in operators on core types cannot be redefined. Operators keep their precedence and participate in overload resolution and polymorphism.
 
@@ -1293,7 +1293,7 @@ inspect :: (value: *$T)                    { #insert #run generateInspector(T); 
 | Pointers in results | The compiler copies the memory a result points to, by type: `*T` copies one `T`, a slice or `string` copies `count` elements. Memory reached twice is copied once, so sharing and cycles stay. A pointer to a global points to the program global. A procedure value points to the procedure |
 | Result errors | A pointer into the `#run` stack, a pointer to memory the interpreter does not own, `*void`, `Any` and `[..] T` in a result are errors at the `#run` |
 | Limits | A step limit and a memory limit stop a `#run`. The error is at the `#run` |
-| Globals | A global variable whose initializer is not constant runs that initializer as an implicit `#run`. The program starts with the result as the initial value |
+| Globals | A global variable whose initializer is not constant runs that initializer as an implicit `#run`. The program starts with the result as the initial value. An initializer with only constants and `*global` can use the address of its own global, or of one in a cycle, when that global has a written type: `head: Node = .{ *head, 1 };` |
 | Output | `print` in `#run` writes to the output of the compiler |
 
 **`#compile_time` procedures.** `#compile_time` goes after the return type: `f :: (x: int) -> int #compile_time { ... }`. Only `#run` code (including `#assert` conditions and global initializers that run as an implicit `#run`) and the bodies of other `#compile_time` procs can call or refer to such a proc. Any other use is a compile error at the use. The backend never gets a `#compile_time` proc, and a `#run` result that holds one as a procedure value is an error. `#compile_time` cannot go together with `#export`, `#foreign` or `#c_call`.
