@@ -258,44 +258,51 @@ rtFormatLoc :: (dst: *u8, cap: s64, file: *u8, line: s64, col: s64) -> s64 #c_ca
     rtGetStdHandle   :: (nStdHandle: u32) -> *void #foreign RT_KERNEL32 "GetStdHandle";
     rtWriteFile      :: (hFile: *void, lpBuffer: *u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: *void) -> s32 #foreign RT_KERNEL32 "WriteFile";
     rtExitProcess    :: (uExitCode: u32) #foreign RT_KERNEL32 "ExitProcess";
-    rtLoadLibraryA   :: (name: *u8) -> *void #foreign RT_KERNEL32 "LoadLibraryA";
+    rtLoadLibraryW   :: (name: *u16) -> *void #foreign RT_KERNEL32 "LoadLibraryW";
     rtGetProcAddress :: (handle: *void, name: *u8) -> *void #foreign RT_KERNEL32 "GetProcAddress";
     rtFreeLibrary    :: (handle: *void) -> s32 #foreign RT_KERNEL32 "FreeLibrary";
-    rtFindFirstFileA :: (pat: *u8, data: *u8) -> *void #foreign RT_KERNEL32 "FindFirstFileA";
+    rtFindFirstFileW :: (pat: *u16, data: *u32) -> *void #foreign RT_KERNEL32 "FindFirstFileW";
     rtFindClose      :: (h: *void) -> s32 #foreign RT_KERNEL32 "FindClose";
+    rtMultiByteToWideChar :: (codePage: u32, flags: u32, text: *u8, count: s32, out: *u16, cap: s32) -> s32 #foreign RT_KERNEL32 "MultiByteToWideChar";
+
+    // Writes the UTF-8 string text with its zero into out as UTF-16. False when it does not fit.
+    rtWiden :: (text: *u8, out: *u16, cap: s32) -> bool #c_call {
+        return rtMultiByteToWideChar(65001, 0, text, -1, out, cap) != 0; // CP_UTF8
+    }
 
     rtPluginLoadPath :: (path: *u8) -> *void #c_call {
-        return rtLoadLibraryA(path);
+        wide: [1024] u16;
+        if !rtWiden(path, *wide[0], 1024)  return null;
+        return rtLoadLibraryW(*wide[0]);
     }
 
     rtPluginLoadGlob :: (pat: *u8, patCount: s64, lastSep: s64) -> *void #c_call #no_bounds_check {
         _ = patCount;
-        findData: [320] u8;
-        h := rtFindFirstFileA(pat, *findData[0]);
+        _ = lastSep;
+        full: [1024] u16;
+        if !rtWiden(pat, *full[0], 1024)  return null;
+        findData: [148] u32; // WIN32_FIND_DATAW
+        h := rtFindFirstFileW(*full[0], *findData[0]);
         invalid := cast(*void) cast(u64) 0xFFFF_FFFF_FFFF_FFFF;
         if h == null || h == invalid  return null;
         _ = rtFindClose(h);
-        full: [1024] u8;
+        // The name replaces the part of the pattern after the last separator.
         pos: s64 = 0;
-        if lastSep >= 0 {
-            i: s64 = 0;
-            for i <= lastSep && pos < 1020 {
-                full[pos] = pat[i];
-                pos += 1;
-                i += 1;
-            }
+        i: s64 = 0;
+        for full[i] != 0 {
+            if full[i] == 47 || full[i] == 92  pos = i + 1;
+            i += 1;
         }
-        // WIN32_FIND_DATAA.cFileName starts at byte offset 44.
-        j: s64 = 44;
-        for j < 304 && pos < 1023 {
-            ch := findData[j];
-            if ch == 0  break;
-            full[pos] = ch;
+        name := cast(*u16) *findData[11]; // cFileName, at most 260 units
+        j: s64 = 0;
+        for j < 260 && name[j] != 0 {
+            if pos >= 1023  return null;
+            full[pos] = name[j];
             pos += 1;
             j += 1;
         }
         full[pos] = 0;
-        return rtLoadLibraryA(*full[0]);
+        return rtLoadLibraryW(*full[0]);
     }
 
     rtPluginSym :: (handle: *void, name: *u8) -> *void #c_call {
