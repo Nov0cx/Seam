@@ -1,5 +1,7 @@
 // SmallString: 24-byte #no_copy owning string with inline storage up to 23 bytes
 // and heap spill above 23 bytes (zlib license, see LICENSE-ZLIB).
+//
+// An out of memory is an assertion failure. The string keeps its text when the assertion handler returns.
 
 SMALL_STRING_INLINE_CAPACITY :: 23;
 SMALL_STRING_HEAP_FLAG       :: cast(u64) 0x8000_0000_0000_0000;
@@ -66,7 +68,10 @@ fromString :: (s: string, allocator := context.Allocator, loc := #caller_locatio
         return move(out);
     }
     data := smallStringAllocRaw(s.Count, allocator, loc);
-    if #unlikely data == null  return move(out);
+    if #unlikely data == null {
+        smallStringOutOfMemory(loc);
+        return move(out);
+    }
     copyMemory(data, s.Data, s.Count);
     out.Storage.Heap.Data = data;
     out.Storage.Heap.Count = s.Count;
@@ -93,7 +98,10 @@ set :: (s: *SmallString, text: string, allocator := context.Allocator, loc := #c
     newCap := smallStringGrowCap(text.Count);
     if isInline(s) {
         data := smallStringAllocRaw(newCap, allocator, loc);
-        if #unlikely data == null  return;
+        if #unlikely data == null {
+            smallStringOutOfMemory(loc);
+            return;
+        }
         copyMemory(data, text.Data, text.Count);
         s.Storage.Heap.Data = data;
         s.Storage.Heap.Count = text.Count;
@@ -104,7 +112,10 @@ set :: (s: *SmallString, text: string, allocator := context.Allocator, loc := #c
     oldCap  := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
     a       := smallStringHeader(oldData).*;
     data    := smallStringAllocRaw(newCap, a, loc);
-    if #unlikely data == null  return;
+    if #unlikely data == null {
+        smallStringOutOfMemory(loc);
+        return;
+    }
     copyMemory(data, text.Data, text.Count);
     smallStringFreeRaw(oldData, oldCap, loc);
     s.Storage.Heap.Data = data;
@@ -130,7 +141,10 @@ append :: (s: *SmallString, text: string, allocator := context.Allocator, loc :=
     newCap := smallStringGrowCap(needed);
     if isInline(s) {
         data := smallStringAllocRaw(newCap, allocator, loc);
-        if #unlikely data == null  return;
+        if #unlikely data == null {
+            smallStringOutOfMemory(loc);
+            return;
+        }
         if curLen > 0  copyMemory(data, *s.Storage.Inline.Bytes[0], curLen);
         copyMemory(data + curLen, text.Data, text.Count);
         s.Storage.Heap.Data = data;
@@ -146,7 +160,10 @@ append :: (s: *SmallString, text: string, allocator := context.Allocator, loc :=
     aliasOff: s64 = 0;
     if aliased  aliasOff = cast(s64) (srcAddr - oldAddr);
     newData := smallStringResizeRaw(oldData, oldCap, newCap, loc);
-    if #unlikely newData == null  return;
+    if #unlikely newData == null {
+        smallStringOutOfMemory(loc);
+        return;
+    }
     srcPtr := ifx aliased then newData + aliasOff else text.Data;
     copyMemory(newData + curLen, srcPtr, text.Count);
     s.Storage.Heap.Data = newData;
@@ -190,7 +207,10 @@ reserve :: (s: *SmallString, minCapacity: s64, allocator := context.Allocator, l
     if isInline(s) {
         n := cast(s64) (s.Storage.Inline.Tag & 0x7F);
         data := smallStringAllocRaw(minCapacity, allocator, loc);
-        if #unlikely data == null  return;
+        if #unlikely data == null {
+            smallStringOutOfMemory(loc);
+            return;
+        }
         if n > 0  copyMemory(data, *s.Storage.Inline.Bytes[0], n);
         s.Storage.Heap.Data = data;
         s.Storage.Heap.Count = n;
@@ -200,7 +220,10 @@ reserve :: (s: *SmallString, minCapacity: s64, allocator := context.Allocator, l
     oldData := s.Storage.Heap.Data;
     oldCap  := cast(s64) (s.Storage.Heap.TaggedCap & SMALL_STRING_CAP_MASK);
     newData := smallStringResizeRaw(oldData, oldCap, minCapacity, loc);
-    if #unlikely newData == null  return;
+    if #unlikely newData == null {
+        smallStringOutOfMemory(loc);
+        return;
+    }
     s.Storage.Heap.Data = newData;
     s.Storage.Heap.TaggedCap = cast(u64) minCapacity | SMALL_STRING_HEAP_FLAG;
 }
@@ -274,6 +297,12 @@ forExpansion :: (s: *SmallString, body: Code, flags: ForFlags) #expand {
 }
 
 #scope_file
+
+Core :: #import "Core";
+
+smallStringOutOfMemory :: (loc: SourceCodeLocation) #cold {
+    Core.assert(false, "out of memory in SmallString", loc);
+}
 
 smallStringHeader :: (data: *u8) -> *Allocator {
     return cast(*Allocator) (data - SMALL_STRING_HEADER_SIZE);

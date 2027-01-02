@@ -258,6 +258,58 @@ testFixedString :: () {
     assert(track.Count == 0 && track.Total == 0, "FixedString allocated % bytes", track.Total);
 }
 
+// Without memory a SmallString reports an assertion failure, as a dynamic array and a HashMap do. The
+// text stays when the handler returns.
+outOfMemoryCount: s64;
+
+countOutOfMemory :: (loc: SourceCodeLocation, message: string) {
+    if message == "out of memory in SmallString" && loc.LineNumber > 0  outOfMemoryCount += 1;
+}
+
+// Gives the number of blocks in data, then no memory.
+limitedProc :: (mode: AllocatorMode, size: s64, oldSize: s64, oldMemory: *void, alignment: s64, data: *void) -> *void {
+    if mode == .Allocate || mode == .Resize {
+        left := cast(*s64) data;
+        if left.* == 0  return null;
+        left.* -= 1;
+    }
+    return HEAP.Proc(mode, size, oldSize, oldMemory, alignment, HEAP.Data);
+}
+
+testSmallStringOutOfMemory :: () {
+    LONG :: "a text that does not fit in the inline storage";
+    blocks: s64 = 1;
+    a := Allocator.{ limitedProc, *blocks };
+    heap := Strings.fromString(LONG, a);
+    defer Strings.free(*heap);
+    short := Strings.fromString("short", a);
+    none: Strings.SmallString;
+    fromInline, fromHeap: s64;
+
+    ctx := context;
+    ctx.AssertionFailed = countOutOfMemory;
+    push_context ctx {
+        none = Strings.fromString(LONG, a);
+        Strings.set(*short, LONG, a);
+        Strings.append(*short, LONG, a);
+        Strings.reserve(*short, 100, a);
+        fromInline = outOfMemoryCount;
+
+        Strings.set(*heap, "0123456789012345678901234567890123456789012345678901234567890123456789");
+        Strings.append(*heap, LONG);
+        Strings.appendByte(*heap, 33);
+        Strings.reserve(*heap, 1000);
+        fromHeap = outOfMemoryCount - fromInline;
+    }
+    assert(fromInline == 4 && short == "short" && none == "");
+    assert(fromHeap == 4 && heap == LONG);
+
+    // A block that cannot shrink stays. This is not an error.
+    Strings.set(*heap, "a text of more than 23 bytes");
+    Strings.shrinkToFit(*heap);
+    assert(heap == "a text of more than 23 bytes");
+}
+
 noAllocLogProc :: (message: string, level: LogLevel, data: *void) {
     out := cast(*Strings.FixedString(64)) data;
     Strings.set(out, message);
@@ -370,6 +422,7 @@ COMPTIME_OK :: #run () -> bool {
 main :: () {
     testSmallStringBoundaries();
     testSmallStringMoveAndOps();
+    testSmallStringOutOfMemory();
     testFixedString();
     testStringBuilderSBO();
     print("small_string ok\n");
