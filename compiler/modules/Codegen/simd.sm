@@ -185,6 +185,21 @@ genSimdInstr :: (g: *Gen, instr: IR.Instr) {
             if st.Elem.Kind == .Float && dt.Elem.Kind == .Float {
                 op = ifx dt.Elem.Size < st.Elem.Size then LIR.Op.FTrunc else LIR.Op.FExt;
             } else if st.Elem.Kind == .Float && dt.Elem.Kind == .Int {
+                if g.Opts.Checks {
+                    lo, hi, loIncl := floatCastBounds(st.Elem.Size, dt.Elem.Size, dt.Elem.Signed);
+                    maskT   := LIR.vecIntType(st.Elem.Size * 8, st.Len);
+                    vLo     := emit1(g, .{ Op = .VecSplat, Type = ft }, LIR.valFloat(lo));
+                    vHi     := emit1(g, .{ Op = .VecSplat, Type = ft }, LIR.valFloat(hi));
+                    loOk    := emit2(g, .{ Op = .VecCmp, Cmp = ifx loIncl then LIR.CmpKind.GeF else LIR.CmpKind.GtF, Type = maskT, From = ft }, v, reg(vLo));
+                    hiOk    := emit2(g, .{ Op = .VecCmp, Cmp = .LtF, Type = maskT, From = ft }, v, reg(vHi));
+                    inRange := emit2(g, .{ Op = .And, Type = maskT }, reg(loOk), reg(hiOk));
+                    allOk   := emit1(g, .{ Op = .VecAll, Type = LIR.I8, From = maskT }, reg(inRange));
+                    bad     := emit2(g, .{ Op = .Xor, Type = LIR.I8 }, reg(allOk), LIR.valInt(1));
+                    okBlock := beginTrap(g, reg(bad));
+                    file, line, col := trapLocation(g);
+                    callRuntime(g, .TrapFloatCast, .[ file, line, col ]);
+                    endTrap(g, okBlock);
+                }
                 op = ifx dt.Elem.Signed then LIR.Op.FToS else LIR.Op.FToU;
             } else if st.Elem.Kind == .Int && dt.Elem.Kind == .Float {
                 op = ifx st.Elem.Signed then LIR.Op.SToF else LIR.Op.UToF;

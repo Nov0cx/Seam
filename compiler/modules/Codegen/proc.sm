@@ -156,6 +156,25 @@ genProc :: (g: *Gen, index: s64) {
     layoutBlocks(g);
 }
 
+floatCastBounds :: (fromSize: s64, toSize: s64, signed: bool) -> f64, f64, bool {
+    if signed {
+        if toSize == {
+            case 1; return -129.0, 128.0, false;
+            case 2; return -32769.0, 32768.0, false;
+            case 4;
+                if fromSize == 4  return -2147483648.0, 2147483648.0, true;
+                return -2147483649.0, 2147483648.0, false;
+            case;   return -9223372036854775808.0, 9223372036854775808.0, true;
+        }
+    }
+    if toSize == {
+        case 1; return -1.0, 256.0, false;
+        case 2; return -1.0, 65536.0, false;
+        case 4; return -1.0, 4294967296.0, false;
+        case;   return -1.0, 18446744073709551616.0, false;
+    }
+}
+
 #scope_file
 
 // Lowers the derived debug variables of Seam IR ('context' and 'using' parameter members) into
@@ -483,31 +502,7 @@ genConv :: (g: *Gen, instr: IR.Instr) {
     if g.Opts.Checks && (instr.Op == .FToS || instr.Op == .FToU) {
         ft := machineType(from);
         toT := Types.underlying(instr.Type);
-        lo: f64;
-        hi: f64;
-        loIncl := false;
-        if instr.Op == .FToS {
-            if toT.Size == {
-                case 1; lo = -129.0; hi = 128.0;
-                case 2; lo = -32769.0; hi = 32768.0;
-                case 4;
-                    if from.Size == 4 { lo = -2147483648.0; loIncl = true; }
-                    else              { lo = -2147483649.0; }
-                    hi = 2147483648.0;
-                case;
-                    lo = -9223372036854775808.0;
-                    hi = 9223372036854775808.0;
-                    loIncl = true;
-            }
-        } else {
-            lo = -1.0;
-            if toT.Size == {
-                case 1; hi = 256.0;
-                case 2; hi = 65536.0;
-                case 4; hi = 4294967296.0;
-                case;   hi = 18446744073709551616.0;
-            }
-        }
+        lo, hi, loIncl := floatCastBounds(from.Size, toT.Size, instr.Op == .FToS);
         loOk := emit2(g, .{ Op = .Cmp, Cmp = ifx loIncl then LIR.CmpKind.GeF else LIR.CmpKind.GtF, Type = ft }, v, LIR.valFloat(lo));
         hiOk := emit2(g, .{ Op = .Cmp, Cmp = .LtF, Type = ft }, v, LIR.valFloat(hi));
         inRange := emit2(g, .{ Op = .And, Type = LIR.I8 }, reg(loOk), reg(hiOk));
