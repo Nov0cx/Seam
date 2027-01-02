@@ -191,6 +191,7 @@ runDriver :: () -> s32 {
     timerStore: Timing.Timer;
     timer: *Timing.Timer;
     jobs: s64 = 1;
+    allRead := true;
 
     if command == "test-suite" {
         return runTestSuite(args[2..<args.Count], arenaAlloc);
@@ -260,8 +261,7 @@ runDriver :: () -> s32 {
         if exitStatus >= 0  return exitStatus;
         timer = startTimer(*timerStore, opts.Timings);
 
-        checked := checkFiles(opts.Path, *diags, timer, arenaAlloc);
-        if !checked  return 1;
+        allRead = checkFiles(opts.Path, *diags, timer, arenaAlloc);
     } else if command == "typecheck" || command == "expand" || command == "explain-call" || command == "ir" || command == "lir" {
         pargs, exitStatus := parseProgramArgs(command, args[2..<args.Count], command == "explain-call", arenaAlloc);
         if exitStatus >= 0  return exitStatus;
@@ -358,7 +358,7 @@ runDriver :: () -> s32 {
         writeStderr(builderStringView(*db));
     }
     if timer != null  writeTimings(timer, null, jobs, arenaAlloc);
-    return ifx diags.ErrorCount > 0 then cast(s32) 1 else cast(s32) 0;
+    return ifx diags.ErrorCount > 0 || !allRead then cast(s32) 1 else cast(s32) 0;
 }
 
 SuiteArgs :: struct {
@@ -929,20 +929,21 @@ parseTimed :: (file: *Source.SourceFile, diags: *Diag.Diagnostics, timer: *Timin
     return root;
 }
 
-// Parses one file or every .sm and .smi file below a directory.
+// Parses one file or every .sm and .smi file below a directory. Returns false when a file or a directory
+// cannot be read; the other files are still parsed.
 checkFiles :: (path: string, diags: *Diag.Diagnostics, timer: *Timing.Timer, allocator: Allocator) -> bool {
     paths: [..] string;
     paths.Allocator = allocator;
 
     exists, isDir := OSFS.exists(path);
+    ok := true;
     if exists && isDir {
-        if !collectSeamFiles(path, *paths, allocator)  return false;
+        ok = collectSeamFiles(path, *paths, allocator);
         Sort.sort(paths);
     } else {
         arrayAdd(*paths, path);
     }
 
-    ok := true;
     fileArena: Arena;
     arenaInit(*fileArena, 64 * KiB);
     defer arenaFree(*fileArena);
@@ -966,15 +967,16 @@ collectSeamFiles :: (dir: string, out: *[..] string, allocator: Allocator) -> bo
         eprint("error: cannot read '%': %\n", dir, err);
         return false;
     }
+    ok := true;
     for e: entries {
         full := Check.joinPath(dir, e.Name, allocator);
         if e.IsDirectory {
-            if !collectSeamFiles(full, out, allocator)  return false;
+            if !collectSeamFiles(full, out, allocator)  ok = false;
         } else if Strings.endsWith(full, ".sm") || Strings.endsWith(full, ".smi") {
             arrayAdd(out, full);
         }
     }
-    return true;
+    return ok;
 }
 
 // The time of each phase on the thread that drives the compilation. The rows without indent add up
