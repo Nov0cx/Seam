@@ -165,9 +165,12 @@ castScalar :: (l: *Lowerer, node: *CodeNode, index: s32, type: s32) -> s32 {
     }
     if from.Kind == .Int {
         if e.Kind == .Constant    return floatConstant(l, node, type, ifx from.IsSigned then cast(f64) cast(s64) e.Value else cast(f64) e.Value);
-        // A widened 32-bit integer has the same value.
+        // A widened 32-bit integer has the same value unless signed becomes unsigned.
         inner := index;
-        if e.Kind == .Cast && l.Types[l.Expressions[e.A].Type].Kind == .Int && from.Bits == 64  inner = e.A;
+        if e.Kind == .Cast && from.Bits == 64 {
+            src := l.Types[l.Expressions[e.A].Type];
+            if src.Kind == .Int && src.Bits < 64 && (src.IsSigned == from.IsSigned || !src.IsSigned)  inner = e.A;
+        }
         return addExpression(l, node, .{ Kind = .Cast, Type = type, A = inner });
     }
     if to.Kind == .Float {
@@ -255,6 +258,28 @@ isPlace :: (l: *Lowerer, index: s32) -> bool {
     e := l.Expressions[index];
     if e.Kind == .Field || e.Kind == .Element  return isPlace(l, e.A);
     return e.Kind == .Local || e.Kind == .Resource;
+}
+
+// Evaluates every dynamic index in a place once so later writes or iterations reuse the same element.
+freezePlace :: (l: *Lowerer, node: *CodeNode, index: s32) -> s32 {
+    e := l.Expressions[index];
+    if e.Kind == .Field {
+        base := freezePlace(l, node, e.A);
+        if base == e.A  return index;
+        next := e;
+        next.A = base;
+        return addExpression(l, node, next);
+    }
+    if e.Kind == .Element {
+        base := freezePlace(l, node, e.A);
+        idx  := copyToLocal(l, node, e.B);
+        if base == e.A && idx == e.B  return index;
+        next := e;
+        next.A = base;
+        next.B = idx;
+        return addExpression(l, node, next);
+    }
+    return index;
 }
 
 // The resource that a place is in, or -1.
@@ -808,8 +833,19 @@ binaryOperation :: (l: *Lowerer, n: *CodeNode, codeOperator: CodeOperator, left:
         if op == .ShiftLeft || op == .ShiftRight  return shift(l, n, op, a, b);
         type := typeA;
         if typeA != typeB {
-            if l.Expressions[a].Kind == .Constant       type = typeB;
-            else if l.Expressions[b].Kind != .Constant && (tb.Bits > ta.Bits || tb.Kind == .Float && ta.Kind == .Int)  type = typeB;
+            aConst := l.Expressions[a].Kind == .Constant;
+            bConst := l.Expressions[b].Kind == .Constant;
+            if aConst && !bConst {
+                type = typeB;
+            } else if !aConst && bConst {
+                type = typeA;
+            } else if tb.Kind == .Float && ta.Kind == .Int {
+                type = typeB;
+            } else if ta.Kind == .Float && tb.Kind == .Int {
+                type = typeA;
+            } else if tb.Bits > ta.Bits {
+                type = typeB;
+            }
         }
         a = castScalar(l, n, a, type);
         b = castScalar(l, n, b, type);

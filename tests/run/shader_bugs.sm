@@ -1,0 +1,78 @@
+// Shader regressions: for-loop index evaluation, compound assignment RHS order,
+// cast(f32) cast(u64) sign change, and mixed float/int constant arithmetic (0.5 + 1).
+#import "Core";
+#import "Shader";
+Strings :: #import "Strings";
+
+shaderBasic :: () -> ShaderModule #compile_time {
+    return shaderModule {
+        Input :: struct { Id: u32 @builtin(Builtin.LocalInvocationIndex); }
+        Out   :: struct { Data: [] f32 @storage(write = true) @binding(0); }
+
+        bump :: (o: Out) -> f32 {
+            o.Data[0] = 10.0;
+            return 1.0;
+        }
+
+        main :: (input: Input, o: Out) @compute @workgroupSize(1) {
+            // 0.5 + 1 is a float operation (1.5), no Int64 capability needed.
+            c := 0.5 + 1;
+
+            // o.Data[0] += bump(o) reads o.Data[0] before calling bump.
+            o.Data[0] = 2.0;
+            o.Data[0] += bump(o);
+
+            // for v: table[row] evaluates row once before the loop.
+            table: [2] [2] f32;
+            table[0][0] = 1.0;
+            table[0][1] = 2.0;
+            table[1][0] = 3.0;
+            table[1][1] = 4.0;
+            row: u32 = 0;
+            sum: f32 = 0.0;
+            for v: table[row] {
+                sum += v;
+                row = 1;
+            }
+            o.Data[input.Id] = c + sum;
+        }
+    };
+}
+
+shaderInt64 :: () -> ShaderModule #compile_time {
+    return shaderModule(.Int64) {
+        Input :: struct { Id: u32 @builtin(Builtin.LocalInvocationIndex); }
+        Out   :: struct { Data: [] f32 @storage(write = true) @binding(0); }
+
+        main :: (input: Input, o: Out) @compute @workgroupSize(1) {
+            x: s32 = -1;
+            f := cast(f32) cast(u64) x;
+            o.Data[input.Id] = f;
+        }
+    };
+}
+
+BASIC :: #run shaderBasic();
+I64   :: #run shaderInt64();
+
+main :: () {
+    g1 := emitGLSL(BASIC, "main");
+    g2 := emitGLSL(I64, "main");
+    print("ok1=% ok2=%\n", g1.Error.Count == 0, g2.Error.Count == 0);
+    // 0.5 + 1 is a float operation (0.5 + 1.0), not integer 1
+    print("floatAdd=%\n", Strings.contains(g1.Text, "float c_") && Strings.contains(g1.Text, "0.5") && Strings.contains(g1.Text, "1.0"));
+    // o.Data[0] += bump(o) copies o.Data[0] to a temp before calling bump
+    print("compoundTemp=%\n", Strings.contains(g1.Text, "float temp_") && Strings.contains(g1.Text, "bump_"));
+    // for v: table[row] copies row to a temp before the loop
+    print("loopTemp=%\n", Strings.contains(g1.Text, "uint temp_"));
+    // cast(f32) cast(u64) x keeps uint64_t conversion
+    print("keepsU64=%\n", Strings.contains(g2.Text, "uint64_t"));
+}
+
+/* expected
+ok1=true ok2=true
+floatAdd=true
+compoundTemp=true
+loopTemp=true
+keepsU64=true
+*/
