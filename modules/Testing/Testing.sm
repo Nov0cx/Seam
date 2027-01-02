@@ -156,182 +156,42 @@ testingFlushFailures :: () {
 #scope_file
 #no_warnings("unused_private");
 
-Str :: #import "Strings";
+Core :: #import "Core";
 
 inRunner:     bool;
 failureCount: s64;
 failureLog:   [..] u8;
 
-appendStr :: (b: *[..] u8, s: string) {
-    if s.Count <= 0  return;
-    start := b.*.Count;
-    arrayReserve(b, start + s.Count);
-    copyMemory(b.*.Data + start, s.Data, s.Count);
-    b.*.Count = start + s.Count;
-}
-
-appendU64 :: (b: *[..] u8, value: u64) {
-    buf: [20] u8;
-    n: s64 = 19;
-    v := value;
-    for v >= 10 {
-        buf[n] = cast(u8) (48 + (v % 10));
-        v /= 10;
-        n -= 1;
-    }
-    buf[n] = cast(u8) (48 + v);
-    appendStr(b, cast(string) buf[n..<20]);
-}
-
-appendS64 :: (b: *[..] u8, value: s64) {
-    if value < 0 {
-        arrayAdd(b, #char "-");
-        appendU64(b, 0 - cast(u64) value);
-        return;
-    }
-    appendU64(b, cast(u64) value);
-}
-
-appendPointer :: (b: *[..] u8, addr: u64) {
-    if addr == 0 {
-        appendStr(b, "null");
-        return;
-    }
-    appendStr(b, "0x");
-    HEX :: "0123456789abcdef";
-    buf: [16] u8;
-    n: s64 = 16;
-    v := addr;
-    for v > 0 {
-        n -= 1;
-        buf[n] = HEX[cast(s64) (v & 0xF)];
-        v >>= 4;
-    }
-    appendStr(b, cast(string) buf[n..<16]);
-}
-
-readSigned :: (p: *void, size: s64) -> s64 {
-    if size >= 8  return (cast(*s64) p).*;
-    if size == 4  return cast(s64) (cast(*s32) p).*;
-    if size == 2  return cast(s64) (cast(*s16) p).*;
-    return cast(s64) (cast(*s8) p).*;
-}
-
-readUnsigned :: (p: *void, size: s64) -> u64 {
-    if size >= 8  return (cast(*u64) p).*;
-    if size == 4  return cast(u64) (cast(*u32) p).*;
-    if size == 2  return cast(u64) (cast(*u16) p).*;
-    return cast(u64) (cast(*u8) p).*;
-}
-
-appendAny :: (b: *[..] u8, value: Any) {
-    ti := value.Type;
-    if ti == null || value.ValuePointer == null {
-        appendStr(b, "null");
-        return;
-    }
-    for ti.Type == .Distinct {
-        ti = (cast(*TypeInfoDistinct) ti).BaseType;
-    }
-    if ti.Type == .Integer {
-        tiInt := cast(*TypeInfoInteger) ti;
-        if tiInt.Signed  appendS64(b, readSigned(value.ValuePointer, ti.RuntimeSize));
-        else             appendU64(b, readUnsigned(value.ValuePointer, ti.RuntimeSize));
-    } else if ti.Type == .Float {
-        buf: [Str.FLOAT_TEXT_MAX] u8;
-        if ti.RuntimeSize == 4  appendStr(b, Str.formatF32((cast(*f32) value.ValuePointer).*, buf));
-        else                    appendStr(b, Str.formatF64((cast(*f64) value.ValuePointer).*, buf));
-    } else if ti.Type == .Bool {
-        appendStr(b, ifx (cast(*bool) value.ValuePointer).* then "true" else "false");
-    } else if ti.Type == .String {
-        appendStr(b, (cast(*string) value.ValuePointer).*);
-    } else if ti.Type == .Pointer || ti.Type == .Procedure {
-        appendPointer(b, (cast(*u64) value.ValuePointer).*);
-    } else if ti.Type == .Enum {
-        tiEn := cast(*TypeInfoEnum) ti;
-        if tiEn.InternalType != null && !tiEn.InternalType.Signed {
-            uval := readUnsigned(value.ValuePointer, ti.RuntimeSize);
-            for i: 0..<tiEn.Values.Count {
-                if cast(u64) tiEn.Values[i] == uval {
-                    appendStr(b, tiEn.Names[i]);
-                    return;
-                }
-            }
-            appendU64(b, uval);
-        } else {
-            sval := readSigned(value.ValuePointer, ti.RuntimeSize);
-            for i: 0..<tiEn.Values.Count {
-                if tiEn.Values[i] == sval {
-                    appendStr(b, tiEn.Names[i]);
-                    return;
-                }
-            }
-            appendS64(b, sval);
-        }
-    } else {
-        appendStr(b, "?");
-    }
-}
-
-appendFormatted2 :: (b: *[..] u8, fmt: string, first: Any, second: Any) {
-    argIndex: s64 = 0;
-    chunkStart: s64 = 0;
-    for i: 0..<fmt.Count {
-        if fmt[i] == #char "%" {
-            if i > chunkStart  appendStr(b, fmt[chunkStart..<i]);
-            if argIndex == 0       appendAny(b, first);
-            else if argIndex == 1  appendAny(b, second);
-            else                   arrayAdd(b, #char "%");
-            argIndex += 1;
-            chunkStart = i + 1;
-        }
-    }
-    if chunkStart < fmt.Count  appendStr(b, fmt[chunkStart..<fmt.Count]);
-}
-
 recordFailure :: (loc: SourceCodeLocation, header: string, message: string) #cold {
     failureCount += 1;
     mark := tempMark();
     defer tempRewind(mark);
-    b: [..] u8;
-    b.Allocator = TEMP;
-    arrayReserve(*b, 128);
+    b: Core.StringBuilder;
+    Core.builderInit(*b, 128, TEMP);
     formatFailurePrefix(*b, loc);
-    appendStr(*b, header);
-    if message.Count > 0 {
-        appendStr(*b, " (");
-        appendStr(*b, message);
-        appendStr(*b, ")");
-    }
-    arrayAdd(*b, #char "\n");
-    emitFailureLine(cast(string) b);
+    Core.builderAppend(*b, header);
+    if message.Count > 0  Core.formatToBuilder(*b, " (%)", message);
+    Core.builderAppendByte(*b, #char "\n");
+    emitFailureLine(Core.builderStringView(*b));
 }
 
 recordComparisonFailure :: (loc: SourceCodeLocation, fmt: string, rhs: $T, lhs: T, message: string) #cold {
     failureCount += 1;
     mark := tempMark();
     defer tempRewind(mark);
-    b: [..] u8;
-    b.Allocator = TEMP;
-    arrayReserve(*b, 128);
+    b: Core.StringBuilder;
+    Core.builderInit(*b, 128, TEMP);
     formatFailurePrefix(*b, loc);
-    appendFormatted2(*b, fmt, rhs, lhs);
-    if message.Count > 0 {
-        appendStr(*b, " (");
-        appendStr(*b, message);
-        appendStr(*b, ")");
-    }
-    arrayAdd(*b, #char "\n");
-    emitFailureLine(cast(string) b);
+    Core.formatToBuilder(*b, fmt, rhs, lhs);
+    if message.Count > 0  Core.formatToBuilder(*b, " (%)", message);
+    Core.builderAppendByte(*b, #char "\n");
+    emitFailureLine(Core.builderStringView(*b));
 }
 
-formatFailurePrefix :: (b: *[..] u8, loc: SourceCodeLocation) {
-    appendStr(b, "  ");
+formatFailurePrefix :: (b: *Core.StringBuilder, loc: SourceCodeLocation) {
+    Core.builderAppend(b, "  ");
     if loc.FullyPathedFilename.Count > 0 {
-        appendStr(b, shortFilename(loc.FullyPathedFilename));
-        arrayAdd(b, #char ":");
-        appendS64(b, loc.LineNumber);
-        appendStr(b, ": ");
+        Core.formatToBuilder(b, "%:%: ", shortFilename(loc.FullyPathedFilename), loc.LineNumber);
     }
 }
 
@@ -346,7 +206,11 @@ shortFilename :: (path: string) -> string {
 
 emitFailureLine :: (line: string) {
     if inRunner {
-        appendStr(*failureLog, line);
+        if line.Count <= 0  return;
+        start := failureLog.Count;
+        arrayReserve(*failureLog, start + line.Count);
+        copyMemory(failureLog.Data + start, line.Data, line.Count);
+        failureLog.Count = start + line.Count;
     } else {
         writeStdout(line);
     }
