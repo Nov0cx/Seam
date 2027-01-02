@@ -152,11 +152,38 @@ forExpansion :: (s: *DynamicSOA($T), body: Code, flags: ForFlags) #expand {
 // Generated code and uninstantiated polymorphic structs use these procedures.
 #no_warnings("unused_private");
 
+typeHasRelativePointer :: (ti: *TypeInfo) -> bool #compile_time {
+    if ti == null  return false;
+    if ti.Type == .RelativePointer  return true;
+    if ti.Type == .Distinct  return typeHasRelativePointer((cast(*TypeInfoDistinct) ti).BaseType);
+    if ti.Type == .Array {
+        arr := cast(*TypeInfoArray) ti;
+        return arr.ArrayCount >= 0 && typeHasRelativePointer(arr.ElementType);
+    }
+    if ti.Type == .Struct {
+        st := cast(*TypeInfoStruct) ti;
+        for st.Members {
+            if typeHasRelativePointer(it.Type)  return true;
+        }
+    }
+    return false;
+}
+
 resizeFieldSlice :: (slice: *[] $E, oldCap: s64, newCap: s64, a: Allocator) {
     if sizeOf(E) == 0  return;
-    array := RawArray.{ Data = slice.*.Data, Allocated = oldCap, Allocator = a };
-    growArray(*array, newCap, sizeOf(E), alignOf(E));
-    slice.*.Data = cast(*E) array.Data;
+    #if #run typeHasRelativePointer(cast(*TypeInfo) E) {
+        newBuf := alloc(newCap * sizeOf(E), alignOf(E), a);
+        if newBuf == null  return;
+        newData := cast(*E) newBuf;
+        oldData := slice.*.Data;
+        for i: 0..<slice.*.Count  newData[i] = oldData[i];
+        if oldData != null  free(oldData, oldCap * sizeOf(E), a);
+        slice.*.Data = newData;
+    } else {
+        array := RawArray.{ Data = slice.*.Data, Allocated = oldCap, Allocator = a };
+        growArray(*array, newCap, sizeOf(E), alignOf(E));
+        slice.*.Data = cast(*E) array.Data;
+    }
 }
 
 freeFieldSlice :: (slice: *[] $E, oldCap: s64, a: Allocator) {
