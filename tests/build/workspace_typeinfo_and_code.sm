@@ -1,0 +1,82 @@
+// Cross-workspace TypeInfo caching, Code lifetime after .Complete, and serializing foreign TypeInfo
+// values out of #run.
+#import "Core";
+#import "Compiler";
+
+inspectWorkspaces :: () -> [] Type #compile_time {
+    types: [..] Type;
+    savedCodes: [..] Code;
+    savedNames: [..] string;
+
+    for i: 0..<6 {
+        w := compilerCreateWorkspace(tprint("ws%", i));
+        o := getBuildOptions(w);
+        o.OutputType = .NoOutput;
+        setBuildOptions(o, w);
+        compilerBeginIntercept(w);
+        src := tprint("S% :: struct { Field%: s64; } @tag(100);\nmain :: () {}\n", i, i);
+        addBuildString(src, w);
+        wantName := tprint("S%", i);
+        for true {
+            msg := compilerWaitForMessage();
+            if msg == null  break;
+            if msg.Kind == .Typechecked {
+                tc := cast(*MessageTypechecked) msg;
+                for d: tc.Declarations {
+                    if d.Name == wantName {
+                        arrayAdd(*types, d.Type);
+                        arrayAdd(*savedCodes, d.Code);
+                        arrayAdd(*savedNames, d.Name);
+                    }
+                }
+            }
+            if msg.Kind == .Complete  break;
+        }
+        compilerEndIntercept(w);
+    }
+
+    // All child workspaces are now .Complete and freed. Inspecting saved Code and TypeInfo must still work.
+    for c, i: savedCodes {
+        node := compilerGetNodes(c);
+        assert(node != null && node.Kind == .Declaration, "saved Code node must remain valid after .Complete");
+        decl := cast(*CodeDeclaration) node;
+        assert(decl.Names.Count == 1 && decl.Names[0].Kind == .Ident, "saved Code declaration name missing");
+        id := cast(*CodeIdent) decl.Names[0];
+        assert(id.Name == savedNames[i], "saved Code declaration name mismatch");
+    }
+    for t, i: types {
+        ti := cast(*TypeInfo) t;
+        assert(ti.Type == .Struct, "expected Struct TypeInfo");
+        st := cast(*TypeInfoStruct) ti;
+        wantName := tprint("S%", i);
+        wantField := tprint("Field%", i);
+        assert(st.Name == wantName, "stale TypeInfo name from freed workspace");
+        assert(st.Members.Count == 1 && st.Members[0].Name == wantField, "stale TypeInfo field from freed workspace");
+    }
+
+    out := newArray(types.Count, Type);
+    for t, i: types  out[i] = t;
+    return out;
+}
+
+FOREIGN_TYPES :: #run inspectWorkspaces();
+
+main :: () {
+    print("count %\n", FOREIGN_TYPES.Count);
+    for t: FOREIGN_TYPES {
+        st := cast(*TypeInfoStruct) cast(*TypeInfo) t;
+        noteName := ifx st.Notes.Count > 0 then st.Notes[0].Name else "";
+        print("% % %\n", st.Name, st.Members[0].Name, noteName);
+    }
+}
+
+/* expected
+== default
+count 6
+S0 Field0 tag
+S1 Field1 tag
+S2 Field2 tag
+S3 Field3 tag
+S4 Field4 tag
+S5 Field5 tag
+*/

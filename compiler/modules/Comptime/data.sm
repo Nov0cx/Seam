@@ -52,9 +52,10 @@ RelativeSlot :: struct {
 }
 
 Block :: struct {
-    Lo:    u64;
-    Hi:    u64;
-    Align: s64;
+    Lo:       u64;
+    Hi:       u64;
+    Align:    s64;
+    AlignOff: s64; // offset from Lo of a member that requires Align
 }
 
 // The index of a DataBlock and the offset in it.
@@ -126,7 +127,7 @@ walk :: (s: *Serializer, addr: u64, t: *Types.Type) {
             target := (cast(*u64) addr).*;
             if target == 0  return;
             if Types.isTypeValue(t) {
-                reach(s, addr, target, s.Table.TTypeInfo);
+                reach(s, addr, target, typeInfoTypeAt(s, target));
                 return;
             }
             if Types.underlying(u.Elem).Kind == .Void {
@@ -168,6 +169,11 @@ walk :: (s: *Serializer, addr: u64, t: *Types.Type) {
         case .Struct;
             if u.IsAny {
                 fail(s, "a #run result cannot contain an 'Any'");
+                return;
+            }
+            if u == s.Table.TNoteArg {
+                walk(s, addr + cast(u64) u.Fields[0].Offset, u.Fields[0].Type);
+                walkNoteArgAny(s, addr + cast(u64) u.Fields[1].Offset);
                 return;
             }
             for f: u.Fields {
@@ -234,32 +240,77 @@ reach :: (s: *Serializer, slot: u64, target: u64, t: *Types.Type, relative: *Typ
     arrayAdd(*s.Views, v);
 }
 
+// The concrete TypeInfo subtype of a TypeInfo written into the VM for another workspace.
+typeInfoTypeAt :: (s: *Serializer, target: u64) -> *Types.Type {
+    tbl := s.Table;
+    r := VM.regionOf(s.Machine, target, tbl.TTypeInfo.Size);
+    if r.Kind == .Global && s.RM.TypeInfos[r.Index] != null && target == r.Base  return tbl.TTypeInfo;
+    if r.Kind != .Data && r.Kind != .Global && r.Kind != .String  return tbl.TTypeInfo;
+    tag := (cast(*u32) target).*;
+    if tag == {
+        case 1;     return tbl.TTypeInfoInt;
+        case 5;     return tbl.TTypeInfoPtr;
+        case 6;     return tbl.TTypeInfoRelPtr;
+        case 7;     return tbl.TTypeInfoProc;
+        case 8, 9;  return tbl.TTypeInfoStruct;
+        case 10;    return tbl.TTypeInfoArray;
+        case 11;    return tbl.TTypeInfoEnum;
+        case 12;    return tbl.TTypeInfoDistinct;
+        case 15;    return tbl.TTypeInfoSimd;
+    }
+    return tbl.TTypeInfo;
+}
+
+// Walks the Any value of a NoteArg copied from another workspace's TypeInfo.
+walkNoteArgAny :: (s: *Serializer, anyAddr: u64) {
+    tAny     := s.Table.TAny;
+    tiSlot   := anyAddr + cast(u64) tAny.Fields[0].Offset;
+    dataSlot := anyAddr + cast(u64) tAny.Fields[1].Offset;
+    walk(s, tiSlot, tAny.Fields[0].Type);
+    dataPtr := (cast(*u64) dataSlot).*;
+    if dataPtr == 0  return;
+    tiPtr := (cast(*u64) tiSlot).*;
+    if tiPtr == 0  return;
+    r := VM.regionOf(s.Machine, tiPtr, s.Table.TTypeInfo.Size);
+    if r.Kind != .Data && r.Kind != .Global && r.Kind != .String  return;
+    tag := (cast(*u32) tiPtr).*;
+    sz  := (cast(*s64) (tiPtr + cast(u64) s.Table.TTypeInfo.Fields[1].Offset)).*;
+    valT := Types.tS64;
+    if tag == {
+        case 1;
+            if sz == 1       valT = Types.tS8;
+            else if sz == 2  valT = Types.tS16;
+            else if sz == 4  valT = Types.tS32;
+            else             valT = Types.tS64;
+        case 2;  valT = ifx sz == 4 then Types.tF32 else Types.tF64;
+        case 3;  valT = Types.tBool;
+        case 4;  valT = Types.tString;
+        case;
+            fail(s, "a #run result cannot contain an 'Any'");
+            return;
+    }
+    reach(s, dataSlot, dataPtr, valT);
+}
+
 // Merges overlapping ranges into blocks. The root range is block 0 and stays alone.
 makeBlocks :: (s: *Serializer) {
     root := s.Ranges[0];
-    arrayAdd(*s.Blocks, Block.{ root.Lo, root.Hi, root.Align });
+    arrayAdd(*s.Blocks, Block.{ Lo = root.Lo, Hi = root.Hi, Align = root.Align });
     rest := s.Ranges[1..<s.Ranges.Count];
     sortBy(rest, (a: Range, b: Range) -> bool { return a.Lo < b.Lo; });
     for r: rest {
         if s.Blocks.Count > 1 {
             last := *s.Blocks[s.Blocks.Count - 1];
             if r.Lo < last.Hi || (r.Lo == last.Hi && r.Lo == r.Hi) {
-                last.Hi    = Math.max(last.Hi, r.Hi);
-                last.Align = Math.max(last.Align, r.Align);
+                last.Hi = Math.max(last.Hi, r.Hi);
+                if r.Align > last.Align {
+                    last.Align    = r.Align;
+                    last.AlignOff = cast(s64) (r.Lo - last.Lo);
+                }
                 continue;
             }
         }
-        arrayAdd(*s.Blocks, Block.{ r.Lo, r.Hi, r.Align });
-    }
-    // A block starts at the alignment of its largest member, so the members keep their alignment.
-    needSort := false;
-    for i: 1..<s.Blocks.Count {
-        b := *s.Blocks[i];
-        b.Lo = b.Lo & ~cast(u64) (b.Align - 1);
-        if i > 1 && b.Lo < s.Blocks[i - 1].Lo  needSort = true;
-    }
-    if needSort {
-        sortBy(s.Blocks[1..<s.Blocks.Count], (a: Block, b: Block) -> bool { return a.Lo < b.Lo; });
+        arrayAdd(*s.Blocks, Block.{ Lo = r.Lo, Hi = r.Hi, Align = r.Align });
     }
 }
 
@@ -314,13 +365,23 @@ placeBlocks :: (s: *Serializer) {
         g    := groupOf(group, i);
         size := cast(s64) (b.Hi - b.Lo);
         if g == i {
-            s.Places[i] = .{ Index = s.Data.Count };
-            arrayAdd(*s.Data, DataBlock.{ size, b.Align });
+            pad: s64 = 0;
+            if i > 0 && b.Align > 1 {
+                rem := b.AlignOff & (b.Align - 1);
+                if rem != 0  pad = b.Align - rem;
+            }
+            s.Places[i] = .{ Index = s.Data.Count, Offset = pad };
+            arrayAdd(*s.Data, DataBlock.{ pad + size, b.Align });
             continue;
         }
-        d   := *s.Data[s.Places[g].Index];
+        d      := *s.Data[s.Places[g].Index];
         // An empty block after another one gets an address of its own.
-        off := cast(s64) alignForward(cast(u64) Math.max(d.Size, cast(s64) 1), cast(u64) b.Align);
+        minOff := Math.max(d.Size, cast(s64) 1);
+        off    := minOff;
+        if b.Align > 1 {
+            rem := (minOff + b.AlignOff) & (b.Align - 1);
+            if rem != 0  off = minOff + (b.Align - rem);
+        }
         s.Places[i] = .{ s.Places[g].Index, off };
         d.Size  = off + size;
         d.Align = Math.max(d.Align, b.Align);
