@@ -67,9 +67,9 @@ copySanitizerDLL :: (outputPath: string, opts: Options, allocator: Allocator) ->
     if exists  return "";
     clang, clangErr := findClang(opts, TEMP);
     if clangErr.Count > 0  return Strings.clone(clangErr, allocator);
-    code, output := runProgram(.[ clang, tprint("-print-file-name=%", name) ], TEMP);
-    data, err := OSFS.readEntireFile(Strings.trimSpace(output), TEMP);
-    if code != 0 || err != .None  return aprint(allocator, "cannot find '%' of clang", name);
+    r := runProgram(.[ clang, tprint("-print-file-name=%", name) ], TEMP);
+    data, err := OSFS.readEntireFile(Strings.trimSpace(r.Output), TEMP);
+    if failed(r) || err != .None  return aprint(allocator, "cannot find '%' of clang", name);
     // Builds that run at the same time can use the same directory.
     temp := tprint("%.%.tmp", path, hex(hashBytes(FNV_OFFSET, cast([] u8) uniqueName("", "", TEMP)), TEMP));
     if OSFS.writeEntireFile(temp, data) != .None  return aprint(allocator, "cannot write '%'", path);
@@ -110,8 +110,8 @@ removeTree :: (path: string) {
 }
 
 // Runs an executable with its arguments; it uses the streams of this process. Returns the exit code,
-// or -1 when it did not start.
-runExecutable :: (path: string, args: [] string) -> s32 {
+// and false when it did not start.
+runExecutable :: (path: string, args: [] string) -> s32, bool {
     full: [..] string;
     full.Allocator = TEMP;
     exe := Strings.clone(path, TEMP);
@@ -137,8 +137,7 @@ runExecutable :: (path: string, args: [] string) -> s32 {
     arrayAdd(*full, exe);
     for a: args  arrayAdd(*full, a);
     code, started := Process.runInherited(full);
-    if !started  return -1;
-    return code;
+    return code, started;
 }
 
 // The clang that findClang gives for the option clang: its path, or an empty path and the error message.
@@ -146,10 +145,23 @@ findToolchain :: (clang: string, allocator: Allocator) -> string, string {
     return findClang(.{ Clang = clang }, allocator);
 }
 
-// Runs a program with its arguments. Returns the exit code and the output (standard output and
-// standard error together). An exit code below 0 means that the program did not start.
-runProgram :: (args: [] string, allocator: Allocator) -> s32, string {
-    return runTool(args, allocator);
+// Runs a program with its arguments and waits for it. Windows exit codes can be negative (-1, or the
+// code of a crash), so only Started tells that the program did not start.
+runProgram :: (args: [] string, allocator: Allocator) -> Process.Result {
+    return Process.run(args, allocator);
+}
+
+// True when the program did not start or its exit code is not 0.
+failed :: (r: Process.Result) -> bool {
+    return !r.Started || r.ExitCode != 0;
+}
+
+// The error message of a program that failed.
+failureMessage :: (args: [] string, r: Process.Result, allocator: Allocator) -> string {
+    if !r.Started  return aprint(allocator, "cannot run '%'", args[0]);
+    text := Strings.trimSpace(r.Output);
+    if text.Count > 0  return aprint(allocator, "'%' failed (exit %):\n%", args[0], r.ExitCode, text);
+    return aprint(allocator, "'%' failed (exit %)", args[0], r.ExitCode);
 }
 
 // Writes a static library of the objects with the archiver of the host SDK.
@@ -172,8 +184,8 @@ makeImportLibrary :: (clang: string, libPath: string, dll: string, symbols: [] s
     dir := dirOfPath(clang);
     if dir.Count > 0  tool = aprint(TEMP, "%/%", dir, sdk.Linker.Archiver);
     args := [] string.[ tool, "/nologo", aprint(TEMP, "/def:%", defPath), "/machine:x64", aprint(TEMP, "/out:%", libPath) ];
-    code, output := runTool(args, TEMP);
-    if code != 0  return failure(args, code, output, allocator);
+    r := runProgram(args, TEMP);
+    if failed(r)  return failureMessage(args, r, allocator);
     return "";
 }
 
@@ -408,9 +420,9 @@ makeLinkCache :: (cachePath: string, args: [] string, inputs: [] string, outputP
     }
     stem := outputStem(outputPath);
     arrayAdd(*probe, aprint(TEMP, "%%", LINK_OUTPUT_MARKER, outputPath[stem.Count..<outputPath.Count]));
-    code, output := runTool(probe, TEMP);
-    if code != 0  return none, false;
-    marked := lastCommand(output);
+    r := runProgram(probe, TEMP);
+    if failed(r)  return none, false;
+    marked := lastCommand(r.Output);
     if marked.Count == 0  return none, false;
     command: [..] string;
     command.Allocator = TEMP;
@@ -521,20 +533,12 @@ targetOf :: (opts: Options) -> Target.Target {
     }
 }
 
-// Runs a program with its arguments. Returns the exit code and the output (standard output and
-// standard error together). An exit code below 0 means that the program did not start.
-runTool :: (args: [] string, allocator: Allocator) -> s32, string {
-    r := Process.run(args, allocator);
-    if !r.Started  return -1, "";
-    return r.ExitCode, r.Output;
-}
-
 // Runs a linker or archiver. When the command line is long, writes args[1..] to a response file
 // and passes @file so OS command-line limits (32 KiB on Windows) do not fail large builds.
-runToolWithResponseFile :: (args: [] string, allocator: Allocator) -> s32, string {
+runToolWithResponseFile :: (args: [] string, allocator: Allocator) -> Process.Result {
     total: s64 = 0;
     for a: args  total += a.Count + 3;
-    if total <= 8000 || args.Count <= 2  return runTool(args, allocator);
+    if total <= 8000 || args.Count <= 2  return runProgram(args, allocator);
     rspPath := uniqueName("seam_rsp", ".rsp", TEMP);
     b: StringBuilder;
     builderInit(*b, total, TEMP);
@@ -543,9 +547,9 @@ runToolWithResponseFile :: (args: [] string, allocator: Allocator) -> s32, strin
         appendResponseArg(*b, a, gnuQuoting);
         builderAppendByte(*b, #char "\n");
     }
-    if OSFS.writeEntireFile(rspPath, cast([] u8) builderStringView(*b)) != .None  return runTool(args, allocator);
+    if OSFS.writeEntireFile(rspPath, cast([] u8) builderStringView(*b)) != .None  return runProgram(args, allocator);
     defer OSFS.remove(rspPath);
-    return runTool(.[ args[0], aprint(TEMP, "@%", rspPath) ], allocator);
+    return runProgram(.[ args[0], aprint(TEMP, "@%", rspPath) ], allocator);
 }
 
 // Windows linkers and archivers (lld-link, link, llvm-lib, lib) use Windows command-line quoting
@@ -590,13 +594,6 @@ appendResponseArg :: (b: *StringBuilder, arg: string, gnuQuoting: bool) {
     builderAppendByte(b, #char "\"");
 }
 
-failure :: (args: [] string, code: s32, output: string, allocator: Allocator) -> string {
-    text := Strings.trimSpace(output);
-    if code < 0  return aprint(allocator, "cannot run '%'", args[0]);
-    if text.Count > 0  return aprint(allocator, "'%' failed (exit %):\n%", args[0], code, text);
-    return aprint(allocator, "'%' failed (exit %)", args[0], code);
-}
-
 // The major version of "clang version X.Y.Z" in output, or -1.
 clangMajor :: (output: string) -> s64 {
     marker :: "clang version ";
@@ -618,16 +615,16 @@ clangMajor :: (output: string) -> s64 {
 findClang :: (opts: Options, allocator: Allocator) -> string, string {
     sdk := targetOf(opts).SDK;
     candidate := ifx opts.Clang.Count > 0 then opts.Clang else sdk.Linker.Driver;
-    code, output := runTool(.[ candidate, "--version" ], TEMP);
-    if code != 0 {
+    r := runProgram(.[ candidate, "--version" ], TEMP);
+    if failed(r) {
         if opts.Clang.Count > 0  return "", aprint(allocator, "cannot run clang at '%'", opts.Clang);
         return "", aprint(allocator, "clang not found on PATH; install LLVM % or pass -clang <path>", PINNED_LLVM_MAJOR);
     }
-    major := clangMajor(output);
+    major := clangMajor(r.Output);
     if major < 0  return "", aprint(allocator, "cannot parse clang version from '% --version'", candidate);
     if major != PINNED_LLVM_MAJOR {
-        at := Strings.indexOf(output, "clang version ");
-        found := Strings.trimSpace(output[(at + 14)..<output.Count]);
+        at := Strings.indexOf(r.Output, "clang version ");
+        found := Strings.trimSpace(r.Output[(at + 14)..<r.Output.Count]);
         nl := Strings.indexOf(found, "\n");
         if nl >= 0  found = Strings.trimSpace(found[0..<nl]);
         return "", aprint(allocator, "expected clang version %.x (pinned LLVM %), found %", PINNED_LLVM_MAJOR, PINNED_LLVM_MAJOR, found);
@@ -654,8 +651,8 @@ makeStaticLibrary :: (clang: string, libPath: string, objects: [] string, opts: 
         arrayAdd(*args, libPath);
     }
     for o: objects  arrayAdd(*args, o);
-    code, output := runToolWithResponseFile(args, TEMP);
-    if code != 0  return failure(args, code, output, allocator);
+    r := runToolWithResponseFile(args, TEMP);
+    if failed(r)  return failureMessage(args, r, allocator);
     return "";
 }
 
@@ -727,8 +724,7 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
         cachePath = linkCachePath(args[0..<args.Count - 1], inputs, outputPath, opts.CacheDir);
         command, found := readLinkCache(cachePath, inputs, outputPath);
         if found {
-            code, _ := runToolWithResponseFile(command, TEMP);
-            if code == 0  return "";
+            if !failed(runToolWithResponseFile(command, TEMP))  return "";
             // A toolchain update can break a cached command; drop it and retry through clang.
             OSFS.remove(cachePath);
         }
@@ -744,8 +740,8 @@ linkTemp :: (objectPath: string, outputPath: string, libraries: [] Library, opts
 }
 
 runLinker :: (args: [] string, allocator: Allocator) -> string {
-    code, output := runToolWithResponseFile(args, TEMP);
-    if code != 0  return failure(args, code, output, allocator);
+    r := runToolWithResponseFile(args, TEMP);
+    if failed(r)  return failureMessage(args, r, allocator);
     return "";
 }
 
