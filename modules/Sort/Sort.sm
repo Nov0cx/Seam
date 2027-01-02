@@ -6,6 +6,9 @@
 //                O(n log n) average and worst case, O(n) on sorted, reverse, and few-unique inputs.
 //   - sortStable uses mergeSort (adaptive natural merge sort): stable, O(n log n) average and worst
 //                case, O(n) on already-sorted runs (zero allocations when already sorted).
+//
+// Elements with relative pointers move only between the slots of the slice: a copy on the stack or in
+// another block can be too far from a target for the offset type.
 
 #load "pdqsort.sm";
 #load "mergesort.sm";
@@ -71,12 +74,47 @@ sortStableDesc :: (items: [] $T, allocator := context.Allocator) {
 }
 
 swap :: (a: *$T, b: *T) #force_inline {
-    tmp := a.*;
-    a.* = b.*;
-    b.* = tmp;
+    a.*, b.* = b.*, a.*;
+}
+
+// Moves items[i] left to its place in the sorted range [begin, i) and returns its new index. The bound
+// on j also holds the loop in the range when less is not a consistent order.
+insertLeft :: (items: [] $T, begin: s64, i: s64, less: (T, T) -> bool) -> s64 #force_inline {
+    j := i;
+    #if #run hasRelativePointer(T) {
+        for j > begin && less(items[j], items[j - 1]) {
+            swap(*items[j], *items[j - 1]);
+            j -= 1;
+        }
+    } else {
+        val := items[i];
+        for j > begin && less(val, items[j - 1]) {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = val;
+    }
+    return j;
+}
+
+// True for a struct or an array that contains a relative pointer.
+hasRelativePointer :: (T: Type) -> bool #compile_time {
+    info := cast(*TypeInfo) T;
+    for info.Type == .Distinct  info = (cast(*TypeInfoDistinct) info).BaseType;
+    if info.Type == .Array  return isOrHasRelativePointer((cast(*TypeInfoArray) info).ElementType);
+    if info.Type == .Struct {
+        for (cast(*TypeInfoStruct) info).Members  if isOrHasRelativePointer(it.Type)  return true;
+    }
+    return false;
 }
 
 floorLog2 :: (n: s64) -> s64 #force_inline {
     if n <= 1  return 0;
     return 63 - Bits.leadingZeros(cast(u64) n);
+}
+
+#scope_file
+
+isOrHasRelativePointer :: (info: *TypeInfo) -> bool #compile_time {
+    return info.Type == .RelativePointer || hasRelativePointer(cast(Type) info);
 }

@@ -296,6 +296,74 @@ testInconsistentLess :: () {
     }
 }
 
+// The offsets do not reach from the stack or from another block to the targets. Self points into its
+// own element.
+RelativeRow :: struct {
+    Seq:  s32;
+    Self: ~s16 s32;
+    Keys: [2] ~s16 s32;
+}
+
+rowLess :: (a: RelativeRow, b: RelativeRow) -> bool {
+    return a.Keys[1].* < b.Keys[1].*;
+}
+
+rowsAreSorted :: (rows: [] RelativeRow, stable: bool) -> bool {
+    seen: s64 = 0;
+    for * r, i: rows {
+        if r.Self != *r.Seq || r.Keys[0] != null || r.Keys[1].* != r.Seq * 37 % 50  return false;
+        seen += r.Seq;
+        if i == 0  continue;
+        before := *rows[i - 1];
+        if rowLess(r.*, before.*)  return false;
+        if stable && !rowLess(before.*, r.*) && before.Seq > r.Seq  return false;
+    }
+    return seen == rows.Count * (rows.Count - 1) / 2;
+}
+
+testRelativePointers :: () {
+    RelativeBlock :: struct {
+        Keys: [50] s32;
+        Rows: [600] RelativeRow;
+    }
+    block := new(RelativeBlock);
+    defer free(block);
+    for * block.Keys  it.* = cast(s32) itIndex;
+    for count: s64.[2, 20, 100, 600] {
+        for algorithm: 0..<8 {
+            rows := block.Rows[0..<count];
+            for * r, i: rows {
+                r.Seq = cast(s32) i;
+                r.Self = *r.Seq;
+                r.Keys[0] = null;
+                r.Keys[1] = *block.Keys[i * 37 % 50];
+            }
+            stable := false;
+            if algorithm == {
+                case 0;  S.sort(rows, rowLess);
+                case 1;  S.sortStable(rows, rowLess); stable = true;
+                case 2;  S.insertionSort(rows, rowLess); stable = true;
+                case 3;  S.heapSort(rows, rowLess);
+                case 4;  S.shellSort(rows, rowLess);
+                case 5;
+                    S.reverse(rows);
+                    S.sort(rows, rowLess);
+                case 6;
+                    S.nthElement(rows, count / 2, rowLess);
+                    for i: 0..<count  assert(!rowLess(rows[ifx i < count / 2 then count / 2 else i], rows[ifx i < count / 2 then i else count / 2]));
+                    S.partialSort(rows, count, rowLess);
+                case 7;
+                    // Sorted runs, equal keys.
+                    S.sortStable(rows[0..<count / 2], rowLess);
+                    S.sortStable(rows[count / 2..<count], rowLess);
+                    S.sortStable(rows, rowLess);
+                    stable = true;
+            }
+            assert(rowsAreSorted(rows, stable), "count % algorithm %", count, algorithm);
+        }
+    }
+}
+
 testComptime :: () -> bool {
     a := s64.[ 5, 1, 4, 2, 3, 2, -10, 0 ];
     S.sort(a[0..<a.Count]);
@@ -327,6 +395,7 @@ main :: () {
         testFloatsAndRadix();
         testOrderAndSearch();
         testInconsistentLess();
+        testRelativePointers();
     }
     assert(track.Count == 0);
     print("sort ok\n");

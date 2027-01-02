@@ -2,6 +2,7 @@
 //
 // Stable, O(n log n) average and worst case, O(n) on already-sorted and reverse-sorted runs.
 // Allocates at most n / 2 scratch elements lazily on the first merge and frees before returning.
+// Elements with relative pointers merge in place, without scratch: O(n log^2 n).
 
 mergeSort :: (items: [] $T, allocator := context.Allocator) {
     mergeSort(items, defaultLessOf(T), allocator);
@@ -82,13 +83,14 @@ detectRun :: (items: [] $T, start: s64, end: s64, less: (T, T) -> bool) -> s64 {
 binaryInsertionSort :: (items: [] $T, begin: s64, end: s64, sortedEnd: s64, less: (T, T) -> bool) {
     start := sortedEnd;
     if start <= begin  start = begin + 1;
+    IN_PLACE :: #run hasRelativePointer(T);
     for i: start..<end {
-        val := items[i];
+        #if !IN_PLACE  val := items[i];
         lo := begin;
         hi := i;
         for lo < hi {
             mid := lo + ((hi - lo) >> 1);
-            if less(val, items[mid]) {
+            if less(#if IN_PLACE then items[i] else val, items[mid]) {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -96,10 +98,11 @@ binaryInsertionSort :: (items: [] $T, begin: s64, end: s64, sortedEnd: s64, less
         }
         j := i;
         for j > lo {
-            items[j] = items[j - 1];
+            #if IN_PLACE  swap(*items[j], *items[j - 1]);
+            else          items[j] = items[j - 1];
             j -= 1;
         }
-        items[lo] = val;
+        #if !IN_PLACE  items[lo] = val;
     }
 }
 
@@ -141,14 +144,41 @@ mergeAt :: (items: [] $T, runs: [] MergeRun, idx: s64, stackLen: s64, scratch: *
     bLen = lowerBound(items[bStart..<bStart + bLen], items[aStart + aLen - 1], less);
     if bLen == 0  return;
 
-    need := ifx aLen <= bLen then aLen else bLen;
-    ensureScratch(scratch, need, items.Count >> 1, allocator);
-
-    if aLen <= bLen {
-        mergeLo(items, aStart, aLen, bStart, bLen, scratch.*, less);
+    #if #run hasRelativePointer(T) {
+        mergeInPlace(items, aStart, bStart, bStart + bLen, less);
     } else {
-        mergeHi(items, aStart, aLen, bStart, bLen, scratch.*, less);
+        need := ifx aLen <= bLen then aLen else bLen;
+        ensureScratch(scratch, need, items.Count >> 1, allocator);
+
+        if aLen <= bLen {
+            mergeLo(items, aStart, aLen, bStart, bLen, scratch.*, less);
+        } else {
+            mergeHi(items, aStart, aLen, bStart, bLen, scratch.*, less);
+        }
     }
+}
+
+// Merges the sorted ranges [begin, mid) and [mid, end) with rotations. Stable. The ranges are halved
+// around the middle of [begin, end) (SymMerge, Kim and Kutzner 2004), so the recursion is O(log n) deep.
+mergeInPlace :: (items: [] $T, begin: s64, mid: s64, end: s64, less: (T, T) -> bool) {
+    if begin >= mid || mid >= end  return;
+    if end - begin == 2 {
+        if less(items[mid], items[begin])  swap(*items[begin], *items[mid]);
+        return;
+    }
+    half := begin + ((end - begin) >> 1);
+    sum  := half + mid;
+    lo   := ifx mid > half then sum - end else begin;
+    hi   := ifx mid > half then half else mid;
+    for lo < hi {
+        c := lo + ((hi - lo) >> 1);
+        if less(items[sum - 1 - c], items[c])  hi = c;
+        else                                   lo = c + 1;
+    }
+    // The elements of [lo, mid) go after those of [mid, sum - lo).
+    rotate(items[lo..<sum - lo], mid - lo);
+    mergeInPlace(items, begin, lo, half, less);
+    mergeInPlace(items, half, sum - lo, end, less);
 }
 
 ensureScratch :: (scratch: *[] $T, need: s64, capHint: s64, allocator: Allocator) {
