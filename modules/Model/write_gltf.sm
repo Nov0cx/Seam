@@ -32,6 +32,8 @@ writeGLTF :: (w: *SceneWriter) -> Error {
     g.Pointers.Allocator = w.Scratch;
     for * s.Animations {
         for * c: it.Channels {
+            if c.Times.Count == 0 || c.Components <= 0  return INVALID_SCENE;
+            if c.Path != .Property && (c.Node < 0 || c.Node >= s.Nodes.Count)  return INVALID_SCENE;
             if c.Path != .Property  animated[c.Node] = true;
             else                    arrayAdd(*g.Pointers, c.Pointer);
         }
@@ -49,7 +51,7 @@ writeGLTF :: (w: *SceneWriter) -> Error {
         JSON.writeRaw(j, s.Extras);
     }
     writeAccessors(*g);
-    if g.Bad  return .{ Kind = .InvalidData, Message = "a number of the scene is not finite, or an index is not correct" };
+    if g.Bad  return INVALID_SCENE;
     if g.Binary.Count > 0xFFFF_0000 && w.Options.Format == .GLB  return .{ Kind = .InvalidData, Message = "the scene is too large for a GLB file" };
 
     if w.Options.Format == .GLB {
@@ -342,7 +344,6 @@ indexAccessor :: (g: *GLTFWriter, indices: [] u32, vertices: s64) -> s32 {
     key := cacheKey(indices.Data, indices.Count, 100);
     index, found := HashMap.get(g.Cache, key);
     if found  return index;
-    for indices  if cast(s64) it >= vertices  g.Bad = true;
     a := Accessor.{ Type = 5125, Count = indices.Count, Components = 1 };
     if vertices <= 0xFFFF {
         a.Type = 5123;
@@ -472,14 +473,13 @@ attributeName :: (g: *GLTFWriter, prefix: string, set: s64) -> string {
     return builderTakeString(*b);
 }
 
-writeSets :: (g: *GLTFWriter, prefix: string, sets: [] [] $T, count: s64) {
-    for set, i: sets  writeAttribute(g, attributeName(g, prefix, i), set, count);
+writeSets :: (g: *GLTFWriter, prefix: string, sets: [] [] $T) {
+    for set, i: sets  writeAttribute(g, attributeName(g, prefix, i), set);
 }
 
 // Writes an attribute with a value for each vertex. An empty one is not written.
-writeAttribute :: (g: *GLTFWriter, name: string, items: [] $T, count: s64, bounds := false) {
+writeAttribute :: (g: *GLTFWriter, name: string, items: [] $T, bounds := false) {
     if items.Count == 0  return;
-    if items.Count != count  g.Bad = true;
     writeIndex(*g.J, name, floatAccessor(g, items, 34962, bounds));
 }
 
@@ -489,16 +489,13 @@ writePrimitive :: (g: *GLTFWriter, p: *Primitive) {
     JSON.writeObjectStart(j);
     JSON.writeKey(j, "attributes");
     JSON.writeObjectStart(j);
-    writeAttribute(g, "POSITION", p.Positions, count, true);
-    writeAttribute(g, "NORMAL", p.Normals, count);
-    writeAttribute(g, "TANGENT", p.Tangents, count);
-    writeSets(g, "TEXCOORD", p.UVs, count);
-    writeSets(g, "COLOR", p.Colors, count);
-    for set, i: p.Joints {
-        if set.Count != count  g.Bad = true;
-        writeIndex(j, attributeName(g, "JOINTS", i), jointAccessor(g, set));
-    }
-    writeSets(g, "WEIGHTS", p.Weights, count);
+    writeAttribute(g, "POSITION", p.Positions, true);
+    writeAttribute(g, "NORMAL", p.Normals);
+    writeAttribute(g, "TANGENT", p.Tangents);
+    writeSets(g, "TEXCOORD", p.UVs);
+    writeSets(g, "COLOR", p.Colors);
+    for set, i: p.Joints  writeIndex(j, attributeName(g, "JOINTS", i), jointAccessor(g, set));
+    writeSets(g, "WEIGHTS", p.Weights);
     JSON.writeObjectEnd(j);
 
     indices := p.Indices;
@@ -506,7 +503,6 @@ writePrimitive :: (g: *GLTFWriter, p: *Primitive) {
     if indices.Count > 0        writeIndex(j, "indices", indexAccessor(g, indices, count));
     if p.Topology == .Points    writeIndex(j, "mode", 0);
     if p.Topology == .Lines     writeIndex(j, "mode", 1);
-    if cast(s64) p.Material >= g.Scene.Materials.Count  g.Bad = true;
     writeIndex(j, "material", p.Material);
 
     if p.Targets.Count > 0 {
@@ -514,9 +510,9 @@ writePrimitive :: (g: *GLTFWriter, p: *Primitive) {
         JSON.writeArrayStart(j);
         for * p.Targets {
             JSON.writeObjectStart(j);
-            writeAttribute(g, "POSITION", it.Positions, count, true);
-            writeAttribute(g, "NORMAL", it.Normals, count);
-            writeAttribute(g, "TANGENT", it.Tangents, count);
+            writeAttribute(g, "POSITION", it.Positions, true);
+            writeAttribute(g, "NORMAL", it.Normals);
+            writeAttribute(g, "TANGENT", it.Tangents);
             if it.Positions.Count == 0 && it.Normals.Count == 0 && it.Tangents.Count == 0 {
                 // An accessor without a buffer view has only zeros.
                 writeIndex(j, "POSITION", cast(s32) g.Accessors.Count);
@@ -610,7 +606,10 @@ writeNodes :: (g: *GLTFWriter, animated: [] bool) {
         writeIndices(j, "children", node.Children);
         mesh := ifx node.Mesh >= 0 then g.Meshes[node.Mesh] else -1;
         writeIndex(j, "mesh", mesh);
-        if mesh >= 0  writeIndex(j, "skin", node.Skin);
+        if mesh >= 0 && node.Skin >= 0 {
+            checkJoints(g, *s.Meshes[node.Mesh], s.Skins[node.Skin].Joints.Count);
+            writeIndex(j, "skin", node.Skin);
+        }
         writeIndex(j, "camera", node.Camera);
         if node.Weights.Count > 0 && mesh >= 0  writeNumbers(g, j, "weights", node.Weights);
 
@@ -632,6 +631,12 @@ writeNodes :: (g: *GLTFWriter, animated: [] bool) {
         JSON.writeObjectEnd(j);
     }
     JSON.writeArrayEnd(j);
+}
+
+checkJoints :: (g: *GLTFWriter, mesh: *Mesh, joints: s64) {
+    for * p: mesh.Primitives {
+        for set: p.Joints  for v: set  for c: 0..<4  if cast(s64) v[c] >= joints  g.Bad = true;
+    }
 }
 
 near :: (a: Mat4, b: Mat4) -> bool {
@@ -670,7 +675,10 @@ NumberKey :: enum u8 { None; Scale; Strength; }
 
 writeMap :: (g: *GLTFWriter, j: *JSON.Writer, key: string, map: TextureUse, number := NumberKey.None) {
     if map.Texture < 0  return;
-    if cast(s64) map.Texture >= g.Scene.Textures.Count  g.Bad = true;
+    if map.Texture >= g.Scene.Textures.Count {
+        g.Bad = true;
+        return;
+    }
     if g.Scene.Textures[map.Texture].Image < 0  addWarning(g.W, "texture % has no image", map.Texture);
     JSON.writeKey(j, key);
     JSON.writeObjectStart(j);

@@ -57,7 +57,8 @@ write :: (scene: *Scene, name: string, options := WriteOptions.{}, allocator := 
     w.Files.Allocator = w.Scratch;
     w.Warnings.Allocator = w.Scratch;
     arrayAdd(*w.Files, .{ Path = Str.clone(name, w.A) });
-    err := ifx format == .OBJ then writeOBJ(*w) else writeGLTF(*w);
+    err := INVALID_SCENE;
+    if isValid(scene)  err = ifx format == .OBJ then writeOBJ(*w) else writeGLTF(*w);
     if err.Kind != .None {
         freeOutput(*w.Output);
         return .{}, err;
@@ -111,6 +112,26 @@ addWarning :: (w: *SceneWriter, format: string, args: ..Any) {
     text := builderTakeString(*b);
     for w.Warnings  if it == text  return;
     arrayAdd(*w.Warnings, text);
+}
+
+INVALID_SCENE :: Error.{ Kind = .InvalidData, Message = "a number of the scene is not finite, or an index is not correct" };
+
+// True when the indices and the sizes of the arrays are correct. The writers check the textures of materials, the
+// joints of vertices and the animations.
+isValid :: (s: *Scene) -> bool {
+    nodes := s.Nodes.Count;
+    for * s.Nodes {
+        if it.Parent >= nodes || it.Mesh >= s.Meshes.Count || it.Skin >= s.Skins.Count  return false;
+        if it.Camera >= s.Cameras.Count || it.Light >= s.Lights.Count || !areItems(it.Children, nodes)  return false;
+    }
+    if !areItems(s.Roots, nodes)  return false;
+    for * s.Scenes    if !areItems(it.Roots, nodes)  return false;
+    for * s.Skins     if it.Root >= nodes || it.InverseBinds.Count != it.Joints.Count || !areItems(it.Joints, nodes)  return false;
+    for * s.Textures  if it.Image >= s.Images.Count  return false;
+    for * mesh: s.Meshes {
+        for * mesh.Primitives  if it.Positions.Count > 0 && !isValidPrimitive(s, it)  return false;
+    }
+    return true;
 }
 
 // Adds a file that refers to data, and returns its path. Another file with the path gives the new file another name.
@@ -188,4 +209,31 @@ isInside :: (path: string) -> bool {
 appendF32 :: (b: *StringBuilder, value: f32) {
     buffer: [Str.FLOAT_TEXT_MAX] u8;
     builderAppend(b, Str.formatF32(value, buffer));
+}
+
+#scope_file
+
+areItems :: (indices: [] s32, count: s64) -> bool {
+    for indices  if it < 0 || it >= count  return false;
+    return true;
+}
+
+isValidPrimitive :: (s: *Scene, p: *Primitive) -> bool {
+    count := p.Positions.Count;
+    fits :: (items: [] $T, count: s64) -> bool { return items.Count == 0 || items.Count == count; }
+    if p.Material >= s.Materials.Count || p.Joints.Count != p.Weights.Count  return false;
+    if !fits(p.Normals, count) || !fits(p.Tangents, count)  return false;
+    for p.UVs      if it.Count != count  return false;
+    for p.Colors   if it.Count != count  return false;
+    for p.Joints   if it.Count != count  return false;
+    for p.Weights  if it.Count != count  return false;
+    for * p.Targets   if !fits(it.Positions, count) || !fits(it.Normals, count) || !fits(it.Tangents, count)  return false;
+    for * p.Variants  if it.Material >= s.Materials.Count || it.Variant < 0 || it.Variant >= s.Variants.Count  return false;
+    for p.Indices     if cast(s64) it >= count  return false;
+    if p.Topology == .Polygons {
+        corners: s64 = 0;
+        for p.FaceSizes  corners += cast(s64) it;
+        if corners > (ifx p.Indices.Count > 0 then p.Indices.Count else count)  return false;
+    }
+    return true;
 }
