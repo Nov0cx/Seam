@@ -7,7 +7,7 @@ HM       :: #import "HashMap"(impl = "SwissSWAR");
 // Checks code with #run through Comptime. Inputs of the #run code come from MemFS. Returns the
 // diagnostics. Records and the output of the #run code go to state. The records point to the source,
 // which lives only in this procedure: trace gets the -trace-run report when it is not null.
-checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.CheckedFile), trace: *StringBuilder = null, rule := Types.HOST_BITFIELD_RULE) -> string {
+checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.CheckedFile), trace: *StringBuilder = null, rule := Types.HOST_BITFIELD_RULE, features := Target.CpuFeature.SSE2) -> string {
     arena: Arena;
     arenaInit(*arena, 64 * KiB);
     defer arenaFree(*arena);
@@ -20,6 +20,7 @@ checkWithRuns :: (code: string, state: *Comptime.State, check: (out: *Check.Chec
     root := Parser.parseTokens(file, tokens, *diags, alloc);
     opts: Check.Options;
     opts.BitfieldRule = rule;
+    opts.TargetFeatures = features;
     Comptime.install(MemFS, *opts, state);
     out := Check.checkFile(OSFS, file, root, *diags, alloc, opts);
     defer Check.destroy(out);
@@ -243,6 +244,24 @@ comptimeRunCacheKey :: () @test {
         _, trace = runWithCache(dir, exe, code);
         expect(Strings.contains(trace, "constant (from the cache)"));
     }
+}
+
+// cpuHasFeature in #run uses the features of the target, with the features that they need.
+comptimeTargetFeatures :: () @test {
+    output: StringBuilder;
+    builderInit(*output, 64);
+    defer builderFree(*output);
+    code :: #string END
+#import "Core";
+Simd :: #import "Simd";
+#run print("% % %\n", Simd.cpuHasFeature(.SSE2), Simd.cpuHasFeature(.AVX2), Simd.cpuHasFeature(.AVX | .SSE4_1));
+END;
+    for features: Target.CpuFeature.[ .SSE2, .AVX2 ] {
+        state := Comptime.State.{ Out = *output };
+        defer Comptime.destroy(*state);
+        expectEq(checkWithRuns(code, *state, (out: *Check.CheckedFile) {}, features = features), "");
+    }
+    expectEq(builderStringView(*output), "true false false\ntrue true true\n");
 }
 
 // The cache keeps a result with its output and its declared inputs. A changed input or compiler runs
