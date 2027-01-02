@@ -352,7 +352,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 
 | Form | Meaning |
 | --- | --- |
-| `ifx c then a else b` | `a` if `c` is true, else `b` |
+| `ifx c then a else b` | `a` if `c` is true, else `b`. With a constant `c` and two types, it is the type `a` or `b` |
 | `ifx a else b` | `a` if `a` is not zero, null or empty, else `b` |
 | `#type,distinct T` | A new type with the layout of `T`. No implicit conversion to or from `T` |
 | `#insert(name = code) body` | Inserts `body` and replaces each statement `name;` in it with `code`. `#insert(break = break) body` makes a `break` in `body` leave the loop of the macro. `break = code` also replaces the exit of `or_break`: on a failure of the operand `code` runs, and when `code` does not leave the body, the value of the operand is used. The replacement also goes into the blocks that `body` gives to other macros; there, the replacements of these macros come first |
