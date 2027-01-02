@@ -76,7 +76,7 @@ heapAllocateBlock :: (size: s64, alignment: s64) -> *void {
             block := page.Bump;
             end := block + page.BlockSize;
             if end <= page.CommitEnd && end <= page.BumpEnd {
-                page.Bump = end;
+                setBump(page, end);
                 page.Used += 1;
                 #if CHECKS { (cast(*FreeNode) block).Check = 0; }
                 if !page.BumpZero  zeroSmall(block, size);
@@ -236,7 +236,7 @@ allocateSlow :: (size: s64, alignment: s64, skip: s64 = 0) -> *void #cold {
     } else if page != null && page.Bump + page.BlockSize <= page.BumpEnd {
         if page.Bump + page.BlockSize > page.CommitEnd && !commitPage(heap, page, page.Bump + page.BlockSize)  return null;
         block = page.Bump;
-        page.Bump += page.BlockSize;
+        setBump(page, page.Bump + page.BlockSize);
         zero = !page.BumpZero;
     } else {
         page = pageWithSpace(heap, class);
@@ -650,6 +650,12 @@ leaveList :: (heap: *ThreadHeap, page: *HeapPage) -> bool {
     return true;
 }
 
+// With CHECKS, a free or resize on another thread reads Bump.
+setBump :: (page: *HeapPage, bump: *u8) #force_inline {
+    #if CHECKS  atomicStore(*page.Bump, bump, .Relaxed);
+    else        page.Bump = bump;
+}
+
 freeLocal :: (heap: *ThreadHeap, page: *HeapPage, block: *FreeNode) #force_inline {
     block.Next = page.Free;
     page.Free = block;
@@ -690,14 +696,19 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
         }
     }
 
-    // block is in the slices of page. Only the owner of the page reads Used; the other fields
-    // do not change while a block of the page is in use.
-    checkFree :: (page: *HeapPage, block: *FreeNode, local: bool) {
-        if page.Slices == 0  heapCheckFailed("free of a block that is not in use");
-        offset := cast(s64) (cast(u64) block - cast(u64) page.Start);
-        if cast(*u8) block >= page.BumpEnd || offset % page.BlockSize != 0 {
+    // memory is in the slices of page, which is in use: it is the start of a block that was given out.
+    checkBlockStart :: (page: *HeapPage, memory: *void) {
+        offset := cast(s64) (cast(u64) memory - cast(u64) page.Start);
+        if cast(*u8) memory >= atomicLoad(*page.Bump, .Relaxed) || offset % page.BlockSize != 0 {
             heapCheckFailed(NOT_GIVEN_OUT);
         }
+    }
+
+    // block is in the slices of page. Only the owner of the page reads Used; the other fields, except
+    // Bump, do not change while a block of the page is in use.
+    checkFree :: (page: *HeapPage, block: *FreeNode, local: bool) {
+        if page.Slices == 0  heapCheckFailed("free of a block that is not in use");
+        checkBlockStart(page, block);
         if block.Check == freeCheck(block)  heapCheckFailed("double free");
         if page.Class == SPAN_CLASS && !isUsedRun(block)  heapCheckFailed(NOT_GIVEN_OUT);
         if local && page.Used <= 0  heapCheckFailed("free of a block that is not in use");
@@ -716,7 +727,9 @@ pageEvent :: (heap: *ThreadHeap, page: *HeapPage) #cold {
         if segment.Kind != .Pages  return;
         page := pageOf(segment, memory);
         block := cast(*FreeNode) memory;
+        if page.Slices != 0  checkBlockStart(page, memory);
         if page.Slices == 0 || block.Check == freeCheck(block)  heapCheckFailed("resize of a block that is not in use");
+        if page.Class == SPAN_CLASS && !isUsedRun(memory)  heapCheckFailed(NOT_GIVEN_OUT);
     }
 
     // Bit i of segmentMap: the range at i * HEAP_SEGMENT_SIZE is a segment of the heap. The map
@@ -925,7 +938,7 @@ spanFind :: (heap: *ThreadHeap, page: *HeapPage, units: s64, step: s64, size: s6
         dirty := size;
         if page.BumpZero && block + size > page.Bump  dirty = cast(s64) cast(u64) page.Bump - cast(s64) cast(u64) block;
         if dirty > skip  zeroBytes(block + skip, dirty - skip);
-        if blockEnd > page.Bump  page.Bump = blockEnd;
+        if blockEnd > page.Bump  setBump(page, blockEnd);
         return block;
     }
     page.MaxFree = cast(s32) largest;
@@ -983,7 +996,10 @@ newPage :: (heap: *ThreadHeap, class: s64) -> *HeapPage {
     segment.Retired &= ~mask;
     for i: first..<first + slices  segment.SliceStart[i] = cast(u8) first;
     if isSpan {
-        unitsAt(segment, start).* = SPAN_UNITS | UNIT_FREE;
+        units := unitsAt(segment, start);
+        // The blocks of an earlier page in these slices are not in use.
+        #if CHECKS { for i: 0..<SPAN_UNITS  units[i] = 0; }
+        units[0] = SPAN_UNITS | UNIT_FREE;
         page.MaxFree = SPAN_UNITS;
     }
     page.ThreadFree = QUEUED;
