@@ -161,6 +161,10 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
                 s.ErrorTotal += 1;
                 if r.Passed  s.ErrorPassed += 1;
             }
+            if r.Skipped.Count > 0 {
+                for Strings.splitAll(Strings.trimSpace(r.Skipped), "\n", allocator)  print("note: %: %\n", item.Path, it);
+                free(r.Skipped.Data, r.Skipped.Count, HEAP);
+            }
             if !r.Passed {
                 addFailure(*s, item.Path, r.FailKind, r.FailMsg);
                 if r.FailMsg.Count > 0  free(r.FailMsg.Data, r.FailMsg.Count, HEAP);
@@ -172,6 +176,26 @@ runSuite :: (opts: Options, allocator: Allocator) -> Summary {
     for f: s.Failures  print("FAIL [%] %: %\n", f.Kind, f.Path, f.Message);
     print("suite: %/% run, %/% build, %/% error passed\n", s.RunPassed, s.RunTotal, s.BuildPassed, s.BuildTotal, s.ErrorPassed, s.ErrorTotal);
     return s;
+}
+
+// A test program prints such a line when it cannot do a part of its checks, for example without a tool. The
+// line is not a part of the compared output: the suite prints it as a note.
+SKIP_PREFIX :: "suite: skipped ";
+
+// The output without its SKIP_PREFIX lines, and these lines.
+takeSkipped :: (output: string, allocator: Allocator) -> kept: string, skipped: string {
+    if !Strings.contains(output, SKIP_PREFIX)  return output, "";
+    kept, skipped: StringBuilder;
+    builderInit(*kept, output.Count, allocator);
+    builderInit(*skipped, 64, allocator);
+    rest := output;
+    for rest.Count > 0 {
+        end  := Strings.indexOf(rest, "\n");
+        next := ifx end < 0 then rest.Count else end + 1;
+        builderAppend(ifx Strings.startsWith(rest, SKIP_PREFIX) then *skipped else *kept, rest[0..<next]);
+        rest = rest[next..<rest.Count];
+    }
+    return builderTakeString(*kept), builderTakeString(*skipped);
 }
 
 // The text of the trailing /* expected ... */ comment of text, with LF line ends, or an error message.
@@ -280,6 +304,7 @@ TestResult :: struct {
     Passed:     bool;
     FailKind:   string;
     FailMsg:    string; // allocated in HEAP when !Passed
+    Skipped:    string; // the SKIP_PREFIX lines of the first executable with them, in HEAP
     TotalNs:    s64;
     CheckNs:    s64;
     VmNs:       s64;
@@ -671,6 +696,9 @@ runOneProgram :: (res: *TestResult, opts: Options, path: string, idx: s64, haveC
             setFailure(res, kind, aprint(a, "exited with %: %", code, Strings.trimSpace(output)));
             return false;
         }
+        skipped: string;
+        output, skipped = takeSkipped(output, a);
+        if res.Skipped.Count == 0 && skipped.Count > 0  res.Skipped = Strings.clone(skipped, HEAP);
         if output != expected {
             setFailure(res, kind, aprint(a, "output mismatch\nexpected:\n%\ngot:\n%", expected, output));
             return false;

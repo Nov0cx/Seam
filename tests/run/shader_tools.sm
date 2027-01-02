@@ -1,6 +1,6 @@
 // suite: llvm-only
 // The outputs of the Shader module through the tools of the targets: spirv-val, glslangValidator and
-// dxc. A tool that is not installed is skipped. No tool checks the MSL.
+// dxc. The suite prints a note for a tool that is not installed. No tool checks the MSL.
 #no_warnings("case_collision");
 
 #import "Core";
@@ -139,11 +139,20 @@ MESH :: #run mesh();
 path:   string;
 object: string;
 
+skipped: [..] string;
+
+skip :: (tool: string) {
+    for skipped  if it == tool  return;
+    arrayAdd(*skipped, tool);
+    print("suite: skipped %: it is not installed\n", tool);
+}
+
 // Runs the tool on the file.
 validate :: (name: string, data: [] u8, command: ..string) {
     assert(F.writeEntireFile(path, data) == .None);
     r := P.run(command);
-    if r.Started && r.ExitCode != 0  print("% failed for %:\n%\n%\n", command[0], name, r.Output, cast(string) data);
+    if !r.Started             skip(command[0]);
+    else if r.ExitCode != 0  print("% failed for %:\n%\n%\n", command[0], name, r.Output, cast(string) data);
     _ = F.remove(path);
 }
 
@@ -162,7 +171,8 @@ check :: (m: ShaderModule, entry: string, stage: string, hasOpenGL := true) {
     if hasOpenGL  validate(entry, cast([] u8) gl.Text, "glslangValidator", "-l", "-S", stage, path);
 
     dxil := ShaderDXC.compileDXIL(m, entry, .{ TempDir = "build" });
-    if dxil.Error.Count > 0 && !Strings.startsWith(dxil.Error, "dxc did not start")  print("%\n", dxil.Error);
+    if Strings.startsWith(dxil.Error, "dxc did not start")  skip("dxc");
+    else if dxil.Error.Count > 0                            print("%\n", dxil.Error);
     if dxil.Error.Count == 0  assert(cast(string) dxil.Bytes[0..<4] == "DXBC");
 
     metal := emitMSL(m, entry);
@@ -173,6 +183,7 @@ main :: () {
     _ = F.makeDirectory("build");
     path = tprint("build/_shader_tools_%.tmp", P.currentId());
     object = tprint("%.spv", path);
+    defer arrayFree(*skipped);
     check(LIT, "vertexMain", "vert");
     check(LIT, "fragmentMain", "frag");
     check(SIMULATION, "computeMain", "comp", false);
