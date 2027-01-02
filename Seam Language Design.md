@@ -367,7 +367,7 @@ A range always includes its start. It must use `..<` or `..=`; `a..b` is an erro
 **Tail calls.** `return #tail f(args);` is a guaranteed tail call: `f` takes the place of the caller on the stack, so a recursion through `#tail` calls does not grow the stack. The LLVM backend writes `musttail`; the interpreter reuses the frame. It is a compile error at the call when:
 
 - the call is not the whole value of a `return`;
-- the caller or `f` is `#c_call` or `#force_inline`;
+- the caller or `f` is `#c_call` or `#force_inline`, or `f` is an `#expand` macro;
 - the parameters and results of the caller and of `f` do not cross the call in the same registers and stack slots (see "Seam ABI"): the same parts, by-reference parameters and by-reference results;
 - the caller or `f` is `#cold`: LLVM does not make a correct `musttail` call with `coldcc`, which restores the argument registers after the arguments are set. A `#cold` procedure as a value has the default convention, so a call through a procedure value is allowed;
 - a `defer` of the caller is pending, or the call is inside `push_context`;
