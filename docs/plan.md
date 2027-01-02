@@ -239,3 +239,18 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - Tests: about 87 error texts of `Check` have no test. Most are behind an error of the parser, or need a file that cannot be read.
 - Fuzz: the values of a float to integer cast out of the range are compared only as a trap. The saturation of a release build has only unit tests.
 - Interfaces: a comparison in `#required_if` of a `.smi` (`#required_if N == 1`) gives "cannot convert untyped int to Type" two times. Only a name works.
+- LSP: a change in an open module checks the other open programs only at the next save, and only those that show diagnostics. When two programs have diagnostics for one file, the client shows those of the last check.
+- LSP: constants from `addBuildString` and declarations from the build metaprogram are not known. A `#load` from a sibling directory does not give the owner of a file. An impl whose interface parameter has only impls with required parameters is not checked.
+- LSP: the hover of a procedure with an unknown parameter type shows `invalid`, not the source text.
+- `Window` on Wayland: `setCursor` has no effect, `setSize` changes only the stored size, and there is no `KeyRepeat` without libxkbcommon.
+- `Window` on Linux: `Key` is `.None` for Enter and the navigation keys of the number pad. X11 uses the first layout group for `Key` and `LogicalChar`, and has no dead keys, compose or IME.
+- `XML`: the writer does not check names, so a name can add markup. A CR in CDATA, a comment or an instruction is read back as LF. A `%name;` that comes from `&#37;` in an entity value stays as text.
+- `JSON`: a failed `compileSchema` can add a dynamic anchor to a resource of an earlier schema (a `$ref` into an unknown keyword that has a `$dynamicAnchor`). Not reproduced.
+- `CBindings`: a macro call with a preprocessor directive in its arguments is not expanded (message). A `preserve_most` procedure is not in the output.
+- `Shader`: the list of reserved words of MSL is not checked with a compiler.
+- `Model`: `computeTangents` on a primitive without indices goes out of bounds when it splits a vertex. An image that the glTF writer converts to PNG keeps its `mimeType`. An OBJ `-bm` strength that is not finite is written. Not reproduced.
+- `Testing`: `runAllTests` cannot be added to a workspace that does not import `Core`.
+- `Memory`: `Arena` and `VirtualArena` resize the last block in place without a check of a larger alignment. Not reproduced.
+- macOS: `MADV_DONTNEED` does not guarantee zero pages, so `decommit` in `OSMemory` needs another method.
+- Tests: `tests/run/fs_os.sm` uses a fixed directory, so two suites at the same time on one machine fail.
+- Tests: `tests/run/heap_native_fork.sm` failed one time on a busy Linux machine and not in 140 repeats. The cause is not known.
