@@ -57,23 +57,45 @@ listDirectory :: (path: string, allocator := context.Allocator) -> [] DirEntry, 
 // OS can round it down to the resolution of the file system.
 setModificationTime :: (path: string, time: s64) -> FsError;
 
+// Reads until the end of the file. The size is only the first guess: a pipe or a file of /proc has none.
 readEntireFile :: (path: string, allocator := context.Allocator) -> [] u8, FsError #default {
     empty: [] u8;
     f, err := open(path, .Read);
     if #unlikely err != .None  return empty, err;
     defer close(f);
-    data := newArray(size(f), u8, allocator);
+    hint := size(f);
+    data := newArray(ifx hint > 0 then hint else 0, u8, allocator);
+    extra: [4096] u8;
     done := 0;
-    for done < data.Count {
-        n, readErr := read(f, data[done..<data.Count]);
+    for true {
+        full := done == data.Count;
+        n, readErr := read(f, ifx full then extra[0..<extra.Count] else data[done..<data.Count]);
         if #unlikely readErr != .None {
             free(data.Data, data.Count, allocator);
             return empty, readErr;
         }
         if n == 0  break;
+        if full {
+            capacity := 2 * data.Count + extra.Count;
+            grown := cast(*u8) resize(data.Data, data.Count, capacity, 1, allocator);
+            if #unlikely grown == null {
+                free(data.Data, data.Count, allocator);
+                return empty, .Other;
+            }
+            data = grown[0..<capacity];
+            copyBytes(data.Data + done, extra.Data, n);
+        }
         done += n;
     }
-    return data[0..<done], .None;
+    if done == data.Count  return data, .None;
+    // The block gets the size of the result, so that the caller can free it.
+    exact: *u8;
+    if done > 0  exact = cast(*u8) resize(data.Data, data.Count, done, 1, allocator);
+    if exact == null {
+        free(data.Data, data.Count, allocator);
+        return empty, ifx done > 0 then .Other else .None;
+    }
+    return exact[0..<done], .None;
 }
 
 writeEntireFile :: (path: string, data: [] u8) -> FsError #default {

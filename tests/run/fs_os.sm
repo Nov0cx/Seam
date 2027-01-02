@@ -35,7 +35,38 @@ appendLines :: (data: *void) #no_warnings("unused_param") {
     GetTempPathA :: (size: u32, buffer: *u8) -> u32 #foreign KERNEL32;
 }
 
+#if OS == .Linux {
+    Strings :: #import "Strings";
+    LIBC :: #system_library "c";
+    pipe   :: (fds: *s32) -> s32 #foreign LIBC;
+    cWrite :: (fd: s32, data: *u8, count: u64) -> s64 #foreign LIBC "write";
+    cClose :: (fd: s32) -> s32 #foreign LIBC "close";
+
+    // Files without a size: /proc and a pipe with more data than one read gives.
+    checkFilesWithoutSize :: () {
+        tracking: TrackingAllocator;
+        trackingInit(*tracking);
+        status, statusErr := F.readEntireFile("/proc/self/status", trackingAllocator(*tracking));
+        assert(statusErr == .None && Strings.startsWith(cast(string) status, "Name:"));
+        free(status.Data, status.Count, trackingAllocator(*tracking));
+
+        fds: [2] s32;
+        assert(pipe(fds.Data) == 0);
+        sent: [10_000] u8;
+        for * sent  it.* = cast(u8) itIndex;
+        assert(cWrite(fds[1], sent.Data, 10_000) == 10_000);
+        cClose(fds[1]);
+        got, gotErr := F.readEntireFile(aprint(TEMP, "/proc/self/fd/%", fds[0]), trackingAllocator(*tracking));
+        cClose(fds[0]);
+        assert(gotErr == .None && cast(string) got == cast(string) sent[0..<sent.Count]);
+        free(got.Data, got.Count, trackingAllocator(*tracking));
+        assert(trackingReport(*tracking) == 0);
+    }
+}
+
 main :: () {
+    #if OS == .Linux { checkFilesWithoutSize(); }
+
     temporary := temporaryDirectory();
     root    = aprint(TEMP, "%/seam_fs_os_test", temporary);
     logPath = aprint(TEMP, "%/log", root);
