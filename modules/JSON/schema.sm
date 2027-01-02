@@ -50,7 +50,13 @@ SchemaSet :: struct {
     Nodes:     *HashMap.Map(u64, *Schema);             // by the address of the value of a schema
     Regexes:   *HashMap.Map(string, *Regex.Regex);
     Pending:   [..] *Schema;  // with references that are not resolved
+    Roots:     [..] SchemaRoot;  // added without an error, in their order
     Error:     ParseError;
+}
+
+SchemaRoot :: struct {
+    Value: *Value;
+    URI:   string;
 }
 
 SchemaResource :: struct {
@@ -157,6 +163,7 @@ createSchemas :: (options := SchemaOptions.{}, allocator := context.Allocator) -
     set.Nodes = HashMap.create(u64, *Schema, 64, a);
     set.Regexes = HashMap.create(string, *Regex.Regex, 16, a);
     set.Pending.Allocator = a;
+    set.Roots.Allocator = a;
     return set;
 }
 
@@ -168,25 +175,28 @@ freeSchemas :: (set: *SchemaSet) {
 }
 
 // Adds a schema that other schemas refer to. uri is where the schema comes from; it can be empty when the
-// schema has an "$id".
+// schema has an "$id". A schema with an error is not added.
 addSchema :: (set: *SchemaSet, root: *Value, uri := "") -> ParseError {
+    count := set.Roots.Count;
     set.Error = .{};
-    addResource(set, root, uri);
-    return set.Error;
+    addRoot(set, root, uri);
+    return finish(set, count);
 }
 
 // Prepares a schema and all schemas that it refers to. The set owns the result. The offset of an error is the
-// position in the source of the tree that has the error.
+// position in the source of the tree that has the error. After an error the set is as before the call.
 compileSchema :: (set: *SchemaSet, root: *Value, uri := "") -> schema: *Schema, err: ParseError {
+    count := set.Roots.Count;
     set.Error = .{};
-    if !HashMap.contains(set.Owners, cast(u64) root)  addResource(set, root, uri);
+    if !HashMap.contains(set.Owners, cast(u64) root)  addRoot(set, root, uri);
     schema := compileNode(set, root);
     for set.Error.Kind == .None && set.Pending.Count > 0 {
         node := set.Pending[set.Pending.Count - 1];
         set.Pending.Count -= 1;
         resolveReferences(set, node);
     }
-    if set.Error.Kind != .None  return null, set.Error;
+    err := finish(set, count);
+    if err.Kind != .None  return null, err;
     return schema, .{};
 }
 
@@ -251,6 +261,25 @@ resolveURI :: (base: string, ref: string, allocator := context.Allocator) -> str
 schemaError :: (set: *SchemaSet, v: *Value, kind: Error, message: string) #cold {
     if set.Error.Kind != .None  return;
     set.Error = .{ Kind = kind, Offset = v.Offset, Message = message };
+}
+
+addRoot :: (set: *SchemaSet, root: *Value, uri: string) {
+    arrayAdd(*set.Roots, SchemaRoot.{ root, Str.clone(uri, set.Allocator) });
+    addResource(set, root, uri);
+}
+
+// Returns the error of the call. After an error, makes the index again from the first count roots, because the nodes
+// and resources of the call are not complete. The schemas that the set gave before do not use the index.
+finish :: (set: *SchemaSet, count: s64) -> ParseError {
+    err := set.Error;
+    if err.Kind == .None  return err;
+    HashMap.clear(set.Resources);
+    HashMap.clear(set.Owners);
+    HashMap.clear(set.Nodes);
+    set.Pending.Count = 0;
+    set.Roots.Count = count;
+    for set.Roots  addResource(set, it.Value, it.URI);
+    return err;
 }
 
 addResource :: (set: *SchemaSet, root: *Value, uri: string) {
@@ -545,7 +574,7 @@ regexOf :: (set: *SchemaSet, at: *Value, pattern: string) -> *Regex.Regex {
     err: Regex.Error;
     r.*, err = compilePattern(pattern, set.Allocator);
     if err.Message.Count > 0  schemaError(set, at, .InvalidRegex, err.Message);
-    HashMap.set(set.Regexes, pattern, r);
+    else                      HashMap.set(set.Regexes, pattern, r);
     return r;
 }
 

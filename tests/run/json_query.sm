@@ -53,6 +53,35 @@ SCHEMA :: #string END
  "unevaluatedProperties": false}
 END;
 
+// A schema that refers to another one compiles after this one is added. Schemas from before the error stay correct.
+testRetry :: () {
+    first, _ := JSON.parse("{\"$id\":\"first\",\"$defs\":{\"n\":{\"type\":\"number\"}},\"items\":{\"$ref\":\"#/$defs/n\"}}");
+    defer JSON.freeDocument(*first);
+    second, _ := JSON.parse("{\"items\":{\"$ref\":\"first#/$defs/n\"},\"contains\":{\"$ref\":\"third\"}}");
+    defer JSON.freeDocument(*second);
+    third, _ := JSON.parse("{\"$schema\":\"meta\",\"const\":3}");
+    defer JSON.freeDocument(*third);
+    meta, _ := JSON.parse("{\"$id\":\"meta\"}");
+    defer JSON.freeDocument(*meta);
+    three, _ := JSON.parse("[1,3]");
+    defer JSON.freeDocument(*three);
+    other, _ := JSON.parse("[\"\",3]");
+    defer JSON.freeDocument(*other);
+
+    set := JSON.createSchemas();
+    defer JSON.freeSchemas(set);
+    firstSchema, _ := JSON.compileSchema(set, *first.Root);
+    _, err := JSON.compileSchema(set, *second.Root);
+    print("retry % ", err.Kind);
+    print("% ", JSON.addSchema(set, *third.Root, "third").Kind);
+    JSON.addSchema(set, *meta.Root);
+    print("% ", JSON.addSchema(set, *third.Root, "third").Kind);
+    secondSchema, err2 := JSON.compileSchema(set, *second.Root);
+    assert(err2.Kind == .None, err2.Message);
+    print("% % % %", JSON.validate(firstSchema, *three.Root), JSON.validate(firstSchema, *other.Root), JSON.validate(secondSchema, *three.Root), JSON.validate(secondSchema, *other.Root));
+    print("\n");
+}
+
 testSchema :: () {
     print("-- schema\n");
     address, _ := JSON.parse("{\"type\":\"object\",\"properties\":{\"zip\":{\"$ref\":\"#zip\"}},\"$defs\":{\"z\":{\"$anchor\":\"zip\",\"type\":\"string\",\"maxLength\":5}}}");
@@ -95,7 +124,12 @@ testSchema :: () {
         defer JSON.freeSchemas(set);
         _, e := JSON.compileSchema(set, *doc.Root);
         print("% at %: %\n", e.Kind, e.Offset, e.Message);
+        // The set keeps nothing of a schema with an error.
+        _, again := JSON.compileSchema(set, *doc.Root);
+        assert(again.Kind == e.Kind && again.Offset == e.Offset);
     }
+
+    testRetry();
 
     // An old version: "$ref" hides the keywords next to it, and "items" can be an array.
     old, _ := JSON.parse("{\"definitions\":{\"n\":{\"type\":\"number\"}},\"items\":[{\"$ref\":\"#/definitions/n\",\"minimum\":5}],\"additionalItems\":false}");
@@ -258,6 +292,7 @@ InvalidRegex at 11: '(' without ')'
 InvalidSchema at 13: the keyword needs an integer that is not negative
 InvalidSchema at 7: a schema must be an object, true or false
 UnknownReference at 11: the metaschema in "$schema" is not known; add it with addSchema
+retry UnknownReference UnknownReference None true false true false
 true false false 
 -- diff
 [{"op":"add","path":"/0","value":0},{"op":"remove","path":"/3"},{"op":"add","path":"/4","value":5}]
