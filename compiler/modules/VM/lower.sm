@@ -514,7 +514,7 @@ constBits :: (l: *Lowerer, v: IR.Value, t: *Types.Type) -> u64, bool {
             return floatBits(v.FloatVal, size), true;
         case .Zero, .None;  return 0, true;
         case .Global;   return globalAddr(l, v.GlobalVal, 0), true;
-        case .ProcRef;  return cast(u64) v.ProcVal + 1, true;
+        case .ProcRef;  return PROC_ADDR_BASE + cast(u64) v.ProcVal, true;
         case .Reg;
             loc := l.Locs[cast(s64) v.RegVal];
             if loc.Kind == .Const  return cast(u64) loc.Disp, true;
@@ -1421,14 +1421,15 @@ lowerCall :: (l: *Lowerer, instr: IR.Instr) {
     }
 
     pt := Types.underlying(calleeT);
+    needArgTypes := isForeign || pt.CVariadic;
     argOps := newArray(args.Count, u32, TEMP);
     argTypes: [] *Types.Type;
-    if isForeign  argTypes = newArray(args.Count, *Types.Type, TEMP);
+    if needArgTypes  argTypes = newArray(args.Count, *Types.Type, TEMP);
     for v, i: args {
         t: *Types.Type;
         if i < pt.Params.Count {
             t = pt.Params[i];
-        } else if !isForeign {
+        } else if !needArgTypes {
             argOps[i] = addrReg(l, v);
             continue;
         } else if v.Kind == .Reg {
@@ -1442,8 +1443,8 @@ lowerCall :: (l: *Lowerer, instr: IR.Instr) {
         } else {
             t = Types.tS64;
         }
-        if isForeign  argTypes[i] = t;
-        if !isForeign && addrParam(l.M, calleeT, i) {
+        if needArgTypes  argTypes[i] = t;
+        if !needArgTypes && addrParam(l.M, calleeT, i) {
             argOps[i] = addrReg(l, v);
         } else {
             argOps[i] = operand(l, v, t);
@@ -1489,6 +1490,13 @@ lowerCall :: (l: *Lowerer, instr: IR.Instr) {
     } else if callee.Kind == .ProcRef {
         emit0(l, .CallDirect);
         word(l, cast(u32) callee.ProcVal);
+    } else if pt.CVariadic {
+        x := scalar(l, callee, null);
+        procTypeCheck(l, x, pt);
+        arrayAdd(*l.Foreign, ForeignCall.{ Callee = 0, ArgTypes = argTypes });
+        emit0(l, .CallIndirectForeign);
+        word(l, x);
+        word(l, cast(u32) (l.Foreign.Count - 1));
     } else {
         x := scalar(l, callee, null);
         procTypeCheck(l, x, pt);

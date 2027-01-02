@@ -161,6 +161,7 @@ initHandlers :: (vm: *Machine) {
     vm.Handlers[cast(s64) Op.CallDirect] = hCallDirect;
     vm.Handlers[cast(s64) Op.CallIndirect] = hCallIndirect;
     vm.Handlers[cast(s64) Op.CallForeign] = hCallForeign;
+    vm.Handlers[cast(s64) Op.CallIndirectForeign] = hCallIndirectForeign;
     vm.Handlers[cast(s64) Op.CallBuiltin] = hCallBuiltin;
     vm.Handlers[cast(s64) Op.TailCallDirect] = hTailCallDirect;
     vm.Handlers[cast(s64) Op.TailCallIndirect] = hTailCallIndirect;
@@ -1299,8 +1300,8 @@ hCallIndirect :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
         if !allocatorCall(vm, f, ip, ip + 2, false)  return false;
         return #tail next(vm, f, ip);
     }
-    ref := cast(s64) (bits - 1);
-    if #unlikely ref >= vm.M.Procs.Count  return trap(vm, f, ip, "call of a procedure value that is not a procedure of the program");
+    if #unlikely bits < PROC_ADDR_BASE || bits - PROC_ADDR_BASE >= cast(u64) vm.M.Procs.Count  return trap(vm, f, ip, "call of a procedure value that is not a procedure of the program");
+    ref := cast(s64) (bits - PROC_ADDR_BASE);
     k := kindOf(vm, ref);
     if #likely k == cast(u8) ProcKind.Normal {
         code := directCode(vm, cast(u32) ref);
@@ -1321,6 +1322,22 @@ hCallForeign :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
     fc := header(f).Code.ForeignCalls[cast(s64) ip[1]];
     if !callForeign(vm, f, ip, fc.Callee, fc.ArgTypes, ip + 2)  return false;
     return #tail next(vm, f, ip);
+}
+
+hCallIndirectForeign :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
+    bits := rd(f, ip[1]);
+    if #unlikely bits == 0  return trap(vm, f, ip, "call to null procedure");
+    if #unlikely bits < PROC_ADDR_BASE || bits - PROC_ADDR_BASE >= cast(u64) vm.M.Procs.Count {
+        return trap(vm, f, ip, "call of a procedure value that is not a #foreign procedure");
+    }
+    ref := cast(s64) (bits - PROC_ADDR_BASE);
+    if #unlikely kindOf(vm, ref) != cast(u8) ProcKind.Foreign {
+        return trap(vm, f, ip, "call of a procedure value that is not a #foreign procedure");
+    }
+    fc := header(f).Code.ForeignCalls[cast(s64) ip[2]];
+    if !callForeign(vm, f, ip, cast(IR.ProcRef) ref, fc.ArgTypes, ip + 3)  return false;
+    nx := ip + 5 + cast(s64) ip[3] + cast(s64) ip[4];
+    return #tail handlerAt(nx)(vm, f, nx);
 }
 
 hCallBuiltin :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
@@ -1360,10 +1377,10 @@ hTailCallIndirect :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
         if nx == null  return true;
         return #tail handlerAt(nx)(vm, caller, nx);
     }
-    ref := cast(s64) (bits - 1);
-    if #unlikely ref >= vm.M.Procs.Count {
+    if #unlikely bits < PROC_ADDR_BASE || bits - PROC_ADDR_BASE >= cast(u64) vm.M.Procs.Count {
         return trap(vm, f, ip, "tail call of a procedure value that is not a Seam procedure of the program");
     }
+    ref := cast(s64) (bits - PROC_ADDR_BASE);
     k := kindOf(vm, ref);
     if #likely k == cast(u8) ProcKind.Normal {
         code := directCode(vm, cast(u32) ref);
@@ -1692,7 +1709,7 @@ hProcTypeCheck :: (vm: *Machine, f: *u8, ip: *u32) -> bool #no_bounds_check {
     want := header(f).Code.CallTypes[cast(s64) ip[2]];
     type := want;
     if #unlikely bits == MACHINE_ALLOCATOR                      type = vm.AllocatorProcType;
-    else if #likely bits - 1 < cast(u64) vm.M.Procs.Count  type = Types.underlying(vm.M.Procs[cast(s64) (bits - 1)].Type);
+    else if #likely bits >= PROC_ADDR_BASE && bits - PROC_ADDR_BASE < cast(u64) vm.M.Procs.Count  type = Types.underlying(vm.M.Procs[cast(s64) (bits - PROC_ADDR_BASE)].Type);
     if #unlikely type != want {
         return trap(vm, f, ip, "call through the procedure type % of a procedure of type %", Types.toString(want, TEMP), Types.toString(type, TEMP));
     }
