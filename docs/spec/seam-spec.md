@@ -130,7 +130,9 @@ Declarations at file scope may appear in any order across files of a module. Cyc
 - `#scope_export` (default): following declarations are visible to importers.
 - `#scope_file`: following declarations are private to the current file.
 
-An exported procedure cannot expose a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags`, or `#type,distinct`) in its return type, directly or inside pointers, arrays, slices, dynamic arrays, procedure types, or polymorphic struct arguments.
+An exported procedure cannot expose a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags`, or `#type,distinct`) in its return type, directly or inside pointers, arrays, slices, dynamic arrays, procedure types, or polymorphic struct arguments. This includes `#foreign` and polymorphic procedures. A polymorphic procedure can return a `#scope_file` type that the caller gives as a type argument.
+
+A declaration of the module hides the same name of an import. This is also true for a declaration that an `#if`, `#insert` or `#import` of the module makes: a use of the name waits for it. When that directive needs the name for its own condition or text, the use is a compile error.
 
 ### Prelude Modules
 
@@ -184,7 +186,7 @@ Every variable without an explicit initializer is zero-initialized (including pa
 
 ### C Layout and Bitfields
 
-`#c_layout` marks a struct for C ABI layout compatibility and enables bitfields (`field: u32 #bits 24;`), laid out according to the target C ABI (MSVC on Windows x64, System V on Linux x64).
+`#c_layout` marks a struct for C ABI layout compatibility and enables bitfields (`field: u32 #bits 24;`), laid out according to the target C ABI (MSVC on Windows x64, System V on Linux x64). In a `#pack` struct, System V puts the bits after the previous field without padding, as `#pragma pack` of GCC and Clang does.
 
 ## 6. Constants and Conversions
 
@@ -253,7 +255,7 @@ A call through a procedure value whose type is not the type of the procedure tra
 
 ### Built-in Expression Forms
 
-- `ifx cond then a else b`: conditional expression.
+- `ifx cond then a else b`: conditional expression. With a constant `cond` and two types, it is the type `a` or `b`.
 - `ifx a else b`: evaluates to `a` if `a` is non-zero, non-null, or non-empty; otherwise `b`.
 - `sizeOf(T)`, `alignOf(T)`, `offsetOf(S, Field)`: compile-time layout queries returning `s64`.
 - `typeInfo(T)`: returns `*TypeInfo` for type `T` (or `*TypeInfoInterface` / `*TypeInfoInterfaceInstance` for interfaces and instances).
@@ -340,7 +342,7 @@ add :: (a: s32, b: s32 = 1) -> sum: s32 {
 - `#force_inline` on a procedure or call site inlines direct non-recursive calls even in debug builds.
 - `#cold` marks a procedure as unlikely to execute (uses `coldcc` / `preserve_most`). Cannot be combined with `#force_inline`.
 - `#likely` and `#unlikely` annotate `if` conditions and `case` labels.
-- `return #tail f(args);` enforces a guaranteed tail call (LLVM `musttail`, interpreter frame reuse) when ABI and lifetime rules are satisfied.
+- `return #tail f(args);` enforces a guaranteed tail call (LLVM `musttail`, interpreter frame reuse) when ABI and lifetime rules are satisfied. `f` cannot be an `#expand` macro.
 
 ### Procedure Overloading
 
@@ -364,6 +366,7 @@ User-defined types (`struct`, `union`, `enum`, `#type,distinct`) can overload op
 
 - Polymorphic parameters use `$`: `swap :: (a: *$T, b: *T) { ... }` or `TypedBuffer :: struct ($T: Type) { ... }`.
 - Type arguments are inferred at the call site and monomorphized once per distinct argument tuple.
+- The type of a compile-time parameter can use another polymorphic parameter: in `f :: (x: $T, $n: T)`, `n` has the bound type `T`, also when the file declares a `T`.
 - A `$f: (A) -> B` parameter takes a procedure constant. Each procedure gives one instance, and `f(x)` in the body is a direct call. A procedure variable and `null` are compile errors.
 - A `$types: [] Type` parameter takes a constant list of types: a literal such as `.[A, B]`, a `#run` result, or a constant with one of these. No `Type` in the list can be null. `types.Count` is a constant, and `types[N]` with a constant `N` is a type.
 - `#modify { ... }` runs at compile time during instantiation to constrain or rewrite polymorphic parameters:
@@ -513,7 +516,7 @@ An implementation file starts with `#implements Interface, "ImplName";` (or `#im
 ### Advanced Interface Features (Phase 6)
 
 - **`#forward inner;`:** declaration-level wrapper forwarding for undeclared constants, opaque type aliases, required/default procs, and present optional procs. A shared type that depends on the instance is the type of `inner` when all parameters and members that it names are the same there.
-- **`#export_instance`:** generates `#c_call` C ABI entry points (creating a default `Context` on entry and omitting default `context.Allocator` parameters), exported required constants, and an optional C header.
+- **`#export_instance`:** generates `#c_call` C ABI entry points (creating a default `Context` on entry and omitting default `context.Allocator` parameters), exported required constants, and an optional C header. The header keeps the layout of `#pack` and `#align` structs and checks their size. A C symbol that another `#export_instance` or an `#export` defines is a compile error.
 - **`#plugin`:** `#import "Iface"(impl = #plugin "pattern", prefix = "...")` binds an interface to a runtime shared library with auto-loading, `loadPlugin`, `unloadPlugin`, and runtime `#exists` for optional procs.
 
 ## 15. C Interop
@@ -957,7 +960,7 @@ Let `nocopy(τ)` hold if `τ` is a `#no_copy` struct or a struct/array/union tra
 
 #### `#scope_file` Export Rule
 
-Let `private(τ)` hold if `τ` is a `#scope_file` nominal type or transitively contains one (through pointers, relative pointers, arrays, slices, dynamic arrays, procedure parameters/results, or polymorphic struct arguments). For any exported procedure `f :: (P) -> R`, `∀ r ∈ R: ¬private(r)`.
+Let `private(τ)` hold if `τ` is a `#scope_file` nominal type or transitively contains one (through pointers, relative pointers, arrays, slices, dynamic arrays, procedure parameters/results, or polymorphic struct arguments). For any exported procedure `f :: (P) -> R`, also `#foreign` or polymorphic, `∀ r ∈ R: ¬private(r)`. In a polymorphic `f`, the rule applies to the types that `R` names, not to the type arguments of the caller.
 
 #### Interface Conformance (`Γ ⊢ Impl ⊨ I(A)`)
 
@@ -1008,7 +1011,7 @@ Each lexical block maintains a LIFO stack of deferred actions `(stmt, is_err)`.
 
 - On normal scope exit, `break`, or `continue`: every action with `is_err = false` runs in LIFO order.
 - On `return e₁, …, eₘ`: first `e₁, …, eₘ` are evaluated into result values `v₁, …, vₘ`. Let `failed` be `true` iff `m ≥ 1` and `vₘ` is `false` (for `bool`) or non-zero (for an error enum). Then for every enclosing block up to the procedure body, each action runs in LIFO order if `¬is_err ∨ failed`. Finally `v₁, …, vₘ` are returned.
-- On `return #tail f(a₁, …, aₖ)`: arguments are evaluated, the current stack frame is replaced in-place by `f`'s frame, and control jumps to `f` (valid only when no `defer`/`errdefer` or `push_context` is active and ABI parts match).
+- On `return #tail f(a₁, …, aₖ)`: arguments are evaluated, the current stack frame is replaced in-place by `f`'s frame, and control jumps to `f` (valid only when `f` is not an `#expand` macro, no `defer`/`errdefer` or `push_context` is active, and ABI parts match).
 
 #### Compile-Time Staging (`#run`)
 
