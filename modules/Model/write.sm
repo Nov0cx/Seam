@@ -56,6 +56,7 @@ write :: (scene: *Scene, name: string, options := WriteOptions.{}, allocator := 
     w.Options.Format = format;
     w.Files.Allocator = w.Scratch;
     w.Warnings.Allocator = w.Scratch;
+    arrayAdd(*w.Files, .{ Path = Str.clone(name, w.A) });
     err := ifx format == .OBJ then writeOBJ(*w) else writeGLTF(*w);
     if err.Kind != .None {
         freeOutput(*w.Output);
@@ -99,7 +100,7 @@ SceneWriter :: struct {
     A:        Allocator;  // the arena of the output
     Scratch:  Allocator;  // freed at the end of the write
     Output:   Output;
-    Files:    [..] OutputFile;
+    Files:    [..] OutputFile;  // the first is the model, without data until the end
     Warnings: [..] string;
 }
 
@@ -112,10 +113,31 @@ addWarning :: (w: *SceneWriter, format: string, args: ..Any) {
     arrayAdd(*w.Warnings, text);
 }
 
-// Adds a file, or nothing when a file with the path is there. The file refers to data.
-addFile :: (w: *SceneWriter, path: string, data: [] u8) {
-    for * w.Files  if it.Path == path  return;
-    arrayAdd(*w.Files, .{ Path = Str.clone(path, w.A), Data = data });
+// Adds a file that refers to data, and returns its path. Another file with the path gives the new file another name.
+addFile :: (w: *SceneWriter, path: string, data: [] u8) -> string {
+    dot := Str.lastIndexOf(path, cast(u8) #char ".");
+    if dot <= directoryOf(path).Count  dot = path.Count;
+    name := path;
+    number: s64 = 1;
+    for true {
+        used := false;
+        for * w.Files {
+            if !Str.equalsIgnoreCase(it.Path, name)  continue;
+            if data.Count > 0 && cast(string) it.Data == cast(string) data  return it.Path;
+            used = true;
+        }
+        // The scene refers to a file that is not loaded.
+        for * w.Scene.Images  if it.Data.Count == 0 && Str.equalsIgnoreCase(it.Path, name)  used = true;
+        if !used  break;
+        number += 1;
+        b: StringBuilder;
+        builderInit(*b, path.Count + 16, w.Scratch);
+        formatToBuilder(*b, "%_%%", path[0..<dot], number, path[dot..<path.Count]);
+        name = builderTakeString(*b);
+    }
+    name = Str.clone(name, w.A);
+    arrayAdd(*w.Files, .{ Path = name, Data = data });
+    return name;
 }
 
 // The name of the model without its extension.
