@@ -229,3 +229,5 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - Structs: `X = 5;` does not set the default of a field that `using` promotes. Write `Field.X = 5;`.
 - `Core`: `builderInit` on a `StringBuilder` that is in use keeps the old text.
 - `Font`: `shape` stops the multiple substitutions at 64 glyphs for each character (at least 16384), without a message.
+- Names of imports: no error when an overload set gets a member from an `#if`, `#insert` or `#import` after the directive itself used the set. The use keeps the overload that it selected.
+- Linux: `#run` cannot pass a `#pack` struct to C by value when a `#bits` field of it crosses its storage unit. It gives an error.
