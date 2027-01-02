@@ -10,6 +10,7 @@
 Serializer :: struct {
     Machine: *VM.Machine;
     RM:      *Lower.RunModule;
+    Active:  *ActiveRun;
     Run:     *Check.RunInfo;
     Diags:   *Diag.Diagnostics;
     Table:   *Types.Table;
@@ -36,12 +37,13 @@ Range :: struct {
     Align: s64;
 }
 
-// A pointer at Addr in copied memory. A procedure value has Lit set. The pointer of an empty slice has
-// neither Lit nor Target.
+// A pointer at Addr in copied memory. A procedure value has Lit set, a Type value of the program has
+// Type set. The pointer of an empty slice has none of Lit, Type and Target.
 Slot :: struct {
     Addr:   u64;
     Target: u64;
     Lit:    *Ast.ProcLit;
+    Type:   *Types.Type;
 }
 
 // A relative pointer at Addr in copied memory that is not null.
@@ -70,10 +72,10 @@ DataBlock :: struct {
 }
 
 // The result at root as blocks in alloc.
-serialize :: (vm: *VM.Machine, rm: *Lower.RunModule, run: *Check.RunInfo, root: u64, diags: *Diag.Diagnostics, table: *Types.Table, alloc: Allocator) -> *Check.RunData, bool {
+serialize :: (active: *ActiveRun, run: *Check.RunInfo, root: u64, diags: *Diag.Diagnostics, table: *Types.Table, alloc: Allocator) -> *Check.RunData, bool {
     mark := tempMark();
     defer tempRewind(mark);
-    s := Serializer.{ Machine = vm, RM = rm, Run = run, Diags = diags, Table = table, Ok = true };
+    s := Serializer.{ Machine = active.Machine, RM = active.RM, Active = active, Run = run, Diags = diags, Table = table, Ok = true };
     s.Views.Allocator  = TEMP;
     s.Ranges.Allocator = TEMP;
     s.Slots.Allocator  = TEMP;
@@ -127,6 +129,11 @@ walk :: (s: *Serializer, addr: u64, t: *Types.Type) {
             target := (cast(*u64) addr).*;
             if target == 0  return;
             if Types.isTypeValue(t) {
+                known := typeOfValue(s.Active, addr);
+                if known != null {
+                    arrayAdd(*s.Slots, Slot.{ Addr = addr, Type = known });
+                    return;
+                }
                 reach(s, addr, target, typeInfoTypeAt(s, target));
                 return;
             }
@@ -446,13 +453,16 @@ makeData :: (s: *Serializer, alloc: Allocator) -> *Check.RunData {
         bi, off := placeOf(s, sl.Addr);
         assert(bi >= 0, "Comptime: a pointer slot outside of the copied memory");
         zeroBytes(data.Blocks[bi].Bytes.Data + off, 8);
-        if sl.Lit == null && sl.Target == 0  continue;
+        if sl.Lit == null && sl.Type == null && sl.Target == 0  continue;
         done := relocs[bi];
         if done.Count > 0 && done[done.Count - 1].Offset == off  continue;
         rel := Check.RunReloc.{ Offset = off };
         if sl.Lit != null {
             rel.Kind = .Proc;
             rel.Lit  = sl.Lit;
+        } else if sl.Type != null {
+            rel.Kind = .TypeInfo;
+            rel.Type = sl.Type;
         } else {
             r := VM.regionOf(s.Machine, sl.Target, 1);
             if r.Kind == .Global && s.RM.Entities[r.Index] != null {

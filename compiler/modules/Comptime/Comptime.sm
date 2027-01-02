@@ -157,8 +157,8 @@ evaluate :: (data: *void, s: *Check.Session, run: *Check.RunInfo, diags: *Diag.D
         ok = VM.call(vm, rm.Ref, args[0..<ifx result != 0 then 1 else 0]);
     }
     if ok && result != 0 {
-        if run.Modify != null  ok = readModify(vm, *rm, run, result, diags, Check.sessionAllocator(s));
-        else                   ok = readResult(vm, *rm, run, result, diags, *checked.Table, Check.sessionAllocator(s));
+        if run.Modify != null  ok = readModify(*active, run, result, diags, Check.sessionAllocator(s));
+        else                   ok = readResult(*active, run, result, diags, *checked.Table, Check.sessionAllocator(s));
     }
     if ok && cachePath.Count > 0 && vm.ForeignNames.Count == 0 {
         storeRun(state, *active, run, builderStringView(out)[outStart..<builderLength(out)],
@@ -261,11 +261,11 @@ findFile :: (data: *void, path: string) -> *Source.SourceFile {
 }
 
 // Reads the answer of a #modify block and the polymorph names at its end.
-readModify :: (vm: *VM.Machine, rm: *Lower.RunModule, run: *Check.RunInfo, addr: u64, diags: *Diag.Diagnostics, alloc: Allocator) -> bool {
+readModify :: (active: *ActiveRun, run: *Check.RunInfo, addr: u64, diags: *Diag.Diagnostics, alloc: Allocator) -> bool {
     m      := run.Modify;
     fields := Types.underlying(run.Result).Fields;
     m.Accepted = (cast(*u8) (addr + cast(u64) fields[0].Offset)).* != 0;
-    message, ok := readString(vm, run, addr + cast(u64) fields[1].Offset, diags, alloc);
+    message, ok := readString(active.Machine, run, addr + cast(u64) fields[1].Offset, diags, alloc);
     if !ok  return false;
     m.Message = message;
     if !m.Accepted  return true;
@@ -275,7 +275,7 @@ readModify :: (vm: *VM.Machine, rm: *Lower.RunModule, run: *Check.RunInfo, addr:
         if fi < 0  continue;
         at := addr + cast(u64) fields[fi].Offset;
         if arg.IsType {
-            t := typeAt(vm, rm, at);
+            t := typeOfValue(active, at);
             if t == null {
                 Diag.error(diags, run.File, run.Node.Span, "#modify left '%' without a type", fields[fi].Name);
                 return false;
@@ -292,7 +292,7 @@ readModify :: (vm: *VM.Machine, rm: *Lower.RunModule, run: *Check.RunInfo, addr:
         } else if base.Kind == .Float {
             arg.Value = Types.constFloat(readFloat(at, base.Size));
         } else if base.Kind == .String {
-            value, valid := readString(vm, run, at, diags, alloc);
+            value, valid := readString(active.Machine, run, at, diags, alloc);
             if !valid  return false;
             arg.Value = Types.constString(value);
         } else if (cast(*u64) at).* != 0 {
@@ -330,9 +330,9 @@ readString :: (vm: *VM.Machine, run: *Check.RunInfo, addr: u64, diags: *Diag.Dia
 }
 
 // Copies the result at addr out of the machine.
-readResult :: (vm: *VM.Machine, rm: *Lower.RunModule, run: *Check.RunInfo, addr: u64, diags: *Diag.Diagnostics, table: *Types.Table, alloc: Allocator) -> bool {
+readResult :: (active: *ActiveRun, run: *Check.RunInfo, addr: u64, diags: *Diag.Diagnostics, table: *Types.Table, alloc: Allocator) -> bool {
     if Types.isTypeValue(run.Result) {
-        run.TypeValue = typeAt(vm, rm, addr);
+        run.TypeValue = typeOfValue(active, addr);
         if run.TypeValue != null  return true;
         Diag.error(diags, run.File, run.Node.Span, "the Type result of #run is not a type");
         return false;
@@ -349,11 +349,11 @@ readResult :: (vm: *VM.Machine, rm: *Lower.RunModule, run: *Check.RunInfo, addr:
         run.Value = Types.constFloat(readFloat(addr, t.Size));
         return true;
     } else if t.Kind == .String {
-        value, ok := readString(vm, run, addr, diags, alloc);
+        value, ok := readString(active.Machine, run, addr, diags, alloc);
         run.Value = Types.constString(value);
         return ok;
     }
-    data, ok := serialize(vm, rm, run, addr, diags, table, alloc);
+    data, ok := serialize(active, run, addr, diags, table, alloc);
     run.Data = data;
     return ok;
 }
