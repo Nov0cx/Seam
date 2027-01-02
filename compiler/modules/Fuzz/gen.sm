@@ -46,6 +46,8 @@ generateProgram :: (seed: u64, opts: GenOptions, allocator: Allocator) -> string
     withTempMark {
         g.Globals.Allocator = TEMP;
         g.Procs.Allocator = TEMP;
+        g.CProcs.Allocator = TEMP;
+        g.Recs.Allocator = TEMP;
         g.Locals.Allocator = TEMP;
         print(*g.B, "// Generated differential fuzz program (seed=%)\n", seed);
         w(*g, "#import \"Core\";\n");
@@ -54,6 +56,8 @@ generateProgram :: (seed: u64, opts: GenOptions, allocator: Allocator) -> string
         w(*g, "FuzzRand :: #import \"Random\"(impl = \"Fixed\", SEED = 42);\n\n");
         emitTypes(*g);
         emitGlobals(*g);
+        emitCProcs(*g);
+        emitRecursiveProcs(*g);
         emitProcs(*g);
         emitMain(*g);
         result = builderStringView(*g.B);
@@ -80,6 +84,8 @@ TypeKind :: enum u8 {
     StructSmall; // 8 bytes or less
     StructMed;   // 9 to 16 bytes
     StructLarge; // more than 16 bytes
+    StructNest;  // has structs and an array
+    StructBits;  // #c_layout with bitfields
     ArrS64;      // [4] s64
     ArrS32;      // [4] s32
     ArrU8;       // [4] u8
@@ -91,6 +97,7 @@ TypeKind :: enum u8 {
 FieldInfo :: struct {
     Name: string;
     Kind: TypeKind;
+    Bits: s64; // width of a bitfield; 0: not a bitfield
 }
 
 StructInfo :: struct {
@@ -125,11 +132,14 @@ Gen :: struct {
     B:          StringBuilder;
     Indent:     s64;
     NextVar:    s64;
-    Structs:    [3] StructInfo;
+    Structs:    [5] StructInfo;
     Globals:    [..] VarInfo;
     Procs:      [..] ProcInfo;
+    CProcs:     [..] ProcInfo; // #c_call procedures with one result; an expression can call them
+    Recs:       [..] ProcInfo; // recursive procedures; the first parameter is the depth
     Locals:     [..] VarInfo;
     CurProcIdx: s64;
+    NoContext:  bool; // in a #c_call procedure, which cannot call the fuzz helpers
 }
 
 w :: (g: *Gen, text: string) {
@@ -164,6 +174,8 @@ typeName :: (k: TypeKind) -> string {
         case .StructSmall; return "Small";
         case .StructMed;   return "Med";
         case .StructLarge; return "Large";
+        case .StructNest;  return "Nest";
+        case .StructBits;  return "Bits";
         case .ArrS64;      return "[4] s64";
         case .ArrS32;      return "[4] s32";
         case .ArrU8;       return "[4] u8";
@@ -198,13 +210,11 @@ intBits :: (k: TypeKind) -> s64 {
 }
 
 isStruct :: (k: TypeKind) -> bool {
-    return k == .StructSmall || k == .StructMed || k == .StructLarge;
+    return k >= .StructSmall && k <= .StructBits;
 }
 
 structInfoFor :: (g: *Gen, k: TypeKind) -> StructInfo {
-    if k == .StructMed    return g.Structs[1];
-    if k == .StructLarge  return g.Structs[2];
-    return g.Structs[0];
+    return g.Structs[cast(s64) k - cast(s64) TypeKind.StructSmall];
 }
 
 randIntType :: (r: *Rng) -> TypeKind {
@@ -216,7 +226,7 @@ randScalarType :: (r: *Rng) -> TypeKind {
 }
 
 randValueType :: (r: *Rng) -> TypeKind {
-    return pickKind(r, .[ .S8, .S16, .S32, .S64, .U8, .U16, .U32, .U64, .F32, .F64, .Bool, .String, .Enum0, .StructSmall, .StructMed, .StructLarge ]);
+    return pickKind(r, .[ .S8, .S16, .S32, .S64, .U8, .U16, .U32, .U64, .F32, .F64, .Bool, .String, .Enum0, .StructSmall, .StructMed, .StructLarge, .StructNest, .StructBits ]);
 }
 
 writeIndent :: (g: *Gen) {
@@ -255,6 +265,24 @@ largeVariant :: (i: s64) -> [] FieldInfo {
     return fieldsOf(fi("A", .S64), fi("B", .S64), fi("C", .S64), fi("D", .Enum0), none, 4);
 }
 
+nestVariant :: (i: s64) -> [] FieldInfo {
+    none := fi("", .S8);
+    if i == 0  return fieldsOf(fi("P", .StructSmall), fi("Q", .StructMed), fi("N", .S16), none, none, 3);
+    if i == 1  return fieldsOf(fi("N", .U8), fi("P", .StructSmall), fi("L", .ArrS32), none, none, 3);
+    return fieldsOf(fi("P", .StructSmall), fi("B", .StructBits), fi("F", .F32), none, none, 3);
+}
+
+// Bitfields with a random width. Some share a storage unit.
+bitsVariant :: (r: *Rng) -> [] FieldInfo {
+    res := newArray(2 + rngInt(r, 4), FieldInfo, TEMP);
+    for * it, i: res {
+        k := randIntType(r);
+        it.* = .{ Name = tprint("B%", i), Kind = k, Bits = 1 + rngInt(r, intBits(k)) };
+        if rngBool(r, 1, 6)  it.Bits = 0;
+    }
+    return res;
+}
+
 emitTypes :: (g: *Gen) {
     w(g, "Kind :: enum u8 {\n    A;\n    B;\n    C;\n    D;\n}\n\n");
 
@@ -262,17 +290,26 @@ emitTypes :: (g: *Gen) {
     g.Structs[1] = .{ Name = "Med", Kind = .StructMed, Fields = medVariant(rngInt(*g.Rng, 3)) };
     g.Structs[2] = .{ Name = "Large", Kind = .StructLarge, Fields = largeVariant(rngInt(*g.Rng, 3)) };
 
-    for i: 0..<3 {
-        s := g.Structs[i];
-        print(*g.B, "% :: struct {\n", s.Name);
-        for f: s.Fields  print(*g.B, "    %: %;\n", f.Name, typeName(f.Kind));
+    g.Structs[3] = .{ Name = "Nest", Kind = .StructNest, Fields = nestVariant(rngInt(*g.Rng, 3)) };
+    g.Structs[4] = .{ Name = "Bits", Kind = .StructBits, Fields = bitsVariant(*g.Rng) };
+
+    for s: g.Structs {
+        print(*g.B, "% :: struct % {\n", s.Name, ifx s.Kind == .StructBits then "#c_layout" else "");
+        for f: s.Fields {
+            print(*g.B, "    %: %", f.Name, typeName(f.Kind));
+            if f.Bits > 0  print(*g.B, " #bits %", f.Bits);
+            w(g, ";\n");
+        }
         w(g, "}\n\n");
     }
 
     w(g, "FuzzUnion :: union { I: s64; U: u64; F: f64; }\n");
     w(g, "FuzzCStruct :: struct #c_layout { A: s32; B: s16; C: u8; }\n");
     w(g, "fuzzPolyMix :: (a: $T, b: T) -> T { return a + b; }\n");
-    w(g, "fuzzMacroStep :: (a: s64, b: s64) -> s64 #expand { return (a ^ b) + 1; }\n\n");
+    w(g, "fuzzMacroStep :: (a: s64, b: s64) -> s64 #expand { return (a ^ b) + 1; }\n");
+    w(g, "fuzzMacroPick :: (c: bool, a: s64, b: s64) -> s64 #expand { if c  return a; x := b * 3; return x - a; }\n");
+    w(g, "fuzzInRange :: (x: $T, lo: T, hi: T) -> T { return ifx x >= lo && x <= hi then x else lo; }\n");
+    print(*g.B, "FuzzRel :: struct { P: ~% s64; Pad: s16; V: s64; }\n\n", ifx rngBool(*g.Rng, 1, 2) then "s16" else "s32");
 }
 
 emitGlobals :: (g: *Gen) {
@@ -321,6 +358,81 @@ writeParams :: (g: *Gen, params: [] VarInfo) {
         if j > 0  w(g, ", ");
         print(*g.B, "%: %", param.Name, typeName(param.Kind));
     }
+}
+
+// Procedures with the C calling convention. They have no context, so the body is one expression.
+emitCProcs :: (g: *Gen) {
+    count := 2 + rngInt(*g.Rng, 3);
+    for i: 0..<count {
+        params := newArray(1 + rngInt(*g.Rng, 5), VarInfo, TEMP);
+        for * it, j: params  it.* = .{ Name = tprint("p%", j), Kind = randValueType(*g.Rng), Mutable = true };
+        results := newArray(1, TypeKind, TEMP);
+        results[0] = randValueType(*g.Rng);
+        p := ProcInfo.{ Name = tprint("cfn%", i), Params = params, Results = results };
+
+        g.Locals.Count = 0;
+        for params  arrayAdd(*g.Locals, it);
+        print(*g.B, "% :: (", p.Name);
+        writeParams(g, params);
+        w(g, ")");
+        writeResults(g, results);
+        w(g, " #c_call {\n    return ");
+        g.NoContext = true;
+        emitExpr(g, results[0], 2);
+        g.NoContext = false;
+        w(g, ";\n}\n\n");
+        arrayAdd(*g.CProcs, p);
+    }
+}
+
+// Two procedures that call themselves or each other with a smaller depth. They call no other fn procedure.
+emitRecursiveProcs :: (g: *Gen) {
+    mutual := rngBool(*g.Rng, 1, 2);
+    for i: 0..<2 {
+        params := newArray(2 + rngInt(*g.Rng, 2), VarInfo, TEMP);
+        for * it, j: params  it.* = .{ Name = tprint("p%", j), Kind = randValueType(*g.Rng), Mutable = true };
+        params[0] = .{ Name = "depth", Kind = .S64 };
+        results := newArray(1, TypeKind, TEMP);
+        results[0] = randValueType(*g.Rng);
+        arrayAdd(*g.Recs, ProcInfo.{ Name = tprint("rec%", i), Params = params, Results = results });
+    }
+    for i: 0..<2 {
+        p := g.Recs[i];
+        callee := g.Recs[ifx mutual then 1 - i else i];
+        g.CurProcIdx = 0;
+        g.Locals.Count = 0;
+        g.NextVar = 0;
+        for p.Params  arrayAdd(*g.Locals, it);
+        print(*g.B, "% :: (", p.Name);
+        writeParams(g, p.Params);
+        w(g, ")");
+        writeResults(g, p.Results);
+        w(g, " {\n    if depth <= 0  return ");
+        g.Indent = 1;
+        emitExpr(g, p.Results[0], 1);
+        w(g, ";\n");
+        emitLocalDecl(g, .ArrS64);
+        emitStmt(g, 1, false, p.Results);
+        emitRecCall(g, callee, "depth - 1");
+        emitStmt(g, 1, false, p.Results);
+        emitReturn(g, p.Results);
+        g.Indent = 0;
+        w(g, "}\n\n");
+    }
+}
+
+// Calls a recursive procedure and adds its result to the locals.
+emitRecCall :: (g: *Gen, callee: ProcInfo, depth: string) {
+    vname := tprint("v%", g.NextVar);
+    g.NextVar += 1;
+    writeIndent(g);
+    print(*g.B, "% := %(%", vname, callee.Name, depth);
+    for p: callee.Params[1..<callee.Params.Count] {
+        w(g, ", ");
+        emitExpr(g, p.Kind, 1);
+    }
+    w(g, ");\n");
+    arrayAdd(*g.Locals, VarInfo.{ Name = vname, Kind = callee.Results[0], Mutable = true });
 }
 
 emitProcs :: (g: *Gen) {
@@ -454,6 +566,8 @@ emitMain :: (g: *Gen) {
     emitLocalDecl(g, .StructSmall);
     emitLocalDecl(g, .StructMed);
     emitLocalDecl(g, .StructLarge);
+    emitLocalDecl(g, .StructNest);
+    emitLocalDecl(g, .StructBits);
 
     // Calls each procedure once and prints the results.
     for idx: 0..<g.Procs.Count {
@@ -595,7 +709,7 @@ emitReturn :: (g: *Gen, results: [] TypeKind) {
 
 emitStmt :: (g: *Gen, depth: s64, inLoop: bool, retTypes: [] TypeKind) {
     maxDepth: s64 = 2;
-    choice := rngInt(*g.Rng, ifx depth >= maxDepth then 7 else 13);
+    choice := rngInt(*g.Rng, ifx depth >= maxDepth then 7 else 17);
 
     if choice == {
         case 0;
@@ -705,7 +819,108 @@ emitStmt :: (g: *Gen, depth: s64, inLoop: bool, retTypes: [] TypeKind) {
             } else {
                 emitAssignment(g);
             }
+        case 13;
+            callee := g.Recs[rngInt(*g.Rng, g.Recs.Count)];
+            // A recursive procedure makes only its one call.
+            if inRecursive(g) {
+                emitAssignment(g);
+            } else {
+                emitRecCall(g, callee, tprint("%", rngInt(*g.Rng, 7)));
+            }
+        case 14;
+            emitRelativeStmt(g);
+        case 15;
+            emitUnionStmt(g);
+        case 16;
+            emitSimdStmt(g);
     }
+}
+
+inRecursive :: (g: *Gen) -> bool {
+    return g.Locals.Count > 0 && g.Locals[0].Name == "depth";
+}
+
+nextName :: (g: *Gen, prefix: string) -> string {
+    g.NextVar += 1;
+    return tprint("%%", prefix, g.NextVar - 1);
+}
+
+// A relative pointer to a local, or a struct with a pointer into itself and its copy.
+emitRelativeStmt :: (g: *Gen) {
+    name := nextName(g, "rel");
+    target: VarInfo;
+    for g.Locals  if it.Kind == .S64 && it.Mutable  target = it;
+    writeIndent(g);
+    if target.Name.Count > 0 && rngBool(*g.Rng, 1, 2) {
+        print(*g.B, "%: ~s64 = *%;\n", name, target.Name);
+        writeIndent(g);
+        print(*g.B, "%.* = ", name);
+        emitExpr(g, .S64, 1);
+        w(g, ";\n");
+        writeIndent(g);
+        print(*g.B, "gAcc ^= %.*;\n", name);
+        return;
+    }
+    copy := nextName(g, "rel");
+    print(*g.B, "%: FuzzRel;\n", name);
+    writeIndent(g);
+    print(*g.B, "%.V = ", name);
+    emitExpr(g, .S64, 1);
+    w(g, ";\n");
+    writeIndent(g);
+    print(*g.B, "%.P = *%.V;\n", name, name);
+    writeIndent(g);
+    print(*g.B, "% := %;\n", copy, name);
+    writeIndent(g);
+    print(*g.B, "%.P.* += 1;\n", copy);
+    writeIndent(g);
+    w(g, "print(\"rel % % % %\\n\"");
+    print(*g.B, ", %.P.*, %.V, %.P.*, %.V);\n", name, name, copy, copy);
+}
+
+// Writes one member of a union and reads another one.
+emitUnionStmt :: (g: *Gen) {
+    name := nextName(g, "un");
+    writeIndent(g);
+    print(*g.B, "%: FuzzUnion;\n", name);
+    writeIndent(g);
+    roll := rngInt(*g.Rng, 3);
+    if roll == 0 {
+        // A literal: the sign of a calculated NaN is not defined.
+        print(*g.B, "%.F = ", name);
+        emitLiteral(g, .F64);
+    } else {
+        print(*g.B, "%.% = ", name, ifx roll == 1 then "I" else "U");
+        emitExpr(g, ifx roll == 1 then TypeKind.S64 else TypeKind.U64, 2);
+    }
+    w(g, ";\n");
+    writeIndent(g);
+    if rngBool(*g.Rng, 1, 2) {
+        print(*g.B, "gAcc ^= %.I;\n", name);
+    } else {
+        emitPrintValue(g, tprint("(%.U >> 3)", name), .U64);
+    }
+}
+
+emitSimdStmt :: (g: *Gen) {
+    k := randIntType(*g.Rng);
+    lanes := 128 / intBits(k);
+    a := nextName(g, "va");
+    b := nextName(g, "vb");
+    for name: string.[ a, b ] {
+        writeIndent(g);
+        print(*g.B, "% := #simd [%] %.{ ", name, lanes, typeName(k));
+        for i: 0..<lanes {
+            if i > 0  w(g, ", ");
+            emitExpr(g, k, 0);
+        }
+        w(g, " };\n");
+    }
+    writeIndent(g);
+    print(*g.B, "% = (% % %) % %;\n", a, a, pickStr(*g.Rng, "+ - * & | ^"), b, pickStr(*g.Rng, "+ - * & | ^"), a);
+    writeIndent(g);
+    w(g, "print(\"simd % %\\n\"");
+    print(*g.B, ", Simd.reduceAdd(%), %[%]);\n", a, a, rngInt(*g.Rng, lanes));
 }
 
 emitSwitchStmt :: (g: *Gen, depth: s64, inLoop: bool, retTypes: [] TypeKind) {
@@ -1055,6 +1270,7 @@ emitExpr :: (g: *Gen, k: TypeKind, depth: s64) {
                 return;
             }
         }
+        if depth > 0 && rngBool(*g.Rng, 1, 4) && emitCProcCall(g, k, depth)  return;
         si := structInfoFor(g, k);
         print(*g.B, "%.{", si.Name);
         for f, i: si.Fields {
@@ -1070,6 +1286,8 @@ emitExpr :: (g: *Gen, k: TypeKind, depth: s64) {
         emitLeaf(g, k);
         return;
     }
+
+    if rngBool(*g.Rng, 1, 8) && emitCProcCall(g, k, depth)  return;
 
     if rngBool(*g.Rng, 1, 7) {
         w(g, "(ifx ");
@@ -1112,6 +1330,59 @@ emitExpr :: (g: *Gen, k: TypeKind, depth: s64) {
     emitLeaf(g, k);
 }
 
+// Calls a #c_call procedure with a result of kind k. Returns false when there is none.
+emitCProcCall :: (g: *Gen, k: TypeKind, depth: s64) -> bool {
+    for p: g.CProcs {
+        if p.Results[0] != k || rngBool(*g.Rng, 1, 3)  continue;
+        emitCallByName(g, p.Name, p.Params, depth - 1);
+        return true;
+    }
+    return false;
+}
+
+// The cast of a float to an integer. The value is in the range of the type, except for a program that can trap.
+emitFloatToInt :: (g: *Gen, k: TypeKind, depth: s64) {
+    src := ifx rngBool(*g.Rng, 1, 2) then TypeKind.F32 else TypeKind.F64;
+    print(*g.B, "(cast(%) ", typeName(k));
+    if g.Opts.AllowTraps && rngBool(*g.Rng, 1, 30) {
+        // The sum with gZ is not a constant: a constant out of the range is a compile error.
+        w(g, "(");
+        emitExpr(g, src, depth - 1);
+        print(*g.B, " + cast(%) gZ)", typeName(src));
+    } else {
+        w(g, "fuzzInRange(");
+        emitExpr(g, src, depth - 1);
+        if k == {
+            case .S8;  w(g, ", -128.0, 127.0)");
+            case .S16; w(g, ", -32768.0, 32767.0)");
+            case .S32; w(g, ", -2147483648.0, 2147483520.0)");
+            case .S64; w(g, ", -9223372036854775808.0, 9223371487098961920.0)");
+            case .U8;  w(g, ", 0.0, 255.0)");
+            case .U16; w(g, ", 0.0, 65535.0)");
+            case .U32; w(g, ", 0.0, 4294967040.0)");
+            case .U64; w(g, ", 0.0, 18446742974197923840.0)");
+        }
+    }
+    w(g, ")");
+}
+
+// A macro, or a polymorphic procedure.
+emitMacroCall :: (g: *Gen, k: TypeKind, depth: s64) {
+    if k != .S64 {
+        w(g, "fuzzPolyMix(");
+    } else if rngBool(*g.Rng, 1, 2) {
+        w(g, "fuzzMacroPick(");
+        emitExpr(g, .Bool, depth - 1);
+        w(g, ", ");
+    } else {
+        w(g, "fuzzMacroStep(");
+    }
+    emitExpr(g, k, depth - 1);
+    w(g, ", ");
+    emitExpr(g, k, depth - 1);
+    w(g, ")");
+}
+
 emitBinary :: (g: *Gen, k: TypeKind, op: string, depth: s64) {
     w(g, "(");
     emitExpr(g, k, depth - 1);
@@ -1121,8 +1392,8 @@ emitBinary :: (g: *Gen, k: TypeKind, op: string, depth: s64) {
 }
 
 emitIntExpr :: (g: *Gen, k: TypeKind, depth: s64) {
-    opRoll := rngInt(*g.Rng, 11);
-    if opRoll <= 2 {
+    opRoll := rngInt(*g.Rng, 13);
+    if opRoll <= 2 || (g.NoContext && (opRoll == 9 || opRoll == 10)) {
         op := pickStr(*g.Rng, "+ - *");
         emitBinary(g, k, op, depth);
     } else if opRoll <= 4 {
@@ -1172,6 +1443,10 @@ emitIntExpr :: (g: *Gen, k: TypeKind, depth: s64) {
             print(*g.B, " & %))", bits - 1);
         }
         w(g, ")");
+    } else if opRoll == 9 {
+        emitFloatToInt(g, k, depth);
+    } else if opRoll == 10 {
+        emitMacroCall(g, k, depth);
     } else {
         src := randIntType(*g.Rng);
         print(*g.B, "(cast(%) ", typeName(k));
