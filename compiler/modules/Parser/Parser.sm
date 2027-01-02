@@ -74,6 +74,7 @@ ExprCtx :: struct {
     NoCompound:  bool; // in "[N] T.{}" the literal belongs to the array type
     InList:      bool; // in a list a "," never continues the results of a proc type
     InType:      bool; // inside a type position: "(...)" is a proc type and never consumes a following "{"
+    Tight:       bool; // in "for <=COND items" a "(", "[" or ".[" after a space starts the items
 }
 
 ParserState :: struct #no_copy {
@@ -130,6 +131,10 @@ adjacent :: (p: *ParserState) -> bool {
 
 expect :: (p: *ParserState, kind: Lexer.TokenKind, ctx: string = "") -> bool {
     if #likely allow(p, kind)  return true;
+    if kind == .Semicolon {
+        missingSemicolon(p, ctx);
+        return false;
+    }
     if ctx.Count == 0 {
         parseError(p, p.Tok, "expected '%', found %", Lexer.tokenKindString(kind), describe(p, p.Tok));
     } else {
@@ -291,7 +296,12 @@ endDecl :: (p: *ParserState, d: *Ast.Decl) {
 
 endStmt :: (p: *ParserState) {
     if #likely allow(p, .Semicolon)  return;
-    parseError(p, p.Tok, "expected ';' after the statement, found %", describe(p, p.Tok));
+    missingSemicolon(p, "after the statement");
+}
+
+// The error is at the place of the ';': the end of the previous token.
+missingSemicolon :: (p: *ParserState, ctx: string) #cold {
+    parseErrorAt(p, .{ p.Prev.Hi, p.Prev.Hi }, "expected ';' %, found %", ctx, describe(p, p.Tok));
 }
 
 parseStmt :: (p: *ParserState) -> *Ast.Node {
@@ -714,7 +724,7 @@ parseFor :: (p: *ParserState) -> *Ast.Node {
             n.Reverse = true;
         } else if allow(p, .LtEq) {
             saved := p.Ctx;
-            p.Ctx = .{ NoTrailing = true };
+            p.Ctx = .{ NoTrailing = true, Tight = true };
             n.ReverseIf = parseUnary(p);
             p.Ctx = saved;
         } else {
@@ -820,11 +830,16 @@ parseBinary :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
         }
         next(p);
         if op.Kind == .EqEq && p.Ctx.AllowSwitch && at(p, .OpenBrace) {
-            return parseSwitch(p, left);
+            sw := parseSwitch(p, left);
+            if #unlikely minPrec > 1 {
+                parseError(p, op, "a switch cannot be an operand; put the value before '==' in parentheses");
+            }
+            return sw;
         }
         if op.Kind == .OrElse {
             // Right-associative: a or_else b or_else c -> a or_else (b or_else c).
             right := parseRightOperand(p, prec);
+            if #unlikely right.Kind == .Switch  return right;
             n := newNode(p, Ast.OrElse, .OrElse, left.Span.Lo);
             n.Expr = left;
             n.Fallback = right;
@@ -833,6 +848,7 @@ parseBinary :: (p: *ParserState, minPrec: s64) -> *Ast.Node {
             continue;
         }
         right := parseRightOperand(p, prec + 1);
+        if #unlikely right.Kind == .Switch  return right;
         n := newNode(p, Ast.Binary, .Binary, left.Span.Lo);
         n.Op = op.Kind;
         n.Left = left;
@@ -1092,6 +1108,7 @@ parsePostfix :: (p: *ParserState, operand: *Ast.Node) -> *Ast.Node {
     x := operand;
     lo := operand.Span.Lo;
     for true {
+        if #unlikely p.Ctx.Tight && !adjacent(p) && startsItems(p)  return x;
         if p.Tok.Kind == {
             case .OpenParen;
                 if startsLineAfterBlock(p)  return x;
@@ -1176,6 +1193,12 @@ parsePostfix :: (p: *ParserState, operand: *Ast.Node) -> *Ast.Node {
         if #unlikely !pushDown(p)  return x;
     }
     return x;
+}
+
+// The current token can be the start of an operand or the continuation of one.
+startsItems :: (p: *ParserState) -> bool {
+    if at(p, .OpenParen) || at(p, .OpenBracket)  return true;
+    return at(p, .Dot) && (peek(p, 1) == .OpenBracket || peek(p, 1) == .OpenBrace);
 }
 
 // The current token is on a line after a '}'. A '}' ends a statement without a ';', so a '(' or '[' there
