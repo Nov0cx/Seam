@@ -295,7 +295,7 @@ main :: () {
 | `#scope_file` | Following declarations are file-private |
 | `#scope_export` | Following declarations are exported (default) |
 
-An exported procedure cannot return a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags` or `#type,distinct`), directly or inside a pointer, relative pointer, array, slice, dynamic array, procedure type or polymorphic struct argument. A `#scope_file` procedure can return `#scope_file` types. An exported procedure can return a `#scope_file` procedure as a value when its signature contains no `#scope_file` types.
+An exported procedure cannot return a `#scope_file` named type (`struct`, `union`, `enum`, `enum_flags` or `#type,distinct`), directly or inside a pointer, relative pointer, array, slice, dynamic array, procedure type or polymorphic struct argument. A `#scope_file` procedure can return `#scope_file` types. An exported procedure can return a `#scope_file` procedure as a value when its signature contains no `#scope_file` types. The rule includes `#foreign` and polymorphic procedures; a polymorphic procedure can return a `#scope_file` type that the caller gives as a type argument.
 
 **Operator precedence.** The levels follow Odin. Binary operators are left-associative. Operands of binary operators, calls, indexing and slicing are evaluated left to right.
 

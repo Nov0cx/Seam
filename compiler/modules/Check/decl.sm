@@ -638,6 +638,8 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 }
                 tmpl := makePolyProcTemplate(c, lit, e.Name);
                 if c.Yielded  return;
+                checkPolyReturnTypes(c, e, tmpl);
+                if c.Yielded  return;
                 tmpl.InstanceParams = instanceParams;
                 tmpl.IsExported = !e.IsFilePrivate;
                 e.Kind     = .PolyProc;
@@ -704,6 +706,8 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                 }
                 if isPolyProcType(lit.Type) {
                     tmpl := makePolyProcTemplate(c, lit, e.Name);
+                    if c.Yielded  return;
+                    checkPolyReturnTypes(c, e, tmpl);
                     if c.Yielded  return;
                     tmpl.IsExported = !e.IsFilePrivate;
                     e.Kind     = .PolyProc;
@@ -825,6 +829,7 @@ resolveDeclEntity :: (c: *Checker, e: *Entity, topLevel: bool) {
                     e.Type = Types.tInvalid;
                     return;
                 }
+                checkExportedReturnTypes(c, e, pt, info.Type);
                 e.Kind    = .Proc;
                 e.ProcLit = info.Lit;
                 recordProcName(c, e);
@@ -1804,6 +1809,67 @@ checkExportedReturnTypes :: (c: *Checker, e: *Entity, pt: *Ast.ProcType, procTy:
         span := ifx i < pt.Results.Count then pt.Results[i].Span else pt.Span;
         checkError(c, span, "exported procedure cannot return #scope_file type '%'", typeName(priv));
     }
+}
+
+// The result types of a polymorphic procedure as they are written: a type argument of a call can be
+// file-private.
+checkPolyReturnTypes :: (c: *Checker, e: *Entity, tmpl: *PolyProcTemplate) {
+    if e.IsFilePrivate || e.Owner != null  return;
+    for f: tmpl.Lit.Type.Results {
+        name := writtenPrivateType(c, tmpl, f.Type);
+        if c.Yielded  return;
+        if name.Count > 0  checkError(c, f.Span, "exported procedure cannot return #scope_file type '%'", name);
+    }
+}
+
+// The name of a file-private type in the type expression n, or "".
+writtenPrivateType :: (c: *Checker, tmpl: *PolyProcTemplate, n: *Ast.Node) -> string {
+    if n == null  return "";
+    if n.Kind == {
+        case .Paren;
+            return writtenPrivateType(c, tmpl, (cast(*Ast.Paren) n).Expr);
+        case .Unary;
+            return writtenPrivateType(c, tmpl, (cast(*Ast.Unary) n).Expr);
+        case .ArrayType;
+            return writtenPrivateType(c, tmpl, (cast(*Ast.ArrayType) n).Elem);
+        case .RelativePtrType;
+            return writtenPrivateType(c, tmpl, (cast(*Ast.RelativePtrType) n).Elem);
+        case .Call;
+            v := cast(*Ast.Call) n;
+            name := writtenPrivateType(c, tmpl, v.Expr);
+            for arg: v.Args {
+                if name.Count > 0 || c.Yielded  break;
+                name = writtenPrivateType(c, tmpl, ifx arg.Kind == .FieldValue then (cast(*Ast.FieldValue) arg).Value else arg);
+            }
+            return name;
+        case .ProcType;
+            pt := cast(*Ast.ProcType) n;
+            for f: pt.Params {
+                name := writtenPrivateType(c, tmpl, f.Type);
+                if name.Count > 0 || c.Yielded  return name;
+            }
+            for f: pt.Results {
+                name := writtenPrivateType(c, tmpl, f.Type);
+                if name.Count > 0 || c.Yielded  return name;
+            }
+        case .Ident;
+            id := cast(*Ast.Ident) n;
+            if isPolyName(tmpl, id.Name)  return "";
+            res := lookup(c, tmpl.Scope, id.Name);
+            if waitsForOpenName(c, res, id.Name, id.Span)  return "";
+            e := res.Entity;
+            if e == null || (e.Kind != .Type && e.Kind != .PolyStruct && e.Kind != .Const)  return "";
+            if e.State != .Resolved && e.Type == null && !c.FinalPass {
+                yieldEntity(c, e);
+                return "";
+            }
+            if e.Kind == .PolyStruct  return ifx e.IsFilePrivate then e.Name else "";
+            if e.Kind != .Type        return "";
+            priv := findFilePrivateType(c, e.Type);
+            return ifx priv != null then typeName(priv) else "";
+        case;
+    }
+    return "";
 }
 
 findFilePrivateType :: (c: *Checker, t: *Types.Type) -> *Types.Type {
