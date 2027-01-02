@@ -37,9 +37,13 @@ jobs:
       - name: Pull host LLVM library
         run: git lfs pull --include="${{ matrix.lfs_include }}" --exclude=""
       - run: .github/scripts/setup-llvm.sh
-      - name: Install the shader tools of tests/run/shader_tools.sm
+      # For shader_tools.sm, shader_values.sm (a Vulkan device on the CPU) and window_os.sm of tests/run.
+      - name: Install the shader tools, a Vulkan device and a display
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y spirv-tools glslang-tools
+        run: sudo apt-get install -y spirv-tools glslang-tools libvulkan1 mesa-vulkan-drivers xvfb libxcursor1
+      - name: Add dxc of the Windows SDK to PATH
+        if: runner.os == 'Windows'
+        run: echo 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64' >> "$GITHUB_PATH"
       - name: Set the executable suffix
         run: echo "EXE=${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
 
@@ -66,12 +70,27 @@ jobs:
       - name: Test suite
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          build/stage2/seam$EXE test-suite 2>&1 | tee build/test-suite.log
+          if [ "$RUNNER_OS" = Linux ]; then
+              xvfb-run -a build/stage2/seam test-suite 2>&1 | tee build/test-suite.log
+              absent="dxc"
+          else
+              build/stage2/seam.exe test-suite 2>&1 | tee build/test-suite.log
+              absent="spirv-val|glslangValidator|the values of shaders"
+          fi
           # The suite skips the executables without a usable clang and does not fail.
           if grep -q "skipping the builds of executables" build/test-suite.log; then
               echo "::error::the test suite skipped the executables"
               exit 1
           fi
+          # A test that does less because a tool is not there. Each tool is there on one of the systems.
+          if grep "suite: skipped" build/test-suite.log | grep -vE "skipped ($absent):"; then
+              echo "::error::a test skipped checks"
+              exit 1
+          fi
+
+      - name: Driver
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tools/test_driver.sh build/stage2/seam$EXE
 
       - name: Check the examples
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -84,10 +103,18 @@ jobs:
               build/stage2/seam$EXE typecheck "$f"
           done
           build/stage2/seam$EXE build examples/10_build/Build.sm
+          bash tools/test_examples.sh build/stage2/seam$EXE
 
+      - name: Check the generated modules
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tools/check_generated.sh build/stage2/seam$EXE
+
+      # Fixed programs, then other ones in each run. A failure prints its seed.
       - name: Fuzz
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: build/stage2/seam$EXE fuzz -count 20 -seed 26347267
+        run: |
+          build/stage2/seam$EXE fuzz -count 20 -seed 26347267
+          build/stage2/seam$EXE fuzz -count 40 -seed "${GITHUB_RUN_ID}000"
 
       - name: Package
         id: package
