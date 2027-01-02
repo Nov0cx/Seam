@@ -630,12 +630,25 @@ parseDtdMarkup :: (p: *Parser, unexpectedMsg: string) -> ParseError {
     return parserError(p, .InvalidDocType, unexpectedMsg);
 }
 
+// Parses to the ']' of the subset. Not recursive: the document sets the depth of parameter entities.
 parseInternalSubset :: (p: *Parser) -> ParseError {
-    for p.Pos < p.Src.Count {
+    frames: [..] SubsetFrame;
+    frames.Allocator = p.Allocator;
+    for true {
         skipSpace(p);
-        if p.Pos >= p.Src.Count  return parserError(p, .UnexpectedEOF, "unterminated DOCTYPE internal subset");
+        if p.Pos >= p.Src.Count {
+            if frames.Count == 0  return parserError(p, .UnexpectedEOF, "unterminated DOCTYPE internal subset");
+            frame := frames[frames.Count - 1];
+            frames.Count -= 1;
+            dtdFindParamEntity(*p.DTD, frame.Name).Active = false;
+            p.Src = frame.Src;
+            p.Pos = frame.Pos;
+            p.Line = frame.Line;
+            p.Column = frame.Column;
+            continue;
+        }
         c := p.Src[p.Pos];
-        if c == #char "]"  return .{};
+        if c == #char "]" && frames.Count == 0  return .{};
 
         if c == #char "%" {
             // Parameter entity reference %Name;
@@ -647,38 +660,30 @@ parseInternalSubset :: (p: *Parser) -> ParseError {
             advance(p, 1);
             pe := dtdFindParamEntity(*p.DTD, peName);
             if pe != null && !pe.IsExternal && pe.Value.Count > 0 {
+                if pe.Active  return parserError(p, .EntityCycle, "recursive parameter entity reference");
                 limit := chargeExpansion(*p.DTD, *p.Options, pe.Value.Count);
                 if limit.Count > 0  return parserError(p, .EntityExpansionLimit, limit);
-                sub := Parser.{
-                    Src = pe.Value,
-                    Pos = 0,
-                    Line = p.Line,
-                    Column = p.Column,
-                    Options = p.Options,
-                    Allocator = p.Allocator,
-                    DTD = p.DTD,
-                };
-                subErr := parseInternalSubsetSlice(*sub);
-                p.DTD = sub.DTD;
-                if subErr.Kind != .None  return subErr;
+                arrayAdd(*frames, SubsetFrame.{ Name = pe.Name, Src = p.Src, Pos = p.Pos, Line = p.Line, Column = p.Column });
+                pe.Active = true;
+                p.Src = pe.Value;
+                p.Pos = 0;
             }
             continue;
         }
 
-        err := parseDtdMarkup(p, "unexpected token in DOCTYPE internal subset");
-        if err.Kind != .None  return err;
-    }
-    return parserError(p, .UnexpectedEOF, "unterminated DOCTYPE internal subset");
-}
-
-parseInternalSubsetSlice :: (p: *Parser) -> ParseError {
-    for p.Pos < p.Src.Count {
-        skipSpace(p);
-        if p.Pos >= p.Src.Count  return .{};
-        err := parseDtdMarkup(p, "unexpected token in parameter entity replacement text");
+        err := parseDtdMarkup(p, ifx frames.Count == 0 then "unexpected token in DOCTYPE internal subset" else "unexpected token in parameter entity replacement text");
         if err.Kind != .None  return err;
     }
     return .{};
+}
+
+// A text that waits for the end of the parameter entity Name.
+SubsetFrame :: struct {
+    Name:   string;
+    Src:    string;
+    Pos:    s64;
+    Line:   s64;
+    Column: s64;
 }
 
 parseEntityDecl :: (p: *Parser) -> ParseError {
