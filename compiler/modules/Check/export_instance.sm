@@ -25,6 +25,7 @@ ExportedInstance :: struct {
     Span:       Source.Span;
     Procs:      [] ExportedProc;
     Consts:     [] ExportedConst;
+    BitfieldRule: Target.BitfieldRule;
 }
 
 checkExportInstance :: (c: *Checker, pr: PendingRun) {
@@ -170,6 +171,9 @@ checkExportInstance :: (c: *Checker, pr: PendingRun) {
     }
 
     if !ok  return;
+    for ep: procs   ok = reserveExportSymbol(c, d, ep.Symbol) && ok;
+    for ec: consts  ok = reserveExportSymbol(c, d, ec.Symbol) && ok;
+    if !ok  return;
 
     headerPath := "";
     if header.Count > 0 {
@@ -190,7 +194,32 @@ checkExportInstance :: (c: *Checker, pr: PendingRun) {
         Span       = d.Span,
         Procs      = procs,
         Consts     = consts,
+        BitfieldRule = c.Opts.BitfieldRule,
     });
+}
+
+// Reserves the C symbol of a member for the '#export_instance' d. False after an error.
+reserveExportSymbol :: (c: *Checker, d: *Ast.Directive, symbol: string) -> bool {
+    first, exists := HM.get(c.CSymbols, symbol);
+    if exists && isPreludeForeign(first) {
+        checkError(c, d.Span, "C symbol '%' is used by the prelude, so the program cannot define it", symbol);
+        noteIn(c, first.File, first.Lit.Span, "the declaration of the prelude is here");
+        return false;
+    }
+    if exists {
+        checkError(c, d.Span, "C symbol '%' is already declared; '#export_instance' needs another 'prefix'", symbol);
+        noteIn(c, first.File, first.Lit.Span, "the first declaration is here");
+        return false;
+    }
+    lit := Ast.newNode(Ast.ProcLit, .ProcLit, d.Span, c.OutAlloc);
+    lit.Type = Ast.newNode(Ast.ProcType, .ProcType, d.Span, c.OutAlloc);
+    info := new(ProcInfo, c.OutAlloc);
+    info.Lit        = lit;
+    info.File       = c.File;
+    info.Module     = c.Module;
+    info.ExportName = symbol;
+    HM.set(c.CSymbols, symbol, info);
+    return true;
 }
 
 makeExportSymbol :: (prefix: string, name: string, allocator: Allocator) -> string {
@@ -322,6 +351,7 @@ isCExportableType :: (t: *Types.Type, visited: *HM.Map(*Types.Type, bool)) -> bo
 CHeaderGen :: struct {
     B:           StringBuilder;
     Prefix:      string;
+    BitfieldRule: Target.BitfieldRule;
     NeedString:  bool;
     Names:       *HM.Map(*Types.Type, string);
     UsedNames:   *HM.Map(string, bool);
@@ -337,6 +367,7 @@ CHeaderGen :: struct {
 generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> string {
     g: CHeaderGen;
     g.Prefix     = ei.Prefix;
+    g.BitfieldRule = ei.BitfieldRule;
     g.Names      = HM.create(*Types.Type, string, 16, TEMP);
     g.UsedNames  = HM.create(string, bool, 16, TEMP);
     g.Declared   = HM.create(*Types.Type, bool, 16, TEMP);
@@ -373,6 +404,14 @@ generateCHeader :: (ei: ExportedInstance, allocator := context.Allocator) -> str
 
     if g.NeedString {
         builderAppend(*g.B, "typedef struct seam_string {\n    const uint8_t *Data;\n    int64_t Count;\n} seam_string;\n\n");
+    }
+
+    for t: g.Definitions {
+        if t.Kind != .Struct && t.Kind != .Union  continue;
+        _, align := cLayoutOf(*g, t);
+        if align == 0  continue;
+        builderAppend(*g.B, "#ifndef SEAM_ALIGN\n#ifdef _MSC_VER\n#define SEAM_ALIGN(n) __declspec(align(n))\n#else\n#define SEAM_ALIGN(n) __attribute__((aligned(n)))\n#endif\n#endif\n\n");
+        break;
     }
 
     for t: g.Tags {
@@ -515,7 +554,11 @@ emitCTypeDef :: (g: *CHeaderGen, t: *Types.Type) {
             writeCDecl(g, t.Elem, ifx t.Elem.Kind == .Array then "(*Data)" else "*Data");
             builderAppend(*g.B, ";\n    int64_t Count;\n};\n\n");
         case .Struct, .Union;
-            formatToBuilder(*g.B, "% % {\n", ifx t.Kind == .Union then "union" else "struct", cname);
+            pack, align := cLayoutOf(g, t);
+            kind := ifx t.Kind == .Union then "union" else "struct";
+            if pack > 0   formatToBuilder(*g.B, "#pragma pack(push, %)\n", pack);
+            if align > 0  formatToBuilder(*g.B, "% SEAM_ALIGN(%) % {\n", kind, align, cname);
+            else          formatToBuilder(*g.B, "% % {\n", kind, cname);
             if t.Fields.Count == 0 {
                 builderAppend(*g.B, "    uint8_t _empty;\n");
             } else {
@@ -528,9 +571,32 @@ emitCTypeDef :: (g: *CHeaderGen, t: *Types.Type) {
                     builderAppend(*g.B, ";\n");
                 }
             }
-            builderAppend(*g.B, "};\n\n");
+            builderAppend(*g.B, "};\n");
+            if pack > 0  builderAppend(*g.B, "#pragma pack(pop)\n");
+            // An error in C when the C compiler cannot give the layout of Seam.
+            if pack > 0 || align > 0  formatToBuilder(*g.B, "typedef char %_size_check[sizeof(%) == % ? 1 : -1];\n", cname, cname, t.Size);
+            builderAppend(*g.B, "\n");
         case;
     }
+}
+
+// The '#pragma pack' value and the alignment that give a C struct or union the layout of t. 0: the
+// default of C.
+cLayoutOf :: (g: *CHeaderGen, t: *Types.Type) -> pack: s64, align: s64 {
+    trial: Types.Type;
+    fields := newArray(t.Fields.Count, Types.Field, TEMP);
+    for pack: s64.[ 0, 1, 2, 4, 8, 16, 32, 64 ] {
+        for f, i: t.Fields  fields[i] = f;
+        if t.Kind == .Union  Types.setUnionFields(*trial, fields, 1, pack);
+        else                 Types.setFields(*trial, fields, g.BitfieldRule, 1, pack);
+        same := trial.Align <= t.Align && Types.alignForward(trial.Size, t.Align) == t.Size;
+        for f, i: t.Fields {
+            if !same  break;
+            same = fields[i].Offset * 8 + fields[i].BitOffset == f.Offset * 8 + f.BitOffset;
+        }
+        if same  return pack, ifx trial.Align < t.Align then t.Align else 0;
+    }
+    return 0, 0;
 }
 
 writeCType :: (g: *CHeaderGen, t: *Types.Type) {
