@@ -24,11 +24,32 @@ partsOf :: (t: *Type) -> Parts {
 }
 
 // The parts of a value of type t in the System V C convention. A vector of 8 bytes is SSE, one of 16
-// bytes is SSE and SSEUp, and a smaller one is Integer, as clang classifies them.
+// bytes is SSE and SSEUp, and a smaller one is Integer, as clang classifies them. A value with a field
+// that is not aligned goes to memory (hasUnalignedField).
 cPartsOf :: (t: *Type) -> Parts {
     p := makeParts(t, true);
     if p.Class[1] == .SSEUp && p.Class[0] != .SSE  p.Class[1] = .SSE;
     return p;
+}
+
+// True when a field or element of t, at offset from the start of the value, is not at a multiple of its
+// alignment. System V C passes such a value in memory. #bits fields do not count.
+hasUnalignedField :: (t: *Type, offset: s64 = 0) -> bool {
+    u := underlying(t);
+    if u.Kind == {
+        case .Struct, .Union;
+            for f: u.Fields {
+                if f.BitSize > 0 || f.Type.Size == 0  continue;
+                at := offset + f.Offset;
+                if at % f.Type.Align != 0 || hasUnalignedField(f.Type, at)  return true;
+            }
+        case .Array;
+            for k: 0..<u.Len {
+                if hasUnalignedField(u.Elem, offset + k * u.Elem.Size)  return true;
+            }
+        case;
+    }
+    return false;
 }
 
 // The number of Integer and SSE registers.
@@ -137,6 +158,7 @@ passingOf :: (t: *Type, win64: bool, maxVector: s64, isResult: bool) -> Passing 
         if t.Size <= maxVector && isWholeVector(t)  return onePart(.SSE, t.Size);
         return inMemory(t);
     }
+    if hasUnalignedField(t)  return inMemory(t);
     parts := cPartsOf(t);
     if parts.Class[1] == .SSEUp  return onePart(.SSE, t.Size);
     p := Passing.{ Count = parts.Count };
@@ -176,15 +198,26 @@ mergeClass :: (a: PartClass, b: PartClass) -> PartClass {
     return .SSE;
 }
 
+// Adds data of class Integer. Data of a #pack struct can be in two parts.
+addIntegerData :: (p: *Parts, offset: s64, size: s64) {
+    at   := offset;
+    last := offset + size;
+    for at < last {
+        i   := at / 8;
+        end := ifx last < (i + 1) * 8 then last else (i + 1) * 8;
+        p.Class[i] = mergeClass(p.Class[i], .Integer);
+        if end - i * 8 > p.DataEnd[i]  p.DataEnd[i] = end - i * 8;
+        at = end;
+    }
+}
+
 classifyParts :: (p: *Parts, t: *Type, offset: s64, cVectors: bool) {
     u := underlying(t);
     if u == null  return;
     if u.Kind == .Simd && cVectors {
         i := offset / 8;
         if u.Size < 8 {
-            p.Class[i] = mergeClass(p.Class[i], .Integer);
-            end := offset - i * 8 + u.Size;
-            if end > p.DataEnd[i]  p.DataEnd[i] = end;
+            addIntegerData(p, offset, u.Size);
             return;
         }
         for k: 0..<(u.Size / 8) {
@@ -196,12 +229,13 @@ classifyParts :: (p: *Parts, t: *Type, offset: s64, cVectors: bool) {
     }
     if u.Kind == {
         case .Bool, .Int, .Enum, .RelativePtr, .Pointer, .Proc;
-            i := offset / 8;
-            p.Class[i] = mergeClass(p.Class[i], .Integer);
-            end := offset - i * 8 + u.Size;
-            if end > p.DataEnd[i]  p.DataEnd[i] = end;
+            addIntegerData(p, offset, u.Size);
         case .Float;
             i := offset / 8;
+            if offset - i * 8 + u.Size > 8 {
+                addIntegerData(p, offset, u.Size);
+                return;
+            }
             p.Class[i] = mergeClass(p.Class[i], .SSE);
             end := offset - i * 8 + u.Size;
             if end > p.DataEnd[i]  p.DataEnd[i] = end;
