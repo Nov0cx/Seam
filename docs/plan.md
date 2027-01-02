@@ -254,3 +254,4 @@ Language questions are in `Seam Language Design.md` ("Open"). All stage F questi
 - macOS: `MADV_DONTNEED` does not guarantee zero pages, so `decommit` in `OSMemory` needs another method.
 - Tests: `tests/run/fs_os.sm` uses a fixed directory, so two suites at the same time on one machine fail.
 - Tests: `tests/run/heap_native_fork.sm` failed one time on a busy Linux machine and not in 140 repeats. The cause is not known.
+- CI: `tools/check_generated.sh` permits DirectX declarations that only the SDK of the machine has, so it does not find a generator bug that only adds lines. The bindings are from SDK 10.0.26100.8249; the CI has a later revision.

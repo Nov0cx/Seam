@@ -23,6 +23,21 @@ same() {
     fi
 }
 
+# As same, but the first file can have more lines: a later revision of the SDK adds declarations.
+same_or_more() {
+    local changes
+    changes="$(diff <(tr -d '\r' < "$1") <(tr -d '\r' < "$2") || true)"
+    if [ -z "$changes" ]; then
+        echo "same: $2"
+    elif grep -q '^>' <<< "$changes"; then
+        head -20 <<< "$changes"
+        echo "error: $2 has lines that the generator does not write"
+        failed=1
+    else
+        echo "note: the SDK has $(grep -c '^<' <<< "$changes") lines that are not in $2"
+    fi
+}
+
 for f in CaseFolding DerivedCoreProperties DerivedNormalizationProps PropList PropertyAliases PropertyValueAliases \
          ScriptExtensions Scripts UnicodeData BidiBrackets BidiMirroring emoji/emoji-data extracted/DerivedBidiClass \
          extracted/DerivedBinaryProperties extracted/DerivedCombiningClass extracted/DerivedGeneralCategory \
@@ -51,7 +66,7 @@ for f in $dir/OpenGL/*.sm; do same "$f" "modules/OpenGL/$(basename "$f")"; done
 sdk="C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0"
 if [ -d "$sdk" ]; then
     "$seam" run tools/gen_directx/main.sm -- --sdk-include "$sdk" --out $dir/DirectX
-    for f in $dir/DirectX/*.sm; do same "$f" "modules/DirectX/$(basename "$f")"; done
+    for f in $dir/DirectX/*.sm; do same_or_more "$f" "modules/DirectX/$(basename "$f")"; done
 elif [ "$OS" = Windows_NT ]; then
     echo "error: no Windows SDK 10.0.26100.0"
     failed=1
