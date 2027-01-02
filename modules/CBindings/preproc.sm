@@ -4,7 +4,7 @@ MacroDef :: struct {
     Name:       string;
     IsFunc:     bool;
     IsVariadic: bool;
-    Params:     [] string;
+    Params:     [] string; // the last one has all other arguments when IsVariadic
     Body:       [] Token;
     File:       string;
     Line:       s64;
@@ -203,6 +203,7 @@ preprocProcess :: (pp: *Preprocessor, source: string, file: string) {
     conds.Allocator = pp.Alloc;
 
     i: s64 = 0;
+    textStart: s64 = 0;
     for i < raw.Count {
         // Collect one logical line up to Newline.
         lineStart := i;
@@ -210,43 +211,43 @@ preprocProcess :: (pp: *Preprocessor, source: string, file: string) {
         lineEnd := i;
         if i < raw.Count && raw[i].Kind == .Newline  i += 1;
 
-        if lineStart == lineEnd  continue;
-
-        lineToks := raw[lineStart..<lineEnd];
+        // The lines between two directives are one text, because a macro call can have several lines.
+        if lineStart == lineEnd || raw[lineStart].Kind != .Hash  continue;
         active := isCondActive(conds);
+        if active  expandText(pp, raw[textStart..<lineStart], file);
+        textStart = i;
 
-        if lineToks[0].Kind == .Hash {
-            // Handle `# <line> "<file>"` and `#line <line> "<file>"` markers from `clang -E`.
-            if lineToks.Count >= 3 && lineToks[1].Kind == .IntLit && lineToks[2].Kind == .StringLit && lineToks[2].Text.Count >= 2 {
-                file = normalizeLineMarkerPath(lineToks[2].Text[1..<lineToks[2].Text.Count - 1], pp.Alloc);
-                continue;
-            }
-            if lineToks.Count >= 4 && lineToks[1].Kind == .Ident && lineToks[1].Text == "line" &&
-               lineToks[2].Kind == .IntLit && lineToks[3].Kind == .StringLit && lineToks[3].Text.Count >= 2 {
-                file = normalizeLineMarkerPath(lineToks[3].Text[1..<lineToks[3].Text.Count - 1], pp.Alloc);
-                continue;
-            }
-            handleDirective(pp, lineToks, file, *conds, active);
+        // Handle `# <line> "<file>"` and `#line <line> "<file>"` markers from `clang -E`.
+        lineToks := raw[lineStart..<lineEnd];
+        if lineToks.Count >= 3 && lineToks[1].Kind == .IntLit && lineToks[2].Kind == .StringLit && lineToks[2].Text.Count >= 2 {
+            file = normalizeLineMarkerPath(lineToks[2].Text[1..<lineToks[2].Text.Count - 1], pp.Alloc);
             continue;
         }
-
-        if !active  continue;
-
-        // Expand macros on this line and emit to Output.
-        expanded := expandTokens(pp, lineToks, .[]);
-        k: s64 = 0;
-        for k < expanded.Count {
-            end := pragmaOperatorEnd(cast([] Token) expanded, k);
-            if end > k {
-                handlePragmaOperator(pp, expanded[k..<end], file);
-                k = end;
-                continue;
-            }
-            t := expanded[k];
-            t.File = file;
-            arrayAdd(*pp.Output, t);
-            k += 1;
+        if lineToks.Count >= 4 && lineToks[1].Kind == .Ident && lineToks[1].Text == "line" &&
+           lineToks[2].Kind == .IntLit && lineToks[3].Kind == .StringLit && lineToks[3].Text.Count >= 2 {
+            file = normalizeLineMarkerPath(lineToks[3].Text[1..<lineToks[3].Text.Count - 1], pp.Alloc);
+            continue;
         }
+        handleDirective(pp, lineToks, file, *conds, active);
+    }
+    if isCondActive(conds)  expandText(pp, raw[textStart..<raw.Count], file);
+}
+
+// Expands the macros of text without directives and adds the tokens to pp.Output.
+expandText :: (pp: *Preprocessor, text: [] Token, file: string) {
+    expanded := expandTokens(pp, text, reportsOpenCalls = true);
+    k: s64 = 0;
+    for k < expanded.Count {
+        end := pragmaOperatorEnd(cast([] Token) expanded, k);
+        if end > k {
+            handlePragmaOperator(pp, expanded[k..<end], file);
+            k = end;
+            continue;
+        }
+        t := expanded[k];
+        t.File = file;
+        arrayAdd(*pp.Output, t);
+        k += 1;
     }
 }
 
@@ -355,6 +356,8 @@ handleDefine :: (pp: *Preprocessor, rest: [] Token, file: string, line: s64) {
         for idx < rest.Count && rest[idx].Kind != .RParen {
             if rest[idx].Kind == .Ellipsis {
                 isVariadic = true;
+                // GNU C has names for the arguments: `args...`.
+                if rest[idx - 1].Kind != .Ident  arrayAdd(*params, "__VA_ARGS__");
                 idx += 1;
             } else if rest[idx].Kind == .Ident {
                 arrayAdd(*params, rest[idx].Text);
@@ -427,7 +430,7 @@ handlePragma :: (pp: *Preprocessor, rest: [] Token, file: string, line: s64) {
     isPop := false;
     pack: s64 = -1;
     label := "";
-    args := expandTokens(pp, rest[2..<rest.Count], .[]);
+    args := expandTokens(pp, rest[2..<rest.Count]);
     for tok: args {
         if tok.Kind == .RParen {
             if itIndex == 0  pack = 0;
@@ -487,7 +490,7 @@ handleInclude :: (pp: *Preprocessor, rest: [] Token, curFile: string, line: s64)
         incName = builderTakeString(*b);
     } else {
         // Macro-expanded include.
-        exp := expandTokens(pp, rest, .[]);
+        exp := expandTokens(pp, rest);
         if exp.Count > 0 && exp[0].Kind == .StringLit && exp[0].Text.Count >= 2 {
             incName = exp[0].Text[1..<exp[0].Text.Count - 1];
         } else {
@@ -559,161 +562,255 @@ joinDirFile :: (dir: string, file: string, allocator: Allocator) -> string {
     return aprint(allocator, "%/%", dir, file);
 }
 
-nameInList :: (name: string, list: [] string) -> bool {
-    for list  if it == name  return true;
+// The macros that do not expand a token again, because it comes from their expansion.
+HideSet :: struct {
+    Name: string;
+    Next: *HideSet;
+}
+
+isHidden :: (set: *HideSet, name: string) -> bool {
+    s := set;
+    for s != null {
+        if s.Name == name  return true;
+        s = s.Next;
+    }
     return false;
 }
 
-expandTokens :: (pp: *Preprocessor, toks: [] Token, hideSet: [] string) -> [..] Token {
+hideName :: (pp: *Preprocessor, set: *HideSet, name: string) -> *HideSet {
+    if isHidden(set, name)  return set;
+    s := new(HideSet, pp.Alloc);
+    s.Name = name;
+    s.Next = set;
+    return s;
+}
+
+joinHideSets :: (pp: *Preprocessor, a: *HideSet, b: *HideSet) -> *HideSet {
+    if a == null || a == b  return b;
+    joined := b;
+    s := a;
+    for s != null {
+        joined = hideName(pp, joined, s.Name);
+        s = s.Next;
+    }
+    return joined;
+}
+
+commonHideSet :: (pp: *Preprocessor, a: *HideSet, b: *HideSet) -> *HideSet {
+    if a == b  return a;
+    common: *HideSet;
+    s := a;
+    for s != null {
+        if isHidden(b, s.Name)  common = hideName(pp, common, s.Name);
+        s = s.Next;
+    }
+    return common;
+}
+
+// The input of an expansion. The tokens of an expanded macro go back to the input, so that they are
+// read again together with the tokens after the macro.
+MacroInput :: struct {
+    Toks:   [] Token;
+    Pos:    s64;
+    Pushed: [..] Token; // the last one comes first, before Toks
+    Hide:   *HideSet;   // added to the tokens in Toks
+}
+
+// Newlines are spaces. The end of the input is an Eof token.
+nextInput :: (input: *MacroInput) -> Token {
+    if input.Pushed.Count > 0 {
+        last := input.Pushed[input.Pushed.Count - 1];
+        input.Pushed.Count -= 1;
+        return last;
+    }
+    afterNewline := false;
+    for input.Pos < input.Toks.Count {
+        t := input.Toks[input.Pos];
+        input.Pos += 1;
+        if t.Kind == .Newline {
+            afterNewline = true;
+            continue;
+        }
+        if afterNewline  t.HasSpaceBefore = true;
+        if input.Hide != null  t.Hide = input.Hide;
+        return t;
+    }
+    return .{ Kind = .Eof };
+}
+
+// Expands the macros in toks, but not the macro with the name hidden.
+expandTokens :: (pp: *Preprocessor, toks: [] Token, hidden := "", reportsOpenCalls := false) -> [..] Token {
     out: [..] Token;
     out.Allocator = pp.Alloc;
-    if hideSet.Count > 32 {
-        for toks  arrayAdd(*out, it);
-        return out;
-    }
+    input := MacroInput.{ Toks = toks };
+    input.Pushed.Allocator = pp.Alloc;
+    if hidden.Count > 0  input.Hide = hideName(pp, null, hidden);
 
-    i: s64 = 0;
-    for i < toks.Count {
-        t := toks[i];
-        if t.Kind != .Ident || nameInList(t.Text, hideSet) {
+    for true {
+        t := nextInput(*input);
+        if t.Kind == .Eof  break;
+        if t.Kind != .Ident {
             arrayAdd(*out, t);
-            i += 1;
             continue;
         }
-
         m, found := HMap.get(pp.Macros, t.Text);
-        if !found {
+        if !found || isHidden(t.Hide, t.Text) {
             arrayAdd(*out, t);
-            i += 1;
             continue;
         }
 
-        if !m.IsFunc {
-            nextHide := newArray(hideSet.Count + 1, string, pp.Alloc);
-            for k: 0..<hideSet.Count  nextHide[k] = hideSet[k];
-            nextHide[hideSet.Count] = m.Name;
-            exp := expandTokens(pp, m.Body, nextHide);
-            for exp  arrayAdd(*out, it);
-            i += 1;
-            continue;
-        }
-
-        // Function-like macro: only expand if followed by '('.
-        if i + 1 >= toks.Count || toks[i + 1].Kind != .LParen {
-            arrayAdd(*out, t);
-            i += 1;
-            continue;
-        }
-
-        // Parse macro arguments.
-        args: [..] [] Token;
-        args.Allocator = pp.Alloc;
-        j := i + 2;
-        depth: s64 = 0;
-        argStart := j;
-        foundClose := false;
-        for j < toks.Count {
-            if toks[j].Kind == .LParen {
-                depth += 1;
-            } else if toks[j].Kind == .RParen {
-                if depth == 0 {
-                    if j > argStart || args.Count > 0  arrayAdd(*args, toks[argStart..<j]);
-                    j += 1;
-                    foundClose = true;
-                    break;
-                }
-                depth -= 1;
-            } else if toks[j].Kind == .Comma && depth == 0 {
-                arrayAdd(*args, toks[argStart..<j]);
-                argStart = j + 1;
-            }
-            j += 1;
-        }
-        if !foundClose {
-            arrayAdd(*out, t);
-            i += 1;
-            continue;
-        }
-
-        // Substitute parameters into macro body.
-        sub: [..] Token;
-        sub.Allocator = pp.Alloc;
-        bi: s64 = 0;
-        for bi < m.Body.Count {
-            bt := m.Body[bi];
-            // Stringize '#'
-            if bt.Kind == .Hash && bi + 1 < m.Body.Count && m.Body[bi + 1].Kind == .Ident {
-                pIdx := paramIndex(m.Params, m.Body[bi + 1].Text);
-                if pIdx >= 0 && pIdx < args.Count {
-                    sb: StringBuilder;
-                    builderInit(*sb, 32, pp.Alloc);
-                    builderAppendByte(*sb, #char "\"");
-                    for aTok: args[pIdx]  builderAppend(*sb, aTok.Text);
-                    builderAppendByte(*sb, #char "\"");
-                    arrayAdd(*sub, Token.{ Kind = .StringLit, Text = builderTakeString(*sb), File = t.File, Line = t.Line });
-                    bi += 2;
-                    continue;
-                }
-            }
-            // Token paste '##'
-            if bi + 2 < m.Body.Count && m.Body[bi + 1].Kind == .HashHash {
-                lhs := pasteText(bt, m.Params, args);
-                rhs := pasteText(m.Body[bi + 2], m.Params, args);
-                pasted := aprint(pp.Alloc, "%%", lhs, rhs);
-                pToks := lexC(pasted, t.File, pp.Alloc);
-                for pt: pToks  if pt.Kind != .Newline  arrayAdd(*sub, pt);
-                bi += 3;
+        args: [] [] Token;
+        hide := t.Hide;
+        if m.IsFunc {
+            // Only a name before '(' is a call.
+            open := nextInput(*input);
+            if open.Kind != .LParen {
+                if open.Kind != .Eof  arrayAdd(*input.Pushed, open);
+                arrayAdd(*out, t);
                 continue;
             }
-            if bt.Kind == .Ident {
-                if m.IsVariadic && bt.Text == "__VA_ARGS__" {
-                    for vi: m.Params.Count..<args.Count {
-                        if vi > m.Params.Count  arrayAdd(*sub, Token.{ Kind = .Comma, Text = ",", File = t.File, Line = t.Line });
-                        expArg := expandTokens(pp, args[vi], hideSet);
-                        for ea: expArg  arrayAdd(*sub, ea);
-                    }
-                    bi += 1;
-                    continue;
+            list, close, ok := readMacroArguments(pp, *input, m);
+            if !ok {
+                if reportsOpenCalls {
+                    unitAddDiag(pp.Unit, t.File, t.Line, tprint("the call of the macro '%' has no ')' before the next directive", t.Text), false);
                 }
-                pIdx := paramIndex(m.Params, bt.Text);
-                if pIdx >= 0 {
-                    if pIdx < args.Count {
-                        expArg := expandTokens(pp, args[pIdx], hideSet);
-                        for ea: expArg  arrayAdd(*sub, ea);
-                    }
-                    bi += 1;
-                    continue;
-                }
+                arrayAdd(*input.Pushed, open);
+                arrayAdd(*out, t);
+                continue;
             }
-            arrayAdd(*sub, bt);
-            bi += 1;
+            args = list;
+            hide = commonHideSet(pp, hide, close.Hide);
         }
-
-        nextHide := newArray(hideSet.Count + 1, string, pp.Alloc);
-        for k: 0..<hideSet.Count  nextHide[k] = hideSet[k];
-        nextHide[hideSet.Count] = m.Name;
-        exp := expandTokens(pp, cast([] Token) sub, nextHide);
-        for exp  arrayAdd(*out, it);
-        i = j;
+        hide = hideName(pp, hide, m.Name);
+        body := substituteMacro(pp, m, args, t);
+        for < i: 0..<body.Count {
+            r := body[i];
+            r.Line = t.Line;
+            r.Hide = joinHideSets(pp, r.Hide, hide);
+            arrayAdd(*input.Pushed, r);
+        }
     }
-
     return out;
 }
 
-paramIndex :: (params: [] string, name: string) -> s64 {
-    for params  if it == name  return itIndex;
-    return -1;
-}
-
-pasteText :: (tok: Token, params: [] string, args: [..] [] Token) -> string {
-    if tok.Kind == .Ident {
-        pIdx := paramIndex(params, tok.Text);
-        if pIdx >= 0 {
-            if pIdx < args.Count && args[pIdx].Count > 0  return args[pIdx][0].Text;
-            return "";
+// Reads the arguments after '(' up to the matching ')'. Without a ')' the input stays the same.
+readMacroArguments :: (pp: *Preprocessor, input: *MacroInput, m: MacroDef) -> args: [] [] Token, close: Token, ok: bool {
+    taken: [..] Token;
+    taken.Allocator = pp.Alloc;
+    ends: [..] s64;
+    ends.Allocator = pp.Alloc;
+    depth: s64 = 0;
+    for true {
+        t := nextInput(input);
+        if t.Kind == .Eof {
+            for < i: 0..<taken.Count  arrayAdd(*input.Pushed, taken[i]);
+            return .[], t, false;
+        }
+        arrayAdd(*taken, t);
+        if t.Kind == .LParen {
+            depth += 1;
+        } else if t.Kind == .RParen {
+            if depth == 0  break;
+            depth -= 1;
+        } else if t.Kind == .Comma && depth == 0 {
+            isInLast := m.IsVariadic && ends.Count == m.Params.Count - 1;
+            if !isInLast  arrayAdd(*ends, taken.Count - 1);
         }
     }
-    return tok.Text;
+    arrayAdd(*ends, taken.Count - 1);
+
+    args := newArray(ends.Count, [] Token, pp.Alloc);
+    start: s64 = 0;
+    for ends {
+        args[itIndex] = taken[start..<it];
+        start = it + 1;
+    }
+    return args, taken[taken.Count - 1], true;
+}
+
+// The body of the macro with its arguments, after the operators '#' and '##'.
+substituteMacro :: (pp: *Preprocessor, m: MacroDef, args: [] [] Token, call: Token) -> [..] Token {
+    out: [..] Token;
+    out.Allocator = pp.Alloc;
+    start: s64 = 0; // of the left operand of a '##' in out; the operand can have no tokens
+    i: s64 = 0;
+    for i < m.Body.Count {
+        isPaste := m.Body[i].Kind == .HashHash && i > 0 && i + 1 < m.Body.Count;
+        if isPaste  i += 1;
+        // GNU C: `, ##__VA_ARGS__` has no comma when there are no arguments.
+        isOptional := isPaste && m.IsVariadic && m.Body[i - 2].Kind == .Comma && m.Body[i].Text == m.Params[m.Params.Count - 1];
+        isRaw := isPaste || (i + 1 < m.Body.Count && m.Body[i + 1].Kind == .HashHash);
+        tokens := macroOperand(pp, m, args, *i, isRaw);
+
+        if isOptional && tokens.Count == 0 {
+            out.Count -= 1;
+            start = out.Count;
+            continue;
+        }
+        if !isPaste || isOptional  start = out.Count;
+        if out.Count > start && tokens.Count > 0 {
+            left := out[out.Count - 1];
+            out.Count -= 1;
+            pasted := lexC(aprint(pp.Alloc, "%%", left.Text, tokens[0].Text), call.File, pp.Alloc);
+            for pasted {
+                t := it;
+                if itIndex == 0  t.HasSpaceBefore = left.HasSpaceBefore;
+                if t.Kind != .Newline  arrayAdd(*out, t);
+            }
+            tokens = tokens[1..<tokens.Count];
+        }
+        for tokens  arrayAdd(*out, it);
+    }
+    return out;
+}
+
+// The tokens for the part of the body at index: a token, an argument or a '#' with its argument.
+macroOperand :: (pp: *Preprocessor, m: MacroDef, args: [] [] Token, index: *s64, isRaw: bool) -> [] Token {
+    first := index.*;
+    index.* += 1;
+    t := m.Body[first];
+    if t.Kind == .Hash && index.* < m.Body.Count {
+        arg, isParam := macroArgument(m, args, m.Body[index.*]);
+        if isParam {
+            index.* += 1;
+            text := newArray(1, Token, pp.Alloc);
+            text[0] = stringizeTokens(arg, t, pp.Alloc);
+            return text;
+        }
+    }
+    arg, isParam := macroArgument(m, args, t);
+    if !isParam  return m.Body[first..<first + 1];
+    if isRaw     return arg;
+    expanded := expandTokens(pp, arg);
+    return cast([] Token) expanded;
+}
+
+// The argument for a parameter. A missing argument is empty.
+macroArgument :: (m: MacroDef, args: [] [] Token, t: Token) -> arg: [] Token, isParam: bool {
+    if t.Kind != .Ident  return .[], false;
+    for m.Params {
+        if it != t.Text  continue;
+        if itIndex >= args.Count  return .[], true;
+        return args[itIndex], true;
+    }
+    return .[], false;
+}
+
+stringizeTokens :: (toks: [] Token, at: Token, allocator: Allocator) -> Token {
+    b: StringBuilder;
+    builderInit(*b, 32, allocator);
+    builderAppendByte(*b, #char "\"");
+    for t: toks {
+        if itIndex > 0 && t.HasSpaceBefore  builderAppendByte(*b, #char " ");
+        isQuoted := t.Kind == .StringLit || t.Kind == .CharLit;
+        for i: 0..<t.Text.Count {
+            c := t.Text[i];
+            if isQuoted && (c == #char "\"" || c == #char "\\")  builderAppendByte(*b, #char "\\");
+            builderAppendByte(*b, c);
+        }
+    }
+    builderAppendByte(*b, #char "\"");
+    return .{ Kind = .StringLit, Text = builderTakeString(*b), File = at.File, Line = at.Line, HasSpaceBefore = at.HasSpaceBefore };
 }
 
 // Evaluates the condition of `#if` and `#elif`. A condition that is not a constant expression is false.
@@ -742,7 +839,7 @@ evalPreprocExpr :: (pp: *Preprocessor, raw: [] Token) -> bool {
         i += 1;
     }
 
-    expanded := expandTokens(pp, cast([] Token) pre, .[]);
+    expanded := expandTokens(pp, cast([] Token) pre);
     p := Parser.{ Unit = pp.Unit, Alloc = pp.Alloc, Toks = cast([] Token) expanded, IsPreproc = true };
     v := evalConst(*p);
     if !v.Ok && raw.Count > 0 {
