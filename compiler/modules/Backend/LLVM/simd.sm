@@ -35,6 +35,14 @@ maskToI1Vec :: (e: *Emitter, maskVal: ValueRef, maskT: LIR.Type) -> ValueRef {
     return buildICmp(e.B, INT_NE, maskVal, zero, noName());
 }
 
+// Masks a lane index to 0..<lanes so an out-of-range index in release builds is defined instead of
+// LLVM poison. lanes is a power of two.
+maskedLaneIndex :: (e: *Emitter, v: LIR.Value, lanes: u16) -> ValueRef {
+    idx := value(e, v, LIR.I64);
+    if v.Kind == .ConstInt && v.IntVal >= 0 && v.IntVal < cast(s64) lanes  return idx;
+    return buildBinOp(e.B, OP_AND, idx, constInt(e.TI64, cast(u64) (lanes - 1), 0), noName());
+}
+
 // a < b ? a : b, or a > b ? a : b for a maximum: b when a lane is NaN or the lanes are equal, as the
 // x86 instructions minps and maxps.
 buildSelectMinMax :: (e: *Emitter, a: ValueRef, b: ValueRef, isMin: bool, name: *u8) -> ValueRef {
@@ -142,13 +150,13 @@ emitSimdInstr :: (e: *Emitter, instr: LIR.Instr) {
 
         case .VecExtract;
             vec := value(e, instr.Args[0], instr.From);
-            idx := value(e, instr.Args[1], LIR.I64);
+            idx := maskedLaneIndex(e, instr.Args[1], instr.From.Lanes);
             setReg(e, instr, buildExtractElement(e.B, vec, idx, name));
 
         case .VecInsert;
             elemT := ifx t.Kind == .VecFloat then LIR.Type.{ .Float, t.Bits, 0 } else LIR.Type.{ .Int, t.Bits, 0 };
             vec   := value(e, instr.Args[0], t);
-            idx   := value(e, instr.Args[1], LIR.I64);
+            idx   := maskedLaneIndex(e, instr.Args[1], t.Lanes);
             elem  := value(e, instr.Args[2], elemT);
             setReg(e, instr, buildInsertElement(e.B, vec, elem, idx, name));
 
