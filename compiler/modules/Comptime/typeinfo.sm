@@ -2,18 +2,41 @@
 // LICENSE): strings, TypeInfo and notes of types that the #run module does not have (the types of
 // another workspace).
 
+// Cached TypeInfo addresses for types of one workspace.
+WorkspaceTypeInfos :: struct {
+    WsId: s64;
+    Map:  *HM.Map(*Types.Type, u64);
+}
+
 // A #run that runs now.
 ActiveRun :: struct {
-    Machine:   *VM.Machine;
-    RM:        *Lower.RunModule;
-    Session:   *Check.Session;
-    TypeInfos: *HM.Map(*Types.Type, u64); // TypeInfo in the machine; made at the first use
-    File:      *Source.SourceFile;        // the file of the #run
-    Allocator: Allocator;                 // memory that lives as long as the run
-    CodeNodes: *HM.Map(u64, CodeOrigin);  // the nodes that compilerGetNodes wrote
-    Inputs:    [..] DeclaredInput;        // declared inputs recorded during this #run
-    Inner:     VM.CompilerHandler;        // the handler of the #compiler calls
-    Untracked: bool;                      // a #compiler call that is not a declared input ran
+    Machine:          *VM.Machine;
+    RM:               *Lower.RunModule;
+    Session:          *Check.Session;
+    TypeInfos:        *HM.Map(*Types.Type, u64); // TypeInfo of this workspace and global primitives
+    ForeignTypeInfos: [..] WorkspaceTypeInfos;   // TypeInfo of other workspaces, cleared when freed
+    File:             *Source.SourceFile;        // the file of the #run
+    Allocator:        Allocator;                 // memory that lives as long as the run
+    CodeNodes:        *HM.Map(u64, CodeOrigin);  // the nodes that compilerGetNodes wrote
+    Inputs:           [..] DeclaredInput;        // declared inputs recorded during this #run
+    Inner:            VM.CompilerHandler;        // the handler of the #compiler calls
+    Untracked:        bool;                      // a #compiler call that is not a declared input ran
+}
+
+// Drops cached TypeInfo entries for a workspace whose types are about to be freed.
+forgetWorkspace :: (state: *State, wsId: s64) {
+    for r: state.Runs {
+        i: s64 = 0;
+        for i < r.ForeignTypeInfos.Count {
+            if r.ForeignTypeInfos[i].WsId == wsId {
+                last := r.ForeignTypeInfos.Count - 1;
+                r.ForeignTypeInfos[i] = r.ForeignTypeInfos[last];
+                r.ForeignTypeInfos.Count = last;
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 // The running #run of vm, or null.
@@ -29,11 +52,26 @@ activeRun :: (state: *State, vm: *VM.Machine) -> *ActiveRun {
 MachineWriter :: struct {
     Run:   *ActiveRun;
     Table: *Types.Table; // the layouts of TypeInfo, Note and Any
+    WsId:  s64;          // 0 for the run's own workspace; >0 for another workspace
     Ok:    bool;
 }
 
-machineWriter :: (run: *ActiveRun) -> MachineWriter {
-    return .{ Run = run, Table = *Check.sessionOutput(run.Session).Table, Ok = true };
+machineWriter :: (run: *ActiveRun, wsId: s64 = 0) -> MachineWriter {
+    return .{ Run = run, Table = *Check.sessionOutput(run.Session).Table, WsId = wsId, Ok = true };
+}
+
+isGlobalPrimitive :: (t: *Types.Type) -> bool {
+    return t == Types.tType || t.Kind == .Void || t.Kind == .Bool || t.Kind == .Int || t.Kind == .Float || t.Kind == .String;
+}
+
+foreignTypeInfoMap :: (run: *ActiveRun, wsId: s64) -> *HM.Map(*Types.Type, u64) {
+    for entry: run.ForeignTypeInfos {
+        if entry.WsId == wsId  return entry.Map;
+    }
+    if run.ForeignTypeInfos.Allocator.Proc == null  run.ForeignTypeInfos.Allocator = run.Allocator;
+    m := HM.create(*Types.Type, u64, 16, run.Allocator);
+    arrayAdd(*run.ForeignTypeInfos, WorkspaceTypeInfos.{ WsId = wsId, Map = m });
+    return m;
 }
 
 // Zeroed memory in the machine; 0 after a failure.
@@ -65,6 +103,12 @@ machineTypeInfo :: (w: *MachineWriter, t: *Types.Type) -> u64 {
     }
     known, found := HM.get(run.TypeInfos, t);
     if found  return known;
+    cache := run.TypeInfos;
+    if w.WsId != 0 && !isGlobalPrimitive(t) {
+        cache = foreignTypeInfoMap(run, w.WsId);
+        known, found = HM.get(cache, t);
+        if found  return known;
+    }
     tbl := w.Table;
 
     ti := tbl.TTypeInfo;
@@ -96,7 +140,7 @@ machineTypeInfo :: (w: *MachineWriter, t: *Types.Type) -> u64 {
     // In the cache before the parts, so that cyclic types refer to it.
     addr := machineAlloc(w, ti.Size, ti.Align);
     if addr == 0  return 0;
-    HM.set(run.TypeInfos, t, addr);
+    HM.set(cache, t, addr);
     put(addr, tbl.TTypeInfo, 0, tag);
     put(addr, tbl.TTypeInfo, 1, cast(u64) t.Size);
 
